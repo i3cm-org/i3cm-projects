@@ -1,0 +1,27 @@
+# i3cm-projects
+
+The projects module of i3cm, namespace `projects:`: project management with
+graphical planning.
+
+It provides projects and project steps, each with its own room; dates, durations,
+dependencies between steps and milestones; access rules derived from project
+membership and step responsibility instead of one group per project; and a Gantt
+chart in which steps can be moved and resized by drag and drop. Every change made
+in the chart is an ordinary request to the server, which validates it, for example
+against a violated dependency. Tasks and documents attach to a project or a step.
+
+This repository holds the module. Work in progress; nothing here is released yet.
+
+## Layout
+
+- `i3cm/module.ts` — module manifest
+- `i3cm/types/` — types
+- `i3cm/aspects/` — aspects
+- `i3cm/i18n/{de,en}.ftl` — texts
+- `i3cm/ui/<namespace>.html` — UI templates
+- `i3cm/ui/*.ts` — UI components (the Gantt chart)
+- `ops/` — operations and hooks (Rust, WebAssembly)
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE).
