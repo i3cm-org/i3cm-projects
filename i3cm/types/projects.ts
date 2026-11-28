@@ -31,7 +31,7 @@ export class Project {
 export class Step {
   @indexed name!: string;
   description?: Text<"MD">;
-  @partOf project!: Ref<Project, "steps">;
+  @partOf stepProject!: Ref<Project, "steps">;
   @indexed start!: LocalDate;
   @indexed finish!: LocalDate;
   milestone?: boolean;
