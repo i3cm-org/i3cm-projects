@@ -1,0 +1,11 @@
+[package]
+name = "projects-logic"
+description = "Operations and hooks of the projects module, free of host bindings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }

@@ -1,4 +1,4 @@
-import type { ProfileDef, FilterDef } from "@i3cm/lib";
+import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef } from "@i3cm/lib";
 
 /**
  * Project management with graphical planning. Access comes from the data, not from a group per
@@ -63,10 +63,56 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read", "write", "create", "delete", "place", "remove"], types: ["base:Room"], room: "projects" },
     { sign: "+", art: ["read"], types: ["base:Room"], room: "root" },
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
+  /**
+   * Only for the module's account: creates rooms, files items and sets the project status inside
+   * the module's operations, which check the caller first. Never writes tasks or documents.
+   */
+  { name: "system",
+    selfService: "module account: creates rooms, files items and sets the project status inside the module's operations, which check the caller first",
+    rights: [
+    { sign: "+", art: ["read"], types: ["base:Room"], room: "root" },
+    { sign: "+", art: ["read", "create", "write"], types: ["base:Room"], room: "projects" },
+    { sign: "+", art: ["read", "write", "remove", "place"], types: ["projects:Project", "projects:Step", "projects:Dependency"], room: "projects" },
+    { sign: "+", art: ["read", "remove", "place"], types: ["dms:Document", "dms:Rendition", "dms:Image", "tasks:Task", "tasks:Deadline"], room: "root" } ] },
+];
+
+/** The module's own account. */
+export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] } ];
+
+/**
+ * Code in ops/. Operations act in the caller's identity and switch to the module's account only
+ * to create rooms, move items and read what a check needs.
+ * - createProject: project, its room, and the project moved into its room, in one order.
+ * - addStep: step and step room. addDependency: checks project, duplicates, cycles and dates.
+ * - removeStep, removeProject: delete with dependencies; rooms are kept.
+ * - fileItem: attaches a document or task to a project or step and moves it into its room.
+ * - checkSchedule: refuses invalid dates and broken dependencies. onStepDone, settleProject:
+ *   progress and project status from the steps.
+ */
+export const operations: OperationDef[] = [
+  { name: "createProject", impersonates: ["system"] },
+  { name: "addStep", impersonates: ["system"] },
+  { name: "addDependency", impersonates: ["system"] },
+  { name: "removeStep", impersonates: ["system"] },
+  { name: "removeProject", impersonates: ["system"] },
+  { name: "fileItem", impersonates: ["system"] },
+  { name: "checkSchedule", impersonates: ["system"] },
+  { name: "onStepDone", impersonates: ["system"] },
+  { name: "settleProject", impersonates: ["system"] },
+];
+export const hooks: HookDef[] = [
+  { type: "projects:Step", on: "create", phase: "after", op: "checkSchedule" },
+  { type: "projects:Step", on: "update", phase: "after", op: "checkSchedule" },
+  { type: "projects:Dependency", on: "update", phase: "after", op: "checkSchedule" },
+  { filter: "@doneSteps", on: "enter", op: "onStepDone" },
+  { filter: "@doneSteps", on: "leave", op: "settleProject" },
+  { filter: "@closedSteps", on: "enter", op: "settleProject" },
+  { filter: "@closedSteps", on: "leave", op: "settleProject" },
 ];
 
 export const filters: Record<string, FilterDef> = {
   activeProjects: { type: "projects:Project", where: "status in ('planned', 'active', 'on_hold')" },
   openSteps: { type: "projects:Step", where: "status in ('planned', 'active')" },
+  doneSteps: { type: "projects:Step", where: "status = 'done'" },
   closedSteps: { type: "projects:Step", where: "status in ('done', 'cancelled')" },
 };

@@ -1,0 +1,15 @@
+[package]
+name = "projects-ops"
+description = "WebAssembly component with the operations and hooks of the projects module"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+projects-logic = { path = "../logic" }
+wit-bindgen = "0.63"
+serde_json = "1"
