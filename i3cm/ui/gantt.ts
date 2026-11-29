@@ -37,7 +37,7 @@ svg.projects-gantt .arrowhead { fill: var(--colorNeutralStroke1, #8a8a8a); }
 
 /** Errors after which the draft is thrown away and the chart loaded again. */
 const RELOAD = new Set(["version.changed", "rights.denied", "object.not_found"]);
-/** Errors worth another try with the same idempotency key. */
+/** Errors after which the draft stays and the next save repeats the order with the same idempotency key. */
 const AGAIN = new Set(["lock.held", "order.retry", "tenant.busy"]);
 
 function readZoom(): Zoom {
@@ -57,12 +57,19 @@ interface Message { kind: "info" | "error"; text: string; hint?: string }
  * Dragging or the arrow keys change a draft; saving sends one order with expected versions, and the
  * server's hook has the last word. In a snippet the project is the shown object; with the attribute
  * `picker` (tool page) the user chooses it.
+ *
+ * Mouse: drag a bar to move it, drag one of its ends to change start or finish; a milestone only
+ * moves. Keys on a focused bar: Left and Right move it by a day, with Shift they change the finish,
+ * Enter saves, Escape discards the draft. While a save runs, mouse and keys are ignored.
+ *
+ * The local check is feedback only. Like the server it skips the date rule of a dependency while
+ * one of its ends is cancelled.
  */
 export class GanttElement extends I3cmElement {
   schedule: Schedule | null = null;
   draft: Draft = new Map();
   problems = new Map<string, Problem[]>();
-  /** Steps the server named in its refusal. */
+  /** The step the server named in its refusal, drawn like one that breaks a rule: `params.step` of a schedule refusal, else `params.id` of a kernel error. */
   refused = new Set<string>();
   message: Message | null = null;
   pullSuccessors = true;
@@ -98,7 +105,7 @@ export class GanttElement extends I3cmElement {
     this.render();
   }
 
-  /** Load the project again and drop the draft. */
+  /** Load the project again and drop the draft. A message stays. */
   async reload(): Promise<void> {
     const id = this.projectId;
     if (!id) { this.render(); return; }
@@ -147,7 +154,7 @@ export class GanttElement extends I3cmElement {
     this.render();
   }
 
-  /** Save the draft as one order. Returns true when it was written. */
+  /** Save the draft as one order, also when the local check shows problems: the server decides. Returns true when it was written. */
   async save(): Promise<boolean> {
     if (!this.schedule || this.saving) return false;
     const order = orderFor(this.schedule.steps, this.draft);
@@ -183,7 +190,9 @@ export class GanttElement extends I3cmElement {
     this.message = { kind: "error", text: known ? text : (e.description ?? id), hint: e.hint ?? undefined };
     if (RELOAD.has(id)) { void this.reload(); return; }
     if (!AGAIN.has(id)) this.#key = null;
-    const step = typeof e.params?.id === "string" ? e.params.id : null;
+    // the schedule hook names the step in `step`, the kernel's errors in `id`
+    const named = e.params?.step ?? e.params?.id;
+    const step = typeof named === "string" ? named : null;
     if (step) this.refused = new Set([step]);
     this.render();
   }
@@ -336,6 +345,7 @@ export class GanttElement extends I3cmElement {
   }
 
   onKey(ev: KeyboardEvent, id: string): void {
+    if (this.saving) return;
     this.#focus = id;
     if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
       this.edit(id, ev.shiftKey ? "finish" : "move", ev.key === "ArrowRight" ? 1 : -1);

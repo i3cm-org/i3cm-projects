@@ -3,10 +3,13 @@
 //! kernel's connection.
 //!
 //! Every operation first acts in the caller's identity and checks the caller's rights there. Only
-//! then does it switch to the module's carrier `projects:system`, and only to create rooms, to move
-//! items and to read what a check needs. Everything runs in one order: all or nothing.
+//! then does it switch to the module's carrier `projects:system`, and only to create and delete
+//! rooms, to move items and to read what a check needs. Everything runs in one order: all or
+//! nothing. The hooks read as the carrier and write a done step's progress and the project status
+//! as the carrier.
 //!
-//! Rights are asked with `may` before anything is written. A failed `order` aborts the whole order
+//! Rights are asked with `may` before anything is written; `createProject` asks nothing, there the
+//! kernel decides on the creation in the caller's identity. A failed `order` aborts the whole order
 //! even if the code catches the error, so nothing here tries a write to find out whether it works.
 //! Schedule rules are checked on the end state of an order (phase `commit`).
 
@@ -27,7 +30,7 @@ const TASK: &str = "tasks:Task";
 const MOVABLE: [&str; 4] = ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline"];
 /// Most dependencies on one side of a step that a schedule check reads.
 pub const MAX_DEPENDENCIES: usize = 500;
-/// Most steps the cycle search visits.
+/// Most steps the cycle search visits before it gives up with `projects.too_many_steps`.
 pub const MAX_STEPS: usize = 1000;
 const PAGE: u32 = 500;
 
@@ -51,7 +54,8 @@ pub trait Host {
     fn system(&self) -> Result<Box<dyn Host + '_>, String>;
 }
 
-/// The HTTP status a module error answers with.
+/// The HTTP status a module error answers with; 400 for `projects.bad_params`,
+/// `projects.wrong_type` and `projects.unknown_operation`.
 fn status_of(id: &str) -> u16 {
     match id {
         "projects.not_permitted" => 404,
@@ -229,7 +233,7 @@ fn get_kind(host: &dyn Host, id: &str, t: &str, param: &str) -> Result<Value, St
 
 // ---------- schedule rules ----------
 
-/// A step's own rules: start before finish, milestones on one day, progress 0 to 100.
+/// A step's own rules: start not after finish, milestones on one day, progress 0 to 100.
 fn check_own(step: &Value, id: &str) -> Result<(), String> {
     let (start, finish) = (date(step, "start"), date(step, "finish"));
     if let (Some(s), Some(f)) = (start, finish) {
@@ -268,13 +272,14 @@ fn earliest_start(pred: &Value, lag: i64) -> Option<NaiveDate> {
     Some(date(pred, "finish")? + Duration::days(1 + lag))
 }
 
-/// Check one dependency between two step views (cancelled steps do not count).
+/// Check one dependency between two step views: both steps in the same project, and, unless one of
+/// them is cancelled, the successor not before its earliest start. Errors name `step_id`.
 fn check_pair(pred: &Value, succ: &Value, lag: i64, step_id: &str, dep_id: &str) -> Result<(), String> {
-    if cancelled(pred) || cancelled(succ) {
-        return Ok(());
-    }
     if one_ref(pred, "stepProject") != one_ref(succ, "stepProject") {
         return Err(violation(step_id, "project", Some(dep_id), None, "a dependency links two steps of the same project"));
+    }
+    if cancelled(pred) || cancelled(succ) {
+        return Ok(());
     }
     if let (Some(e), Some(s)) = (earliest_start(pred, lag), date(succ, "start")) {
         if s < e {
@@ -305,7 +310,9 @@ fn check_dependency(sys: &dyn Host, pred_id: &str, succ_id: &str, existing: Opti
     Ok(())
 }
 
-/// The schedule check of one step, reading with `sys` (the carrier sees all steps).
+/// The schedule check of one step, reading with `sys` (the carrier sees all steps): its own rules,
+/// then every dependency to a predecessor and to a successor (for a cancelled step only the
+/// same-project rule). A step that no longer exists passes.
 fn check_step(sys: &dyn Host, id: &str) -> Result<(), String> {
     let step = match sys.get(id) {
         Ok(v) => v,
@@ -313,9 +320,7 @@ fn check_step(sys: &dyn Host, id: &str) -> Result<(), String> {
         Err(e) => return Err(e),
     };
     check_own(&step, id)?;
-    if cancelled(&step) {
-        return Ok(());
-    }
+    // also for a cancelled step: `check_pair` then skips only the date rule
     let too_many = || error("projects.too_many_dependencies", "the step has more dependencies than one check reads", json!({ "step": id, "max": MAX_DEPENDENCIES }), "split the step or remove dependencies");
     for dep_id in ends_at_most(sys, id, "predecessorLinks", MAX_DEPENDENCIES, too_many)? {
         let dep = sys.get(&dep_id)?;
@@ -344,6 +349,9 @@ fn create_room(sys: &dyn Host, name: &str, parent: &str, holder_ref: &str, holde
     out["r"].as_str().map(String::from).ok_or_else(|| "order returned no room".to_string())
 }
 
+/// `createProject`: `name`, `projectManager`, optional `status` (default `planned`) and
+/// `projectMembers` (one ID or a list). Creates the project as the caller, then its room below the
+/// module room as the carrier, and moves the project into it. Returns `{project, room}`.
 pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let name = param_str(params, "name").ok_or_else(|| bad_params("name", "give the project a name"))?;
     let manager = param_str(params, "projectManager").ok_or_else(|| bad_params("projectManager", "give the account or group that manages the project"))?;
@@ -364,6 +372,9 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     Ok(json!({ "project": project, "room": room }))
 }
 
+/// `addStep`: `project`, `name`, `start`, `finish`, optional `status` (default `planned`),
+/// `milestone` and `stepLead`. The caller needs write on the project. Creates the step in the
+/// project's room and a room for it below the project room. Returns `{step, room}`.
 pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let project_id = param_str(params, "project").ok_or_else(|| bad_params("project", "give the ID of the project"))?;
     let name = param_str(params, "name").ok_or_else(|| bad_params("name", "give the step a name"))?;
@@ -395,6 +406,8 @@ pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({ "step": step, "room": room }))
 }
 
+/// `addDependency`: `predecessor`, `successor`, optional `kind` (default `finish_start`) and `lag`
+/// (default 0). The caller needs write on the successor's project. Returns `{dependency}`.
 pub fn add_dependency(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let pred_id = param_str(params, "predecessor").ok_or_else(|| bad_params("predecessor", "give the ID of the step that comes first"))?;
     let succ_id = param_str(params, "successor").ok_or_else(|| bad_params("successor", "give the ID of the step that follows"))?;
@@ -449,6 +462,10 @@ fn reaches(sys: &dyn Host, from: &str, target: &str) -> Result<bool, String> {
     Ok(false)
 }
 
+/// `removeStep`: `id`. The caller needs write on the project and delete on the step. Deletes the
+/// step with its dependencies, moves the attached items that lie in the step room and may be moved
+/// into the project room, and deletes the step room if it is then empty. Returns
+/// `{deletedRoom, keptRoom}`.
 pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the step"))?;
     let step = get_kind(host, id, STEP, "id")?;
@@ -489,6 +506,9 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({ "deletedRoom": null, "keptRoom": room }))
 }
 
+/// `removeProject`: `id`. The caller needs delete on the project. Deletes the project with its
+/// steps and dependencies, then every step room and the project room that is empty; rooms that
+/// still hold something are kept. Returns `{deletedRooms, keptRooms}`.
 pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the project"))?;
     get_kind(host, id, PROJECT, "id")?;
@@ -525,6 +545,12 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     Ok(json!({ "deletedRooms": deleted, "keptRooms": kept }))
 }
 
+/// `fileItem`: `item` (a document or task) and `target` (a project or step). The caller needs write
+/// on the target and on the item's document or task part. Links the item's `concerns` to the
+/// target unless it is linked already, then moves the item into the target's room (a step without
+/// a room: the project room). An item with another explicit type (`reason: "subtype"`) or that is
+/// a part of another object (`"part"`) is linked but stays where it is; `"already"` means it lies
+/// in the room. Returns `{linked, moved, room}` or `{linked, moved: false, reason}`.
 pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let item_id = param_str(params, "item").ok_or_else(|| bad_params("item", "give the ID of a document or task"))?;
     let target_id = param_str(params, "target").ok_or_else(|| bad_params("target", "give the ID of a project or step"))?;
@@ -606,7 +632,7 @@ pub fn check_schedule_hook(host: &dyn Host, params: &Value) -> Result<Value, Str
     Ok(json!({}))
 }
 
-/// A step became done: progress 100, then the project's status.
+/// A step entered the done steps: progress 100 unless it is already, then the project's status.
 pub fn on_step_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
@@ -647,7 +673,9 @@ pub fn settle_project_hook(host: &dyn Host, params: &Value) -> Result<Value, Str
     Ok(json!({}))
 }
 
-/// Recompute a project's status from its steps; writes only on a change.
+/// Recompute a project's status from its steps; writes only on a change. A project that is
+/// cancelled or on hold stays. It becomes `done` when every step is done or cancelled and at least
+/// one is done; a `done` project for which that no longer holds becomes `active`.
 pub fn settle(sys: &dyn Host, project_id: &str) -> Result<(), String> {
     let project = match sys.get(project_id) {
         Ok(v) => v,

@@ -53,7 +53,7 @@ test("a changed version throws the draft away and loads again", async () => {
 
 test("a refusal of the schedule rule keeps the draft and marks the step", async () => {
   const routes = scheduleRoutes();
-  routes["POST /v1/orders"] = { status: 422, body: { error_id: "projects.schedule_violated", description: "rule", hint: "start later", params: { id: "b" } } };
+  routes["POST /v1/orders"] = { status: 422, body: { error_id: "projects.schedule_violated", description: "rule", hint: "start later", params: { step: "b", rule: "dependency" } } };
   const g = await gantt(routes);
   g.pullSuccessors = false;
   g.edit("b", "move", -3);

@@ -1,5 +1,5 @@
 // Pure scheduling logic of the Gantt chart, without DOM: days, moving bars, pulling successors,
-// the same rules as the server hook (for feedback only), and the order that saves a draft.
+// the date rules of the server hook (for feedback only), and the order that saves a draft.
 
 /** A step as the chart shows it. Dates are calendar days (YYYY-MM-DD), both inclusive. */
 export interface Step {
@@ -69,8 +69,8 @@ export function datesOf(step: Step, draft: Draft): Dates {
 /**
  * Move successors of the steps in `from` forward so that each starts on or after its earliest start.
  * Only steps reached from `from` move, only forward, never a predecessor; steps that already lie later
- * stay. It stops after as many rounds as there are steps, so a cycle in old data cannot make it loop
- * forever. Returns a new draft.
+ * stay. A dependency with a cancelled end pulls nothing. It stops after as many rounds as there are
+ * steps, so a cycle in old data cannot make it loop forever. Returns a new draft.
  */
 export function pull(steps: Step[], deps: Dep[], draft: Draft, from: string[]): Draft {
   const byId = new Map(steps.map((s) => [s.id, s]));
@@ -82,7 +82,7 @@ export function pull(steps: Step[], deps: Dep[], draft: Draft, from: string[]): 
       if (!moved.has(dep.pred)) continue;
       const pred = byId.get(dep.pred);
       const succ = byId.get(dep.succ);
-      if (!pred || !succ) continue;
+      if (!pred || !succ || pred.status === "cancelled" || succ.status === "cancelled") continue;
       const earliest = dayNo(datesOf(pred, out).finish) + 1 + dep.lag;
       const sd = datesOf(succ, out);
       const shift = earliest - dayNo(sd.start);
@@ -103,7 +103,11 @@ export interface Problem {
   earliest?: string;
 }
 
-/** The rules of the server hook, applied to the draft: problems per step id. */
+/**
+ * The date rules of the server hook, applied to the draft: problems per step id. As on the server,
+ * the date rule of a dependency is skipped while one of its ends is cancelled. Progress, the
+ * same-project rule, duplicates and cycles are left to the server.
+ */
 export function check(steps: Step[], deps: Dep[], draft: Draft): Map<string, Problem[]> {
   const out = new Map<string, Problem[]>();
   const add = (id: string, p: Problem) => out.set(id, [...(out.get(id) ?? []), p]);
@@ -116,7 +120,7 @@ export function check(steps: Step[], deps: Dep[], draft: Draft): Map<string, Pro
   for (const dep of deps) {
     const pred = byId.get(dep.pred);
     const succ = byId.get(dep.succ);
-    if (!pred || !succ) continue;
+    if (!pred || !succ || pred.status === "cancelled" || succ.status === "cancelled") continue;
     const earliest = dayNo(datesOf(pred, draft).finish) + 1 + dep.lag;
     if (dayNo(datesOf(succ, draft).start) < earliest) add(succ.id, { rule: "dependency", dep: dep.id, earliest: isoOf(earliest) });
   }
@@ -160,7 +164,7 @@ export function rows(steps: Step[], draft: Draft): Step[] {
   });
 }
 
-/** The span of days to show: from the earliest start to the latest finish, with a margin. */
+/** The span of days to show: from the earliest start to the latest finish, with a margin; around `today` when there are no steps. */
 export function span(steps: Step[], draft: Draft, today: string, margin = 3): { from: number; to: number } {
   const days = steps.flatMap((s) => {
     const d = datesOf(s, draft);

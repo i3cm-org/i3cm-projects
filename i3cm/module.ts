@@ -6,6 +6,10 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef } from "@
  * that step; the same holds for tasks and documents attached to a project or step through their
  * `concerns` reference. Attached items are readable wherever they live, but writable only inside
  * the module room, so attaching an item from elsewhere never makes it writable.
+ *
+ * A rights path has at most three steps. Images of a document (`dms:Image`) are therefore readable
+ * only when the document is attached to the project itself: the path from an image over a step to
+ * the members or the manager of its project would need four. A step's lead gets no right on images.
  */
 export const module = { name: "projects", requires: ["base", "tasks", "dms"] };
 export const rooms: string[] = ["projects"];
@@ -22,7 +26,7 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read"], types: ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline"], room: "root", when: "concerns.stepProject.projectMembers = %me" },
     { sign: "+", art: ["read"], types: ["dms:Image"], room: "root", when: "document.concerns.projectMembers = %me" },
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
-  /** Writes the steps the account or one of its groups leads, and creates and writes the tasks and documents attached to them. */
+  /** Reads and writes the steps the account or one of its groups leads, and creates, reads and writes the tasks and documents attached to them. Grants nothing on the project itself. */
   { name: "lead",
     selfService: "whoever leads a step may hand it over to someone else by changing stepLead",
     rights: [
@@ -51,7 +55,7 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects", when: "concerns.stepProject.projectManager = %me" },
     { sign: "+", art: ["read"], types: ["dms:Image"], room: "root", when: "document.concerns.projectManager = %me" },
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
-  /** May start projects that the account or one of its groups manages; the rest follows from manager. */
+  /** May create projects that name the account or one of its groups as manager; the rest follows from manager. */
   { name: "planner", rights: [
     { sign: "+", art: ["create"], types: ["projects:Project"], room: "projects", when: "projectManager = %me" },
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
@@ -64,12 +68,13 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read"], types: ["base:Room"], room: "root" },
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
   /**
-   * Only for the module's account: creates and deletes rooms, files items and sets the project
-   * status inside the module's operations, which check the caller first. Reads everything in the
-   * module room to know whether a room is empty before deleting it. Never writes tasks or documents.
+   * Only for the module's account: creates and deletes rooms, moves items into them and, in the
+   * hooks, sets a done step's progress and the project status. Operations check the caller first.
+   * Reads everything in the module room to know whether a room is empty before deleting it. Never
+   * writes tasks or documents.
    */
   { name: "system",
-    selfService: "module account: creates and deletes rooms, files items and sets the project status inside the module's operations, which check the caller first",
+    selfService: "module account: creates and deletes rooms and files items inside the module's operations, which check the caller first; its hooks set a done step's progress and the project status",
     rights: [
     { sign: "+", art: ["read"], types: ["base:Room"], room: "root" },
     { sign: "+", art: ["read"], types: ["*"], room: "projects" },
@@ -84,13 +89,19 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] }
 /**
  * Code in ops/. Operations ask the caller's rights first, act in the caller's identity and switch
  * to the module's account only to create and delete rooms, move items and read what a check needs.
- * They take an optional expectVersions for the objects they write.
+ * createProject asks nothing itself: it creates the project in the caller's identity, and the
+ * kernel decides by the caller's create right on the end state of the order (planner: only with
+ * the caller or one of its groups as manager; admin: any project).
+ * All but createProject take an optional expectVersions for the objects they write.
  * - createProject: project, its room, and the project moved into its room, in one order.
  * - addStep: step and step room. addDependency: checks project, duplicates, cycles and dates.
- * - removeStep, removeProject: delete with dependencies; rooms left empty are deleted.
+ * - removeStep, removeProject: delete with dependencies; rooms left empty are deleted. removeStep
+ *   first moves the attached items lying in the step room into the project room.
  * - fileItem: attaches a document or task to a project or step and moves it into its room.
- * - checkSchedule: on the end state of every order, refuses invalid dates, broken dependencies,
- *   duplicates and cycles. onStepDone, settleProject: progress and project status from the steps.
+ * - checkSchedule (hook): on the end state of every order, refuses invalid dates, a progress
+ *   outside 0 to 100, broken dependencies, dependencies across projects, duplicates and cycles.
+ *   Only the date rule of a dependency is skipped while one of its steps is cancelled.
+ * - onStepDone, settleProject (hooks): progress of a done step and project status from the steps.
  */
 export const operations: OperationDef[] = [
   { name: "createProject", impersonates: ["system"] },

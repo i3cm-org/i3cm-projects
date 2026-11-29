@@ -23,7 +23,7 @@ const stepNode = {
   },
 };
 
-/** Projects by status, with their steps. */
+/** Projects by status, with their steps; the snippet of a project shows the Gantt chart. */
 export const projects = aspect("projects", {
   entry: { type: "projects:Project", groupBy: ["status"] },
   nodes: { "projects:Project": projectNode, "projects:Step": stepNode },
@@ -35,7 +35,7 @@ export const mySteps = aspect("mySteps", {
   nodes: { "projects:Step": stepNode },
 });
 
-/** Milestones by month. */
+/** Milestones by the month of their date. */
 export const milestones = aspect("milestones", {
   entry: { type: "projects:Step", groupBy: ["start.toString().substring(0, 7)"], where: "milestone = true" },
   nodes: { "projects:Step": stepNode },

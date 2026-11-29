@@ -381,6 +381,15 @@ fn check_schedule_rules() {
     // a cancelled predecessor does not count
     f.state.borrow_mut().objects.get_mut("s1").unwrap().attrs.get_mut(STEP).unwrap().insert("status".into(), json!("cancelled"));
     check("s2", STEP).unwrap();
+    // but a dependency of a cancelled step still links two steps of the same project
+    f.put("q", obj(PROJECT, "room-p", json!({ "name": "Beta", "status": "active" })));
+    f.put("x", obj(STEP, "room-p", json!({ "name": "x", "start": "2026-12-20", "finish": "2026-12-21", "status": "planned" })));
+    f.link("projects:Step.stepProject", "x", "q");
+    f.dependency("dx", "s1", "x", 0);
+    assert_eq!(rule(&check("dx", DEPENDENCY).unwrap_err()), "project");
+    // the same when the cancelled step itself is checked, e.g. after it moved to another project
+    assert_eq!(rule(&check("s1", STEP).unwrap_err()), "project");
+    f.delete("dx");
     f.state.borrow_mut().objects.get_mut("s1").unwrap().attrs.get_mut(STEP).unwrap().insert("status".into(), json!("active"));
     // a lag of -1 makes it valid again, and a changed lag is checked through the dependency hook
     f.state.borrow_mut().objects.get_mut("d").unwrap().attrs.get_mut(DEPENDENCY).unwrap().insert("lag".into(), json!(-1));

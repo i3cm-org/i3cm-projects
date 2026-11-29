@@ -68,6 +68,12 @@ test("the order holds only changed steps, only changed dates, and their versions
   });
 });
 
+test("dependencies of cancelled steps count neither in the check nor when pulling", () => {
+  const steps = [step("a", "2026-12-01", "2026-12-05", { status: "cancelled" }), step("b", "2026-12-03", "2026-12-04")];
+  assert.equal(check(steps, [dep("a", "b")], new Map()).has("b"), false);
+  assert.equal(pull(steps, [dep("a", "b")], new Map([["a", { start: "2026-12-02", finish: "2026-12-06" }]]), ["a"]).has("b"), false);
+});
+
 test("rows are sorted by the draft's start, then by name", () => {
   const steps = [step("b", "2026-12-01", "2026-12-02"), step("a", "2026-12-01", "2026-12-02"), step("c", "2026-11-01", "2026-11-02")];
   assert.deepEqual(rows(steps, new Map([["c", { start: "2026-12-05", finish: "2026-12-06" }]])).map((s) => s.id), ["a", "b", "c"]);

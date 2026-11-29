@@ -4,7 +4,10 @@ import type { Dep, Step } from "./schedule.ts";
 /** The frame's authenticated fetch (rejects with an ApiError). */
 export type Api = (path: string, init?: RequestInit) => Promise<Response>;
 
-/** At most this many objects per batch read (the server's limit). */
+/**
+ * Most steps shown: one batch read takes at most this many objects (the server's limit). Also the
+ * most dependencies read on each side of a step.
+ */
 export const MAX_STEPS = 200;
 /** At most this many requests at the same time. */
 const PARALLEL = 6;
@@ -31,14 +34,18 @@ export function part(o: ObjectJson, type: string): Record<string, unknown> {
   return o.parts?.find((p) => p.type === type)?.attributes ?? {};
 }
 
+/** Read objects with their versions, in batches of at most `MAX_STEPS` ids. */
 async function batch(api: Api, ids: string[]): Promise<ObjectJson[]> {
-  if (ids.length === 0) return [];
-  const r = await json<{ objects: ObjectJson[] }>(api, "/v1/objects/batch", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ids }),
-  });
-  return r.objects;
+  const out: ObjectJson[] = [];
+  for (let i = 0; i < ids.length; i += MAX_STEPS) {
+    const r = await json<{ objects: ObjectJson[] }>(api, "/v1/objects/batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids: ids.slice(i, i + MAX_STEPS) }),
+    });
+    out.push(...r.objects);
+  }
+  return out;
 }
 
 /** Run `f` over `items`, at most `n` at a time, results in order. */
@@ -72,7 +79,11 @@ export function stepOf(o: ObjectJson): Step {
   };
 }
 
-/** Load a project, its steps (with versions) and the dependencies between them. */
+/**
+ * Load a project, its steps (with versions) and the dependencies between them. Left out: steps
+ * beyond `MAX_STEPS` (`truncated`), steps the caller cannot read, steps without start or finish, and
+ * dependencies with an end that is not shown. Dependencies are read in batches of `MAX_STEPS`.
+ */
 export async function loadSchedule(api: Api, projectId: string): Promise<Schedule> {
   const p = await json<ObjectJson>(api, `/v1/objects/${encodeURIComponent(projectId)}`);
   const pa = part(p, "projects:Project");

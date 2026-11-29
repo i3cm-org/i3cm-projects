@@ -24,8 +24,8 @@ export class Project {
 /**
  * A step of a project, with dates. `start` and `finish` are calendar days, both inclusive; a
  * milestone is a step with `milestone` set and `start` equal to `finish`. The person or group
- * responsible writes the step and what is attached to it. The step's room is a child of the
- * project room.
+ * leading the step (`stepLead`) writes the step and what is attached to it. The step's room is a
+ * child of the project room. Part of its project: deleted with it.
  */
 @ns("projects")
 export class Step {
@@ -36,15 +36,17 @@ export class Step {
   @indexed finish!: LocalDate;
   milestone?: boolean;
   @indexed status!: Enum<"planned" | "active" | "done" | "cancelled">;
-  /** Progress in percent, 0 to 100. */
+  /** Progress in percent, 0 to 100. Set to 100 by the module when the step becomes done. */
   progress?: Int;
   stepLead?: Ref<Carrier, "ledSteps">;
   room?: Ref<Room, "roomStep", "0..1">;
 }
 
 /**
- * A dependency between two steps of the same project: the successor may start only after the
- * predecessor has finished, plus `lag` days (negative for an overlap). Part of its successor.
+ * A dependency between two steps of the same project: the successor starts at the earliest on the
+ * day after the predecessor finishes, plus `lag` days (negative for an overlap). This date rule is
+ * not checked while one of the two steps is cancelled; the other rules still hold: same project, no
+ * second dependency between the same steps, no cycle. Part of its successor: deleted with it.
  */
 @ns("projects")
 export class Dependency {

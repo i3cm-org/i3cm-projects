@@ -32,3 +32,19 @@ test("more steps than one batch read takes are cut, with a note", async () => {
   assert.equal(s.steps.length, MAX_STEPS);
   assert.equal(s.truncated, true);
 });
+
+test("more than one batch of dependencies is read in several batch reads", async () => {
+  const routes = scheduleRoutes();
+  const many = Array.from({ length: MAX_STEPS + 5 }, (_, i) => ({ id: `d${i}` }));
+  routes[`GET /v1/objects/a/ends/successorLinks?limit=${MAX_STEPS}`] = { body: many };
+  routes[`GET /v1/objects/b/ends/predecessorLinks?limit=${MAX_STEPS}`] = { body: many };
+  const sizes = [];
+  routes["POST /v1/objects/batch"] = ({ body }) => {
+    sizes.push(body.ids.length);
+    if (body.ids[0] === "a") return { body: { objects: scheduleRoutes()["POST /v1/objects/batch"]({ body }).body.objects, missing: [] } };
+    return { body: { objects: body.ids.map((id) => ({ id, _version: 1, parts: [{ type: "projects:Dependency", attributes: { lag: 0 } }] })), missing: [] } };
+  };
+  const s = await loadSchedule(fakeApi(routes), "p");
+  assert.equal(s.deps.length, MAX_STEPS + 5);
+  assert.ok(sizes.every((n) => n <= MAX_STEPS));
+});

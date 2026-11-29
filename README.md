@@ -10,39 +10,297 @@ chart in which steps can be moved and resized by drag and drop. Every change mad
 in the chart is an ordinary request to the server, which validates it, for example
 against a violated dependency. Tasks and documents attach to a project or a step.
 
-This repository holds the module. Work in progress; nothing here is released yet.
+Version 0.3.2, under development. The module requires the modules `base`, `tasks` and `dms`. Its
+texts come in German and English (`de`, `en`).
+
+## Types
+
+- **`projects:Project`**: `name`, `description` (Markdown), `status` (`planned`, `active`,
+  `on_hold`, `done`, `cancelled`), its room (`room`), who manages it (`projectManager`) and who
+  takes part (`projectMembers`); managers and members are accounts or groups.
+- **`projects:Step`**: `name`, `description`, `start` and `finish` (calendar days, both
+  inclusive), `milestone`, `status` (`planned`, `active`, `done`, `cancelled`), `progress`
+  (percent), who leads it (`stepLead`) and its room. A step is a part of its project
+  (`stepProject`) and is deleted with it. A milestone is a step with `milestone` set that starts
+  and finishes on the same day.
+- **`projects:Dependency`**: links a `predecessor` and a `successor` step of the same project,
+  with `kind` (only `finish_start`) and `lag` in days. The successor starts at the earliest on the
+  day after the predecessor finishes, plus the lag; a negative lag allows an overlap. A dependency
+  is a part of its successor and is deleted with it.
+
+Named filters: `activeProjects` (planned, active or on hold), `openSteps` (planned or active),
+`doneSteps`, `closedSteps` (done or cancelled).
+
+## Rooms
+
+The module has one room, `projects`. `createProject` creates a room for the project below it and
+moves the project into that room; `addStep` creates the step in the project's room and a room for
+the step below it. So projects and steps both lie in the project's room; the step's own room is
+for what is attached to the step. `addDependency` creates the dependency in the room in which its
+successor step lies, that is the project's room, not the step's own room. `fileItem` moves
+documents and tasks into the room of the project or step they are attached to.
+
+Access does not come from these rooms but from the data: from who is named as manager, member or
+lead.
+
+## Profiles
+
+Every condition counts the account itself and its groups.
+
+| Profile | What it grants |
+|---|---|
+| `member` | Read the projects that name you as a member, their steps, dependencies and rooms, and the tasks and documents attached to these projects or their steps, wherever they lie. |
+| `lead` | Read and write the steps you lead and read their rooms. Create tasks and documents attached to such a step inside the module room; read the attached ones everywhere, write them inside the module room. Nothing on the project itself: a lead who should see the project is also named as a member. |
+| `manager` | Read, write and delete the projects you manage, their steps and dependencies; create steps and dependencies in them; read their rooms. Create tasks and documents attached to the project or one of its steps inside the module room; read the attached ones everywhere, write them inside the module room. |
+| `planner` | Create projects that name you as manager. Everything else follows from `manager`. |
+| `admin` | Everything on all projects, steps, dependencies and rooms inside the module room, including moving objects in and out. |
+| `system` | Only for the module's own account `projects:system`: creates and deletes rooms, moves items into them, sets a done step's progress and the project status. Never writes tasks or documents. |
+
+Attached tasks and documents are readable wherever they lie, but writable only inside the module
+room. Attaching an item from elsewhere never makes it writable.
+
+## Operations
+
+Call them with `POST /v1/modules/projects/ops/<name>`. Each one runs in one order: all or nothing.
+All but `createProject` ask for the caller's rights before they write anything. `createProject`
+asks nothing itself: it creates the project in the caller's identity, and the kernel decides by
+the caller's right to create it (`planner`: only with the caller or one of its groups as manager;
+`admin`: any project).
+
+All but `createProject` take an optional `expectVersions` (`{"<id>": <version>}`) for the objects
+they write; an entry for any other object is refused.
+
+| Operation | Parameters | Needs | Does | Returns |
+|---|---|---|---|---|
+| `createProject` | `name`, `projectManager`; optional `status` (default `planned`), `projectMembers` (an ID or a list) | the right to create the project, decided by the kernel | creates the project and its room, moves the project into the room | `project`, `room` |
+| `addStep` | `project`, `name`, `start`, `finish`; optional `status` (default `planned`), `milestone`, `stepLead` | write on the project | creates the step and its room | `step`, `room` |
+| `addDependency` | `predecessor`, `successor`; optional `kind` (default `finish_start`), `lag` (default 0) | write on the successor's project | checks same project, duplicates, cycles and dates, then creates the dependency | `dependency` |
+| `removeStep` | `id` | write on the project, delete on the step | deletes the step and its dependencies; moves attached items from the step room into the project room; deletes the step room if it is empty | `deletedRoom`, `keptRoom` |
+| `removeProject` | `id` | delete on the project | deletes the project with its steps and dependencies; deletes the step rooms and the project room that are empty | `deletedRooms`, `keptRooms` |
+| `fileItem` | `item` (a document or task), `target` (a project or step) | write on the target and on the item | attaches the item and moves it into the target's room, see below | `linked`, `moved`, `room` or `reason` |
+
+Rooms that still hold something are kept and named in the answer.
+
+Errors of the module:
+
+| `error_id` | Status | Meaning |
+|---|---|---|
+| `projects.bad_params` | 400 | a parameter is missing or has the wrong form |
+| `projects.wrong_type` | 400 | an object is not of the expected type |
+| `projects.unknown_operation` | 400 | no such operation |
+| `projects.not_permitted` | 404 | the caller may not do this |
+| `projects.dependency_exists` | 409 | the two steps are already linked |
+| `projects.schedule_violated` | 422 | a schedule rule is broken; `params` name the `step`, the `rule` (`order`, `milestone`, `progress`, `project`, `dependency`) and, for a dependency, `dependency` and `earliestStart` |
+| `projects.dependency_cycle` | 422 | a step depends on itself, or the dependency closes a cycle |
+| `projects.too_many_dependencies` | 422 | a step has more than 500 dependencies on one side |
+| `projects.too_many_steps` | 422 | the cycle check would visit more than 1000 steps |
+
+## Hooks and schedule rules
+
+The schedule is checked on the end state of every order that creates or updates a step, links a
+step to a project, updates a dependency or links one of its ends. It does not matter whether the
+order comes from an operation, the chart or a plain API call. An order that breaks a rule is
+refused as a whole:
+
+- A step starts on or before the day it finishes.
+- A milestone starts and finishes on the same day.
+- Progress lies between 0 and 100.
+- A dependency links two different steps of the same project.
+- A successor starts no earlier than the day after its predecessor finishes, plus the lag.
+- Two steps are linked by at most one dependency, and dependencies form no cycle.
+
+The date rule is not checked for a dependency while one of its two steps is cancelled. The other
+rules still hold for it: both steps in the same project, no duplicate, no cycle.
+
+Further hooks keep progress and status in line:
+
+- A step that becomes `done` gets progress 100.
+- When a step enters or leaves the open or the done steps, is deleted, or is linked to or unlinked
+  from a project, the status of the project is settled: it becomes `done` when every step is done
+  or cancelled and at least one is done; a `done` project for which this no longer holds becomes
+  `active`. A project that is `cancelled` or `on_hold` is left alone.
+
+## Views
+
+- **Projects** (`projects`): projects grouped by status. A project node has the attributes name,
+  status and number of steps, its steps as sub nodes, and tabs for steps (name, start, finish,
+  status, progress), members, manager, tasks and documents. Its snippet shows status, number of
+  steps and the Gantt chart. A step node has the attributes name, start, finish, milestone, status
+  and progress, and tabs for predecessors, successors, lead, tasks and documents. Its snippet
+  shows start, finish, status and progress.
+- **My steps** (`mySteps`): open steps you lead, grouped by status; same step node and snippet.
+- **Milestones** (`milestones`): steps with `milestone` set, grouped by the month of their start;
+  same step node, the snippet shows start and status.
+
+## Gantt chart
+
+The chart `<projects-gantt>` appears in two places: in the view **Projects** above the tabs of a
+project, and on the tool page **Gantt**, where you choose the project from a list. The list offers
+up to 100 projects: the planned, active and on-hold ones, or all projects if that filter cannot be
+read.
+
+Each step is a row, sorted by start and then by name, with its name and status. A step is a bar
+with its progress filled in, a milestone is a diamond, a dependency is an arrow from the end of the
+predecessor to the start of the successor. Done and cancelled steps are faded. A dashed line marks
+today. The button **Weeks** / **Days** switches the scale; the browser remembers the choice.
+
+Changing dates:
+
+- **Mouse:** drag a bar to move it. Drag its left or right end to change start or finish; an end
+  never passes the other one. A milestone only moves.
+- **Keyboard:** bars can be focused with Tab. Left and Right move the bar by one day, Shift+Left
+  and Shift+Right change the finish. Enter saves, Escape discards.
+- **Move successors along** (on by default): when a step moves or grows, its successors move
+  forward as far as their dependencies demand, over all levels. Nothing is pulled backward, and
+  steps that already start late enough stay.
+
+Changes first go into a draft. Changed bars get a dashed outline. A bar that breaks a date rule
+turns red, as does the arrow of the broken dependency; the tooltip of the bar names the rule and
+the earliest start. Like the server, it skips the date rule of a dependency while one of its steps
+is cancelled; such a dependency also pulls no successor along. This check is feedback only, and
+saving is not blocked by it. When the server refuses a step, that bar is marked
+as well.
+
+**Save** sends the whole draft as one order: one update per changed step with only the changed
+dates, the versions the steps had when the chart was loaded, and an idempotency key. The server
+checks rights and schedule rules and has the last word. After a successful save the chart loads
+again. **Discard** drops the draft.
+
+When the server refuses:
+
+- Someone else changed a step meanwhile (`version.changed`), the step is gone, or you may not
+  change it: the draft is dropped and the chart shows the current state, with a message.
+- The server was busy or the steps are locked (`lock.held`, `order.retry`, `tenant.busy`): the
+  draft stays; saving again repeats the same order with the same key.
+- A schedule rule is broken or anything else: the draft stays, the message shows the reason and the
+  server's hint, and you can correct the dates and save again.
+
+## Tasks and documents
+
+Tasks (`tasks:Task`, also with a deadline, `tasks:Deadline`) and documents (`dms:Document`, also
+with a rendition, `dms:Rendition`) attach to a project or a step through their own reference
+`concerns`. The project or step shows them in its tabs
+**Tasks** and **Documents**.
+
+`fileItem` does this in one call. It links `concerns` of the item to the target, unless it is
+linked already, and moves the item into the room of the target (for a step without a room: the
+project room). The caller needs write on the target and on the item. The answer says what
+happened: `linked`, `moved` and the `room`, or the `reason` why the item was not moved:
+
+- `already`: it lies in that room.
+- `subtype`: it carries another explicit type than document, rendition, task or deadline; it is attached
+  but stays where it is.
+- `part`: it is a part of another object; it is attached but stays where it is.
+
+Managers and leads may also create a task or document directly inside the module room when the
+same order attaches it to their project or step.
+
+## Known limits
+
+- The chart shows at most 200 steps of a project and says so when there are more. Steps without
+  start or finish and steps you cannot read are left out, and so are dependencies to them.
+- Per step and side the chart reads at most 200 dependencies.
+- A schedule check reads at most 500 dependencies on each side of a step, the cycle check visits
+  at most 1000 steps; beyond that the order is refused.
+- Rights paths of the platform have at most three steps. Images of a document (`dms:Image`) are
+  therefore readable for members and managers only when the document is attached to the project
+  itself, not to one of its steps. A step's lead gets no right on images.
+- Who is only the lead of a step, neither member nor manager of its project, cannot open the Gantt
+  chart: the chart first reads the project, which `lead` does not grant. Such a user works in the
+  view **My steps**, or is also named as a member.
+- Operations and hooks run under the kernel's limits for module code: 10 seconds per order and a
+  chain of hooks and calls of at most 16. `removeProject`, `removeStep` and the schedule check read
+  every step or dependency concerned one by one, so very large projects may hit the time limit;
+  the order is then refused as a whole.
+- The only kind of dependency is finish to start.
+- The status of a project follows its steps only towards `done` and back to `active`; `planned`,
+  `on_hold` and `cancelled` are set by hand.
 
 ## Layout
 
-- `i3cm/module.ts` — module manifest
-- `i3cm/types/` — types
-- `i3cm/aspects/` — aspects
+- `i3cm/module.ts` — module manifest: room, profiles, the module's account, operations, hooks, filters
+- `i3cm/types/` — types; `i3cm/index.ts` re-exports them for other modules
+- `i3cm/aspects/` — aspects (views)
 - `i3cm/i18n/{de,en}.ftl` — texts
-- `i3cm/ui/<namespace>.html` — UI templates
-- `i3cm/ui/*.ts` — UI components (the Gantt chart)
-- `ops/` — operations and hooks (Rust, WebAssembly)
+- `i3cm/ui/projects.html` — UI templates and the tool page
+- `i3cm/ui/projects.ts`, `i3cm/ui/gantt.ts` — UI components (the Gantt chart)
+- `i3cm/ui/lib/` — loading a schedule and the scheduling logic of the chart, without DOM
+- `ops/logic/` — operations and hooks (Rust), free of host bindings, with unit tests
+- `ops/component/` — the WebAssembly component that connects them to the kernel
+- `ops/wit/` — copy of the kernel's WIT world
+- `ui-tests/` — tests of the browser code
 
 ## Building
 
+In the commands below `<base>` is the product directory of a checkout of the base, the one that
+holds `tools/`, `types/` and `ui/`.
+
+Prerequisites:
+
+- Rust 1.85 or later (the crates use edition 2024) with the target `wasm32-wasip2`:
+  `rustup target add wasm32-wasip2`. The component is generated with `wit-bindgen` 0.63, which
+  Cargo fetches.
+- Node 22.18 or later for the kernel's tools and the UI tests.
+- Checkouts of the base and of the required modules `tasks` and `dms`.
+- To run the module: a kernel that provides the interface `i3cm:module` 0.6.6 or later.
+
 The module code is a WebAssembly component built against the kernel's WIT world `i3cm:module`
-(copy in `ops/wit/`). Build it without local paths in the artifact, and check before packing:
+(version 0.6.6, copy in `ops/wit/`). Run the tests first (see [Testing](#testing)), then build it
+without local paths in the artifact:
 
 ```sh
 cd ops
-cargo test -p projects-logic
 RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/src" \
   cargo build --release --target wasm32-wasip2
 strings target/wasm32-wasip2/release/projects_ops.wasm | grep -c /home   # expect 0
 ```
 
-Pack with the kernel's `tools/typecat/pack.mjs` and `--wasm ops/target/wasm32-wasip2/release/projects_ops.wasm`.
-
-The browser code (`i3cm/ui/*.ts`, the Gantt chart `<projects-gantt>`) is checked and translated by the
-kernel's `typecat check` and `pack.mjs`. Its tests run with Node 22 or later, against the frame's
-module `@i3cm/ui` of a checkout of the base:
+Check types, aspects, profiles, texts, templates and the browser code with the kernel's type
+compiler; it reports all issues with their positions as JSON:
 
 ```sh
-I3CM_BASE=<base checkout>/product node --import ./ui-tests/setup.mjs --test ui-tests/*.test.mjs
+cd <base>
+node tools/typecat/typecat.mjs check types --module <this checkout> \
+     --module <tasks checkout> --module <dms checkout>
+```
+
+The check also runs the server's own catalog check when it finds the server binary: give it with
+`--server <i3cm-server binary>` or the variable `I3CM_SERVER`, otherwise `i3cm-server` is looked up
+in `PATH`. When the server's check cannot run, the result carries the warning
+`typecat.server_check_skipped`. `--server none` leaves the server's check out.
+
+Pack with the kernel's `pack.mjs`, from the root of this repository:
+
+```sh
+node <base>/tools/typecat/pack.mjs <base>/types . \
+     --wasm ops/target/wasm32-wasip2/release/projects_ops.wasm --version <version> --out <dir> \
+     --module <tasks checkout> --module <dms checkout>
+```
+
+`<dir>` then holds the package `projects-<version>.tar.gz`. `pack.mjs` also translates the browser
+code (`i3cm/ui/*.ts`, the Gantt chart `<projects-gantt>`) into the package and refuses to pack when
+that code has errors. Without a signing key the package is unsigned.
+
+Installing a package is the operator's task and activating the module the tenant administrator's;
+both, and signing, are described in the kernel's developer documentation (`modules.md`: "Packaging
+and signing", "Installing", "Activation"). An unsigned package is installed only by an instance
+started for development.
+
+## Testing
+
+The operations and hooks have unit tests that run without the kernel:
+
+```sh
+cd ops
+cargo test -p projects-logic
+```
+
+The tests of the browser code run without a browser, with Node 22.18 or later (it runs the
+TypeScript sources directly). `I3CM_BASE` is the base's product directory; the frame's module
+`@i3cm/ui` and the test helpers both come from there:
+
+```sh
+I3CM_BASE=<base> node --import ./ui-tests/setup.mjs --test ui-tests/*.test.mjs
 ```
 
 ## License
