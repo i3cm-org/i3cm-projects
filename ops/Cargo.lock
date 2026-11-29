@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "projects-logic"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "chrono",
  "serde_json",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "projects-ops"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "projects-logic",
  "serde_json",

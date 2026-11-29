@@ -10,7 +10,7 @@ chart in which steps can be moved and resized by drag and drop. Every change mad
 in the chart is an ordinary request to the server, which validates it, for example
 against a violated dependency. Tasks and documents attach to a project or a step.
 
-Version 0.3.2, under development. The module requires the modules `base`, `tasks` and `dms`. Its
+Version 0.3.3, under development. The module requires the modules `base`, `tasks` and `dms`. Its
 texts come in German and English (`de`, `en`).
 
 ## Types
@@ -169,7 +169,8 @@ again. **Discard** drops the draft.
 When the server refuses:
 
 - Someone else changed a step meanwhile (`version.changed`), the step is gone, or you may not
-  change it: the draft is dropped and the chart shows the current state, with a message.
+  change it: the draft is dropped and the chart shows the current state, with a message of its
+  own (the kernel's hint, which speaks of the API, is not shown).
 - The server was busy or the steps are locked (`lock.held`, `order.retry`, `tenant.busy`): the
   draft stays; saving again repeats the same order with the same key.
 - A schedule rule is broken or anything else: the draft stays, the message shows the reason and the

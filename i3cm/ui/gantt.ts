@@ -187,7 +187,10 @@ export class GanttElement extends I3cmElement {
     const id = e.error_id ?? "";
     const text = this.t(`projects-ui-error-${id.replace(/[^a-z0-9]+/g, "-")}`);
     const known = !text.startsWith("projects-ui-error-");
-    this.message = { kind: "error", text: known ? text : (e.description ?? id), hint: e.hint ?? undefined };
+    // the kernel's hints speak of the API (fields, requests); with an own text the chart shows only
+    // that. The module's own hints (projects.*) are written for people and are shown.
+    const hint = id.startsWith("projects.") || !known ? (e.hint ?? undefined) : undefined;
+    this.message = { kind: "error", text: known ? text : (e.description ?? id), hint };
     if (RELOAD.has(id)) { void this.reload(); return; }
     if (!AGAIN.has(id)) this.#key = null;
     // the schedule hook names the step in `step`, the kernel's errors in `id`

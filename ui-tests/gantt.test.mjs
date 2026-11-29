@@ -1,15 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { scheduleRoutes } from "./fixture.mjs";
 
 const { fakeApi, installDom, settle } = await import(`${process.env.I3CM_BASE}/ui/lib/testing.js`);
 installDom();
 const { translator } = await import("@i3cm/ui");
 await import("../i3cm/ui/projects.ts");
+const en = await readFile(new URL("../i3cm/i18n/en.ftl", import.meta.url), "utf8");
 
 async function gantt(routes) {
   const g = document.connect(document.createElement("projects-gantt"));
-  Object.assign(g, { api: fakeApi(routes), context: { id: "p", attrs: {} }, lang: "en", theme: "light", t: translator({}, "en") });
+  Object.assign(g, { api: fakeApi(routes), context: { id: "p", attrs: {} }, lang: "en", theme: "light", t: translator({ en }, "en") });
   await settle();
   await settle();
   return g;
@@ -49,6 +51,7 @@ test("a changed version throws the draft away and loads again", async () => {
   assert.equal(g.draft.size, 0);
   assert.ok(g.api.calls.slice(before).some((c) => c.path === "/v1/objects/p"), "loaded again");
   assert.equal(g.message.kind, "error");
+  assert.equal(g.message.hint, undefined, "the kernel's hint speaks of the API; the chart's own text replaces it");
 });
 
 test("a refusal of the schedule rule keeps the draft and marks the step", async () => {
