@@ -22,21 +22,27 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read"], types: ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline"], room: "root", when: "concerns.stepProject.projectMembers = %me" },
     { sign: "+", art: ["read"], types: ["dms:Image"], room: "root", when: "document.concerns.projectMembers = %me" },
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
-  /** Writes the steps the account or one of its groups leads, and the tasks and documents attached to them. */
+  /** Writes the steps the account or one of its groups leads, and creates and writes the tasks and documents attached to them. */
   { name: "lead",
     selfService: "whoever leads a step may hand it over to someone else by changing stepLead",
     rights: [
     { sign: "+", art: ["read", "write"], types: ["projects:Step"], room: "projects", when: "stepLead = %me" },
+    { sign: "+", art: ["read"], types: ["base:Room"], room: "projects", when: "roomStep.stepLead = %me" },
+    { sign: "+", art: ["create"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects", when: "concerns.stepLead = %me" },
     { sign: "+", art: ["read"], types: ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline"], room: "root", when: "concerns.stepLead = %me" },
     { sign: "+", art: ["write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects", when: "concerns.stepLead = %me" },
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
-  /** Manages the projects that name the account or one of its groups as manager. */
+  /** Manages the projects that name the account or one of its groups as manager: their steps, dependencies, tasks and documents. */
   { name: "manager",
     selfService: "the manager names the members and may hand the project over to another manager",
     rights: [
     { sign: "+", art: ["read", "write", "delete"], types: ["projects:Project"], room: "projects", when: "projectManager = %me" },
     { sign: "+", art: ["read", "write", "delete"], types: ["projects:Step"], room: "projects", when: "stepProject.projectManager = %me" },
     { sign: "+", art: ["read", "write", "delete"], types: ["projects:Dependency"], room: "projects", when: "successor.stepProject.projectManager = %me" },
+    { sign: "+", art: ["create"], types: ["projects:Step"], room: "projects", when: "stepProject.projectManager = %me" },
+    { sign: "+", art: ["create"], types: ["projects:Dependency"], room: "projects", when: "successor.stepProject.projectManager = %me" },
+    { sign: "+", art: ["create"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects", when: "concerns.projectManager = %me" },
+    { sign: "+", art: ["create"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects", when: "concerns.stepProject.projectManager = %me" },
     { sign: "+", art: ["read"], types: ["base:Room"], room: "projects", when: "roomProject.projectManager = %me" },
     { sign: "+", art: ["read"], types: ["base:Room"], room: "projects", when: "roomStep.stepProject.projectManager = %me" },
     { sign: "+", art: ["read"], types: ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline"], room: "root", when: "concerns.projectManager = %me" },
@@ -45,15 +51,9 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects", when: "concerns.stepProject.projectManager = %me" },
     { sign: "+", art: ["read"], types: ["dms:Image"], room: "root", when: "document.concerns.projectManager = %me" },
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
-  /**
-   * May create projects, steps, dependencies, rooms, tasks and documents in the module room.
-   * Transitional: the kernel allows creating only without a condition; what one creates becomes
-   * readable through the conditions above. Reading rooms at the root is needed to link a new room
-   * below the module room.
-   */
+  /** May start projects that the account or one of its groups manages; the rest follows from manager. */
   { name: "planner", rights: [
-    { sign: "+", art: ["create"], types: ["projects:Project", "projects:Step", "projects:Dependency", "dms:Document", "tasks:Task", "base:Room"], room: "projects" },
-    { sign: "+", art: ["read"], types: ["base:Room"], room: "root" },
+    { sign: "+", art: ["create"], types: ["projects:Project"], room: "projects", when: "projectManager = %me" },
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
   /** Administers every project of the tenant. */
   { name: "admin",
@@ -64,15 +64,17 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read"], types: ["base:Room"], room: "root" },
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
   /**
-   * Only for the module's account: creates rooms, files items and sets the project status inside
-   * the module's operations, which check the caller first. Never writes tasks or documents.
+   * Only for the module's account: creates and deletes rooms, files items and sets the project
+   * status inside the module's operations, which check the caller first. Reads everything in the
+   * module room to know whether a room is empty before deleting it. Never writes tasks or documents.
    */
   { name: "system",
-    selfService: "module account: creates rooms, files items and sets the project status inside the module's operations, which check the caller first",
+    selfService: "module account: creates and deletes rooms, files items and sets the project status inside the module's operations, which check the caller first",
     rights: [
     { sign: "+", art: ["read"], types: ["base:Room"], room: "root" },
-    { sign: "+", art: ["read", "create", "write"], types: ["base:Room"], room: "projects" },
-    { sign: "+", art: ["read", "write", "remove", "place"], types: ["projects:Project", "projects:Step", "projects:Dependency"], room: "projects" },
+    { sign: "+", art: ["read"], types: ["*"], room: "projects" },
+    { sign: "+", art: ["create", "write", "delete"], types: ["base:Room"], room: "projects" },
+    { sign: "+", art: ["write", "remove", "place"], types: ["projects:Project", "projects:Step", "projects:Dependency"], room: "projects" },
     { sign: "+", art: ["read", "remove", "place"], types: ["dms:Document", "dms:Rendition", "dms:Image", "tasks:Task", "tasks:Deadline"], room: "root" } ] },
 ];
 
@@ -80,14 +82,15 @@ export const profiles: ProfileDef[] = [
 export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] } ];
 
 /**
- * Code in ops/. Operations act in the caller's identity and switch to the module's account only
- * to create rooms, move items and read what a check needs.
+ * Code in ops/. Operations ask the caller's rights first, act in the caller's identity and switch
+ * to the module's account only to create and delete rooms, move items and read what a check needs.
+ * They take an optional expectVersions for the objects they write.
  * - createProject: project, its room, and the project moved into its room, in one order.
  * - addStep: step and step room. addDependency: checks project, duplicates, cycles and dates.
- * - removeStep, removeProject: delete with dependencies; rooms are kept.
+ * - removeStep, removeProject: delete with dependencies; rooms left empty are deleted.
  * - fileItem: attaches a document or task to a project or step and moves it into its room.
- * - checkSchedule: refuses invalid dates and broken dependencies. onStepDone, settleProject:
- *   progress and project status from the steps.
+ * - checkSchedule: on the end state of every order, refuses invalid dates, broken dependencies,
+ *   duplicates and cycles. onStepDone, settleProject: progress and project status from the steps.
  */
 export const operations: OperationDef[] = [
   { name: "createProject", impersonates: ["system"] },
@@ -101,13 +104,18 @@ export const operations: OperationDef[] = [
   { name: "settleProject", impersonates: ["system"] },
 ];
 export const hooks: HookDef[] = [
-  { type: "projects:Step", on: "create", phase: "after", op: "checkSchedule" },
-  { type: "projects:Step", on: "update", phase: "after", op: "checkSchedule" },
-  { type: "projects:Dependency", on: "update", phase: "after", op: "checkSchedule" },
+  { type: "projects:Step", on: "create", phase: "commit", op: "checkSchedule" },
+  { type: "projects:Step", on: "update", phase: "commit", op: "checkSchedule" },
+  { type: "projects:Step", on: "link", end: "stepProject", phase: "commit", op: "checkSchedule" },
+  { type: "projects:Dependency", on: "update", phase: "commit", op: "checkSchedule" },
+  { type: "projects:Dependency", on: "link", end: "successor", phase: "commit", op: "checkSchedule" },
+  { type: "projects:Dependency", on: "link", end: "predecessor", phase: "commit", op: "checkSchedule" },
+  { type: "projects:Step", on: "link", end: "stepProject", phase: "after", op: "settleProject" },
+  { type: "projects:Step", on: "unlink", end: "stepProject", phase: "after", op: "settleProject" },
   { filter: "@doneSteps", on: "enter", op: "onStepDone" },
   { filter: "@doneSteps", on: "leave", op: "settleProject" },
-  { filter: "@closedSteps", on: "enter", op: "settleProject" },
-  { filter: "@closedSteps", on: "leave", op: "settleProject" },
+  { filter: "@openSteps", on: "enter", op: "settleProject" },
+  { filter: "@openSteps", on: "leave", op: "settleProject" },
 ];
 
 export const filters: Record<string, FilterDef> = {

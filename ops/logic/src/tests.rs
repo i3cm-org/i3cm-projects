@@ -38,8 +38,10 @@ struct Obj {
 struct State {
     objects: BTreeMap<String, Obj>,
     next: u32,
-    /// Objects the caller may not write.
+    /// Objects the caller may not write (nor delete).
     read_only: BTreeSet<String>,
+    /// Objects the caller may write but not delete.
+    no_delete: BTreeSet<String>,
     /// Every order as (carrier?, ops).
     log: Vec<(bool, Value)>,
 }
@@ -165,7 +167,8 @@ impl Host for Handle<'_> {
         self.fake.state.borrow_mut().log.push((self.carrier, ops.clone()));
         let mut created = Map::new();
         let resolve = |created: &Map<String, Value>, x: &str| created.get(x).and_then(Value::as_str).unwrap_or(x).to_string();
-        for op in ops.as_array().unwrap() {
+        let list = if ops.is_object() { &ops["ops"] } else { ops };
+        for op in list.as_array().unwrap() {
             match op["op"].as_str().unwrap() {
                 "create" => {
                     let id = {
@@ -214,6 +217,30 @@ impl Host for Handle<'_> {
         Ok(json!({ "projects": "room-projects" }))
     }
 
+    fn may(&self, id: &str, art: &str) -> Result<bool, String> {
+        let s = self.fake.state.borrow();
+        if !s.objects.contains_key(id) {
+            return Ok(false);
+        }
+        if self.carrier {
+            return Ok(true);
+        }
+        let denied = match art.split('@').next().unwrap() {
+            "write" => s.read_only.contains(id),
+            "delete" => s.read_only.contains(id) || s.no_delete.contains(id),
+            _ => false,
+        };
+        Ok(!denied)
+    }
+
+    fn room_children(&self, room: &str, _limit: u32, _cursor: &str) -> Result<Value, String> {
+        let s = self.fake.state.borrow();
+        let is_room = |o: &Obj| o.types.iter().any(|(t, _)| t == "base:Room");
+        let objects: Vec<Value> = s.objects.iter().filter(|(_, o)| o.room == room && !is_room(o)).map(|(id, _)| json!({ "id": id })).collect();
+        let rooms: Vec<Value> = s.objects.iter().filter(|(_, o)| o.room == room && is_room(o)).map(|(id, _)| json!({ "id": id })).collect();
+        Ok(json!({ "objects": objects, "rooms": rooms, "roomsMore": false, "next": null }))
+    }
+
     fn system(&self) -> Result<Box<dyn Host + '_>, String> {
         Ok(Box::new(Handle { fake: self.fake, carrier: true }))
     }
@@ -229,6 +256,10 @@ fn rule(e: &str) -> String {
 
 fn hint(e: &str) -> String {
     serde_json::from_str::<Value>(e).unwrap()["hint"].as_str().unwrap_or("").to_string()
+}
+
+fn status(e: &str) -> u64 {
+    serde_json::from_str::<Value>(e).unwrap()["status"].as_u64().unwrap_or(0)
 }
 
 // ---------- createProject, addStep ----------
@@ -250,7 +281,7 @@ fn create_project_makes_room_and_moves_project_into_it() {
 }
 
 #[test]
-fn add_step_creates_step_and_room_after_probing_the_project() {
+fn add_step_creates_step_and_room_without_writing_to_the_project() {
     let f = Fake::new();
     f.project(&[]);
     let out = dispatch(&f.caller(), "addStep", &json!({ "project": "p", "name": "Build", "start": "2026-12-01", "finish": "2026-12-05" })).unwrap();
@@ -259,7 +290,9 @@ fn add_step_creates_step_and_room_after_probing_the_project() {
     assert_eq!(f.obj(r).room, "room-p");
     assert_eq!(f.obj(s).refs["room"], vec![r.to_string()]);
     assert_eq!(f.obj(s).refs["stepProject"], vec!["p"]);
-    assert_eq!(f.orders()[0], (false, json!([{ "op": "update", "id": "p", "types": { PROJECT: { "name": "Alpha" } } }])));
+    let orders = f.orders();
+    assert!(!orders[0].0 && orders[0].1[0]["op"] == "create", "the caller's first order creates the step");
+    assert!(!orders.iter().any(|(_, ops)| ops.to_string().contains("\"update\"")), "no write probe");
 }
 
 #[test]
@@ -268,8 +301,8 @@ fn add_step_refused_without_write_on_the_project() {
     f.project(&[]);
     f.state.borrow_mut().read_only.insert("p".into());
     let e = dispatch(&f.caller(), "addStep", &json!({ "project": "p", "name": "Build", "start": "2026-12-01", "finish": "2026-12-05" })).unwrap_err();
-    assert_eq!(error_id(&e), "rights.denied");
-    assert!(f.orders().iter().all(|(carrier, _)| !carrier), "never switches to the carrier");
+    assert_eq!((error_id(&e).as_str(), status(&e)), ("projects.not_permitted", 404));
+    assert!(f.orders().is_empty(), "nothing is written");
 }
 
 #[test]
@@ -372,7 +405,7 @@ fn check_schedule_reads_as_carrier_and_ignores_deleted_steps() {
 // ---------- removeStep, removeProject ----------
 
 #[test]
-fn remove_step_deletes_dependencies_moves_items_and_keeps_the_room() {
+fn remove_step_deletes_dependencies_moves_items_and_deletes_the_empty_room() {
     let f = Fake::new();
     f.project(&[("s1", "2026-12-01", "2026-12-05", "done"), ("s2", "2026-12-06", "2026-12-08", "planned"), ("s3", "2026-12-09", "2026-12-10", "planned")]);
     f.dependency("d12", "s1", "s2", 0);
@@ -380,9 +413,9 @@ fn remove_step_deletes_dependencies_moves_items_and_keeps_the_room() {
     f.put("doc", obj(DOCUMENT, "room-s2", json!({ "title": "Plan" })));
     f.link("dms:Document.concerns", "doc", "s2");
     let out = dispatch(&f.caller(), "removeStep", &json!({ "id": "s2" })).unwrap();
-    assert_eq!(out["keptRoom"], json!("room-s2"));
+    assert_eq!(out, json!({ "deletedRoom": "room-s2", "keptRoom": null }));
     assert!(!f.exists("s2") && !f.exists("d12") && !f.exists("d23"));
-    assert!(f.exists("room-s2"));
+    assert!(!f.exists("room-s2"));
     assert_eq!(f.obj("doc").room, "room-p");
     // the caller deletes before the carrier moves
     let orders = f.orders();
@@ -391,21 +424,57 @@ fn remove_step_deletes_dependencies_moves_items_and_keeps_the_room() {
 }
 
 #[test]
-fn remove_step_settles_the_project() {
+fn remove_step_keeps_a_room_with_items_it_may_not_move() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    let mut mail = obj(DOCUMENT, "room-s1", json!({ "title": "Re: plan" }));
+    mail.types = vec![("mail:Mail".into(), false)];
+    f.put("mail", mail);
+    f.link("dms:Document.concerns", "mail", "s1");
+    f.put("task", obj(TASK, "room-tasks", json!({ "subject": "Parent" })));
+    f.put("sub", obj(TASK, "room-s1", json!({ "subject": "Child" })));
+    f.link("tasks:Task.parent", "sub", "task");
+    f.link("tasks:Task.concerns", "sub", "s1");
+    let out = dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap();
+    assert_eq!(out, json!({ "deletedRoom": null, "keptRoom": "room-s1" }));
+    assert_eq!((f.obj("mail").room.as_str(), f.obj("sub").room.as_str()), ("room-s1", "room-s1"));
+    assert!(f.exists("room-s1"));
+}
+
+#[test]
+fn remove_step_leaves_the_project_status_to_the_hooks() {
     let f = Fake::new();
     f.project(&[("s1", "2026-12-01", "2026-12-05", "done"), ("s2", "2026-12-06", "2026-12-08", "planned")]);
     dispatch(&f.caller(), "removeStep", &json!({ "id": "s2" })).unwrap();
+    assert_eq!(f.attr("p", PROJECT, "status"), json!("active"));
+    // the kernel then calls settleProject for the step that left @openSteps by being deleted
+    let old = json!({ "id": "s2", "references": { "stepProject": ["p"] } });
+    dispatch(&f.caller(), "settleProject", &json!({ "phase": "after", "on": "leave", "filter": "@openSteps", "type": STEP, "id": "s2", "deleted": true, "old": old })).unwrap();
     assert_eq!(f.attr("p", PROJECT, "status"), json!("done"));
 }
 
 #[test]
-fn remove_project_deletes_steps_and_keeps_rooms() {
+fn remove_step_needs_delete_on_the_step() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.state.borrow_mut().no_delete.insert("s1".into());
+    let e = dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert!(f.exists("s1") && f.orders().is_empty());
+}
+
+#[test]
+fn remove_project_deletes_steps_and_empty_rooms_step_rooms_first() {
     let f = Fake::new();
     f.project(&[("s1", "2026-12-01", "2026-12-05", "done"), ("s2", "2026-12-06", "2026-12-08", "cancelled")]);
     f.dependency("d12", "s1", "s2", 0);
     let out = dispatch(&f.caller(), "removeProject", &json!({ "id": "p" })).unwrap();
     assert!(!f.exists("p") && !f.exists("s1") && !f.exists("s2") && !f.exists("d12"));
-    assert_eq!(out["keptRooms"], json!(["room-p", "room-s1", "room-s2"]));
+    assert_eq!(out, json!({ "deletedRooms": ["room-s1", "room-s2", "room-p"], "keptRooms": [] }));
+    assert!(!f.exists("room-p") && !f.exists("room-s1"));
+    // the step rooms go in one order, the project room in a later one
+    let deletes: Vec<Value> = f.orders().into_iter().filter(|(c, ops)| *c && ops.to_string().contains("\"delete\"")).map(|(_, ops)| ops).collect();
+    assert_eq!(deletes, vec![json!([{ "op": "delete", "id": "room-s1" }, { "op": "delete", "id": "room-s2" }]), json!([{ "op": "delete", "id": "room-p" }])]);
     // the hooks the kernel then calls for the deleted closed steps end quietly
     dispatch(&f.caller(), "settleProject", &json!({ "id": "s1" })).unwrap();
     dispatch(&f.caller(), "onStepDone", &json!({ "id": "s1" })).unwrap();
@@ -416,9 +485,20 @@ fn remove_refused_without_write_on_the_project() {
     let f = Fake::new();
     f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
     f.state.borrow_mut().read_only.insert("p".into());
-    assert_eq!(error_id(&dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap_err()), "rights.denied");
-    assert_eq!(error_id(&dispatch(&f.caller(), "removeProject", &json!({ "id": "p" })).unwrap_err()), "rights.denied");
-    assert!(f.exists("s1"));
+    assert_eq!(error_id(&dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap_err()), "projects.not_permitted");
+    assert_eq!(error_id(&dispatch(&f.caller(), "removeProject", &json!({ "id": "p" })).unwrap_err()), "projects.not_permitted");
+    assert!(f.exists("s1") && f.orders().is_empty());
+}
+
+#[test]
+fn remove_project_keeps_rooms_that_still_hold_something() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned"), ("s2", "2026-12-06", "2026-12-08", "planned")]);
+    f.put("note", obj("other:Note", "room-s1", json!({ "text": "left behind" })));
+    let out = dispatch(&f.caller(), "removeProject", &json!({ "id": "p" })).unwrap();
+    // room-s1 holds an object, so the project room still holds room-s1
+    assert_eq!(out, json!({ "deletedRooms": ["room-s2"], "keptRooms": ["room-s1", "room-p"] }));
+    assert!(f.exists("room-s1") && f.exists("room-p") && !f.exists("room-s2"));
 }
 
 // ---------- fileItem ----------
@@ -446,19 +526,20 @@ fn file_item_needs_write_on_item_and_target() {
     f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
     f.put("doc", obj(DOCUMENT, "room-dms", json!({ "title": "Offer" })));
     f.state.borrow_mut().read_only.insert("doc".into());
-    assert_eq!(error_id(&dispatch(&f.caller(), "fileItem", &json!({ "item": "doc", "target": "s1" })).unwrap_err()), "rights.denied");
+    assert_eq!(error_id(&dispatch(&f.caller(), "fileItem", &json!({ "item": "doc", "target": "s1" })).unwrap_err()), "projects.not_permitted");
     f.state.borrow_mut().read_only = BTreeSet::from(["s1".to_string()]);
-    assert_eq!(error_id(&dispatch(&f.caller(), "fileItem", &json!({ "item": "doc", "target": "s1" })).unwrap_err()), "rights.denied");
+    assert_eq!(error_id(&dispatch(&f.caller(), "fileItem", &json!({ "item": "doc", "target": "s1" })).unwrap_err()), "projects.not_permitted");
     assert_eq!(f.obj("doc").room, "room-dms");
-    assert!(f.orders().iter().all(|(carrier, _)| !carrier));
+    assert!(f.orders().is_empty(), "nothing is written");
 }
 
 #[test]
 fn file_item_links_but_does_not_move_subtypes_and_parts() {
     let f = Fake::new();
     f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    // as the kernel shows a subtype: only mail:Mail in types, the document part in parts
     let mut mail = obj(DOCUMENT, "room-mail", json!({ "title": "Re: offer" }));
-    mail.types = vec![("mail:Mail".into(), false), (DOCUMENT.into(), true)];
+    mail.types = vec![("mail:Mail".into(), false)];
     f.put("mail", mail);
     let out = dispatch(&f.caller(), "fileItem", &json!({ "item": "mail", "target": "p" })).unwrap();
     assert_eq!(out, json!({ "linked": true, "moved": false, "reason": "subtype" }));
@@ -531,5 +612,116 @@ fn every_module_error_has_a_hint() {
     ] {
         let e = dispatch(&f.caller(), op, &params).unwrap_err();
         assert!(!hint(&e).is_empty(), "{op}: {e}");
+        let want = if error_id(&e) == "projects.dependency_cycle" { 422 } else { 400 };
+        assert_eq!(status(&e), want, "{op}: {e}");
     }
+}
+
+// ---------- checks on the end state (phase commit) ----------
+
+#[test]
+fn check_schedule_on_a_dependency_refuses_self_duplicate_and_cycle() {
+    let commit = |f: &Fake, id: &str| dispatch(&f.caller(), "checkSchedule", &json!({ "phase": "commit", "on": "link", "type": DEPENDENCY, "id": id, "end": "successor", "triggers": ["link"] }));
+    // a dependency of a step on itself, written directly (negative lag keeps the dates valid)
+    let f = Fake::new();
+    f.project(&[("a", "2026-12-01", "2026-12-05", "planned")]);
+    f.dependency("self", "a", "a", -10);
+    let e = commit(&f, "self").unwrap_err();
+    assert_eq!((error_id(&e).as_str(), status(&e)), ("projects.dependency_cycle", 422));
+    // a -> b -> a
+    let f = Fake::new();
+    f.project(&[("a", "2026-12-01", "2026-12-05", "planned"), ("b", "2026-12-02", "2026-12-06", "planned")]);
+    f.dependency("ab", "a", "b", -10);
+    commit(&f, "ab").unwrap();
+    f.dependency("ba", "b", "a", -10);
+    assert_eq!(error_id(&commit(&f, "ba").unwrap_err()), "projects.dependency_cycle");
+    // the same pair twice
+    let f = Fake::new();
+    f.project(&[("a", "2026-12-01", "2026-12-05", "planned"), ("b", "2026-12-06", "2026-12-08", "planned")]);
+    f.dependency("d1", "a", "b", 0);
+    f.dependency("d2", "a", "b", 0);
+    let e = commit(&f, "d2").unwrap_err();
+    assert_eq!((error_id(&e).as_str(), status(&e)), ("projects.dependency_exists", 409));
+    assert!(f.orders().is_empty(), "the check only reads");
+}
+
+#[test]
+fn check_schedule_sees_only_the_end_state() {
+    // both steps moved in one order: only the result counts, not the order of the updates
+    let f = Fake::new();
+    f.project(&[("a", "2026-12-01", "2026-12-05", "planned"), ("b", "2026-12-06", "2026-12-08", "planned")]);
+    f.dependency("d", "a", "b", 0);
+    f.state.borrow_mut().objects.get_mut("a").unwrap().attrs.get_mut(STEP).unwrap().insert("finish".into(), json!("2026-12-10"));
+    f.state.borrow_mut().objects.get_mut("b").unwrap().attrs.get_mut(STEP).unwrap().insert("start".into(), json!("2026-12-11"));
+    f.state.borrow_mut().objects.get_mut("b").unwrap().attrs.get_mut(STEP).unwrap().insert("finish".into(), json!("2026-12-12"));
+    for id in ["a", "b"] {
+        dispatch(&f.caller(), "checkSchedule", &json!({ "phase": "commit", "on": "update", "type": STEP, "id": id, "triggers": ["update"] })).unwrap();
+    }
+}
+
+// ---------- expected versions ----------
+
+#[test]
+fn expected_versions_go_to_the_callers_order() {
+    let f = Fake::new();
+    f.project(&[]);
+    dispatch(&f.caller(), "addStep", &json!({ "project": "p", "name": "Build", "start": "2026-12-01", "finish": "2026-12-05", "expectVersions": { "p": 7 } })).unwrap();
+    let (carrier, ops) = f.orders()[0].clone();
+    assert!(!carrier);
+    assert_eq!(ops["expectVersions"], json!({ "p": 7 }));
+    assert_eq!(ops["ops"][0]["op"], json!("create"));
+}
+
+#[test]
+fn expected_versions_of_objects_not_written_are_refused() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned"), ("s2", "2026-12-06", "2026-12-08", "planned")]);
+    let e = dispatch(&f.caller(), "addDependency", &json!({ "predecessor": "s1", "successor": "s2", "expectVersions": { "p": 3 } })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.bad_params");
+    assert!(hint(&e).contains("s1, s2"), "{e}");
+    assert!(f.orders().is_empty());
+    // fileItem on an item that is already filed and in place writes nothing
+    f.put("doc", obj(DOCUMENT, "room-s1", json!({ "title": "Plan" })));
+    f.link("dms:Document.concerns", "doc", "s1");
+    let e = dispatch(&f.caller(), "fileItem", &json!({ "item": "doc", "target": "s1", "expectVersions": { "doc": 2 } })).unwrap_err();
+    assert!(hint(&e).contains("writes nothing"), "{e}");
+}
+
+#[test]
+fn file_item_already_linked_checks_the_version_on_the_move() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.put("doc", obj(DOCUMENT, "room-dms", json!({ "title": "Plan" })));
+    f.link("dms:Document.concerns", "doc", "s1");
+    let out = dispatch(&f.caller(), "fileItem", &json!({ "item": "doc", "target": "s1", "expectVersions": { "doc": 4 } })).unwrap();
+    assert_eq!(out, json!({ "linked": false, "moved": true, "room": "room-s1" }));
+    let (carrier, ops) = f.orders().last().unwrap().clone();
+    assert!(carrier);
+    assert_eq!(ops["expectVersions"], json!({ "doc": 4 }));
+}
+
+// ---------- project status on moving and deleting steps ----------
+
+#[test]
+fn moving_a_step_to_another_project_settles_both() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "done"), ("s2", "2026-12-06", "2026-12-08", "planned")]);
+    f.put("q", obj(PROJECT, "room-projects", json!({ "name": "Beta", "status": "done" })));
+    // s2 is linked to q instead of p: p is left with done steps only, q gets an open one
+    f.state.borrow_mut().objects.get_mut("s2").unwrap().refs.insert("stepProject".into(), vec!["q".into()]);
+    f.state.borrow_mut().objects.get_mut("p").unwrap().refs.get_mut("steps").unwrap().retain(|x| x != "s2");
+    f.state.borrow_mut().objects.get_mut("q").unwrap().refs.insert("steps".into(), vec!["s2".into()]);
+    dispatch(&f.caller(), "settleProject", &json!({ "phase": "after", "on": "unlink", "type": STEP, "id": "s2", "end": "stepProject", "other": "p" })).unwrap();
+    dispatch(&f.caller(), "settleProject", &json!({ "phase": "after", "on": "link", "type": STEP, "id": "s2", "end": "stepProject", "other": "q" })).unwrap();
+    assert_eq!(f.attr("p", PROJECT, "status"), json!("done"));
+    assert_eq!(f.attr("q", PROJECT, "status"), json!("active"));
+}
+
+#[test]
+fn a_deleted_step_without_a_readable_old_state_settles_nothing() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "done")]);
+    dispatch(&f.caller(), "settleProject", &json!({ "on": "leave", "type": STEP, "id": "gone", "deleted": true, "old": { "references": {} } })).unwrap();
+    dispatch(&f.caller(), "settleProject", &json!({ "on": "leave", "type": STEP, "id": "gone", "deleted": true })).unwrap();
+    assert!(f.orders().is_empty());
 }

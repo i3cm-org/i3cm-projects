@@ -45,6 +45,14 @@ impl Host for Kernel<'_> {
         parse(self.conn().rooms())
     }
 
+    fn may(&self, id: &str, art: &str) -> Result<bool, String> {
+        self.conn().may(id, art)
+    }
+
+    fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String> {
+        parse(self.conn().room_children(room, limit, cursor))
+    }
+
     fn system(&self) -> Result<Box<dyn Host + '_>, String> {
         Ok(Box::new(Kernel::Carrier(self.conn().impersonate(projects_logic::CARRIER)?)))
     }

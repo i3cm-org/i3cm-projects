@@ -6,8 +6,9 @@
 //! then does it switch to the module's carrier `projects:system`, and only to create rooms, to move
 //! items and to read what a check needs. Everything runs in one order: all or nothing.
 //!
-//! A right is checked by writing an attribute back with the value just read ("write probe"): the
-//! kernel refuses the write when the caller lacks the right, and the whole order is rolled back.
+//! Rights are asked with `may` before anything is written. A failed `order` aborts the whole order
+//! even if the code catches the error, so nothing here tries a write to find out whether it works.
+//! Schedule rules are checked on the end state of an order (phase `commit`).
 
 use chrono::{Duration, NaiveDate};
 use serde_json::{Map, Value, json};
@@ -42,13 +43,27 @@ pub trait Host {
     fn order(&self, ops: &Value) -> Result<Value, String>;
     /// The rooms of this module, `{name: id}`.
     fn rooms(&self) -> Result<Value, String>;
+    /// May the handle's identity do `art` (`read`, `write`, `write@ns:Type`, `delete`, …) on `id`?
+    fn may(&self, id: &str, art: &str) -> Result<bool, String>;
+    /// What lies directly in a room: `{objects, rooms, roomsMore, next}`.
+    fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String>;
     /// A handle acting as the module's carrier.
     fn system(&self) -> Result<Box<dyn Host + '_>, String>;
 }
 
-/// A module error: JSON with `error_id`, `description`, `params` and `hint`.
+/// The HTTP status a module error answers with.
+fn status_of(id: &str) -> u16 {
+    match id {
+        "projects.not_permitted" => 404,
+        "projects.dependency_exists" => 409,
+        "projects.schedule_violated" | "projects.dependency_cycle" | "projects.too_many_dependencies" | "projects.too_many_steps" => 422,
+        _ => 400,
+    }
+}
+
+/// A module error: JSON with `error_id`, `description`, `params`, `hint` and `status`.
 pub fn error(id: &str, description: &str, params: Value, hint: &str) -> String {
-    json!({ "error_id": id, "description": description, "params": params, "hint": hint }).to_string()
+    json!({ "error_id": id, "description": description, "params": params, "hint": hint, "status": status_of(id) }).to_string()
 }
 
 fn bad_params(param: &str, hint: &str) -> String {
@@ -94,16 +109,24 @@ fn date(view: &Value, key: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(attr_str(view, STEP, key)?, "%Y-%m-%d").ok()
 }
 
-/// All types the object carries, with or without the implied ones.
-fn types(view: &Value, with_implied: bool) -> BTreeSet<String> {
+/// The explicit types the object carries (`types` without the implied ones).
+fn explicit_types(view: &Value) -> BTreeSet<String> {
     view["types"]
         .as_array()
-        .map(|a| a.iter().filter(|t| with_implied || t["implied"] != true).filter_map(|t| t["type"].as_str().map(String::from)).collect())
+        .map(|a| a.iter().filter(|t| t["implied"] != true).filter_map(|t| t["type"].as_str().map(String::from)).collect())
         .unwrap_or_default()
 }
 
+/// Whether the object has a part of type `t`; `parts` holds every type part, supertypes included,
+/// so a subtype of a document counts as a document.
 fn carries(view: &Value, t: &str) -> bool {
-    types(view, true).contains(t)
+    view["parts"].as_array().is_some_and(|a| a.iter().any(|p| p["type"] == t))
+}
+
+/// Whether an item may be moved into a project room by the carrier: only the types it may move,
+/// and not a part of another object.
+fn movable(view: &Value) -> bool {
+    explicit_types(view).iter().all(|t| MOVABLE.contains(&t.as_str())) && view["references"]["parent"].as_array().is_none_or(|a| a.is_empty())
 }
 
 fn room_of(view: &Value) -> Option<String> {
@@ -150,15 +173,50 @@ fn ids_param(params: &Value, key: &str) -> Result<Vec<String>, String> {
     }
 }
 
-// ---------- write probe ----------
+// ---------- rights and expected versions ----------
 
-/// Check that the caller may write `id`'s part of type `t` by writing `key` back unchanged.
-fn probe(host: &dyn Host, view: &Value, id: &str, t: &str, key: &str) -> Result<(), String> {
-    let value = attr(view, t, key).cloned().ok_or_else(|| {
-        error("projects.cannot_check", "the object has no value to check the right with", json!({ "id": id, "type": t, "attribute": key }), "the object must carry this attribute")
-    })?;
-    host.order(&json!([{ "op": "update", "id": id, "types": { t: { key: value } } }]))?;
-    Ok(())
+/// Refuse unless the caller may do `art` on `id`.
+fn require(host: &dyn Host, id: &str, art: &str, hint: &str) -> Result<(), String> {
+    if host.may(id, art)? {
+        return Ok(());
+    }
+    Err(error("projects.not_permitted", "the caller may not do this", json!({ "id": id, "art": art }), hint))
+}
+
+/// The optional `expectVersions` of an operation, limited to the objects the operation writes
+/// (only those the kernel checks); any other entry is refused rather than ignored.
+fn expected(params: &Value, checked: &[&str]) -> Result<Option<Map<String, Value>>, String> {
+    let m = match &params["expectVersions"] {
+        Value::Null => return Ok(None),
+        Value::Object(m) if m.is_empty() => return Ok(None),
+        Value::Object(m) => m.clone(),
+        _ => return Err(bad_params("expectVersions", "give {\"<id>\": <version>} with the _version of objects read before")),
+    };
+    if let Some(other) = m.keys().find(|k| !checked.contains(&k.as_str())) {
+        let hint = if checked.is_empty() {
+            "this call writes nothing, so there is no version to check; leave expectVersions out".to_string()
+        } else {
+            format!("this operation checks the versions of {} only", checked.join(", "))
+        };
+        return Err(error("projects.bad_params", "expectVersions names an object this operation does not write", json!({ "param": "expectVersions", "id": other, "checked": checked }), &hint));
+    }
+    Ok(Some(m))
+}
+
+/// Operations for `order`, with the expected versions if any.
+fn with_versions(ops: Value, expect: Option<Map<String, Value>>) -> Value {
+    match expect {
+        Some(m) => json!({ "ops": ops, "expectVersions": m }),
+        None => ops,
+    }
+}
+
+/// Whether a room holds nothing: no object, no child room, as the carrier sees it.
+fn room_empty(sys: &dyn Host, room: &str) -> Result<bool, String> {
+    let c = sys.room_children(room, 1, "")?;
+    let none = |k: &str| c[k].as_array().is_none_or(|a| a.is_empty());
+    let next = c["next"].as_str().is_some_and(|n| !n.is_empty());
+    Ok(none("objects") && none("rooms") && c["roomsMore"] != true && !next)
 }
 
 fn get_kind(host: &dyn Host, id: &str, t: &str, param: &str) -> Result<Value, String> {
@@ -228,6 +286,23 @@ fn check_pair(pred: &Value, succ: &Value, lag: i64, step_id: &str, dep_id: &str)
 
 fn lag_of(dep: &Value) -> i64 {
     attr(dep, DEPENDENCY, "lag").and_then(Value::as_i64).unwrap_or(0)
+}
+
+/// The rules of a dependency between two steps apart from dates: two different steps, no second
+/// dependency between the same pair (`existing` is the dependency itself, if it exists), no cycle.
+fn check_dependency(sys: &dyn Host, pred_id: &str, succ_id: &str, existing: Option<&str>) -> Result<(), String> {
+    if pred_id == succ_id {
+        return Err(error("projects.dependency_cycle", "a step cannot depend on itself", json!({ "predecessor": pred_id, "successor": succ_id }), "choose two different steps"));
+    }
+    for dep_id in all_ends(sys, succ_id, "predecessorLinks")? {
+        if Some(dep_id.as_str()) != existing && one_ref(&sys.get(&dep_id)?, "predecessor").as_deref() == Some(pred_id) {
+            return Err(error("projects.dependency_exists", "the two steps are already linked", json!({ "dependency": dep_id }), "change the lag of the existing dependency instead"));
+        }
+    }
+    if reaches(sys, pred_id, succ_id)? {
+        return Err(error("projects.dependency_cycle", "the dependency would close a cycle", json!({ "predecessor": pred_id, "successor": succ_id }), "remove the dependency that leads back, or swap the steps"));
+    }
+    Ok(())
 }
 
 /// The schedule check of one step, reading with `sys` (the carrier sees all steps).
@@ -301,8 +376,9 @@ pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     // check the step's own rules first, with a clear message
     check_own(&json!({ "parts": [{ "type": STEP, "attributes": values.clone() }] }), "new")?;
+    let expect = expected(params, &[project_id])?;
     let project = get_kind(host, project_id, PROJECT, "project")?;
-    probe(host, &project, project_id, PROJECT, "name")?;
+    require(host, project_id, "write", "ask the project's manager to add the step")?;
     let here = room_of(&project).ok_or("project has no room")?;
     let mut ops = vec![
         json!({ "op": "create", "ref": "s", "room": here, "types": { STEP: values } }),
@@ -311,7 +387,7 @@ pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if let Some(lead) = param_str(params, "stepLead") {
         ops.push(json!({ "op": "link", "reference": "projects:Step.stepLead", "from": "s", "to": lead }));
     }
-    let out = host.order(&Value::Array(ops))?;
+    let out = host.order(&with_versions(Value::Array(ops), expect))?;
     let step = out["s"].as_str().ok_or("order returned no step")?.to_string();
     let sys = host.system()?;
     let project_room = one_ref(&sys.get(project_id)?, "room").ok_or("project has no project room")?;
@@ -327,31 +403,27 @@ pub fn add_dependency(host: &dyn Host, params: &Value) -> Result<Value, String> 
     if pred_id == succ_id {
         return Err(error("projects.dependency_cycle", "a step cannot depend on itself", json!({ "predecessor": pred_id, "successor": succ_id }), "choose two different steps"));
     }
+    let expect = expected(params, &[pred_id, succ_id])?;
     let succ = get_kind(host, succ_id, STEP, "successor")?;
     let project_id = one_ref(&succ, "stepProject").ok_or("successor has no project")?;
-    let project = host.get(&project_id)?;
-    probe(host, &project, &project_id, PROJECT, "name")?;
+    require(host, &project_id, "write", "ask the project's manager to add the dependency")?;
     let sys = host.system()?;
     let pred = get_kind(sys.as_ref(), pred_id, STEP, "predecessor")?;
     let succ_sys = sys.get(succ_id)?;
     if one_ref(&pred, "stepProject") != one_ref(&succ_sys, "stepProject") {
         return Err(violation(succ_id, "project", None, None, "a dependency links two steps of the same project"));
     }
-    for dep_id in all_ends(sys.as_ref(), succ_id, "predecessorLinks")? {
-        if one_ref(&sys.get(&dep_id)?, "predecessor").as_deref() == Some(pred_id) {
-            return Err(error("projects.dependency_exists", "the two steps are already linked", json!({ "dependency": dep_id }), "change the lag of the existing dependency instead"));
-        }
-    }
-    if reaches(sys.as_ref(), pred_id, succ_id)? {
-        return Err(error("projects.dependency_cycle", "the dependency would close a cycle", json!({ "predecessor": pred_id, "successor": succ_id }), "remove the dependency that leads back, or swap the steps"));
-    }
+    // the same checks run again on the end state of the order (checkSchedule); here they give the
+    // clearer message before anything is written
+    check_dependency(sys.as_ref(), pred_id, succ_id, None)?;
     check_pair(&pred, &succ_sys, lag, succ_id, "new")?;
     let here = room_of(&succ).ok_or("successor has no room")?;
-    let out = host.order(&json!([
+    let ops = json!([
         { "op": "create", "ref": "d", "room": here, "types": { DEPENDENCY: { "kind": kind, "lag": lag } } },
         { "op": "link", "reference": "projects:Dependency.successor", "from": "d", "to": succ_id },
         { "op": "link", "reference": "projects:Dependency.predecessor", "from": "d", "to": pred_id },
-    ]))?;
+    ]);
+    let out = host.order(&with_versions(ops, expect))?;
     Ok(json!({ "dependency": out["d"] }))
 }
 
@@ -381,89 +453,130 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the step"))?;
     let step = get_kind(host, id, STEP, "id")?;
     let project_id = one_ref(&step, "stepProject").ok_or("step has no project")?;
-    probe(host, &host.get(&project_id)?, &project_id, PROJECT, "name")?;
+    require(host, &project_id, "write", "ask the project's manager to remove the step")?;
+    require(host, id, "delete", "ask the project's manager to remove the step")?;
+    let outgoing = all_ends(host, id, "successorLinks")?;
+    let incoming = all_ends(host, id, "predecessorLinks")?;
+    let mut checked: Vec<&str> = vec![id];
+    checked.extend(outgoing.iter().map(String::as_str));
+    checked.extend(incoming.iter().map(String::as_str));
+    let expect = expected(params, &checked)?;
     let mut items = all_ends(host, id, "documents")?;
     items.extend(all_ends(host, id, "relatedTasks")?);
-    let mut ops: Vec<Value> = all_ends(host, id, "successorLinks")?.into_iter().map(|d| json!({ "op": "delete", "id": d })).collect();
+    let mut ops: Vec<Value> = outgoing.iter().map(|d| json!({ "op": "delete", "id": d })).collect();
+    // the incoming dependencies are parts of the step and go with it
     ops.push(json!({ "op": "delete", "id": id }));
     let sys = host.system()?;
     let step_room = one_ref(&sys.get(id)?, "room");
     let project_room = one_ref(&sys.get(&project_id)?, "room").ok_or("project has no project room")?;
-    host.order(&Value::Array(ops))?;
-    if let Some(r) = &step_room {
-        let mut moves = vec![];
-        for item in items {
-            if room_of(&sys.get(&item)?).as_ref() == Some(r) {
-                moves.push(json!({ "op": "move", "id": item, "room": project_room }));
-            }
-        }
-        if !moves.is_empty() {
-            sys.order(&Value::Array(moves))?;
+    host.order(&with_versions(Value::Array(ops), expect))?;
+    // the project's status follows from the filter hooks of the deleted step
+    let Some(room) = step_room else { return Ok(json!({ "deletedRoom": null, "keptRoom": null })) };
+    let mut moves = vec![];
+    for item in items {
+        let view = sys.get(&item)?;
+        if room_of(&view).as_deref() == Some(room.as_str()) && movable(&view) {
+            moves.push(json!({ "op": "move", "id": item, "room": project_room }));
         }
     }
-    settle(sys.as_ref(), &project_id)?;
-    Ok(json!({ "keptRoom": step_room }))
+    if !moves.is_empty() {
+        sys.order(&Value::Array(moves))?;
+    }
+    if room_empty(sys.as_ref(), &room)? {
+        sys.order(&json!([{ "op": "delete", "id": room }]))?;
+        return Ok(json!({ "deletedRoom": room, "keptRoom": null }));
+    }
+    Ok(json!({ "deletedRoom": null, "keptRoom": room }))
 }
 
 pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the project"))?;
-    let project = get_kind(host, id, PROJECT, "id")?;
-    probe(host, &project, id, PROJECT, "name")?;
+    get_kind(host, id, PROJECT, "id")?;
+    require(host, id, "delete", "ask the project's manager or an administrator to remove the project")?;
+    let expect = expected(params, &[id])?;
     let sys = host.system()?;
-    let mut kept: Vec<String> = one_ref(&sys.get(id)?, "room").into_iter().collect();
+    let project_room = one_ref(&sys.get(id)?, "room");
+    let mut step_rooms = vec![];
     for step in all_ends(sys.as_ref(), id, "steps")? {
-        kept.extend(one_ref(&sys.get(&step)?, "room"));
+        step_rooms.extend(one_ref(&sys.get(&step)?, "room"));
     }
     // steps and their dependencies are parts of the project and go with it
-    host.order(&json!([{ "op": "delete", "id": id }]))?;
-    Ok(json!({ "keptRooms": kept }))
+    host.order(&with_versions(json!([{ "op": "delete", "id": id }]), expect))?;
+    let (mut deleted, mut kept) = (vec![], vec![]);
+    for room in step_rooms {
+        if room_empty(sys.as_ref(), &room)? {
+            deleted.push(room);
+        } else {
+            kept.push(room);
+        }
+    }
+    if !deleted.is_empty() {
+        sys.order(&Value::Array(deleted.iter().map(|r| json!({ "op": "delete", "id": r })).collect()))?;
+    }
+    // only now does the project room no longer list the deleted step rooms
+    if let Some(room) = project_room {
+        if room_empty(sys.as_ref(), &room)? {
+            sys.order(&json!([{ "op": "delete", "id": room }]))?;
+            deleted.push(room);
+        } else {
+            kept.push(room);
+        }
+    }
+    Ok(json!({ "deletedRooms": deleted, "keptRooms": kept }))
 }
 
 pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let item_id = param_str(params, "item").ok_or_else(|| bad_params("item", "give the ID of a document or task"))?;
     let target_id = param_str(params, "target").ok_or_else(|| bad_params("target", "give the ID of a project or step"))?;
     let target = host.get(target_id)?;
-    let target_type = if carries(&target, STEP) {
-        STEP
-    } else if carries(&target, PROJECT) {
-        PROJECT
-    } else {
+    if !carries(&target, STEP) && !carries(&target, PROJECT) {
         return Err(error("projects.wrong_type", "the target is neither a project nor a step", json!({ "param": "target", "id": target_id }), "pass the ID of a project or a step"));
-    };
-    probe(host, &target, target_id, target_type, "name")?;
+    }
     let item = host.get(item_id)?;
-    let (reference, item_type, key) = if carries(&item, DOCUMENT) {
-        ("dms:Document.concerns", DOCUMENT, "title")
+    let (reference, item_type) = if carries(&item, DOCUMENT) {
+        ("dms:Document.concerns", DOCUMENT)
     } else if carries(&item, TASK) {
-        ("tasks:Task.concerns", TASK, "subject")
+        ("tasks:Task.concerns", TASK)
     } else {
         return Err(error("projects.wrong_type", "the item is neither a document nor a task", json!({ "param": "item", "id": item_id }), "pass the ID of a document or a task"));
     };
-    probe(host, &item, item_id, item_type, key)?;
+    require(host, target_id, "write", "only who may change the project or step files items to it")?;
+    require(host, item_id, &format!("write@{item_type}"), "only who may change the item files it; attaching does not make it writable")?;
     let already = item["references"]["concerns"].as_array().is_some_and(|a| a.iter().any(|x| x == target_id));
-    if !already {
-        host.order(&json!([{ "op": "link", "reference": reference, "from": item_id, "to": target_id }]))?;
-    }
-    let explicit = types(&item, false);
-    if !explicit.iter().all(|t| MOVABLE.contains(&t.as_str())) {
-        return Ok(json!({ "linked": !already, "moved": false, "reason": "subtype" }));
-    }
-    if item["references"]["parent"].as_array().is_some_and(|a| !a.is_empty()) {
-        return Ok(json!({ "linked": !already, "moved": false, "reason": "part" }));
-    }
-    let sys = host.system()?;
-    let target_sys = sys.get(target_id)?;
-    let room = match one_ref(&target_sys, "room") {
-        Some(r) => r,
-        None => {
-            let project = one_ref(&target_sys, "stepProject").ok_or("step has no project")?;
-            one_ref(&sys.get(&project)?, "room").ok_or("project has no project room")?
-        }
+    let (room, must_move) = if movable(&item) {
+        let sys = host.system()?;
+        let target_sys = sys.get(target_id)?;
+        let room = match one_ref(&target_sys, "room") {
+            Some(r) => r,
+            None => {
+                let project = one_ref(&target_sys, "stepProject").ok_or("step has no project")?;
+                one_ref(&sys.get(&project)?, "room").ok_or("project has no project room")?
+            }
+        };
+        let here = room_of(&sys.get(item_id)?).as_deref() == Some(room.as_str());
+        (Some(room), !here)
+    } else {
+        (None, false)
     };
-    if room_of(&sys.get(item_id)?).as_deref() == Some(room.as_str()) {
+    // the versions the kernel can check: those of the objects this call writes
+    let checked: Vec<&str> = match (already, must_move) {
+        (false, _) => vec![item_id, target_id],
+        (true, true) => vec![item_id],
+        (true, false) => vec![],
+    };
+    let mut expect = expected(params, &checked)?;
+    if !already {
+        host.order(&with_versions(json!([{ "op": "link", "reference": reference, "from": item_id, "to": target_id }]), expect.take()))?;
+    }
+    if room.is_none() {
+        let reason = if explicit_types(&item).iter().all(|t| MOVABLE.contains(&t.as_str())) { "part" } else { "subtype" };
+        return Ok(json!({ "linked": !already, "moved": false, "reason": reason }));
+    }
+    let room = room.unwrap();
+    if !must_move {
         return Ok(json!({ "linked": !already, "moved": false, "reason": "already" }));
     }
-    sys.order(&json!([{ "op": "move", "id": item_id, "room": room }]))?;
+    host.system()?.order(&with_versions(json!([{ "op": "move", "id": item_id, "room": room }]), expect))?;
     Ok(json!({ "linked": !already, "moved": true, "room": room }))
 }
 
@@ -473,7 +586,8 @@ fn hook_id(params: &Value) -> Result<&str, String> {
     param_str(params, "id").ok_or_else(|| bad_params("id", "hooks are called by the kernel with the object's ID"))
 }
 
-/// After `create` or `update` of a step, or `update` of a dependency.
+/// On the end state of an order (phase `commit`, read-only): after `create`, `update` or a new
+/// project of a step, and after `update` or a new link of a dependency.
 pub fn check_schedule_hook(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
@@ -483,9 +597,9 @@ pub fn check_schedule_hook(host: &dyn Host, params: &Value) -> Result<Value, Str
             Err(e) if is_not_found(&e) => return Ok(json!({})),
             Err(e) => return Err(e),
         };
-        if let Some(succ) = one_ref(&dep, "successor") {
-            check_step(sys.as_ref(), &succ)?;
-        }
+        let (Some(pred), Some(succ)) = (one_ref(&dep, "predecessor"), one_ref(&dep, "successor")) else { return Ok(json!({})) };
+        check_dependency(sys.as_ref(), &pred, &succ, Some(id))?;
+        check_step(sys.as_ref(), &succ)?;
     } else {
         check_step(sys.as_ref(), id)?;
     }
@@ -510,16 +624,24 @@ pub fn on_step_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({}))
 }
 
-/// A step entered or left a closed state.
+/// A step entered or left the open or the done steps, was deleted, or was linked to or unlinked
+/// from a project: recompute the status of the project concerned.
 pub fn settle_project_hook(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
-    let step = match sys.get(id) {
-        Ok(v) => v,
-        Err(e) if is_not_found(&e) => return Ok(json!({})),
-        Err(e) => return Err(e),
+    let project = if params["on"] == "link" || params["on"] == "unlink" {
+        param_str(params, "other").map(String::from)
+    } else if params["deleted"] == true {
+        // as the deleting identity could read it; without it there is nothing to settle
+        one_ref(&params["old"], "stepProject")
+    } else {
+        match sys.get(id) {
+            Ok(step) => one_ref(&step, "stepProject"),
+            Err(e) if is_not_found(&e) => None,
+            Err(e) => return Err(e),
+        }
     };
-    if let Some(p) = one_ref(&step, "stepProject") {
+    if let Some(p) = project {
         settle(sys.as_ref(), &p)?;
     }
     Ok(json!({}))

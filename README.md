@@ -22,6 +22,21 @@ This repository holds the module. Work in progress; nothing here is released yet
 - `i3cm/ui/*.ts` — UI components (the Gantt chart)
 - `ops/` — operations and hooks (Rust, WebAssembly)
 
+## Building
+
+The module code is a WebAssembly component built against the kernel's WIT world `i3cm:module`
+(copy in `ops/wit/`). Build it without local paths in the artifact, and check before packing:
+
+```sh
+cd ops
+cargo test -p projects-logic
+RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/src" \
+  cargo build --release --target wasm32-wasip2
+strings target/wasm32-wasip2/release/projects_ops.wasm | grep -c /home   # expect 0
+```
+
+Pack with the kernel's `tools/typecat/pack.mjs` and `--wasm ops/target/wasm32-wasip2/release/projects_ops.wasm`.
+
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE).
