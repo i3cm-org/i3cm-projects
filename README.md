@@ -37,6 +37,14 @@ strings target/wasm32-wasip2/release/projects_ops.wasm | grep -c /home   # expec
 
 Pack with the kernel's `tools/typecat/pack.mjs` and `--wasm ops/target/wasm32-wasip2/release/projects_ops.wasm`.
 
+The browser code (`i3cm/ui/*.ts`, the Gantt chart `<projects-gantt>`) is checked and translated by the
+kernel's `typecat check` and `pack.mjs`. Its tests run with Node 22 or later, against the frame's
+module `@i3cm/ui` of a checkout of the base:
+
+```sh
+I3CM_BASE=<base checkout>/product node --import ./ui-tests/setup.mjs --test ui-tests/*.test.mjs
+```
+
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE).
