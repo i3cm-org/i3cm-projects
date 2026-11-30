@@ -14,6 +14,7 @@ fn reference(name: &str) -> (&'static str, &'static str, bool) {
         "projects:Step.stepProject" => ("stepProject", "steps", true),
         "projects:Step.stepLead" => ("stepLead", "ledSteps", false),
         "projects:Step.room" => ("room", "roomStep", false),
+        "projects:Project.stepRooms" => ("stepRooms", "stepRoomProject", false),
         "projects:Dependency.successor" => ("successor", "predecessorLinks", true),
         "projects:Dependency.predecessor" => ("predecessor", "successorLinks", false),
         "base:Room.parent" => ("parent", "children", false),
@@ -97,6 +98,18 @@ impl Fake {
         }
     }
 
+    /// Ends the link at end `end` of `id` to `target`, at both ends (the target's end is found by
+    /// looking for `id` in its ends).
+    fn unlink(&self, id: &str, end: &str, target: &str) {
+        let mut s = self.state.borrow_mut();
+        let v = s.objects.get_mut(id).unwrap().refs.get_mut(end).unwrap_or_else(|| panic!("{id} has no end {end}"));
+        assert!(v.iter().any(|x| x == target), "no link from {id} at {end} to {target}");
+        v.retain(|x| x != target);
+        for refs in s.objects.get_mut(target).unwrap().refs.values_mut() {
+            refs.retain(|x| x != id);
+        }
+    }
+
     fn delete(&self, id: &str) {
         let Some(o) = self.state.borrow().objects.get(id).cloned() else { return };
         for end in &o.parts {
@@ -124,6 +137,7 @@ impl Fake {
             self.put(id, obj(STEP, "room-p", json!({ "name": id, "start": start, "finish": finish, "status": status })));
             self.link("projects:Step.stepProject", id, "p");
             self.link("projects:Step.room", id, &room);
+            self.link("projects:Project.stepRooms", "p", &room);
         }
     }
 
@@ -187,6 +201,10 @@ impl Host for Handle<'_> {
                 "link" => {
                     let (from, to) = (resolve(&created, op["from"].as_str().unwrap()), resolve(&created, op["to"].as_str().unwrap()));
                     self.fake.link(op["reference"].as_str().unwrap(), &from, &to);
+                }
+                "unlink" => {
+                    let (id, end, target) = (op["id"].as_str().unwrap(), op["end"].as_str().unwrap(), op["target"].as_str().unwrap());
+                    self.fake.unlink(id, end, target);
                 }
                 "update" => {
                     let id = op["id"].as_str().unwrap();
@@ -290,8 +308,11 @@ fn add_step_creates_step_and_room_without_writing_to_the_project() {
     assert_eq!(f.obj(r).room, "room-p");
     assert_eq!(f.obj(s).refs["room"], vec![r.to_string()]);
     assert_eq!(f.obj(s).refs["stepProject"], vec!["p"]);
+    assert_eq!(f.obj(r).refs["stepRoomProject"], vec!["p"], "the step room is linked to the project");
     let orders = f.orders();
     assert!(!orders[0].0 && orders[0].1[0]["op"] == "create", "the caller's first order creates the step");
+    let room_order = orders.iter().find(|(_, ops)| ops[0]["types"]["base:Room"].is_object()).unwrap();
+    assert!(room_order.0 && room_order.1.to_string().contains("projects:Project.stepRooms"), "in the order that creates the room");
     assert!(!orders.iter().any(|(_, ops)| ops.to_string().contains("\"update\"")), "no write probe");
 }
 
@@ -733,4 +754,88 @@ fn a_deleted_step_without_a_readable_old_state_settles_nothing() {
     dispatch(&f.caller(), "settleProject", &json!({ "on": "leave", "type": STEP, "id": "gone", "deleted": true, "old": { "references": {} } })).unwrap();
     dispatch(&f.caller(), "settleProject", &json!({ "on": "leave", "type": STEP, "id": "gone", "deleted": true })).unwrap();
     assert!(f.orders().is_empty());
+}
+
+// ---------- step rooms (rights over _room) ----------
+
+/// A second project `q` with its room, without steps.
+fn second_project(f: &Fake) {
+    f.put("room-q", Obj { room: "room-projects".into(), types: vec![("base:Room".into(), false)], ..Default::default() });
+    f.put("q", obj(PROJECT, "room-q", json!({ "name": "Beta", "status": "active" })));
+    f.link("projects:Project.room", "q", "room-q");
+}
+
+#[test]
+fn moving_a_step_to_another_project_moves_its_room_along() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned"), ("s2", "2026-12-06", "2026-12-08", "planned")]);
+    second_project(&f);
+    // the kernel ends the old link and makes the new one; the hooks run for both
+    f.unlink("s1", "stepProject", "p");
+    f.link("projects:Step.stepProject", "s1", "q");
+    dispatch(&f.caller(), "settleProject", &json!({ "id": "s1", "on": "unlink", "end": "stepProject", "other": "p" })).unwrap();
+    dispatch(&f.caller(), "settleProject", &json!({ "id": "s1", "on": "link", "end": "stepProject", "other": "q" })).unwrap();
+    assert_eq!(f.obj("room-s1").refs["stepRoomProject"], vec!["q"]);
+    assert!(!f.obj("p").refs["stepRooms"].contains(&"room-s1".to_string()));
+    assert_eq!(f.obj("room-s1").room, "room-p", "the room stays where it is in the tree");
+    // the same with the link hook first
+    f.unlink("s2", "stepProject", "p");
+    f.link("projects:Step.stepProject", "s2", "q");
+    dispatch(&f.caller(), "settleProject", &json!({ "id": "s2", "on": "link", "end": "stepProject", "other": "q" })).unwrap();
+    dispatch(&f.caller(), "settleProject", &json!({ "id": "s2", "on": "unlink", "end": "stepProject", "other": "p" })).unwrap();
+    assert_eq!(f.obj("room-s2").refs["stepRoomProject"], vec!["q"]);
+    assert!(f.orders().iter().all(|(carrier, _)| *carrier), "as the carrier");
+}
+
+#[test]
+fn a_step_without_room_or_already_linked_changes_nothing() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.put("s0", obj(STEP, "room-p", json!({ "name": "s0", "start": "2026-12-01", "finish": "2026-12-01", "status": "planned" })));
+    f.link("projects:Step.stepProject", "s0", "p");
+    dispatch(&f.caller(), "settleProject", &json!({ "id": "s0", "on": "link", "end": "stepProject", "other": "p" })).unwrap();
+    dispatch(&f.caller(), "settleProject", &json!({ "id": "s1", "on": "link", "end": "stepProject", "other": "p" })).unwrap();
+    dispatch(&f.caller(), "settleProject", &json!({ "id": "gone", "on": "unlink", "end": "stepProject", "other": "p" })).unwrap();
+    assert!(!f.orders().iter().any(|(_, ops)| ops.to_string().contains("stepRooms")));
+}
+
+#[test]
+fn link_step_rooms_links_only_what_is_missing() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned"), ("s2", "2026-12-06", "2026-12-08", "planned")]);
+    second_project(&f);
+    // as from 0.3: no link; and one room still linked to another project
+    f.unlink("p", "stepRooms", "room-s1");
+    f.unlink("p", "stepRooms", "room-s2");
+    f.link("projects:Project.stepRooms", "q", "room-s2");
+    let out = dispatch(&f.caller(), "linkStepRooms", &json!({ "project": "p" })).unwrap();
+    assert_eq!(out["linked"], json!(2));
+    assert_eq!(f.obj("room-s1").refs["stepRoomProject"], vec!["p"]);
+    assert_eq!(f.obj("room-s2").refs["stepRoomProject"], vec!["p"]);
+    assert!(f.obj("q").refs["stepRooms"].is_empty());
+    let n = f.orders().len();
+    assert_eq!(dispatch(&f.caller(), "linkStepRooms", &json!({ "project": "p" })).unwrap()["linked"], json!(0));
+    assert_eq!(f.orders().len(), n, "nothing written the second time");
+}
+
+#[test]
+fn link_step_rooms_needs_write_on_the_project() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.state.borrow_mut().read_only.insert("p".into());
+    let e = dispatch(&f.caller(), "linkStepRooms", &json!({ "project": "p" })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    let e = dispatch(&f.caller(), "linkStepRooms", &json!({ "project": "s1" })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.wrong_type");
+}
+
+#[test]
+fn a_step_room_kept_after_remove_step_stays_linked() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    // something the carrier may not move: a mail
+    f.put("m", Obj { room: "room-s1".into(), types: vec![("mail:Mail".into(), false), ("dms:Document".into(), true)], ..Default::default() });
+    let out = dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap();
+    assert_eq!(out["keptRoom"], json!("room-s1"));
+    assert_eq!(f.obj("room-s1").refs["stepRoomProject"], vec!["p"]);
 }

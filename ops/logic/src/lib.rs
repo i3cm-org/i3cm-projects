@@ -24,6 +24,8 @@ pub const CARRIER: &str = "projects:system";
 pub const PROJECT: &str = "projects:Project";
 pub const STEP: &str = "projects:Step";
 pub const DEPENDENCY: &str = "projects:Dependency";
+/// The reference from a project to the rooms of its steps, which the rights over `_room` run over.
+const STEP_ROOMS: &str = "projects:Project.stepRooms";
 const DOCUMENT: &str = "dms:Document";
 const TASK: &str = "tasks:Task";
 /// Explicit types an item may carry and still be moved into a project room.
@@ -88,6 +90,7 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "removeStep" => remove_step(host, params),
         "removeProject" => remove_project(host, params),
         "fileItem" => file_item(host, params),
+        "linkStepRooms" => link_step_rooms(host, params),
         "checkSchedule" => check_schedule_hook(host, params),
         "onStepDone" => on_step_done(host, params),
         "settleProject" => settle_project_hook(host, params),
@@ -339,14 +342,59 @@ fn check_step(sys: &dyn Host, id: &str) -> Result<(), String> {
 
 // ---------- operations ----------
 
-/// Room (`base:Room`) below `parent`, created by the carrier; returns its ID.
-fn create_room(sys: &dyn Host, name: &str, parent: &str, holder_ref: &str, holder: &str) -> Result<String, String> {
-    let out = sys.order(&json!([
-        { "op": "create", "ref": "r", "room": parent, "types": { "base:Room": { "name": name } } },
-        { "op": "link", "reference": "base:Room.parent", "from": "r", "to": parent },
-        { "op": "link", "reference": holder_ref, "from": holder, "to": "r" },
-    ]))?;
+/// Room (`base:Room`) below `parent`, created by the carrier, linked from each `(reference, holder)`
+/// in the same order; returns its ID.
+fn create_room(sys: &dyn Host, name: &str, parent: &str, holders: &[(&str, &str)]) -> Result<String, String> {
+    let mut ops = vec![
+        json!({ "op": "create", "ref": "r", "room": parent, "types": { "base:Room": { "name": name } } }),
+        json!({ "op": "link", "reference": "base:Room.parent", "from": "r", "to": parent }),
+    ];
+    for (reference, holder) in holders {
+        ops.push(json!({ "op": "link", "reference": reference, "from": holder, "to": "r" }));
+    }
+    let out = sys.order(&Value::Array(ops))?;
     out["r"].as_str().map(String::from).ok_or_else(|| "order returned no room".to_string())
+}
+
+/// The project a step room is linked to through `Project.stepRooms`, if any.
+fn step_room_project(sys: &dyn Host, room: &str) -> Result<Option<String>, String> {
+    Ok(sys.ends(room, "stepRoomProject", 0, 1)?.into_iter().next())
+}
+
+/// Operations that link a step room to `project` through `Project.stepRooms`, first ending a link to
+/// another project; none if it is linked to `project` already.
+fn link_step_room_ops(sys: &dyn Host, room: &str, project: &str) -> Result<Vec<Value>, String> {
+    match step_room_project(sys, room)? {
+        Some(p) if p == project => Ok(vec![]),
+        Some(other) => Ok(vec![
+            json!({ "op": "unlink", "id": other, "end": "stepRooms", "target": room }),
+            json!({ "op": "link", "reference": STEP_ROOMS, "from": project, "to": room }),
+        ]),
+        None => Ok(vec![json!({ "op": "link", "reference": STEP_ROOMS, "from": project, "to": room })]),
+    }
+}
+
+/// A step was linked to or unlinked from a project: its room follows, so that the rights over
+/// `stepRooms` name the step's current project. A step without a room, or one that is gone, changes
+/// nothing; so does a room that already points where it should.
+fn follow_step_room(sys: &dyn Host, step_id: &str, project: &str, linked: bool) -> Result<(), String> {
+    let step = match sys.get(step_id) {
+        Ok(v) => v,
+        Err(e) if is_not_found(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let Some(room) = one_ref(&step, "room") else { return Ok(()) };
+    let ops = if linked {
+        link_step_room_ops(sys, &room, project)?
+    } else if step_room_project(sys, &room)?.as_deref() == Some(project) {
+        vec![json!({ "op": "unlink", "id": project, "end": "stepRooms", "target": room })]
+    } else {
+        vec![]
+    };
+    if !ops.is_empty() {
+        sys.order(&Value::Array(ops))?;
+    }
+    Ok(())
 }
 
 /// `createProject`: `name`, `projectManager`, optional `status` (default `planned`) and
@@ -367,14 +415,15 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     let project = out["p"].as_str().ok_or("order returned no project")?.to_string();
     let sys = host.system()?;
     let module_room = sys.rooms()?["projects"].as_str().ok_or("module room projects is missing")?.to_string();
-    let room = create_room(sys.as_ref(), name, &module_room, "projects:Project.room", &project)?;
+    let room = create_room(sys.as_ref(), name, &module_room, &[("projects:Project.room", &project)])?;
     sys.order(&json!([{ "op": "move", "id": project, "room": room }]))?;
     Ok(json!({ "project": project, "room": room }))
 }
 
 /// `addStep`: `project`, `name`, `start`, `finish`, optional `status` (default `planned`),
 /// `milestone` and `stepLead`. The caller needs write on the project. Creates the step in the
-/// project's room and a room for it below the project room. Returns `{step, room}`.
+/// project's room and a room for it below the project room, linked to the project through
+/// `stepRooms`. Returns `{step, room}`.
 pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let project_id = param_str(params, "project").ok_or_else(|| bad_params("project", "give the ID of the project"))?;
     let name = param_str(params, "name").ok_or_else(|| bad_params("name", "give the step a name"))?;
@@ -402,7 +451,7 @@ pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let step = out["s"].as_str().ok_or("order returned no step")?.to_string();
     let sys = host.system()?;
     let project_room = one_ref(&sys.get(project_id)?, "room").ok_or("project has no project room")?;
-    let room = create_room(sys.as_ref(), name, &project_room, "projects:Step.room", &step)?;
+    let room = create_room(sys.as_ref(), name, &project_room, &[("projects:Step.room", &step), (STEP_ROOMS, project_id)])?;
     Ok(json!({ "step": step, "room": room }))
 }
 
@@ -606,6 +655,31 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({ "linked": !already, "moved": true, "room": room }))
 }
 
+/// `linkStepRooms`: `project`. The caller needs write on the project. Links the rooms of the
+/// project's steps that are not linked to it through `stepRooms` yet (steps created before the
+/// reference existed, or a room still linked to another project). Returns `{linked}`, the number of
+/// rooms linked now; a second call links none.
+pub fn link_step_rooms(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = param_str(params, "project").ok_or_else(|| bad_params("project", "give the ID of the project"))?;
+    get_kind(host, id, PROJECT, "project")?;
+    require(host, id, "write", "ask the project's manager to link the step rooms")?;
+    let expect = expected(params, &[id])?;
+    let sys = host.system()?;
+    let (mut ops, mut linked) = (vec![], 0);
+    for step in all_ends(sys.as_ref(), id, "steps")? {
+        let Some(room) = one_ref(&sys.get(&step)?, "room") else { continue };
+        let more = link_step_room_ops(sys.as_ref(), &room, id)?;
+        if !more.is_empty() {
+            linked += 1;
+            ops.extend(more);
+        }
+    }
+    if !ops.is_empty() {
+        sys.order(&with_versions(Value::Array(ops), expect))?;
+    }
+    Ok(json!({ "linked": linked }))
+}
+
 // ---------- hooks ----------
 
 fn hook_id(params: &Value) -> Result<&str, String> {
@@ -651,12 +725,17 @@ pub fn on_step_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// A step entered or left the open or the done steps, was deleted, or was linked to or unlinked
-/// from a project: recompute the status of the project concerned.
+/// from a project: recompute the status of the project concerned. On a link or unlink the step's
+/// room follows the step first (`follow_step_room`).
 pub fn settle_project_hook(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
     let project = if params["on"] == "link" || params["on"] == "unlink" {
-        param_str(params, "other").map(String::from)
+        let other = param_str(params, "other").map(String::from);
+        if let Some(p) = &other {
+            follow_step_room(sys.as_ref(), id, p, params["on"] == "link")?;
+        }
+        other
     } else if params["deleted"] == true {
         // as the deleting identity could read it; without it there is nothing to settle
         one_ref(&params["old"], "stepProject")

@@ -3,10 +3,9 @@ import { Carrier, Room } from "@i3cm/base";
 
 /**
  * A project. It has exactly one room of its own (created by the module when the project is
- * created) below the module room `projects`; its steps get rooms below that one. Access does not
- * come from the rooms but from the project's references: members read, the manager writes (see the
- * profiles in module.ts). Tasks and documents attach to a project or a step through their own
- * `concerns` reference.
+ * created) below the module room `projects`; its steps get rooms below that one. Access comes from
+ * the project's references: members read, the manager writes (see the profiles in module.ts), both
+ * for what is attached through `concerns` and for whatever lies in the project room or a step room.
  */
 @ns("projects")
 export class Project {
@@ -19,6 +18,12 @@ export class Project {
   projectManager!: Ref<Carrier, "managedProjects">;
   /** Who takes part: reads the project, its steps, and the tasks and documents attached to them. */
   projectMembers!: Ref<Carrier, "projectMemberships">[];
+  /**
+   * The rooms of the project's steps, kept by the module (adding a step, moving a step to another
+   * project). A right on what lies in a step room reaches the project over this reference in one
+   * step; over the step it would take one too many.
+   */
+  stepRooms?: Ref<Room, "stepRoomProject", "0..1">[];
 }
 
 /**

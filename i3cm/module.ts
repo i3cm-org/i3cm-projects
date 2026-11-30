@@ -7,15 +7,19 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef } from "@
  * `concerns` reference. Attached items are readable wherever they live, but writable only inside
  * the module room, so attaching an item from elsewhere never makes it writable.
  *
- * A rights path has at most three steps. Images of a document (`dms:Image`) are therefore readable
- * only when the document is attached to the project itself: the path from an image over a step to
- * the members or the manager of its project would need four. A step's lead gets no right on images.
+ * Whatever lies in a project room or a step room is shared with the project: members read every
+ * type there (mails, images and renditions as well), the manager and the step's lead also create
+ * and write documents, tasks and deadlines there. Moved out of the room, it is no longer shared.
+ * These rules run over the room an object lies in (`_room`); a step room reaches its project over
+ * `Project.stepRooms`, because the way over the step would take four steps, one more than a rights
+ * path may have. For the same reason images of a document that lies outside the project rooms are
+ * readable only when the document is attached to the project itself.
  */
 export const module = { name: "projects", requires: ["base", "tasks", "dms"] };
 export const rooms: string[] = ["projects"];
 
 export const profiles: ProfileDef[] = [
-  /** Reads the projects that name the account or one of its groups as a member, and what belongs to them. */
+  /** Reads the projects that name the account or one of its groups as a member, what is attached to them and what lies in their rooms. */
   { name: "member", rights: [
     { sign: "+", art: ["read"], types: ["projects:Project"], room: "projects", when: "projectMembers = %me" },
     { sign: "+", art: ["read"], types: ["projects:Step"], room: "projects", when: "stepProject.projectMembers = %me" },
@@ -25,8 +29,15 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read"], types: ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline"], room: "root", when: "concerns.projectMembers = %me" },
     { sign: "+", art: ["read"], types: ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline"], room: "root", when: "concerns.stepProject.projectMembers = %me" },
     { sign: "+", art: ["read"], types: ["dms:Image"], room: "root", when: "document.concerns.projectMembers = %me" },
+    { sign: "+", art: ["read"], types: ["*"], room: "projects", when: "_room.roomProject.projectMembers = %me" },
+    { sign: "+", art: ["read"], types: ["*"], room: "projects", when: "_room.stepRoomProject.projectMembers = %me" },
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
-  /** Reads and writes the steps the account or one of its groups leads, and creates, reads and writes the tasks and documents attached to them. Grants nothing on the project itself. */
+  /**
+   * Reads and writes the steps the account or one of its groups leads, and creates, reads and writes
+   * the tasks and documents attached to them or lying in their rooms; reads everything in those
+   * rooms. Reads the project and its plan (all steps, the dependencies of its own steps) but does
+   * not write them.
+   */
   { name: "lead",
     selfService: "whoever leads a step may hand it over to someone else by changing stepLead",
     rights: [
@@ -35,8 +46,14 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["create"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects", when: "concerns.stepLead = %me" },
     { sign: "+", art: ["read"], types: ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline"], room: "root", when: "concerns.stepLead = %me" },
     { sign: "+", art: ["write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects", when: "concerns.stepLead = %me" },
+    { sign: "+", art: ["read"], types: ["projects:Project"], room: "projects", when: "steps.stepLead = %me" },
+    { sign: "+", art: ["read"], types: ["projects:Step"], room: "projects", when: "stepProject.steps.stepLead = %me" },
+    { sign: "+", art: ["read"], types: ["projects:Dependency"], room: "projects", when: "successor.stepLead = %me" },
+    { sign: "+", art: ["read"], types: ["projects:Dependency"], room: "projects", when: "predecessor.stepLead = %me" },
+    { sign: "+", art: ["read"], types: ["*"], room: "projects", when: "_room.roomStep.stepLead = %me" },
+    { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects", when: "_room.roomStep.stepLead = %me" },
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
-  /** Manages the projects that name the account or one of its groups as manager: their steps, dependencies, tasks and documents. */
+  /** Manages the projects that name the account or one of its groups as manager: their steps, dependencies, tasks and documents, and reads what lies in their rooms. */
   { name: "manager",
     selfService: "the manager names the members and may hand the project over to another manager",
     rights: [
@@ -54,6 +71,10 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects", when: "concerns.projectManager = %me" },
     { sign: "+", art: ["write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects", when: "concerns.stepProject.projectManager = %me" },
     { sign: "+", art: ["read"], types: ["dms:Image"], room: "root", when: "document.concerns.projectManager = %me" },
+    { sign: "+", art: ["read"], types: ["*"], room: "projects", when: "_room.roomProject.projectManager = %me" },
+    { sign: "+", art: ["read"], types: ["*"], room: "projects", when: "_room.stepRoomProject.projectManager = %me" },
+    { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects", when: "_room.roomProject.projectManager = %me" },
+    { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects", when: "_room.stepRoomProject.projectManager = %me" },
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
   /** May create projects that name the account or one of its groups as manager; the rest follows from manager. */
   { name: "planner", rights: [
@@ -94,14 +115,16 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] }
  * the caller or one of its groups as manager; admin: any project).
  * All but createProject take an optional expectVersions for the objects they write.
  * - createProject: project, its room, and the project moved into its room, in one order.
- * - addStep: step and step room. addDependency: checks project, duplicates, cycles and dates.
+ * - addStep: step and step room, linked to the project. addDependency: checks project, duplicates, cycles and dates.
  * - removeStep, removeProject: delete with dependencies; rooms left empty are deleted. removeStep
  *   first moves the attached items lying in the step room into the project room.
  * - fileItem: attaches a document or task to a project or step and moves it into its room.
+ * - linkStepRooms: links the step rooms of a project made before 0.4 to it (stepRooms).
  * - checkSchedule (hook): on the end state of every order, refuses invalid dates, a progress
  *   outside 0 to 100, broken dependencies, dependencies across projects, duplicates and cycles.
  *   Only the date rule of a dependency is skipped while one of its steps is cancelled.
- * - onStepDone, settleProject (hooks): progress of a done step and project status from the steps.
+ * - onStepDone, settleProject (hooks): progress of a done step and project status from the steps;
+ *   settleProject also relinks the room of a step moved to another project.
  */
 export const operations: OperationDef[] = [
   { name: "createProject", impersonates: ["system"] },
@@ -110,6 +133,7 @@ export const operations: OperationDef[] = [
   { name: "removeStep", impersonates: ["system"] },
   { name: "removeProject", impersonates: ["system"] },
   { name: "fileItem", impersonates: ["system"] },
+  { name: "linkStepRooms", impersonates: ["system"] },
   { name: "checkSchedule", impersonates: ["system"] },
   { name: "onStepDone", impersonates: ["system"] },
   { name: "settleProject", impersonates: ["system"] },

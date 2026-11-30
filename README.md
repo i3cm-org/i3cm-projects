@@ -10,14 +10,15 @@ chart in which steps can be moved and resized by drag and drop. Every change mad
 in the chart is an ordinary request to the server, which validates it, for example
 against a violated dependency. Tasks and documents attach to a project or a step.
 
-Version 0.3.3, under development. The module requires the modules `base`, `tasks` and `dms`. Its
+Version 0.4.0, under development. The module requires the modules `base`, `tasks` and `dms`. Its
 texts come in German and English (`de`, `en`).
 
 ## Types
 
 - **`projects:Project`**: `name`, `description` (Markdown), `status` (`planned`, `active`,
-  `on_hold`, `done`, `cancelled`), its room (`room`), who manages it (`projectManager`) and who
-  takes part (`projectMembers`); managers and members are accounts or groups.
+  `on_hold`, `done`, `cancelled`), its room (`room`), who manages it (`projectManager`), who
+  takes part (`projectMembers`) and the rooms of its steps (`stepRooms`, kept by the module);
+  managers and members are accounts or groups.
 - **`projects:Step`**: `name`, `description`, `start` and `finish` (calendar days, both
   inclusive), `milestone`, `status` (`planned`, `active`, `done`, `cancelled`), `progress`
   (percent), who leads it (`stepLead`) and its room. A step is a part of its project
@@ -29,7 +30,8 @@ texts come in German and English (`de`, `en`).
   is a part of its successor and is deleted with it.
 
 Named filters: `activeProjects` (planned, active or on hold), `openSteps` (planned or active),
-`doneSteps`, `closedSteps` (done or cancelled).
+`doneSteps`, `closedSteps` (done or cancelled; offered for views, the module itself does not use
+it).
 
 ## Rooms
 
@@ -40,8 +42,16 @@ for what is attached to the step. `addDependency` creates the dependency in the 
 successor step lies, that is the project's room, not the step's own room. `fileItem` moves
 documents and tasks into the room of the project or step they are attached to.
 
-Access does not come from these rooms but from the data: from who is named as manager, member or
-lead.
+Access comes from the data: from who is named as manager, member or lead. The rooms add one
+thing: whatever lies in a project room or a step room is shared with the people of that project or
+step, whatever its type (see Profiles). Putting something into such a room shares it; moving it
+out ends that.
+
+Each step room is linked to its project through `stepRooms`. `addStep` makes the link, and when a
+step is moved to another project, its room is relinked to the new one (the room itself stays where
+it is in the room tree). A step room that is kept by `removeStep` because something still lies in
+it stays linked, so the project's people keep reading what is in it. Step rooms made by version
+0.3 have no link yet; `linkStepRooms` adds the missing ones.
 
 ## Profiles
 
@@ -49,15 +59,18 @@ Every condition counts the account itself and its groups.
 
 | Profile | What it grants |
 |---|---|
-| `member` | Read the projects that name you as a member, their steps, dependencies and rooms, and the tasks and documents attached to these projects or their steps, wherever they lie. |
-| `lead` | Read and write the steps you lead and read their rooms. Create tasks and documents attached to such a step inside the module room; read the attached ones everywhere, write them inside the module room. Nothing on the project itself: a lead who should see the project is also named as a member. |
-| `manager` | Read, write and delete the projects you manage, their steps and dependencies; create steps and dependencies in them; read their rooms. Create tasks and documents attached to the project or one of its steps inside the module room; read the attached ones everywhere, write them inside the module room. |
+| `member` | Read the projects that name you as a member, their steps, dependencies and rooms, and the tasks and documents attached to these projects or their steps, wherever they lie. Read everything that lies in the project room or one of its step rooms, of any type (mails, images and renditions as well). |
+| `lead` | Read and write the steps you lead and read their rooms. Create tasks and documents attached to such a step inside the module room; read the attached ones everywhere, write them inside the module room. Read everything that lies in the room of a step you lead; create and write tasks, deadlines and documents there. Read the project and all its steps, and the dependencies of the steps you lead, but do not change them. |
+| `manager` | Read, write and delete the projects you manage, their steps and dependencies; create steps and dependencies in them; read their rooms. Create tasks and documents attached to the project or one of its steps inside the module room; read the attached ones everywhere, write them inside the module room. Read everything that lies in the project room or one of its step rooms; create and write tasks, deadlines and documents there. |
 | `planner` | Create projects that name you as manager. Everything else follows from `manager`. |
 | `admin` | Everything on all projects, steps, dependencies and rooms inside the module room, including moving objects in and out. |
 | `system` | Only for the module's own account `projects:system`: creates and deletes rooms, moves items into them, sets a done step's progress and the project status. Never writes tasks or documents. |
 
 Attached tasks and documents are readable wherever they lie, but writable only inside the module
-room. Attaching an item from elsewhere never makes it writable.
+room. Attaching an item from elsewhere never makes it writable. Through a room, only tasks,
+deadlines and documents become writable; renditions, images and other modules' types stay with the
+modules that keep them, and nothing becomes deletable. A right that holds only because of the room
+never lets anyone move the item out.
 
 ## Operations
 
@@ -73,11 +86,12 @@ they write; an entry for any other object is refused.
 | Operation | Parameters | Needs | Does | Returns |
 |---|---|---|---|---|
 | `createProject` | `name`, `projectManager`; optional `status` (default `planned`), `projectMembers` (an ID or a list) | the right to create the project, decided by the kernel | creates the project and its room, moves the project into the room | `project`, `room` |
-| `addStep` | `project`, `name`, `start`, `finish`; optional `status` (default `planned`), `milestone`, `stepLead` | write on the project | creates the step and its room | `step`, `room` |
+| `addStep` | `project`, `name`, `start`, `finish`; optional `status` (default `planned`), `milestone`, `stepLead` | write on the project | creates the step and its room, links the room to the project | `step`, `room` |
 | `addDependency` | `predecessor`, `successor`; optional `kind` (default `finish_start`), `lag` (default 0) | write on the successor's project | checks same project, duplicates, cycles and dates, then creates the dependency | `dependency` |
 | `removeStep` | `id` | write on the project, delete on the step | deletes the step and its dependencies; moves attached items from the step room into the project room; deletes the step room if it is empty | `deletedRoom`, `keptRoom` |
 | `removeProject` | `id` | delete on the project | deletes the project with its steps and dependencies; deletes the step rooms and the project room that are empty | `deletedRooms`, `keptRooms` |
 | `fileItem` | `item` (a document or task), `target` (a project or step) | write on the target and on the item | attaches the item and moves it into the target's room, see below | `linked`, `moved`, `room` or `reason` |
+| `linkStepRooms` | `project` | write on the project | links the rooms of the project's steps that are not linked to it yet (`stepRooms`); calling it again links none | `linked` (how many) |
 
 Rooms that still hold something are kept and named in the answer.
 
@@ -119,6 +133,7 @@ Further hooks keep progress and status in line:
   from a project, the status of the project is settled: it becomes `done` when every step is done
   or cancelled and at least one is done; a `done` project for which this no longer holds becomes
   `active`. A project that is `cancelled` or `on_hold` is left alone.
+- When a step is linked to another project, its room is relinked to that project (`stepRooms`).
 
 ## Views
 
@@ -194,7 +209,8 @@ happened: `linked`, `moved` and the `room`, or the `reason` why the item was not
 - `part`: it is a part of another object; it is attached but stays where it is.
 
 Managers and leads may also create a task or document directly inside the module room when the
-same order attaches it to their project or step.
+same order attaches it to their project or step, or without attaching it inside the project room
+or step room they may write in.
 
 ## Known limits
 
@@ -203,12 +219,13 @@ same order attaches it to their project or step.
 - Per step and side the chart reads at most 200 dependencies.
 - A schedule check reads at most 500 dependencies on each side of a step, the cycle check visits
   at most 1000 steps; beyond that the order is refused.
-- Rights paths of the platform have at most three steps. Images of a document (`dms:Image`) are
-  therefore readable for members and managers only when the document is attached to the project
-  itself, not to one of its steps. A step's lead gets no right on images.
-- Who is only the lead of a step, neither member nor manager of its project, cannot open the Gantt
-  chart: the chart first reads the project, which `lead` does not grant. Such a user works in the
-  view **My steps**, or is also named as a member.
+- Rights paths of the platform have at most three steps. Images of a document (`dms:Image`) that
+  lies outside the project's rooms are therefore readable for members and managers only when the
+  document is attached to the project itself, not to one of its steps, and not for a step's lead.
+  Images in a project room or step room are readable through the room.
+- Who is only the lead of a step sees the whole plan in the Gantt chart, but only the arrows at the
+  steps they lead: reading every dependency of the project would take a path of four steps. They
+  can change only the steps they lead.
 - Operations and hooks run under the kernel's limits for module code: 10 seconds per order and a
   chain of hooks and calls of at most 16. `removeProject`, `removeStep` and the schedule check read
   every step or dependency concerned one by one, so very large projects may hit the time limit;
