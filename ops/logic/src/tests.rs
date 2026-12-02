@@ -874,3 +874,50 @@ fn check_schedule_refuses_a_room_that_is_no_room_of_an_own_step() {
     // a link that is gone again by the end of the order needs no check
     dispatch(&f.caller(), "checkSchedule", &link_hook("p", "room-gone")).unwrap();
 }
+
+// ---------- project and step rooms stay in the module's room tree ----------
+
+fn room_hook(t: &str, id: &str, room: &str) -> Value {
+    json!({ "phase": "commit", "on": "link", "type": t, "id": id, "end": "room", "other": room })
+}
+
+/// The fixture's rooms with their parents: the module room, the project room below it, the step
+/// rooms below the project room.
+fn tree(f: &Fake) {
+    f.put("room-projects", Obj { room: "room-root".into(), types: vec![("base:Room".into(), false)], ..Default::default() });
+    f.link("base:Room.parent", "room-p", "room-projects");
+    f.link("base:Room.parent", "room-s1", "room-p");
+}
+
+#[test]
+fn check_schedule_accepts_project_and_step_rooms_in_their_place() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    tree(&f);
+    dispatch(&f.caller(), "checkSchedule", &room_hook(PROJECT, "p", "room-p")).unwrap();
+    dispatch(&f.caller(), "checkSchedule", &room_hook(STEP, "s1", "room-s1")).unwrap();
+    assert!(f.orders().is_empty(), "the check writes nothing");
+}
+
+#[test]
+fn check_schedule_refuses_project_and_step_rooms_from_elsewhere() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    tree(&f);
+    // a room of another module, and a room below the module room that is no room of this project
+    f.put("room-dms", Obj { room: "room-root".into(), types: vec![("base:Room".into(), false)], ..Default::default() });
+    f.put("room-y", Obj { room: "room-projects".into(), types: vec![("base:Room".into(), false)], ..Default::default() });
+    f.link("base:Room.parent", "room-y", "room-projects");
+    f.unlink("p", "room", "room-p");
+    f.link("projects:Project.room", "p", "room-dms");
+    let e = dispatch(&f.caller(), "checkSchedule", &room_hook(PROJECT, "p", "room-dms")).unwrap_err();
+    assert!(e.contains("\"projects.foreign_room\""), "{e}");
+    f.unlink("p", "room", "room-dms");
+    f.link("projects:Project.room", "p", "room-p");
+    f.unlink("s1", "room", "room-s1");
+    f.link("projects:Step.room", "s1", "room-y");
+    let e = dispatch(&f.caller(), "checkSchedule", &room_hook(STEP, "s1", "room-y")).unwrap_err();
+    assert!(e.contains("\"projects.foreign_room\""), "{e}");
+    // a link that is gone again by the end of the order needs no check
+    dispatch(&f.caller(), "checkSchedule", &room_hook(STEP, "s1", "room-s1")).unwrap();
+}

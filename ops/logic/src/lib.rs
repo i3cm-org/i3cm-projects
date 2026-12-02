@@ -708,20 +708,64 @@ fn check_step_room(sys: &dyn Host, project: &str, room: &str) -> Result<(), Stri
     if own {
         Ok(())
     } else {
-        Err(error("projects.foreign_room", "only the rooms of the project's own steps belong to stepRooms",
-            json!({ "project": project, "room": room }),
-            "step rooms are linked by addStep and linkStepRooms; do not link other rooms to stepRooms"))
+        Err(foreign_room(project, room, "step rooms are linked by addStep and linkStepRooms; do not link other rooms to stepRooms"))
+    }
+}
+
+fn foreign_room(holder: &str, room: &str, hint: &str) -> String {
+    error("projects.foreign_room", "the room does not belong here", json!({ "holder": holder, "room": room }), hint)
+}
+
+/// The object's view, or `None` if it is gone by the end of the order.
+fn get_live(sys: &dyn Host, id: &str) -> Result<Option<Value>, String> {
+    match sys.get(id) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if is_not_found(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A room linked as a project's or a step's `room` must, on the end state of the order, lie where
+/// the module puts it: a project room directly below the module room, a step room directly below
+/// the room of the step's project. The rights over `_room.roomProject` and `_room.roomStep` give
+/// the project's people access to what lies in these rooms, so no other room may be linked there,
+/// not even one the caller may read. A link that is gone again by the end of the order needs no
+/// check.
+fn check_room_place(sys: &dyn Host, kind: &str, id: &str, room: &str) -> Result<(), String> {
+    let Some(holder) = get_live(sys, id)? else { return Ok(()) };
+    if one_ref(&holder, "room").as_deref() != Some(room) {
+        return Ok(());
+    }
+    let parent = get_live(sys, room)?.and_then(|r| one_ref(&r, "parent"));
+    let expected = if kind == PROJECT {
+        sys.rooms()?["projects"].as_str().map(String::from)
+    } else {
+        match one_ref(&holder, "stepProject") {
+            Some(p) => get_live(sys, &p)?.and_then(|v| one_ref(&v, "room")),
+            None => None,
+        }
+    };
+    if parent.is_some() && parent == expected {
+        Ok(())
+    } else {
+        Err(foreign_room(id, room, "project and step rooms are created by createProject and addStep; do not link other rooms as room"))
     }
 }
 
 /// On the end state of an order (phase `commit`, read-only): after `create`, `update` or a new
 /// project of a step, after `update` or a new link of a dependency, and after a new link of a
-/// project's `stepRooms` (`check_step_room`).
+/// project's `stepRooms` (`check_step_room`) or of a project's or a step's `room`
+/// (`check_room_place`).
 pub fn check_schedule_hook(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
-    if params["type"] == PROJECT {
-        if let Some(room) = param_str(params, "other").filter(|_| params["end"] == "stepRooms") {
+    let other = param_str(params, "other");
+    if params["end"] == "room" && (params["type"] == PROJECT || params["type"] == STEP) {
+        if let Some(room) = other {
+            check_room_place(sys.as_ref(), params["type"].as_str().unwrap_or_default(), id, room)?;
+        }
+    } else if params["type"] == PROJECT {
+        if let Some(room) = other.filter(|_| params["end"] == "stepRooms") {
             check_step_room(sys.as_ref(), id, room)?;
         }
     } else if params["type"] == DEPENDENCY {
