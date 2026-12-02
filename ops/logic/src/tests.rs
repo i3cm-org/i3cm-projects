@@ -918,6 +918,83 @@ fn check_schedule_refuses_project_and_step_rooms_from_elsewhere() {
     f.link("projects:Step.room", "s1", "room-y");
     let e = dispatch(&f.caller(), "checkSchedule", &room_hook(STEP, "s1", "room-y")).unwrap_err();
     assert!(e.contains("\"projects.foreign_room\""), "{e}");
-    // a link that is gone again by the end of the order needs no check
-    dispatch(&f.caller(), "checkSchedule", &room_hook(STEP, "s1", "room-s1")).unwrap();
+    // the end state counts, not the event: a hook naming the old room refuses as well
+    let e = dispatch(&f.caller(), "checkSchedule", &room_hook(STEP, "s1", "room-s1")).unwrap_err();
+    assert!(e.contains("\"projects.foreign_room\""), "{e}");
+}
+
+/// A commit hook as the kernel calls it: the first event at the top level, all in `triggers`.
+fn commit(t: &str, id: &str, events: &[(&str, &str, &str)]) -> Value {
+    let ts: Vec<Value> = events.iter().map(|(on, end, other)| {
+        let mut e = json!({ "phase": "commit", "on": on, "type": t, "id": id });
+        if !end.is_empty() {
+            e["end"] = json!(end);
+            e["other"] = json!(other);
+        }
+        e
+    }).collect();
+    let mut p = ts[0].clone();
+    p["triggers"] = json!(ts);
+    p
+}
+
+#[test]
+fn check_schedule_checks_every_trigger_of_an_order() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned"), ("s2", "2026-12-06", "2026-12-08", "planned")]);
+    tree(&f);
+    // update first, then the step's room swapped for the project room
+    f.unlink("s1", "room", "room-s1");
+    f.link("projects:Step.room", "s1", "room-p");
+    let e = dispatch(&f.caller(), "checkSchedule", &commit(STEP, "s1", &[("update", "", ""), ("unlink", "room", "room-s1"), ("link", "room", "room-p")])).unwrap_err();
+    assert!(e.contains("\"projects.foreign_room\""), "{e}");
+    f.unlink("s1", "room", "room-p");
+    f.link("projects:Step.room", "s1", "room-s1");
+    // two stepRooms links in one order: an own one first, then a foreign room
+    f.put("room-q", Obj { room: "room-projects".into(), types: vec![("base:Room".into(), false)], ..Default::default() });
+    f.link("projects:Project.stepRooms", "p", "room-q");
+    let e = dispatch(&f.caller(), "checkSchedule", &commit(PROJECT, "p", &[("link", "stepRooms", "room-s1"), ("link", "stepRooms", "room-q")])).unwrap_err();
+    assert!(e.contains("\"projects.foreign_room\""), "{e}");
+}
+
+#[test]
+fn check_schedule_keeps_the_schedule_rules_when_a_room_event_comes_first() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    tree(&f);
+    f.state.borrow_mut().objects.get_mut("s1").unwrap().attrs.get_mut(STEP).unwrap().insert("finish".into(), json!("2026-11-01"));
+    let e = dispatch(&f.caller(), "checkSchedule", &commit(STEP, "s1", &[("link", "room", "room-s1"), ("update", "", "")])).unwrap_err();
+    assert!(e.contains("\"projects.schedule_violated\""), "{e}");
+}
+
+#[test]
+fn check_schedule_accepts_a_room_from_before_step_rooms_below_the_project_room() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    tree(&f);
+    f.unlink("p", "stepRooms", "room-s1");
+    dispatch(&f.caller(), "checkSchedule", &commit(STEP, "s1", &[("update", "", ""), ("link", "room", "room-s1")])).unwrap();
+}
+
+#[test]
+fn moving_a_step_needs_write_on_both_projects() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    tree(&f);
+    f.put("q", obj(PROJECT, "room-projects", json!({ "name": "Beta", "status": "active" })));
+    // the step and its room moved to q, as the order and settleProject leave it
+    f.unlink("s1", "stepProject", "p");
+    f.link("projects:Step.stepProject", "s1", "q");
+    f.unlink("p", "stepRooms", "room-s1");
+    f.link("projects:Project.stepRooms", "q", "room-s1");
+    let hook = commit(STEP, "s1", &[("unlink", "stepProject", "p"), ("link", "stepProject", "q")]);
+    f.state.borrow_mut().read_only.insert("q".into());
+    let e = dispatch(&f.caller(), "checkSchedule", &hook).unwrap_err();
+    assert!(e.contains("\"projects.not_permitted\""), "{e}");
+    f.state.borrow_mut().read_only.clear();
+    f.state.borrow_mut().read_only.insert("p".into());
+    let e = dispatch(&f.caller(), "checkSchedule", &hook).unwrap_err();
+    assert!(e.contains("\"projects.not_permitted\""), "{e}");
+    f.state.borrow_mut().read_only.clear();
+    dispatch(&f.caller(), "checkSchedule", &hook).unwrap();
 }

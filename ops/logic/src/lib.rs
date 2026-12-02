@@ -686,31 +686,13 @@ fn hook_id(params: &Value) -> Result<&str, String> {
     param_str(params, "id").ok_or_else(|| bad_params("id", "hooks are called by the kernel with the object's ID"))
 }
 
-/// A room linked to a project's `stepRooms` must, on the end state of the order, be the room of
-/// one of that project's steps. The rights over `_room.stepRoomProject` give the project's people
-/// access to what lies in these rooms, so no other room may be linked there, not even one the
-/// caller may read. A link that is gone again by the end of the order needs no check.
-fn check_step_room(sys: &dyn Host, project: &str, room: &str) -> Result<(), String> {
-    match step_room_project(sys, room) {
-        Ok(Some(p)) if p == project => {}
-        Ok(_) => return Ok(()),
-        Err(e) if is_not_found(&e) => return Ok(()),
-        Err(e) => return Err(e),
-    }
-    let own = match sys.ends(room, "roomStep", 0, 1)?.first() {
-        Some(step) => match sys.get(step) {
-            Ok(v) => one_ref(&v, "stepProject").as_deref() == Some(project),
-            Err(e) if is_not_found(&e) => false,
-            Err(e) => return Err(e),
-        },
-        None => false,
-    };
-    if own {
-        Ok(())
-    } else {
-        Err(foreign_room(project, room, "step rooms are linked by addStep and linkStepRooms; do not link other rooms to stepRooms"))
-    }
-}
+// ---------- rooms the rights run over ----------
+//
+// The rights over `_room.roomProject`, `_room.stepRoomProject` and `_room.roomStep` give the
+// project's people access to what lies in a room. Linking needs write on one end and read on the
+// other, so a manager or lead could otherwise link a room they can merely read. These checks run
+// on the end state of the order (phase `commit`) and never trust the hook's `other`: the kernel
+// calls a commit hook once per object and lists every event of the order in `triggers`.
 
 fn foreign_room(holder: &str, room: &str, hint: &str) -> String {
     error("projects.foreign_room", "the room does not belong here", json!({ "holder": holder, "room": room }), hint)
@@ -725,60 +707,117 @@ fn get_live(sys: &dyn Host, id: &str) -> Result<Option<Value>, String> {
     }
 }
 
-/// A room linked as a project's or a step's `room` must, on the end state of the order, lie where
-/// the module puts it: a project room directly below the module room, a step room directly below
-/// the room of the step's project. The rights over `_room.roomProject` and `_room.roomStep` give
-/// the project's people access to what lies in these rooms, so no other room may be linked there,
-/// not even one the caller may read. A link that is gone again by the end of the order needs no
-/// check.
-fn check_room_place(sys: &dyn Host, kind: &str, id: &str, room: &str) -> Result<(), String> {
-    let Some(holder) = get_live(sys, id)? else { return Ok(()) };
-    if one_ref(&holder, "room").as_deref() != Some(room) {
-        return Ok(());
-    }
-    let parent = get_live(sys, room)?.and_then(|r| one_ref(&r, "parent"));
-    let expected = if kind == PROJECT {
-        sys.rooms()?["projects"].as_str().map(String::from)
-    } else {
-        match one_ref(&holder, "stepProject") {
-            Some(p) => get_live(sys, &p)?.and_then(|v| one_ref(&v, "room")),
-            None => None,
-        }
-    };
-    if parent.is_some() && parent == expected {
-        Ok(())
-    } else {
-        Err(foreign_room(id, room, "project and step rooms are created by createProject and addStep; do not link other rooms as room"))
+/// Every event that called a commit hook: `triggers`, or the parameters themselves for a caller
+/// that sends one event.
+fn triggers(params: &Value) -> Vec<Value> {
+    match params["triggers"].as_array() {
+        Some(t) if !t.is_empty() => t.clone(),
+        _ => vec![params.clone()],
     }
 }
 
-/// On the end state of an order (phase `commit`, read-only): after `create`, `update` or a new
-/// project of a step, after `update` or a new link of a dependency, and after a new link of a
-/// project's `stepRooms` (`check_step_room`) or of a project's or a step's `room`
-/// (`check_room_place`).
+/// The objects at the other end of the events `on` at `end`.
+fn others(triggers: &[Value], on: &str, end: &str) -> Vec<String> {
+    triggers.iter().filter(|t| t["on"] == on && t["end"] == end).filter_map(|t| param_str(t, "other").map(String::from)).collect()
+}
+
+/// A room newly linked to a project's `stepRooms` must be the room of one of that project's steps.
+/// A link that is gone again by the end of the order needs no check.
+fn check_step_room(sys: &dyn Host, project: &str, room: &str) -> Result<(), String> {
+    let linked = match step_room_project(sys, room) {
+        Ok(p) => p,
+        Err(e) if is_not_found(&e) => None,
+        Err(e) => return Err(e),
+    };
+    if linked.as_deref() != Some(project) {
+        return Ok(());
+    }
+    let own = match sys.ends(room, "roomStep", 0, 1)?.first() {
+        Some(step) => get_live(sys, step)?.is_some_and(|v| one_ref(&v, "stepProject").as_deref() == Some(project)),
+        None => false,
+    };
+    if own { Ok(()) } else { Err(foreign_room(project, room, "step rooms are linked by addStep and linkStepRooms; do not link other rooms to stepRooms")) }
+}
+
+/// A project's room lies directly below the module room and is no step room.
+fn check_project_room(sys: &dyn Host, project: &str) -> Result<(), String> {
+    let Some(p) = get_live(sys, project)? else { return Ok(()) };
+    let Some(room) = one_ref(&p, "room") else { return Ok(()) };
+    let r = get_live(sys, &room)?.ok_or_else(|| foreign_room(project, &room, "the project's room is gone"))?;
+    let module_room = sys.rooms()?["projects"].as_str().map(String::from);
+    let ok = module_room.is_some() && one_ref(&r, "parent") == module_room
+        && one_ref(&r, "roomStep").is_none() && one_ref(&r, "stepRoomProject").is_none();
+    if ok { Ok(()) } else { Err(foreign_room(project, &room, "project rooms are created by createProject; do not link other rooms as a project's room")) }
+}
+
+/// A step's room is no project room, and belongs to the step's project: linked to it through
+/// `stepRooms`, or, for a room made before 0.4 and not linked yet, directly below its room.
+fn check_step_room_place(sys: &dyn Host, step_id: &str) -> Result<(), String> {
+    let Some(step) = get_live(sys, step_id)? else { return Ok(()) };
+    let (Some(room), Some(project)) = (one_ref(&step, "room"), one_ref(&step, "stepProject")) else { return Ok(()) };
+    let r = get_live(sys, &room)?.ok_or_else(|| foreign_room(step_id, &room, "the step's room is gone"))?;
+    let ok = one_ref(&r, "roomProject").is_none()
+        && match one_ref(&r, "stepRoomProject") {
+            Some(p) => p == project,
+            None => match one_ref(&r, "parent") {
+                Some(parent) => get_live(sys, &parent)?.and_then(|v| one_ref(&v, "roomProject")).as_deref() == Some(project.as_str()),
+                None => false,
+            },
+        };
+    if ok { Ok(()) } else { Err(foreign_room(step_id, &room, "step rooms are created by addStep; do not link other rooms as a step's room")) }
+}
+
+/// Moving a step from one project to another needs write on both, as the caller: the step's room
+/// moves along, and with it who reaches what lies there. A project that is gone needs nothing.
+fn check_step_move(host: &dyn Host, sys: &dyn Host, step_id: &str, project: &str) -> Result<(), String> {
+    if get_live(sys, step_id)?.is_none() || get_live(sys, project)?.is_none() {
+        return Ok(());
+    }
+    if host.may(project, "write")? {
+        Ok(())
+    } else {
+        Err(error("projects.not_permitted", "the caller may not move the step to or from this project", json!({ "step": step_id, "project": project }),
+            "moving a step to another project needs write on both projects"))
+    }
+}
+
+/// On the end state of an order (phase `commit`, read-only), once per object with every event in
+/// `triggers`. A step: its schedule rules; on creation, a new room or a new project also its room
+/// (`check_step_room_place`); on a new or ended project the caller's write on that project
+/// (`check_step_move`). A dependency: its rules and those of its successor. A project: a new room
+/// (`check_project_room`) and each newly linked step room (`check_step_room`).
 pub fn check_schedule_hook(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
-    let other = param_str(params, "other");
-    if params["end"] == "room" && (params["type"] == PROJECT || params["type"] == STEP) {
-        if let Some(room) = other {
-            check_room_place(sys.as_ref(), params["type"].as_str().unwrap_or_default(), id, room)?;
+    let ts = triggers(params);
+    match params["type"].as_str() {
+        Some(DEPENDENCY) => {
+            let Some(dep) = get_live(sys.as_ref(), id)? else { return Ok(json!({})) };
+            let (Some(pred), Some(succ)) = (one_ref(&dep, "predecessor"), one_ref(&dep, "successor")) else { return Ok(json!({})) };
+            check_dependency(sys.as_ref(), &pred, &succ, Some(id))?;
+            check_step(sys.as_ref(), &succ)?;
         }
-    } else if params["type"] == PROJECT {
-        if let Some(room) = other.filter(|_| params["end"] == "stepRooms") {
-            check_step_room(sys.as_ref(), id, room)?;
+        Some(PROJECT) => {
+            if !others(&ts, "link", "room").is_empty() {
+                check_project_room(sys.as_ref(), id)?;
+            }
+            for room in others(&ts, "link", "stepRooms") {
+                check_step_room(sys.as_ref(), id, &room)?;
+            }
         }
-    } else if params["type"] == DEPENDENCY {
-        let dep = match sys.get(id) {
-            Ok(v) => v,
-            Err(e) if is_not_found(&e) => return Ok(json!({})),
-            Err(e) => return Err(e),
-        };
-        let (Some(pred), Some(succ)) = (one_ref(&dep, "predecessor"), one_ref(&dep, "successor")) else { return Ok(json!({})) };
-        check_dependency(sys.as_ref(), &pred, &succ, Some(id))?;
-        check_step(sys.as_ref(), &succ)?;
-    } else {
-        check_step(sys.as_ref(), id)?;
+        _ => {
+            let created = ts.iter().any(|t| t["on"] == "create");
+            let moved: Vec<String> = others(&ts, "link", "stepProject").into_iter().chain(others(&ts, "unlink", "stepProject")).collect();
+            if !created {
+                for p in &moved {
+                    check_step_move(host, sys.as_ref(), id, p)?;
+                }
+            }
+            check_step(sys.as_ref(), id)?;
+            if created || !moved.is_empty() || !others(&ts, "link", "room").is_empty() {
+                check_step_room_place(sys.as_ref(), id)?;
+            }
+        }
     }
     Ok(json!({}))
 }

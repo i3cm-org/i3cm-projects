@@ -123,10 +123,10 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] }
  * - checkSchedule (hook): on the end state of every order, refuses invalid dates, a progress
  *   outside 0 to 100, broken dependencies, dependencies across projects, duplicates and cycles.
  *   Only the date rule of a dependency is skipped while one of its steps is cancelled.
- *   On a new link of stepRooms it refuses every room that is not the room of one of the
- *   project's own steps, and on a new link of a project's or step's room every room that does
- *   not lie where the module puts it (a project room below the module room, a step room below
- *   its project's room), since these links give the project's people access to the room.
+ *   On the end state it also refuses rooms that are not the project's own: a room newly linked
+ *   to stepRooms must be the room of one of its steps, a project room lies below the module
+ *   room, a step room belongs to the step's project. Moving a step to another project needs
+ *   write on both. These links give the project's people access to what lies in the room.
  * - onStepDone, settleProject (hooks): progress of a done step and project status from the steps;
  *   settleProject also relinks the room of a step moved to another project.
  */
@@ -146,6 +146,7 @@ export const hooks: HookDef[] = [
   { type: "projects:Step", on: "create", phase: "commit", op: "checkSchedule" },
   { type: "projects:Step", on: "update", phase: "commit", op: "checkSchedule" },
   { type: "projects:Step", on: "link", end: "stepProject", phase: "commit", op: "checkSchedule" },
+  { type: "projects:Step", on: "unlink", end: "stepProject", phase: "commit", op: "checkSchedule" },
   { type: "projects:Dependency", on: "update", phase: "commit", op: "checkSchedule" },
   { type: "projects:Dependency", on: "link", end: "successor", phase: "commit", op: "checkSchedule" },
   { type: "projects:Dependency", on: "link", end: "predecessor", phase: "commit", op: "checkSchedule" },

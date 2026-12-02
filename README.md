@@ -54,10 +54,16 @@ it stays linked, so the project's people keep reading what is in it. Step rooms 
 0.3 have no link yet; `linkStepRooms` adds the missing ones.
 
 These links decide who reaches what lies in a room, so they only ever name the module's own rooms.
-At the end of every order, whoever made the links and however, a room linked to `stepRooms` must be
-the room of one of the project's steps, a project's `room` must lie directly below the module room,
-and a step's `room` directly below the room of its project. Any other room is refused
-(`projects.foreign_room`).
+At the end of every order, whoever made the links and however, these rules hold; otherwise the
+order is refused (`projects.foreign_room`):
+
+- a room newly linked to `stepRooms` is the room of one of the project's steps;
+- a project's `room` lies directly below the module room and is no step room;
+- a step's `room` is no project room and belongs to the step's project: linked to it through
+  `stepRooms`, or, for a room made by 0.3 and not linked yet, directly below the project's room.
+
+Moving a step to another project takes its room along, so it needs write on both projects
+(`projects.not_permitted` otherwise).
 
 ## Profiles
 
@@ -141,7 +147,8 @@ Further hooks keep progress and status in line:
   or cancelled and at least one is done; a `done` project for which this no longer holds becomes
   `active`. A project that is `cancelled` or `on_hold` is left alone.
 - When a step is linked to another project, its room is relinked to that project (`stepRooms`).
-- Rooms linked as `room` or to `stepRooms` must be the project's own rooms (see Rooms).
+- Rooms linked as `room` or to `stepRooms` must be the project's own rooms, and moving a step to
+  another project needs write on both (see Rooms).
 
 ## Views
 
@@ -238,6 +245,10 @@ or step room they may write in.
   chain of hooks and calls of at most 16. `removeProject`, `removeStep` and the schedule check read
   every step or dependency concerned one by one, so very large projects may hit the time limit;
   the order is then refused as a whole.
+- A step room kept by `removeStep` stays linked to the project. Whoever may write another step
+  of the same project and read that room can link it as that step's room; this stays within the
+  project. A room an administrator creates directly below the module room passes the check for a
+  project's room.
 - The only kind of dependency is finish to start.
 - The status of a project follows its steps only towards `done` and back to `active`; `planned`,
   `on_hold` and `cancelled` are set by hand.
