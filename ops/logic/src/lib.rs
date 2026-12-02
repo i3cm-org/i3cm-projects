@@ -62,7 +62,7 @@ fn status_of(id: &str) -> u16 {
     match id {
         "projects.not_permitted" => 404,
         "projects.dependency_exists" => 409,
-        "projects.schedule_violated" | "projects.dependency_cycle" | "projects.too_many_dependencies" | "projects.too_many_steps" => 422,
+        "projects.schedule_violated" | "projects.dependency_cycle" | "projects.too_many_dependencies" | "projects.too_many_steps" | "projects.foreign_room" => 422,
         _ => 400,
     }
 }
@@ -686,12 +686,45 @@ fn hook_id(params: &Value) -> Result<&str, String> {
     param_str(params, "id").ok_or_else(|| bad_params("id", "hooks are called by the kernel with the object's ID"))
 }
 
+/// A room linked to a project's `stepRooms` must, on the end state of the order, be the room of
+/// one of that project's steps. The rights over `_room.stepRoomProject` give the project's people
+/// access to what lies in these rooms, so no other room may be linked there, not even one the
+/// caller may read. A link that is gone again by the end of the order needs no check.
+fn check_step_room(sys: &dyn Host, project: &str, room: &str) -> Result<(), String> {
+    match step_room_project(sys, room) {
+        Ok(Some(p)) if p == project => {}
+        Ok(_) => return Ok(()),
+        Err(e) if is_not_found(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    let own = match sys.ends(room, "roomStep", 0, 1)?.first() {
+        Some(step) => match sys.get(step) {
+            Ok(v) => one_ref(&v, "stepProject").as_deref() == Some(project),
+            Err(e) if is_not_found(&e) => false,
+            Err(e) => return Err(e),
+        },
+        None => false,
+    };
+    if own {
+        Ok(())
+    } else {
+        Err(error("projects.foreign_room", "only the rooms of the project's own steps belong to stepRooms",
+            json!({ "project": project, "room": room }),
+            "step rooms are linked by addStep and linkStepRooms; do not link other rooms to stepRooms"))
+    }
+}
+
 /// On the end state of an order (phase `commit`, read-only): after `create`, `update` or a new
-/// project of a step, and after `update` or a new link of a dependency.
+/// project of a step, after `update` or a new link of a dependency, and after a new link of a
+/// project's `stepRooms` (`check_step_room`).
 pub fn check_schedule_hook(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
-    if params["type"] == DEPENDENCY {
+    if params["type"] == PROJECT {
+        if let Some(room) = param_str(params, "other").filter(|_| params["end"] == "stepRooms") {
+            check_step_room(sys.as_ref(), id, room)?;
+        }
+    } else if params["type"] == DEPENDENCY {
         let dep = match sys.get(id) {
             Ok(v) => v,
             Err(e) if is_not_found(&e) => return Ok(json!({})),

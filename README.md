@@ -51,7 +51,10 @@ Each step room is linked to its project through `stepRooms`. `addStep` makes the
 step is moved to another project, its room is relinked to the new one (the room itself stays where
 it is in the room tree). A step room that is kept by `removeStep` because something still lies in
 it stays linked, so the project's people keep reading what is in it. Step rooms made by version
-0.3 have no link yet; `linkStepRooms` adds the missing ones.
+0.3 have no link yet; `linkStepRooms` adds the missing ones. Only the rooms of the project's own
+steps may be linked there: any other room is refused at the end of the order
+(`projects.foreign_room`), whoever links it and however, since the link gives the project's people
+access to what lies in the room.
 
 ## Profiles
 
@@ -108,6 +111,7 @@ Errors of the module:
 | `projects.dependency_cycle` | 422 | a step depends on itself, or the dependency closes a cycle |
 | `projects.too_many_dependencies` | 422 | a step has more than 500 dependencies on one side |
 | `projects.too_many_steps` | 422 | the cycle check would visit more than 1000 steps |
+| `projects.foreign_room` | 422 | a room linked to `stepRooms` is not the room of one of the project's steps; `params` name `project` and `room` |
 
 ## Hooks and schedule rules
 

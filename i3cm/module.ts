@@ -123,6 +123,8 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] }
  * - checkSchedule (hook): on the end state of every order, refuses invalid dates, a progress
  *   outside 0 to 100, broken dependencies, dependencies across projects, duplicates and cycles.
  *   Only the date rule of a dependency is skipped while one of its steps is cancelled.
+ *   On a new link of stepRooms it refuses every room that is not the room of one of the
+ *   project's own steps, since stepRooms gives the project's people access to the room.
  * - onStepDone, settleProject (hooks): progress of a done step and project status from the steps;
  *   settleProject also relinks the room of a step moved to another project.
  */
@@ -145,6 +147,7 @@ export const hooks: HookDef[] = [
   { type: "projects:Dependency", on: "update", phase: "commit", op: "checkSchedule" },
   { type: "projects:Dependency", on: "link", end: "successor", phase: "commit", op: "checkSchedule" },
   { type: "projects:Dependency", on: "link", end: "predecessor", phase: "commit", op: "checkSchedule" },
+  { type: "projects:Project", on: "link", end: "stepRooms", phase: "commit", op: "checkSchedule" },
   { type: "projects:Step", on: "link", end: "stepProject", phase: "after", op: "settleProject" },
   { type: "projects:Step", on: "unlink", end: "stepProject", phase: "after", op: "settleProject" },
   { filter: "@doneSteps", on: "enter", op: "onStepDone" },

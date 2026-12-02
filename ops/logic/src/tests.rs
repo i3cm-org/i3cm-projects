@@ -839,3 +839,38 @@ fn a_step_room_kept_after_remove_step_stays_linked() {
     assert_eq!(out["keptRoom"], json!("room-s1"));
     assert_eq!(f.obj("room-s1").refs["stepRoomProject"], vec!["p"]);
 }
+
+// ---------- stepRooms only for the project's own step rooms ----------
+
+fn link_hook(project: &str, room: &str) -> Value {
+    json!({ "phase": "commit", "on": "link", "type": PROJECT, "id": project, "end": "stepRooms", "other": room })
+}
+
+#[test]
+fn check_schedule_accepts_the_room_of_an_own_step() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    dispatch(&f.caller(), "checkSchedule", &link_hook("p", "room-s1")).unwrap();
+    assert!(f.orders().is_empty(), "the check writes nothing");
+}
+
+#[test]
+fn check_schedule_refuses_a_room_that_is_no_room_of_an_own_step() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    // the project room itself, a room of no step, and the room of a step of another project
+    f.put("room-x", Obj { room: "room-projects".into(), types: vec![("base:Room".into(), false)], ..Default::default() });
+    f.put("q", obj(PROJECT, "room-projects", json!({ "name": "Beta", "status": "active" })));
+    f.put("room-t", Obj { room: "room-projects".into(), types: vec![("base:Room".into(), false)], ..Default::default() });
+    f.put("t", obj(STEP, "room-projects", json!({ "name": "t", "start": "2026-12-01", "finish": "2026-12-02", "status": "planned" })));
+    f.link("projects:Step.stepProject", "t", "q");
+    f.link("projects:Step.room", "t", "room-t");
+    for room in ["room-p", "room-x", "room-t"] {
+        f.link("projects:Project.stepRooms", "p", room);
+        let e = dispatch(&f.caller(), "checkSchedule", &link_hook("p", room)).unwrap_err();
+        assert!(e.contains("\"projects.foreign_room\""), "{room}: {e}");
+        assert!(e.contains("\"status\":422"), "{e}");
+    }
+    // a link that is gone again by the end of the order needs no check
+    dispatch(&f.caller(), "checkSchedule", &link_hook("p", "room-gone")).unwrap();
+}
