@@ -65,6 +65,11 @@ order is refused (`projects.foreign_room`):
 Moving a step to another project takes its room along, so it needs write on both projects
 (`projects.not_permitted` otherwise).
 
+From kernel 0.11.2 on, the kernel's own room rule already refuses linking a room through a
+reference that decides rights unless the caller may write both ends. These checks stay beside it
+as rules of this module: they also hold for callers who may write everything, such as a tenant
+administrator, and keep the links to the module's own rooms.
+
 ## Profiles
 
 Every condition counts the account itself and its groups.
