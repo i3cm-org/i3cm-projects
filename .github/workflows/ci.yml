@@ -23,6 +23,8 @@ jobs:
       # they are published (module-deps)
       typecat: false
       kernel-ref: v0.11.3
+      # the tests of the browser code run on Node against the frame of the checked-out base
+      lint-command: I3CM_BASE="$PWD/.i3cm-kernel" node --import ./ui-tests/setup.mjs --test ui-tests/*.test.mjs
       # the component crate only builds for wasm32-wasip2; the logic crate holds the tests
       test-command: cargo test --locked -p projects-logic
       clippy-args: -p projects-logic --all-targets -- -D warnings
