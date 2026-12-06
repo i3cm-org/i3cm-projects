@@ -331,16 +331,16 @@ fn check_own(step: &Value, id: &str) -> Result<(), String> {
             ));
         }
     }
-    if let Some(p) = attr(step, STEP, "progress").and_then(Value::as_i64) {
-        if !(0..=100).contains(&p) {
-            return Err(violation(
-                id,
-                "progress",
-                None,
-                None,
-                "give the progress in percent, from 0 to 100",
-            ));
-        }
+    if let Some(p) = attr(step, STEP, "progress").and_then(Value::as_i64)
+        && !(0..=100).contains(&p)
+    {
+        return Err(violation(
+            id,
+            "progress",
+            None,
+            None,
+            "give the progress in percent, from 0 to 100",
+        ));
     }
     Ok(())
 }
@@ -397,16 +397,16 @@ fn check_pair(
     if cancelled(pred) || cancelled(succ) {
         return Ok(());
     }
-    if let (Some(e), Some(s)) = (earliest_start(pred, lag), date(succ, "start")) {
-        if s < e {
-            return Err(violation(
-                step_id,
-                "dependency",
-                Some(dep_id),
-                Some(e),
-                "start the successor on or after the earliest start, or change the lag",
-            ));
-        }
+    if let (Some(e), Some(s)) = (earliest_start(pred, lag), date(succ, "start"))
+        && s < e
+    {
+        return Err(violation(
+            step_id,
+            "dependency",
+            Some(dep_id),
+            Some(e),
+            "start the successor on or after the earliest start, or change the lag",
+        ));
     }
     Ok(())
 }
