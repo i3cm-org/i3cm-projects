@@ -19,6 +19,8 @@ item from elsewhere (another department's document, a private task) writable for
 ## Alternatives considered
 
 - **Write wherever the item lies:** attaching would hand out write on foreign items.
+- **A hook that moves an item when it is attached:** would make a read-only document writable for
+  a step's lead.
 - **No read either outside the module room:** people could not see what concerns their project.
 
 ## Consequences

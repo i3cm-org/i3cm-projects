@@ -86,6 +86,6 @@ order that the server checks.
 
 ## Planned changes
 
-> **Planned.** The chart's colours move to the kernel's colour roles instead of fixed fallbacks,
+> **Planned, after the kernel ships these features; details are open.** The chart's colours move to the kernel's colour roles instead of fixed fallbacks,
 > each type gets an icon, the zoom setting moves from the browser to the person's settings, and the
 > tool page moves to the kernel's new page declaration.

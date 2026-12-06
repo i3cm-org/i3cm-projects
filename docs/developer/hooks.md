@@ -69,7 +69,8 @@ module's own rooms. See [decision 0004](../decisions/0004-room-links-checked-by-
 
 ## Planned changes (kernel 0.12)
 
-> **Planned.** The room checks go away with `stepRooms`; the kernel's filing rules take their
-> place. New hooks keep the groups of a project in line with `projectManager`, `projectMembers` and
-> `stepLead`, and a hook before deleting a project refuses a plain delete and points to
-> `removeProject`. The schedule rules stay as they are.
+> **Planned, open.** The schedule rules stay as they are. The checks of `stepRooms` go away with that
+> reference; whether the remaining room checks stay as a second line next to the kernel's rules is
+> open. New hooks would keep the groups of a project in line with `projectManager`,
+> `projectMembers` and `stepLead`, and a hook before deleting a project or step would refuse a plain
+> delete and point to `removeProject`; this needs the kernel to keep such hooks on its 0.12 line.

@@ -7,10 +7,10 @@ covers what the operations add.
 
 ## Rights
 
-All operations except `createProject` check the caller's rights before they write anything, by
-probing the objects they are about to change in the caller's identity. Only then does the module's
-account `projects:system` create or delete rooms and move items, which the caller could not do
-alone.
+All operations except `createProject` first ask the kernel whether the caller may do what the
+operation does on the objects concerned. Only then does the module's account `projects:system`
+create or delete rooms and move items, which the caller could not do alone. A refusal answers like
+a missing object (see [decision 0009](../decisions/0009-check-the-caller-first-then-act-as-the-module.md)).
 
 `createProject` checks nothing itself: it creates the project in the caller's identity, and the
 kernel decides by the caller's right to create it. A `planner` may create a project only with
@@ -21,7 +21,8 @@ itself or one of its groups as manager; an `admin` may create any project.
 All operations except `createProject` take an optional `expectVersions`, a map
 `{"<id>": <version>}` for objects the operation writes. When one of them has changed meanwhile, the
 order is refused with the kernel's `version.changed`. An entry for an object the operation does not
-write is refused with `projects.bad_params`.
+write is refused with `projects.bad_params`. Without `expectVersions` and without a lock, the last
+writer wins.
 
 ## Overview
 
@@ -87,7 +88,9 @@ read, so the answer does not reveal whether the object exists.
 
 ## Planned operations (kernel 0.12)
 
-> **Planned.** Moving a step to another project becomes an operation of its own, `removeProject`
-> archives a project before anything is deleted, an archived project can be reopened, and an
-> administrator gets an operation that repairs the rights of a project and may let a removal break
-> locks. `linkStepRooms` goes away with `stepRooms`. Names and parameters may change.
+> **Planned, open.** The draft for the kernel 0.12 line, not yet approved, proposes: moving a step
+> to another project as an operation of its own; `removeProject` archiving a project before
+> anything is deleted, and reopening an archived project; an operation for administrators that
+> repairs the rights of a project; letting an administrator's removal break locks; and `fileItem`
+> filing an item in the project's room in addition to where it lies instead of moving it.
+> `linkStepRooms` goes away with `stepRooms`. All names, parameters and behaviour may change.

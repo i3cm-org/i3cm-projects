@@ -71,23 +71,28 @@ acts only inside operations that have checked the caller first, and inside hooks
 
 > **Planned.** The kernel 0.12 line drops conditions on profiles. Rights then come only from
 > profiles assigned to groups at rooms, and they flow down the room tree. Version 0.4.0 does not
-> load on that line. The rework is specified but not built yet; names and details may change.
+> load on that line. The rework is drafted but not yet approved or built; names and details may
+> change, and the open questions are listed in
+> [decision 0008](decisions/0008-rights-through-room-assignments.md#open-questions).
 
 The planned design, in short:
 
-- Each project room gets groups for its members, its managers and the leads of its steps; the
-  module creates them and keeps their memberships in line with `projectManager`,
-  `projectMembers` and `stepLead`.
+- Each project room gets groups for its members, its managers and everyone taking part, and each
+  step room a group for the step's lead; the module creates them and keeps their memberships in
+  line with `projectManager`, `projectMembers` and `stepLead`.
 - Profiles are assigned to these groups at the project room and the step rooms, so a step's lead
   reaches the step room but not the rooms of other steps.
-- Tasks and documents attached to a project or step become readable through a filing rule of the
-  kernel instead of a condition.
-- `removeProject` first archives a project; new operations will move a step to another project,
-  reopen an archived project and let an administrator repair the assignments of a project.
-- The references that existed only to carry rights, such as `stepRooms`, go away.
+- Tasks and documents attached to a project or step stay readable for its people; how (a filing
+  rule of the kernel, a separate read room) is open.
+- Open as well: whether removing a project archives it first, whether archiving is a status only
+  or also moves the room, and operations to move a step, reopen a project and repair a project's
+  assignments.
+- The reference `stepRooms`, which exists only to carry rights, goes away.
 
-This depends on kernel features that are still being built: assigning profiles from module code
-within an order, group names that are unique per room, and filing rules for attached items.
+This depends on kernel features that are still being built: creating rooms, groups, memberships
+and assignments from module code within an order, group names that are unique per room, rights
+evaluated on the end state of an order, protection of room references, and filing rules for
+attached items.
 
 ## Limits by design
 

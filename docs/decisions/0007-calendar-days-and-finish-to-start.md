@@ -16,6 +16,9 @@ resources and the other kinds of dependency each add rules and edge cases.
 2. The only kind of dependency is finish to start, with a lag in whole days; a negative lag allows
    an overlap.
 3. The rule of a dependency is not checked while one of its two steps is cancelled.
+4. A step stores start and finish, never a duration, so the two cannot drift apart; a milestone is
+   a flag on a step, not a type of its own, so it shares rights, views and dependencies with steps;
+   a dependency is an object that is part of its successor, with room for `kind` and `lag`.
 
 ## Alternatives considered
 

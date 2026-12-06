@@ -20,6 +20,11 @@ happen.
    dropped and the current state shown. On a busy server or a lock, the draft stays and saving again
    repeats the same order with the same key.
 4. The chart never retries by itself.
+5. The chart edits dates only; status, progress, dependencies and new steps are edited in the
+   views and through operations. Moving successors along only pushes forward, starting from the
+   step that changed, so steps elsewhere in the plan stay where they are.
+6. The chart does not ask for rights beforehand; the server refuses what the person may not
+   change.
 
 ## Alternatives considered
 

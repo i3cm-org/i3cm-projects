@@ -9,15 +9,15 @@ itself is described in the kernel's
 
 | Requirement | Value |
 |---|---|
-| Kernel | the 0.11 line, with the module interface `i3cm:module` 0.6.6 or later; tested against 0.11.3 |
+| Kernel | the 0.11 line, with the module interface `i3cm:module` 0.6.6 or later; server tests ran against 0.11.1 and 0.11.2, CI checks against the 0.11.3 tools |
 | Required modules | `base`, `tasks`, `dms` (the kernel brings all three) |
 | Languages | German and English texts (`de`, `en`) |
 | Configuration | none |
 | Storage | only objects in the kernel's database; the Gantt chart's zoom is kept in the viewer's browser |
 
 > **Planned.** Version 0.4.0 does not load on the kernel 0.12 line, which refuses profiles with
-> conditions. The version for that line is in work; until then, keep instances that run this module
-> on 0.11.
+> conditions. A version for that line is being specified; until then, keep instances that run this
+> module on 0.11.
 
 ## Installing
 

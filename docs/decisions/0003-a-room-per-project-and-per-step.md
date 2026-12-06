@@ -24,9 +24,13 @@ something "into the project" shares it, and taking it out ends that.
 - **One room for all projects:** sharing would depend on references only, and types of other
   modules would stay invisible.
 - **A group per project, assigned by hand:** every project would need an administrator.
+- **Write on everything in a room:** the project's people could change renditions, images and mails
+  that other modules keep.
 
 ## Consequences
 
 Sharing by placing works for every type. Removing steps and projects has to move or keep what lies
-in their rooms. The step rooms have to be linked to their project so that the project's people
+in their rooms: `removeStep` moves what it can into the project's room and keeps the step room only
+for items of other modules' types or parts of other objects; `removeProject` deletes the project
+room only when it is empty. The step rooms have to be linked to their project so that the project's people
 reach them (`stepRooms`), which needs its own checks ([0004](0004-room-links-checked-by-the-module.md)).

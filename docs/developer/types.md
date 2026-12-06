@@ -64,5 +64,7 @@ moves it into the right room in one call.
 
 ## Planned changes (kernel 0.12)
 
-> **Planned.** `stepRooms` is dropped, the project room becomes the only link between a project and
-> the rooms of its steps, and the module adds an archive state for projects. Details may change.
+> **Planned.** `stepRooms` is dropped and the project room becomes the only link between a project
+> and the rooms of its steps. Open: whether a project gets an archived status, and whether projects
+> and steps get references to the rooms or groups that hold their attachments and people (see
+> [decision 0008](../decisions/0008-rights-through-room-assignments.md#open-questions)).
