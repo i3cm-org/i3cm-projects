@@ -1,0 +1,44 @@
+# CI of the projects module: every push is checked (lint, typecat, clippy, build, test); a tag
+# v<x.y.z> also packs the module and signs and publishes it. Built on the shared workflows of
+# i3cm-org/.github.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v[0-9]*"]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: i3cm-org/.github/.github/workflows/push.yml@29bc570e83d6ad6dc507e58fe564dd6b85eaf7f2
+    with:
+      kind: module
+      public: false
+      tag-runner: github
+      rust-toolchain: stable
+      # typecat needs the packages of the required modules tasks and dms; switch it on once
+      # they are published (module-deps)
+      typecat: false
+      kernel-ref: v0.11.3
+      # the component crate only builds for wasm32-wasip2; the logic crate holds the tests
+      test-command: cargo test --locked -p projects-logic
+      clippy-args: -p projects-logic --all-targets -- -D warnings
+
+  release:
+    needs: ci
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    uses: i3cm-org/.github/.github/workflows/release.yml@29bc570e83d6ad6dc507e58fe564dd6b85eaf7f2
+    permissions:
+      contents: write
+    with:
+      kind: module
+      package-name: projects
+      package-sha256: ${{ needs.ci.outputs.package-sha256 }}
+      package-artifact: ${{ needs.ci.outputs.package-artifact }}
+      tuf-entry: false
+    secrets:
+      I3CM_SIGNING_KEY: ${{ secrets.I3CM_SIGNING_KEY }}
+      I3CM_REGISTRY_TOKEN: ${{ secrets.I3CM_REGISTRY_TOKEN }}
