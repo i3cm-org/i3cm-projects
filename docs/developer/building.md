@@ -1,0 +1,91 @@
+# Building, checking, packing and testing
+
+In the commands below `<base>` is a checkout of the base
+([i3cm-base](https://github.com/i3cm-org/i3cm-base)), the directory that holds `tools/`, `types/`
+and `ui/`.
+
+## Prerequisites
+
+- Rust 1.88 or later (the crates use edition 2024 and let chains) with the target `wasm32-wasip2`:
+  `rustup target add wasm32-wasip2`. The component is generated with `wit-bindgen` 0.63, which
+  Cargo fetches.
+- Node 22.18 or later for the kernel's tools and the UI tests.
+- Checkouts of the base and of the required modules `tasks` and `dms`.
+- To run the module: a kernel that provides the interface `i3cm:module` 0.6.6 or later, on the
+  0.11 line.
+
+## Crates
+
+| Crate | Directory | Content |
+|---|---|---|
+| `projects-logic` | `ops/logic/` | operations and hooks in plain Rust behind a small host trait; all unit tests live here |
+| `projects-ops` | `ops/component/` | the WebAssembly component (`cdylib`) that implements the trait with the kernel's WIT world; builds only for `wasm32-wasip2` |
+
+`ops/wit/` holds a copy of the kernel's WIT world `i3cm:module` 0.6.6.
+
+## Testing
+
+The operations and hooks have unit tests that run without the kernel:
+
+```sh
+cd ops
+cargo test -p projects-logic
+cargo clippy -p projects-logic --all-targets -- -D warnings
+```
+
+The tests of the browser code run without a browser, on Node 22.18 or later, which runs the
+TypeScript sources directly. `I3CM_BASE` is the base checkout; the frame's module `@i3cm/ui` and
+the test helpers come from there:
+
+```sh
+I3CM_BASE=<base> node --import ./ui-tests/setup.mjs --test ui-tests/*.test.mjs
+```
+
+## Building the component
+
+Build it without local paths in the artifact:
+
+```sh
+cd ops
+RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/src" \
+  cargo build --release --target wasm32-wasip2
+strings target/wasm32-wasip2/release/projects_ops.wasm | grep -c /home   # expect 0
+```
+
+## Checking the declarative part
+
+The kernel's type compiler checks types, views, profiles, texts, templates and the browser code and
+reports all issues with their positions as JSON:
+
+```sh
+cd <base>
+node tools/typecat/typecat.mjs check types --module <this checkout> \
+     --module <tasks checkout> --module <dms checkout>
+```
+
+It also runs the server's own catalog check when it finds the server binary: give it with
+`--server <i3cm-server binary>` or the variable `I3CM_SERVER`, otherwise `i3cm-server` is looked up
+in `PATH`. When the server's check cannot run, the result carries the warning
+`typecat.server_check_skipped`; `--server none` leaves it out.
+
+## Packing
+
+Pack with the kernel's `pack.mjs`, from the root of this repository:
+
+```sh
+node <base>/tools/typecat/pack.mjs <base>/types . \
+     --wasm ops/target/wasm32-wasip2/release/projects_ops.wasm --version <version> --out <dir> \
+     --module <tasks checkout> --module <dms checkout>
+```
+
+`<dir>` then holds `projects-<version>.tar.gz`. `pack.mjs` also translates the browser code into the
+package and refuses to pack when that code has errors. Without a signing key the package is
+unsigned.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push, using the shared workflows of the i3cm
+organisation: format check, the UI tests, clippy, the component build and the unit tests. A tag
+`v<major>.<minor>.<patch>` also packs the module and hands it to the release workflow, which signs
+and publishes it. The type check runs in CI once the packages of
+the required modules are published.

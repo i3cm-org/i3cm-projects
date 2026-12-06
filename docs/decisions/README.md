@@ -1,0 +1,20 @@
+# Architecture decisions
+
+Decisions that shape the module, in the format of MADR (Markdown Architectural Decision Records).
+Each record states its context, the decision, the alternatives considered and the consequences. A
+record is never rewritten in substance: a later decision supersedes it and the old record points to
+its successor.
+
+New records start from [the template](0000-template.md). Decisions of the platform itself are in
+the kernel's [decisions](https://github.com/i3cm-org/i3cm-base/tree/main/docs/decisions).
+
+| Record | Decision | Status |
+|---|---|---|
+| [0001](0001-schedule-rules-checked-on-the-end-state.md) | Schedule rules are checked by the server on the end state of every order | accepted |
+| [0002](0002-attached-items-writable-only-in-the-module-room.md) | Attached tasks and documents are readable everywhere but writable only in the module room | accepted |
+| [0003](0003-a-room-per-project-and-per-step.md) | Every project and every step has a room of its own | accepted |
+| [0004](0004-room-links-checked-by-the-module.md) | Links between projects, steps and rooms are checked by the module | accepted |
+| [0005](0005-chart-saves-one-order-and-never-retries.md) | The Gantt chart saves a draft as one order and never retries by itself | accepted |
+| [0006](0006-project-status-follows-steps-only-to-done.md) | The project status follows its steps only towards done and back to active | accepted |
+| [0007](0007-calendar-days-and-finish-to-start.md) | Dates are calendar days, dependencies are finish to start | accepted |
+| [0008](0008-rights-through-room-assignments.md) | On the kernel 0.12 line, rights come from groups and assignments at the project's rooms | proposed |
