@@ -44,10 +44,28 @@ struct Obj {
 }
 
 impl Obj {
+    /// The object's own placements (an empty `room` means none of its own).
     fn placements(&self) -> Vec<String> {
         std::iter::once(self.room.clone())
+            .filter(|r| !r.is_empty())
             .chain(self.more.iter().cloned())
             .collect()
+    }
+
+    /// Ends an own placement; returns whether there was one.
+    fn drop_own(&mut self, room: &str) -> bool {
+        if self.room == room {
+            self.room = if self.more.is_empty() {
+                String::new()
+            } else {
+                self.more.remove(0)
+            };
+            true
+        } else {
+            let n = self.more.len();
+            self.more.retain(|r| r != room);
+            n != self.more.len()
+        }
     }
 
     fn is_room(&self) -> bool {
@@ -63,8 +81,50 @@ struct State {
     read_only: BTreeSet<String>,
     /// Objects the caller may write but not delete.
     no_delete: BTreeSet<String>,
+    /// Objects the caller may not read in full (`may(id, "read@…")` is false).
+    no_read: BTreeSet<String>,
+    /// Types the caller's views leave out (it may not read those parts).
+    hidden_from_caller: BTreeSet<String>,
     /// Every order as (carrier?, ops).
     log: Vec<(bool, Value)>,
+}
+
+impl State {
+    /// The rooms an object lies in through its wholes, over up to `depth` levels.
+    fn whole_rooms(&self, id: &str, depth: u8) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        if depth == 0 {
+            return out;
+        }
+        for (wid, w) in &self.objects {
+            let whole = w
+                .parts
+                .iter()
+                .any(|e| w.refs.get(e).is_some_and(|v| v.iter().any(|x| x == id)));
+            if whole {
+                for r in self.all_rooms(wid, depth - 1) {
+                    if !out.contains(&r) {
+                        out.push(r);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Every room an object lies in: its own placements, then those through its wholes.
+    fn all_rooms(&self, id: &str, depth: u8) -> Vec<String> {
+        let Some(o) = self.objects.get(id) else {
+            return vec![];
+        };
+        let mut out = o.placements();
+        for r in self.whole_rooms(id, depth) {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+        out
+    }
 }
 
 struct Fake {
@@ -208,6 +268,38 @@ impl Fake {
         }
         self.state.borrow_mut().objects.get_mut(room).unwrap().room = parent.into();
         self.link("base:Room.parent", room, parent);
+    }
+
+    /// Every room the object lies in, through its wholes as well.
+    fn placed(&self, id: &str) -> Vec<String> {
+        self.state.borrow().all_rooms(id, 4)
+    }
+
+    /// Ends an own placement the way the kernel does: only an own one; one the object has solely
+    /// through its whole is `placement.owned`, and the last room is never left.
+    fn end_placement(&self, id: &str, room: &str) -> Result<(), String> {
+        let mut st = self.state.borrow_mut();
+        let own = st
+            .objects
+            .get(id)
+            .ok_or_else(|| not_found(id))?
+            .placements();
+        if !own.iter().any(|r| r == room) {
+            let id_err = if st.whole_rooms(id, 4).iter().any(|r| r == room) {
+                "placement.owned"
+            } else {
+                "object.not_in_room"
+            };
+            return Err(kernel_error(id_err, json!({ "id": id, "room": room })));
+        }
+        let mut after = st.objects[id].clone();
+        after.drop_own(room);
+        let still = !after.placements().is_empty() || !st.whole_rooms(id, 4).is_empty();
+        if !still {
+            return Err(kernel_error("object.last_room", json!({ "id": id })));
+        }
+        st.objects.get_mut(id).unwrap().drop_own(room);
+        Ok(())
     }
 
     fn place(&self, id: &str, room: &str) {
@@ -354,6 +446,10 @@ impl Handle<'_> {
             "unlink" => {
                 let (id, end, target) = (s("id").unwrap(), s("end").unwrap(), s("target").unwrap());
                 self.fake.unlink(&id, &end, &target);
+                // a part that would then lie in no room refuses the order
+                if !self.fake.obj(&id).is_room() && self.fake.placed(&id).is_empty() {
+                    return Err(kernel_error("object.last_room", json!({ "id": id })));
+                }
             }
             "update" => {
                 let id = s("id").unwrap();
@@ -381,20 +477,7 @@ impl Handle<'_> {
             "remove" => {
                 let (id, room) = (s("id").unwrap(), s("room").unwrap());
                 self.carrier_only("remove", &id)?;
-                let mut st = self.fake.state.borrow_mut();
-                let o = st.objects.get_mut(&id).ok_or_else(|| not_found(&id))?;
-                let rooms = o.placements();
-                if !rooms.contains(&room) {
-                    return Err(kernel_error("object.not_in_room", json!({ "id": id })));
-                }
-                if rooms.len() == 1 {
-                    return Err(kernel_error("object.last_room", json!({ "id": id })));
-                }
-                if o.room == room {
-                    o.room = o.more.remove(0);
-                } else {
-                    o.more.retain(|r| *r != room);
-                }
+                self.fake.end_placement(&id, &room)?;
             }
             "move" => {
                 let (id, room) = (s("id").unwrap(), module_room(&s("room").unwrap()));
@@ -412,18 +495,9 @@ impl Handle<'_> {
                         return Err(kernel_error("move.from_required", json!({ "id": id })));
                     }
                 };
-                if !rooms.contains(&from) {
-                    return Err(kernel_error("object.not_in_room", json!({ "id": id })));
-                }
                 if from != room {
                     self.fake.place(&id, &room);
-                    let mut st = self.fake.state.borrow_mut();
-                    let o = st.objects.get_mut(&id).unwrap();
-                    if o.room == from {
-                        o.room = o.more.remove(0);
-                    } else {
-                        o.more.retain(|r| *r != from);
-                    }
+                    self.fake.end_placement(&id, &from)?;
                 }
             }
             "delete" => {
@@ -439,21 +513,18 @@ impl Handle<'_> {
                 }
                 if self.fake.exists(&id) && self.fake.obj(&id).is_room() {
                     let mut st = self.fake.state.borrow_mut();
-                    let blocked = st.objects.values().any(|o| {
+                    let blocked = st.objects.iter().any(|(oid, o)| {
                         if o.is_room() {
                             o.room == id
                         } else {
-                            o.placements() == vec![id.clone()]
+                            st.all_rooms(oid, 4) == vec![id.clone()]
                         }
                     });
                     if blocked {
                         return Err(kernel_error("room.not_empty", json!({ "id": id })));
                     }
                     for o in st.objects.values_mut().filter(|o| !o.is_room()) {
-                        if o.room == id {
-                            o.room = o.more.remove(0);
-                        }
-                        o.more.retain(|r| *r != id);
+                        o.drop_own(&id);
                     }
                 }
                 self.fake.delete(&id);
@@ -468,11 +539,17 @@ impl Host for Handle<'_> {
     fn get(&self, id: &str) -> Result<Value, String> {
         let s = self.fake.state.borrow();
         let o = s.objects.get(id).ok_or_else(|| not_found(id))?;
+        let rooms = if o.is_room() {
+            vec![o.room.clone()]
+        } else {
+            s.all_rooms(id, 4)
+        };
+        let shown = |t: &str| self.carrier || !s.hidden_from_caller.contains(t);
         Ok(json!({
             "id": id,
-            "room": o.room,
-            "rooms": o.placements(),
-            "types": o.types.iter().map(|(t, i)| json!({ "type": t, "implied": i })).collect::<Vec<_>>(),
+            "room": rooms.first(),
+            "rooms": rooms,
+            "types": o.types.iter().filter(|(t, _)| shown(t)).map(|(t, i)| json!({ "type": t, "implied": i })).collect::<Vec<_>>(),
             "parts": o.attrs.iter().map(|(t, a)| json!({ "type": t, "attributes": a })).collect::<Vec<_>>(),
             "references": o.refs,
             "frozen": o.frozen,
@@ -527,6 +604,7 @@ impl Host for Handle<'_> {
         let denied = match art.split('@').next().unwrap() {
             "write" => s.read_only.contains(id),
             "delete" => s.read_only.contains(id) || s.no_delete.contains(id),
+            "read" => s.no_read.contains(id),
             _ => false,
         };
         Ok(!denied)
@@ -537,7 +615,7 @@ impl Host for Handle<'_> {
         let objects: Vec<Value> = s
             .objects
             .iter()
-            .filter(|(_, o)| !o.is_room() && o.placements().iter().any(|r| r == room))
+            .filter(|(id, o)| !o.is_room() && s.all_rooms(id, 4).iter().any(|r| r == room))
             .map(|(id, _)| json!({ "id": id }))
             .collect();
         let rooms: Vec<Value> = s
@@ -631,7 +709,7 @@ fn create_project_makes_both_rooms_and_moves_the_project_into_its_room() {
         out["project"].as_str().unwrap(),
         out["room"].as_str().unwrap(),
     );
-    assert_eq!(f.obj(p).placements(), vec![r.to_string()]);
+    assert_eq!(f.placed(p), vec![r.to_string()]);
     assert_eq!(f.refs(r, "parent"), vec!["room-projects"]);
     assert_eq!(f.refs(p, "room"), vec![r.to_string()]);
     let read = f.refs(p, "attachedRoom")[0].clone();
@@ -673,7 +751,7 @@ fn add_step_creates_the_step_and_its_two_rooms_without_writing_to_the_project() 
     )
     .unwrap();
     let (s, r) = (out["step"].as_str().unwrap(), out["room"].as_str().unwrap());
-    assert_eq!(f.obj(s).placements(), vec!["room-p"]);
+    assert_eq!(f.placed(s), vec!["room-p"]);
     assert_eq!(f.refs(r, "parent"), vec!["room-p"]);
     assert_eq!(f.refs(s, "room"), vec![r.to_string()]);
     assert_eq!(f.refs(s, "stepProject"), vec!["p"]);
@@ -733,7 +811,7 @@ fn move_step_moves_the_step_and_its_rooms_to_the_other_project() {
     assert_eq!(f.refs("q", "steps"), vec!["s1"]);
     assert_eq!(f.refs("p", "steps"), vec!["s2"]);
     assert_eq!(
-        f.obj("s1").placements(),
+        f.placed("s1"),
         vec!["room-q"],
         "no longer in the old project room"
     );
@@ -743,6 +821,35 @@ fn move_step_moves_the_step_and_its_rooms_to_the_other_project() {
     assert_eq!(orders.len(), 1);
     assert!(orders[0].0, "as the carrier");
     assert_eq!(orders[0].1["expectVersions"], json!({ "s1": 3 }));
+    // the own placement in the old project room ends only once the step is no longer a part there
+    let ops: Vec<(String, String)> = orders[0].1["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            (
+                o["op"].as_str().unwrap().to_string(),
+                o["room"]
+                    .as_str()
+                    .or(o["id"].as_str())
+                    .or(o["from"].as_str())
+                    .unwrap()
+                    .to_string(),
+            )
+        })
+        .collect();
+    let want: Vec<(String, String)> = [
+        ("place", "room-q"),
+        ("unlink", "s1"),
+        ("link", "s1"),
+        ("remove", "room-p"),
+        ("move", "room-q"),
+        ("move", "att-q"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    assert_eq!(ops, want);
     // the end state passes the commit check for a caller who writes both projects
     check(
         &f,
@@ -762,10 +869,11 @@ fn move_step_needs_write_on_both_projects() {
         f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
         f.project_named("q", "active");
         f.state.borrow_mut().read_only.insert(read_only.into());
+        // rights first: an unknown expected version does not hide the refusal
         let e = dispatch(
             &f.caller(),
             "moveStep",
-            &json!({ "step": "s1", "project": "q" }),
+            &json!({ "step": "s1", "project": "q", "expectVersions": { "other": 1 } }),
         )
         .unwrap_err();
         assert_eq!(
@@ -1049,9 +1157,13 @@ fn remove_step_deletes_it_with_dependencies_and_rooms_and_keeps_what_lay_only_th
     );
     assert!(!f.exists("s2") && !f.exists("d12") && !f.exists("d23"));
     assert!(!f.exists("room-s2") && !f.exists("att-s2"));
-    assert_eq!(f.obj("doc").placements(), vec!["room-p"]);
-    assert_eq!(f.obj("shared").placements(), vec!["room-dms"]);
-    assert_eq!(f.obj("mail").placements(), vec!["att-p"]);
+    assert_eq!(f.placed("doc"), vec!["room-p"]);
+    assert_eq!(f.placed("shared"), vec!["room-dms"]);
+    assert_eq!(
+        f.placed("mail"),
+        vec!["room-attached"],
+        "not in the project's read room, which more people read"
+    );
     assert_eq!(f.refs("room-sub", "parent"), vec!["room-p"]);
     let orders = f.orders();
     assert_eq!(orders.len(), 1);
@@ -1091,7 +1203,7 @@ fn remove_project_deletes_steps_dependencies_and_all_rooms_children_first() {
     ] {
         assert!(!f.exists(id), "{id}");
     }
-    assert_eq!(f.obj("shared").placements(), vec!["room-dms"]);
+    assert_eq!(f.placed("shared"), vec!["room-dms"]);
     let orders = f.orders();
     assert_eq!(orders.len(), 1);
     assert!(orders[0].0, "as the carrier, in one order");
@@ -1119,6 +1231,14 @@ fn remove_project_refuses_while_own_content_lies_only_in_its_rooms() {
     );
     f.place("shared", "room-p");
     f.room("room-z", "att-p");
+    // an object without explicit types is no part of the plan
+    f.put(
+        "bare",
+        Obj {
+            room: "room-p".into(),
+            ..Default::default()
+        },
+    );
     let e = dispatch(&f.caller(), "removeProject", &json!({ "id": "p" })).unwrap_err();
     assert_eq!(
         (error_id(&e).as_str(), status(&e)),
@@ -1127,8 +1247,8 @@ fn remove_project_refuses_while_own_content_lies_only_in_its_rooms() {
     let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
     let mut items: Vec<String> = serde_json::from_value(params["items"].clone()).unwrap();
     items.sort();
-    assert_eq!(items, vec!["both", "note", "room-z"]);
-    assert_eq!(params["total"], json!(3));
+    assert_eq!(items, vec!["bare", "both", "note", "room-z"]);
+    assert_eq!(params["total"], json!(4));
     assert!(f.exists("p") && f.orders().is_empty());
 }
 
@@ -1153,7 +1273,7 @@ fn file_item_links_and_places_a_rendered_document() {
     );
     assert_eq!(f.refs("doc", "concerns"), vec!["s1"]);
     assert_eq!(
-        f.obj("doc").placements(),
+        f.placed("doc"),
         vec!["room-dms", "room-s1"],
         "it stays in its own room"
     );
@@ -1195,7 +1315,7 @@ fn file_item_links_but_does_not_place_subtypes_and_parts() {
         out,
         json!({ "linked": true, "placed": false, "reason": "subtype" })
     );
-    assert_eq!(f.obj("mail").placements(), vec!["room-mail"]);
+    assert_eq!(f.placed("mail"), vec!["room-mail"]);
     f.put(
         "task",
         obj(TASK, "room-tasks", json!({ "subject": "Parent" })),
@@ -1228,7 +1348,7 @@ fn file_item_to_a_project_places_into_the_project_room() {
     )
     .unwrap();
     assert_eq!(out["room"], json!("room-p"));
-    assert_eq!(f.obj("task").placements(), vec!["room-tasks", "room-p"]);
+    assert_eq!(f.placed("task"), vec!["room-tasks", "room-p"]);
 }
 
 #[test]
@@ -1331,7 +1451,7 @@ fn settle_attachments_places_into_the_read_room_and_removes_on_unlink() {
     );
     f.link("projects:Project.attachments", "p", "doc");
     settle_attachments(&f, PROJECT, "p", "link", "doc").unwrap();
-    assert_eq!(f.obj("doc").placements(), vec!["room-dms", "att-p"]);
+    assert_eq!(f.placed("doc"), vec!["room-dms", "att-p"]);
     assert!(f.orders().iter().all(|(carrier, _)| *carrier));
     let n = f.orders().len();
     settle_attachments(&f, PROJECT, "p", "link", "doc").unwrap();
@@ -1339,14 +1459,11 @@ fn settle_attachments_places_into_the_read_room_and_removes_on_unlink() {
     // at a step: the step's read room
     f.link("projects:Step.attachments", "s1", "doc");
     settle_attachments(&f, STEP, "s1", "link", "doc").unwrap();
-    assert_eq!(
-        f.obj("doc").placements(),
-        vec!["room-dms", "att-p", "att-s1"]
-    );
+    assert_eq!(f.placed("doc"), vec!["room-dms", "att-p", "att-s1"]);
     // unlinked from the project: out of its read room
     f.unlink("p", "attachments", "doc");
     settle_attachments(&f, PROJECT, "p", "unlink", "doc").unwrap();
-    assert_eq!(f.obj("doc").placements(), vec!["room-dms", "att-s1"]);
+    assert_eq!(f.placed("doc"), vec!["room-dms", "att-s1"]);
 }
 
 #[test]
@@ -1355,7 +1472,7 @@ fn settle_attachments_keeps_the_last_placement_and_one_through_concerns() {
     f.project(&[]);
     f.put("lone", obj(TASK, "att-p", json!({ "subject": "Call" })));
     settle_attachments(&f, PROJECT, "p", "unlink", "lone").unwrap();
-    assert_eq!(f.obj("lone").placements(), vec!["att-p"]);
+    assert_eq!(f.placed("lone"), vec!["att-p"]);
     f.put(
         "doc",
         obj(DOCUMENT, "room-dms", json!({ "title": "Offer" })),
@@ -1363,7 +1480,7 @@ fn settle_attachments_keeps_the_last_placement_and_one_through_concerns() {
     f.place("doc", "att-p");
     f.link("dms:Document.concerns", "doc", "p");
     settle_attachments(&f, PROJECT, "p", "unlink", "doc").unwrap();
-    assert_eq!(f.obj("doc").placements(), vec!["room-dms", "att-p"]);
+    assert_eq!(f.placed("doc"), vec!["room-dms", "att-p"]);
     assert!(f.orders().is_empty());
 }
 
@@ -1390,7 +1507,7 @@ fn settle_attachments_refuses_items_without_a_document_or_task_part() {
     mail.frozen = true;
     f.put("mail", mail);
     settle_attachments(&f, PROJECT, "p", "link", "mail").unwrap();
-    assert_eq!(f.obj("mail").placements(), vec!["room-mail", "att-p"]);
+    assert_eq!(f.placed("mail"), vec!["room-mail", "att-p"]);
     // unlinking something that is gone changes nothing
     settle_attachments(&f, PROJECT, "p", "unlink", "hidden").unwrap();
 }
@@ -1438,7 +1555,137 @@ fn every_module_error_has_a_hint() {
     }
 }
 
-// ---------- kept: addStep, addDependency ----------
+#[test]
+fn create_project_refuses_many_members_and_an_archived_start() {
+    let f = Fake::new();
+    f.put("mgr", Obj::default());
+    let members: Vec<String> = (0..11).map(|i| format!("m{i}")).collect();
+    let e = dispatch(
+        &f.caller(),
+        "createProject",
+        &json!({ "name": "Alpha", "projectManager": "mgr", "projectMembers": members }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.bad_params");
+    assert!(hint(&e).contains("projectMembers afterwards"), "{e}");
+    let e = dispatch(
+        &f.caller(),
+        "createProject",
+        &json!({ "name": "Alpha", "projectManager": "mgr", "status": "archived" }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.bad_params");
+    assert!(f.orders().is_empty());
+}
+
+#[test]
+fn add_dependency_creates_it_in_the_project_room() {
+    let f = Fake::new();
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "planned"),
+        ("s2", "2026-12-06", "2026-12-08", "planned"),
+    ]);
+    // the successor's own placement lies elsewhere; it lies in the project room through its project
+    f.state.borrow_mut().objects.get_mut("s2").unwrap().room = "room-dms".into();
+    let out = dispatch(
+        &f.caller(),
+        "addDependency",
+        &json!({ "predecessor": "s1", "successor": "s2" }),
+    )
+    .unwrap();
+    assert_eq!(f.obj(out["dependency"].as_str().unwrap()).room, "room-p");
+}
+
+#[test]
+fn file_item_decides_on_other_types_by_the_carriers_view() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    // the caller may not read the mail part, so its view shows a plain document
+    let mut mail = obj(DOCUMENT, "room-mail", json!({ "title": "Re: offer" }));
+    mail.types = vec![("mail:Mail".into(), false)];
+    f.put("mail", mail);
+    f.state
+        .borrow_mut()
+        .hidden_from_caller
+        .insert("mail:Mail".into());
+    let out = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "mail", "target": "s1" }),
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        json!({ "linked": true, "placed": false, "reason": "subtype" })
+    );
+    assert_eq!(f.placed("mail"), vec!["room-mail"]);
+}
+
+#[test]
+fn file_item_leaves_a_frozen_item_linked_through_concerns() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    let mut doc = obj(DOCUMENT, "room-dms", json!({ "title": "Signed" }));
+    doc.frozen = true;
+    f.put("doc", doc);
+    f.link("dms:Document.concerns", "doc", "s1");
+    let out = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "doc", "target": "s1" }),
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        json!({ "linked": false, "placed": false, "reason": "frozen" })
+    );
+    assert!(f.refs("s1", "attachments").is_empty());
+    assert!(f.orders().is_empty());
+}
+
+#[test]
+fn settle_attachments_needs_the_callers_read_on_every_part_it_shares() {
+    let f = Fake::new();
+    f.project(&[]);
+    let mut task = obj(TASK, "room-tasks", json!({ "subject": "Call" }));
+    task.attrs.insert("tasks:Deadline".into(), Map::new());
+    f.put("task", task);
+    f.state.borrow_mut().no_read.insert("task".into());
+    let e = settle_attachments(&f, PROJECT, "p", "link", "task").unwrap_err();
+    assert_eq!(
+        (error_id(&e).as_str(), status(&e)),
+        ("projects.not_permitted", 404)
+    );
+    assert_eq!(f.placed("task"), vec!["room-tasks"]);
+    assert!(f.orders().is_empty());
+    f.state.borrow_mut().no_read.clear();
+    settle_attachments(&f, PROJECT, "p", "link", "task").unwrap();
+    assert_eq!(f.placed("task"), vec!["room-tasks", "att-p"]);
+}
+
+#[test]
+fn the_fake_ends_own_placements_only() {
+    // as the kernel does: removing a room where a part has its own placement ends only that one;
+    // a room it has solely through its whole is placement.owned
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    let sys = f.caller();
+    let sys = sys.system().unwrap();
+    sys.order(&json!([{ "op": "remove", "id": "s1", "room": "room-p" }]))
+        .unwrap();
+    assert_eq!(
+        f.placed("s1"),
+        vec!["room-p"],
+        "still there through its project"
+    );
+    assert!(f.obj("s1").placements().is_empty());
+    let e = sys
+        .order(&json!([{ "op": "remove", "id": "s1", "room": "room-p" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "placement.owned");
+}
+
+// ---------- addStep, addDependency ----------
 
 #[test]
 fn add_step_refused_without_write_on_the_project() {
