@@ -1,12 +1,18 @@
 # Documentation
 
+> **Status:** 0.5.0 is in development and cannot be used on an instance yet: creating or changing
+> projects and steps, moving and removing them, and the upgrade are refused until the module's
+> access hooks are built. No released kernel of the 0.12 line exists yet. Use 0.4.0
+> ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11 line.
+
 The `projects` module of i3cm: projects and project steps with their own rooms, dependencies and
 milestones, rights derived from who manages, takes part in or leads something, and a Gantt chart
 in which steps are moved by drag and drop. This documentation describes version 0.5.0 for the
 kernel 0.12 line, which is under development and not released yet. Each page says per feature
 whether it is **built** or still **waits for the kernel**: some parts need kernel support for
-groups, memberships and assignments in orders, others need placement rules. Version 0.4.0, the last
-release, runs on the kernel 0.11 line only.
+groups, memberships and assignments in orders, others need placement rules. **Built** means
+implemented and unit-tested against a stand-in for the kernel; nothing of 0.5.0 has run on a kernel
+yet. Version 0.4.0, the last release, runs on the kernel 0.11 line only.
 
 Where to start, by what you want to do:
 
@@ -25,10 +31,13 @@ The kernel's own documentation explains objects, rooms, profiles, orders and the
 
 ## A first project with the API
 
-With a token of an account that holds the profiles `planner` and `admin` (see
-[tenant-admin/README.md](tenant-admin/README.md)) and `H="Authorization: Bearer $TOKEN"`. Once the
-module keeps the project's groups and assignments, which waits for the kernel, the manager named in
-the project needs no profile of its own:
+> **Target behaviour of 0.5.0.** On an instance these calls are refused until the module's access
+> hooks are built. On 0.4.0 the same calls work in its own form: there the caller also needs the
+> profile `manager`, which the tenant administrator assigns by hand.
+
+With a token of an account that holds the profile `planner` (see
+[tenant-admin/README.md](tenant-admin/README.md)) and `H="Authorization: Bearer $TOKEN"`; as the
+project's manager, the caller then writes the project through the groups the module keeps:
 
 ```sh
 # create a project managed by yourself; the answer names the project and its room

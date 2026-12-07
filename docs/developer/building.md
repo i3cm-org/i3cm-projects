@@ -62,7 +62,13 @@ strings target/wasm32-wasip2/release/projects_ops.wasm | grep -c /home   # expec
 ## Checking the declarative part
 
 The kernel's type compiler checks types, views, profiles, texts, templates and the browser code and
-reports all issues with their positions as JSON:
+reports all issues with their positions as JSON.
+
+> **Not yet checked for 0.5.0.** The declarative part of 0.5.0 uses kernel 0.12 features: the block
+> in the profile `archived`, the rights `place`, `remove` and `grant`, and the `upgrade` hook. It
+> stays unchecked by the type compiler until the kernel 0.12 tools and the 0.12 packages of `tasks`
+> and `dms` exist.
+
 
 ```sh
 cd <base>
@@ -94,5 +100,5 @@ unsigned.
 `.github/workflows/ci.yml` runs on every push, using the shared workflows of the i3cm
 organisation: format check, the UI tests, clippy, the component build and the unit tests. A tag
 `v<major>.<minor>.<patch>` also packs the module and hands it to the release workflow, which signs
-and publishes it. The type check runs in CI once the packages of
-the required modules are published.
+and publishes it. The type check is switched off in CI; it runs there once the packages of the
+required modules are published, for 0.5.0 those of the 0.12 line.

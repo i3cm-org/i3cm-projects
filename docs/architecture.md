@@ -73,7 +73,9 @@ projects                  module room
 
 - **Built:** `createProject` creates the project room below `projects` and the read room below
   `projects/attached`; `addStep` creates the step room below the project room and the step's read
-  room below the project's read room. Only the module's account links these rooms
+  room below the project's read room. On an instance both operations are refused for now, because
+  creating a project or step triggers the access hooks that wait for the kernel. Only the module's
+  account links these rooms
   (`room`, `attachedRoom`), and `checkSchedule` checks on every order that each lies where it
   belongs ([developer/hooks.md](developer/hooks.md#room-rules)).
 - The read rooms lie in a branch of their own because rights flow down the room tree: below the
@@ -102,7 +104,7 @@ the kernel** (support for groups, memberships and assignments in orders): creati
 keeping their memberships and assigning the profiles (`settleAccess`), the full reconciliation
 (`repairAccess`, and `upgradeAccess` after an upgrade), and the rule that a project is created only
 with the caller or one of its groups as manager. Until then the module's profiles reach nobody
-through the data; only `planner`, `admin` and `directory` take effect.
+through the data, and 0.5.0 is not to be activated in a tenant.
 
 The module's account `projects:system` creates, moves and deletes the rooms and places and removes
 items. It acts only inside operations that have checked the caller first, and inside hooks
@@ -111,9 +113,12 @@ items. It acts only inside operations that have checked the caller first, and in
 ## Attaching
 
 - **Frozen items**, such as an imported mail, can no longer change their own references. Projects
-  and steps therefore hold a reference `attachments` on their side. Whoever writes the project or
-  step and reads every readable part of the item may attach it; the hook `settleAttachments` places
-  it in the read room and ends that placement on unlink. **Built.** See
+  and steps therefore hold a reference `attachments` on their side, open to items that are not
+  frozen as well. Whoever writes the project or step and reads every part of the item of the five
+  readable types (document, rendition, image, task, deadline) may attach it; the hook
+  `settleAttachments` places it in the read room and ends that placement on unlink. What is
+  attached to a project is read by its members and manager, what is attached to a step also by the
+  step's lead. **Built.** See
   [decision 0010](decisions/0010-attaching-shares-only-what-the-caller-reads.md).
 - **Tasks and documents** point to a project or step through their own reference `concerns`.
   Placing them in the read room is the job of the kernel's placement rules `attachedDocument` and

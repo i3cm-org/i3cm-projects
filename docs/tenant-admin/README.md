@@ -1,5 +1,10 @@
 # Setting up the module in a tenant
 
+> **Status:** 0.5.0 is in development and cannot be used on an instance yet: creating or changing
+> projects and steps, moving and removing them, and the upgrade are refused until the module's
+> access hooks are built. No released kernel of the 0.12 line exists yet. Use 0.4.0
+> ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11 line.
+
 A tenant administrator activates the module and assigns three of its profiles. The rights of the
 people who work in projects follow from the data: the module keeps groups in each project's rooms
 in line with who is named as manager, member or lead, and assigns its profiles to these groups. How
@@ -9,7 +14,7 @@ and [profiles-and-rights.md](https://github.com/i3cm-org/i3cm-base/blob/main/doc
 
 This page describes version 0.5.0 for the kernel 0.12 line, which is not released yet. Keeping the
 groups and assignments **waits for the kernel** (support for groups, memberships and assignments in
-orders); until then only the profiles the tenant administrator assigns take effect.
+orders); do not activate 0.5.0 in a tenant yet.
 
 ## Activating
 
@@ -51,8 +56,10 @@ on the project, even for the lead of its successor.
 
 `system` belongs to the module's own account and is assigned by activation. It creates, moves and
 deletes the rooms, keeps the groups and assignments, places items in the rooms, and sets a done
-step's progress and the project's status. It never creates or writes tasks or documents. It is not
-subject to the block of the archive.
+step's progress and the project's status. It holds every right of the profiles it assigns,
+including create and write on documents, tasks and deadlines in the project rooms, because the
+kernel lets an account assign only rights it holds itself; it uses them only to place items, never
+to create or write tasks or documents. It is not subject to the block of the archive.
 
 ## Rooms
 
@@ -70,15 +77,20 @@ subject to the block of the archive.
 
 ## Attached tasks and documents
 
-Tasks and documents attached to a project or step are readable by the project's people, but
+Who reads attached items: what is attached to a project is read by the groups assigned at
+the project's read room, that is the project's members and its manager; what is attached to a
+step is read by those and by the step's lead, through the step's read room. A step's lead who is
+not a member does not read what is attached to the project.
+
+Attached tasks and documents are readable this way, but
 writable only where they are worked on in the project's rooms. Attaching an item from elsewhere
 never makes it writable. To make an item a working item of the project, use `fileItem`: it attaches
 the item and places it in the project or step room in addition to where it lies, and it needs write
 on the item. See [decision 0002](../decisions/0002-attached-items-writable-only-in-the-module-room.md).
 
 Mails and other frozen items are attached through `attachments` of the project or step: whoever
-writes the project or step and reads the item in full may share it with everyone taking part, for
-reading. See [decision 0010](../decisions/0010-attaching-shares-only-what-the-caller-reads.md).
+writes the project or step and reads the item in full may share it for reading, with the readers
+named above. The same way is open to items that are not frozen. See [decision 0010](../decisions/0010-attaching-shares-only-what-the-caller-reads.md).
 
 ## Archived projects
 
@@ -91,15 +103,20 @@ for the kernel**; until then setting a project to `archived` is refused.
 ## Known limits
 
 - Items that lie only in a deleted step's read room end up directly in `projects/attached`, where
-  only the module's account reads them; a tenant administrator can fetch them from there.
-- A project whose rooms hold content of their own (documents created or filed there) cannot be
-  removed; it is kept.
+  no profile of this module except its account reaches them; a tenant administrator can fetch them
+  from there ([decision 0011](../decisions/0011-strays-from-a-deleted-steps-read-room-go-to-projects-attached.md)).
+- A project cannot be removed while an item that is not part of the plan lies in its rooms and
+  nowhere else, such as a document created there; it is kept. Items that also lie elsewhere, such
+  as documents placed there by `fileItem`, do not stop the removal.
+- `fileItem` may place an item that carries a part of a type the module's account cannot read,
+  because it judges the item's types on that account's view. Such an item's other parts then
+  become readable for the project's people. This fails open until it is resolved.
 - Nobody but a tenant administrator takes an item out of a project room again once `fileItem` has
   placed it there.
 - Room names follow the name of the project or step at its creation, not later renamings.
 - A tenant administrator who moves a step room or read room elsewhere in the room tree triggers no
   check of the module; the room is checked again at the next change of the step.
-- An attached item with types beyond document and task, such as a mail, is readable in a read room
-  only with its document or task parts.
+- An attached item with types beyond the five readable types (document, rendition, image, task, deadline), such as a mail, is readable in a read room only
+  with the parts of these types.
 - Repairing groups and assignments that drifted, with `repairAccess`, waits for the kernel; drift
   does not heal by itself.

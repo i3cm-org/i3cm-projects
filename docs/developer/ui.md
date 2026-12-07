@@ -7,7 +7,7 @@ the kernel's [ui.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/develo
 
 ## Views
 
-- **Projects** (`projects`): projects grouped by status, archived projects included. A project node has the attributes name,
+- **Projects** (`projects`): projects grouped by status, archived projects included (archiving itself waits for the kernel). A project node has the attributes name,
   status and number of steps, its steps as sub nodes, and tabs for steps (name, start, finish,
   status, progress), members, manager, tasks and documents. Its snippet shows status, number of
   steps and the Gantt chart. A step node has the attributes name, start, finish, milestone, status
@@ -68,8 +68,9 @@ When the server refuses:
 - The chart shows at most 200 steps of a project and says so when there are more. Steps without
   start or finish and steps you cannot read are left out, and so are dependencies to them.
 - Per step and side the chart reads at most 200 dependencies.
-- Who only leads a step sees the whole plan with all its arrows (the profile `planReader`), and can
-  change only the steps they lead.
+- Who only leads a step is to see the whole plan with all its arrows (the profile `planReader`),
+  and can change only the steps they lead. The profile is built; assigning it waits for the kernel.
+  Until then a lead reads only what other profiles give.
 
 ## Code layout
 

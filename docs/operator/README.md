@@ -1,5 +1,10 @@
 # Operating the module
 
+> **Status:** 0.5.0 is in development and cannot be used on an instance yet: creating or changing
+> projects and steps, moving and removing them, and the upgrade are refused until the module's
+> access hooks are built. No released kernel of the 0.12 line exists yet. Use 0.4.0
+> ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11 line.
+
 The module needs nothing of its own to run: no service, no container, no configuration file, no
 database table outside the kernel's. It is a package that the kernel loads. Running the kernel
 itself is described in the kernel's
@@ -21,8 +26,10 @@ the kernel 0.12 line, which refuses profiles with conditions, as 0.4.0 uses them
 > **Not released.** Version 0.5.0 is under development. Parts of it wait for kernel features:
 > support for groups, memberships and assignments in orders, and placement rules. The manifest
 > already declares the hooks that keep a project's groups and assignments, so until their handlers
-> are built the module refuses every order that triggers them, such as creating or changing a
-> project, creating a step or changing who leads it. Keep instances that run this module on
+> are built the module refuses every order that triggers them: creating or changing a project,
+> creating a step, changing who leads it or moving it to another project (`moveStep`), deleting or
+> removing a project or step (the hook that guards deletes), and the upgrade from 0.4.0 (the
+> upgrade hook). Keep instances that run this module on
 > the kernel 0.11 line with 0.4.0 until 0.5.0 is released.
 
 ## Installing
@@ -41,20 +48,22 @@ instance started for development.
 ## Upgrades
 
 Upgrading the package follows the kernel's procedure for modules. The upgrade from 0.4.0 to 0.5.0
-comes with the kernel's upgrade to the 0.12 line and is planned as follows; it waits for the kernel:
+will come with the kernel's upgrade to the 0.12 line. It is planned as follows and waits for the
+kernel; the details will be described with the release:
 
-- The module's hook `upgradeAccess` reconciles every project in sections: it creates the read
-  rooms, the missing step rooms, the groups, memberships and assignments, and puts steps and step
-  rooms that 0.4.0 left below a former project where they belong. The kernel's placement rules then
-  place every step in its step room and every attached item in its read room.
-- The assignments of `member`, `manager` and `lead` from 0.4.0 carried conditions and are not taken
-  over; the module's own assignments replace them. **`planner` is lost as well:** after the upgrade
-  the tenant administrator assigns `planner` and `directory` again
-  ([tenant-admin/README.md](../tenant-admin/README.md#who-gets-which-profile)). `admin` is taken
-  over.
-- Documents and tasks that 0.4.0 moved into a project room with `fileItem` stay there; they count
-  as content of the project's own, so their project can no longer be removed, only kept.
-- The reference `stepRooms` and the operation `linkStepRooms` are gone.
+- The module's hook `upgradeAccess` will reconcile every project in sections: it will create the
+  read rooms, the missing step rooms, the groups, memberships and assignments, and put steps and
+  step rooms that 0.4.0 left below a former project where they belong. The kernel's placement rules
+  will then place every step in its step room and every attached item in its read room.
+- The profiles change shape. In 0.4.0 `member`, `manager`, `lead` and `planner` carry conditions,
+  which the 0.12 line refuses; reading accounts moves from `planner` into the new profile
+  `directory`. The module's own assignments will replace those of `member`, `manager` and `lead`.
+  Which assignments of 0.4.0 the kernel's upgrade carries over will be described with the release;
+  plan to assign `planner` and `directory` again afterwards
+  ([tenant-admin/README.md](../tenant-admin/README.md#who-gets-which-profile)).
+- Documents and tasks that 0.4.0 moved into a project room with `fileItem` will stay there and lie
+  nowhere else, so their project can no longer be removed, only kept.
+- The reference `stepRooms` and the operation `linkStepRooms` are gone in 0.5.0.
 
 ## Load and limits
 

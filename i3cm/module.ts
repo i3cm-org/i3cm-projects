@@ -3,11 +3,14 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef } from "@
 /**
  * Project management with graphical planning. Rights come from room assignments, which the module
  * keeps in step with the data: every project has a project room below `projects` and every step a
- * step room below that; groups in these rooms (`members`, `manager`, `participants`, and `lead` per
- * step) follow `projectMembers`, `projectManager` and `stepLead`, and the module's account assigns
- * the profiles below at these rooms. Items attached to a project or step lie, readable only, in a
+ * step room below that (created today by the operations createProject and addStep); groups in these
+ * rooms (`members`, `manager`, `participants`, and `lead` per step) follow `projectMembers`,
+ * `projectManager` and `stepLead`, and the module's account assigns the profiles below at these
+ * rooms (planned: the hook settleAccess, which waits for kernel support for groups, memberships and
+ * assignments in orders). Items attached to a project or step lie, readable only, in a
  * separate read room below `projects/attached`; an archived project room lies below
- * `projects/archive` and carries a block on writing for everyone taking part.
+ * `projects/archive` and carries a block on writing for everyone taking part (planned: moving the
+ * room needs placement rules, the block assignments in orders).
  */
 export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.5.0" };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached"];
@@ -20,7 +23,8 @@ const plan = ["projects:Project", "projects:Step", "projects:Dependency"];
  * The profiles member, manager, lead, planReader, attachedReader and archived are assigned only by
  * the module's account, at a project room, step room or read room; each right acts at the room of
  * its assignment (the room named below is the module room, where the profiles are never assigned).
- * The others are assigned by the tenant administrator.
+ * The others are assigned by the tenant administrator. Planned: the module's account assigns them in
+ * the hook settleAccess, which waits for the kernel; until then nobody holds them.
  */
 export const profiles: ProfileDef[] = [
   /** Reads everything in the project room, the step rooms below it included. Assigned to the group `members`. */
@@ -50,7 +54,7 @@ export const profiles: ProfileDef[] = [
   /** Reads the accounts and groups of the tenant, to name members, a manager or a lead. */
   { name: "directory", rights: [
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
-  /** Creates projects; the module refuses one that does not name the caller or one of its groups as manager. */
+  /** Creates projects. Planned: the module refuses one that does not name the caller or one of its groups as manager. */
   { name: "planner", includes: ["directory"], rights: [
     { sign: "+", art: ["create"], types: ["projects:Project"], room: "projects" } ] },
   /** Administers every project of the tenant. Deletes projects and steps only through the operations. */
@@ -80,19 +84,21 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] }
 /**
  * Code in ops/. Operations ask the caller's rights first and act as the module's account only for
  * what the caller may not do directly (rooms, groups, assignments, placements).
- * - createProject, addStep, addDependency, moveStep: build the plan; rooms and groups follow in the hooks.
- * - removeStep, removeProject: check frozen attachments, locks and own content first, then delete
- *   in sections within a write budget (`done: false` asks the caller to call again).
+ * - createProject, addStep, addDependency, moveStep: build the plan; createProject and addStep also
+ *   create the rooms of the project or step; groups follow in the hooks (planned).
+ * - removeStep, removeProject: removeProject refuses while own content lies only in the project's
+ *   rooms. Planned: check frozen attachments and locks first, then delete in sections within a
+ *   write budget (`done: false` asks the caller to call again).
  * - fileItem: attaches a document or task to a project or step and places it in its room.
- * - reopenProject: takes a project out of the archive. repairAccess: full reconciliation of rooms,
- *   groups and assignments of a project, or counts what it would change.
+ * - Planned: reopenProject takes a project out of the archive; repairAccess: full reconciliation of
+ *   rooms, groups and assignments of a project, or counts what it would change.
  * Hook handlers (hookOnly):
- * - settleAccess: the rooms, groups, memberships and assignments a single change needs.
+ * - Planned: settleAccess: the groups, memberships and assignments a single change needs.
  * - settleAttachments: places an item linked at `attachments` in the read room, removes it on unlink.
- * - checkSchedule: on the end state, dates, dependencies, rooms and the manager rule.
+ * - checkSchedule: on the end state, dates, dependencies and rooms (planned: the manager rule).
  * - onStepDone, settleProject: progress of a done step and project status from the steps.
- * - guardDelete: refuses deleting a project or step past the module's operations.
- * - upgradeAccess: full reconciliation of every project after an upgrade, in sections.
+ * - Planned: guardDelete refuses deleting a project or step past the module's operations.
+ * - Planned: upgradeAccess, full reconciliation of every project after an upgrade, in sections.
  */
 const op = (name: string): OperationDef => ({ name, impersonates: ["system"] });
 const hookOp = (name: string): OperationDef => ({ name, impersonates: ["system"], hookOnly: true });

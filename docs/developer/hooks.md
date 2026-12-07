@@ -91,8 +91,8 @@ the room tree triggers no hook; the room is checked again at the next change of 
 
 `settleAttachments` (phase `after`, as the module's account) places an item linked at
 `attachments` in the read room of the project or step, and on unlink ends that placement. It
-refuses items without a document or task part (`projects.wrong_type`) and items whose document or
-task parts the identity of the order cannot all read (`projects.not_permitted`). On unlink the
+refuses items without a document or task part (`projects.wrong_type`) and items with a part of
+the five readable types (document, rendition, image, task, deadline) that the identity of the order cannot read (`projects.not_permitted`). On unlink the
 placement stays when it is the item's last one, or when the item is still attached to the same
 project or step otherwise (at `attachments` or through `concerns`). See
 [decision 0010](../decisions/0010-attaching-shares-only-what-the-caller-reads.md).

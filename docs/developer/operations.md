@@ -40,12 +40,16 @@ given. Without `expectVersions` and without a lock, the last writer wins.
 | `removeProject` | `id` | write on the project | refuses while the project's rooms hold content of their own; otherwise deletes the project with its steps and dependencies and all its rooms, see [below](#removeproject) | `done`, `removedSteps`, `deletedRooms` |
 | `fileItem` | `item` (a document or task), `target` (a project or step) | write on the target; write on the item, or for a frozen item read | attaches the item and places it in the target's room, see [below](#fileitem) | `linked`, `placed`, and `room` or `reason` |
 
-All of these are **built**. `createProject` links at most 10 members in its own order, so that the
+All of these are **built**. On an instance, however, every operation except `addDependency` and
+`fileItem` is currently refused, because the orders they make trigger the access hooks
+(`settleAccess`, `guardDelete`) whose handlers wait for the kernel ([hooks.md](hooks.md#hook-table)).
+`createProject` links at most 10 members in its own order, so that the
 order stays small; further members are linked through `projectMembers` afterwards
 (`projects.bad_params` otherwise).
 
 Further operations are declared in the manifest but **wait for the kernel** (support for groups,
-memberships and assignments in orders):
+memberships and assignments in orders); until they are built they answer
+`projects.unknown_operation`:
 
 - `reopenProject` takes a project out of the archive; a manager of the project or an administrator
   may call it, checked by reading the project's groups and assignments, because the block of the
@@ -77,8 +81,8 @@ As the module's account, in one order:
 
 1. What lies only in the step room is placed in the project room; rooms below the step room move
    there as well.
-2. What lies only in the step's read room is placed directly in `projects/attached`, where only
-   the module's account reads it; rooms below it move there as well. Nobody gains read access by
+2. What lies only in the step's read room is placed directly in `projects/attached`, where no
+   profile of this module except its account reaches it; rooms below it move there as well. Nobody gains read access by
    the removal ([decision 0011](../decisions/0011-strays-from-a-deleted-steps-read-room-go-to-projects-attached.md)).
 3. Items that also lie elsewhere only lose their placement in the deleted rooms.
 4. The dependencies whose predecessor the step is are deleted; those whose successor it is are
@@ -135,10 +139,11 @@ Besides `fileItem`, items can be attached to a project or step for reading only:
 - Through the item's own `concerns`, with write on the item. Placing such an item in the read
   room of the project or step is the job of the kernel's placement rules `attachedDocument` and
   `attachedTask` (**waits for placement rules**).
-- Through `attachments` of the project or step, with write on the project or step (**built**). The
+- Through `attachments` of the project or step, with write on the project or step and read on the
+  item, for frozen and other items alike (**built**). The
   hook `settleAttachments` places the item in the read room and ends that placement on unlink. Only
   items with a document or task part can be attached (`projects.wrong_type`), and only by a caller
-  who reads every document and task part of the item (`projects.not_permitted`): whoever shares
+  who reads every part of the item of the five readable types (document, rendition, image, task, deadline) (`projects.not_permitted`): whoever shares
   passes on only the reading they have
   ([decision 0010](../decisions/0010-attaching-shares-only-what-the-caller-reads.md)).
 

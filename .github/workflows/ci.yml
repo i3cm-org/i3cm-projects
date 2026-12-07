@@ -1,6 +1,6 @@
-# CI of the projects module: every push is checked (lint, typecat, clippy, build, test); a tag
-# v<x.y.z> also packs the module and signs and publishes it. Built on the shared workflows of
-# i3cm-org/.github.
+# CI of the projects module: every push is checked (lint, clippy, build, test; typecat once
+# enabled); a tag v<x.y.z> also packs the module and signs and publishes it. Built on the shared
+# workflows of i3cm-org/.github.
 name: ci
 
 on:

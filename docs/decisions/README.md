@@ -1,9 +1,9 @@
 # Architecture decisions
 
 Decisions that shape the module, in the format of MADR (Markdown Architectural Decision Records).
-Each record states its context, the decision, the alternatives considered and the consequences. A
-record is never rewritten in substance: a later decision supersedes it and the old record points to
-its successor.
+Each record states its context, the decision, the alternatives considered and the consequences.
+Records are not rewritten; dated updates are appended, the body shows the original decision. A
+later decision that replaces one supersedes it, and the old record points to its successor.
 
 New records start from [the template](0000-template.md). Decisions of the platform itself are in
 the kernel's [decisions](https://github.com/i3cm-org/i3cm-base/tree/main/docs/decisions).

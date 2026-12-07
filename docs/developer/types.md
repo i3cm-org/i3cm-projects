@@ -14,7 +14,7 @@ gets the status `archived` instead of being frozen.
 |---|---|---|
 | `name` | string, indexed | required |
 | `description` | Markdown text | optional |
-| `status` | `planned`, `active`, `on_hold`, `done`, `cancelled`, `archived`, indexed | required; becomes `done` when its steps are finished and `active` again when that no longer holds, see [hooks.md](hooks.md#project-status); `archived`: closed and kept, nobody taking part writes in its rooms any more ([architecture.md](../architecture.md#archive)) |
+| `status` | `planned`, `active`, `on_hold`, `done`, `cancelled`, `archived`, indexed | required; becomes `done` when its steps are finished and `active` again when that no longer holds, see [hooks.md](hooks.md#project-status); `archived`: closed and kept, nobody taking part writes in its rooms any more ([architecture.md](../architecture.md#archive)); the value is built, archiving itself waits for the kernel and is refused for now |
 | `room` | reference to `base:Room`, end `roomProject`, `0..1` | the project room, below `projects` (below `projects/archive` while archived); set by the module only |
 | `attachedRoom` | reference to `base:Room`, end `attachedOfProject`, `0..1` | the project's read room below `projects/attached`, where attached items lie for reading; set by the module only |
 | `projectManager` | reference to a carrier (account or group), end `managedProjects` | who manages the project; required |
@@ -37,9 +37,9 @@ gets the status `archived` instead of being frozen.
 | `attachedRoom` | reference to `base:Room`, end `attachedOfStep`, `0..1` | the step's read room, directly below the project's read room; set by the module only |
 | `attachments` | references to any object, end `attachedToSteps` | items shared with the step for reading, as at the project |
 
-The four room references are required: the operation that creates a project or step sets them in
-the same order. The reference `stepRooms` of version 0.4.0 is gone; the room tree alone links a
-project to the rooms of its steps.
+The four room references are `0..1`. The module sets them, as its account, in the order that
+creates the project or step (`createProject`, `addStep`). The reference `stepRooms` of version
+0.4.0 is gone; the room tree alone links a project to the rooms of its steps.
 
 ## `projects:Dependency`
 
