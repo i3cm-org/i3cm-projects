@@ -37,7 +37,8 @@ assignments at the project's rooms, so that nobody has to set up a group per pro
 and a Gantt chart in which steps can be moved and resized by drag and drop. Every
 change made in the chart is an ordinary request to the server, which validates it,
 for example against a violated dependency. Tasks and documents attach to a project
-or a step and are shared with its people for reading; mails and other frozen items
+or a step and are shared for reading with the project's members and manager, and for a
+step also with its lead; mails and other frozen items
 can be attached as well.
 
 Version 0.5.0 for the kernel 0.12 line, under development and not released yet; parts of it wait

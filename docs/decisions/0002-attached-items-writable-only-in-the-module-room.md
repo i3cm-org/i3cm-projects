@@ -33,4 +33,5 @@ with the right to do so. The rule costs a room restriction on the write rights o
 in the read rooms of the project and its steps, which lie in a branch of their own so that the
 write rights at the project room do not reach them ([0008](0008-rights-through-room-assignments.md)).
 `fileItem` places the item in the project or step room in addition to where it lies, instead of
-moving it.
+moving it. Attached items of a project are read by its members and manager, those of a step also
+by the step's lead ([0010](0010-attaching-shares-only-what-the-caller-reads.md)).
