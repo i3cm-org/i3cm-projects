@@ -26,14 +26,19 @@ The projects module of i3cm, namespace `projects:`: project management with
 graphical planning.
 
 It provides projects and project steps, each with its own room; dates, durations,
-dependencies between steps and milestones; access rules derived from project
-membership and step responsibility instead of one group per project; and a Gantt
-chart in which steps can be moved and resized by drag and drop. Every change made
-in the chart is an ordinary request to the server, which validates it, for example
-against a violated dependency. Tasks and documents attach to a project or a step.
+dependencies between steps and milestones; rights that follow project membership,
+the project's manager and step responsibility, kept by the module as groups and
+assignments at the project's rooms, so that nobody has to set up a group per project;
+and a Gantt chart in which steps can be moved and resized by drag and drop. Every
+change made in the chart is an ordinary request to the server, which validates it,
+for example against a violated dependency. Tasks and documents attach to a project
+or a step and are shared with its people for reading; mails and other frozen items
+can be attached as well.
 
-Version 0.4.0, under development. The module requires the modules `base`, `tasks` and `dms`. Its
-texts come in German and English (`de`, `en`).
+Version 0.5.0 for the kernel 0.12 line, under development and not released yet; parts of it wait
+for kernel features, and [docs/](docs/README.md) says which. The last release, 0.4.0, runs on the
+kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
+German and English (`de`, `en`).
 
 ## Documentation
 
@@ -49,7 +54,7 @@ The reference documentation is in [docs/](docs/README.md):
 
 ## Layout
 
-- `i3cm/module.ts` — module manifest: room, profiles, the module's account, operations, hooks, filters
+- `i3cm/module.ts` — module manifest: rooms, profiles, the module's account, operations, hooks, filters
 - `i3cm/types/` — types; `i3cm/index.ts` re-exports them for other modules
 - `i3cm/aspects/` — aspects (views)
 - `i3cm/i18n/{de,en}.ftl` — texts

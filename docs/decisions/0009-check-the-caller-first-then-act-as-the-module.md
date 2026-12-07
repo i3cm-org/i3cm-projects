@@ -13,7 +13,7 @@ would leave versions and trigger hooks.
 ## Decision
 
 1. Every operation except `createProject` first asks the kernel whether the caller may do what the
-   operation does on the objects concerned (write on the project, delete on the step, write on the
+   operation does on the objects concerned (write on the project, write on the
    item and the target).
 2. Only after that does the module's account write what the caller could not.
 3. `createProject` creates the project in the caller's identity; the kernel decides by the caller's

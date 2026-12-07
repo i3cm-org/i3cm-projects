@@ -11,8 +11,8 @@ and `ui/`.
   Cargo fetches.
 - Node 22.18 or later for the kernel's tools and the UI tests.
 - Checkouts of the base and of the required modules `tasks` and `dms`.
-- To run the module: a kernel that provides the interface `i3cm:module` 0.6.6 or later, on the
-  0.11 line.
+- To run the module: a kernel of the 0.12 line. Version 0.5.0 is not released and not usable on
+  an instance yet ([operator/README.md](../operator/README.md#requirements)).
 
 ## Crates
 
@@ -21,7 +21,8 @@ and `ui/`.
 | `projects-logic` | `ops/logic/` | operations and hooks in plain Rust behind a small host trait; all unit tests live here |
 | `projects-ops` | `ops/component/` | the WebAssembly component (`cdylib`) that implements the trait with the kernel's WIT world; builds only for `wasm32-wasip2` |
 
-`ops/wit/` holds a copy of the kernel's WIT world `i3cm:module` 0.6.6.
+`ops/wit/` holds a copy of the kernel's WIT world `i3cm:module` 0.6.6, and CI checks against the
+kernel 0.11.3 tools; both move to the 0.12 line together with the kernel features 0.5.0 waits for.
 
 ## Testing
 
@@ -33,13 +34,19 @@ cargo test -p projects-logic
 cargo clippy -p projects-logic --all-targets -- -D warnings
 ```
 
-The tests of the browser code run without a browser, on Node 22.18 or later, which runs the
+The tests of the browser code and of the manifest run without a browser, on Node 22.18 or later, which runs the
 TypeScript sources directly. `I3CM_BASE` is the base checkout; the frame's module `@i3cm/ui` and
 the test helpers come from there:
 
 ```sh
 I3CM_BASE=<base> node --import ./ui-tests/setup.mjs --test ui-tests/*.test.mjs
 ```
+
+`ui-tests/manifest.test.mjs` checks invariants of `i3cm/module.ts` that the rights rest on: no
+profile carries a condition or a minus right; the module's account holds every right of each
+profile it assigns; only the module's account deletes projects and steps; no user profile places or
+removes; only the profile `archived` blocks; rights name only the module's rooms or the root; every
+hook-only operation has a hook, and no other operation is called by one.
 
 ## Building the component
 

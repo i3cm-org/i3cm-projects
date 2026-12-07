@@ -1,11 +1,15 @@
 # Setting up the module in a tenant
 
-A tenant administrator activates the module and assigns its profiles. Once they are assigned, the
-rights follow from the data: whoever is named as manager, member or lead of a project or step gets
-the matching rights on that project or step, and nothing elsewhere. How profiles, rooms, groups and assignments work in
-general is in the kernel's
+A tenant administrator activates the module and assigns three of its profiles. The rights of the
+people who work in projects follow from the data: the module keeps groups in each project's rooms
+in line with who is named as manager, member or lead, and assigns its profiles to these groups. How
+profiles, rooms, groups and assignments work in general is in the kernel's
 [tenant administration guide](https://github.com/i3cm-org/i3cm-base/blob/main/docs/tenant-admin/README.md)
 and [profiles-and-rights.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/tenant-admin/profiles-and-rights.md).
+
+This page describes version 0.5.0 for the kernel 0.12 line, which is not released yet. Keeping the
+groups and assignments **waits for the kernel** (support for groups, memberships and assignments in
+orders); until then only the profiles the tenant administrator assigns take effect.
 
 ## Activating
 
@@ -13,80 +17,89 @@ and [profiles-and-rights.md](https://github.com/i3cm-org/i3cm-base/blob/main/doc
 curl -X POST -H "Authorization: Bearer $TOKEN" $SERVER/v1/modules/projects/activate
 ```
 
-Activation needs `tasks` and `dms` active (they are, in every tenant). It creates the room
-`projects`, the module's profiles and its account `projects:system`. It assigns no profile to
-people; that is the tenant administrator's task.
+Activation needs `tasks` and `dms` active (they are, in every tenant). It creates the rooms
+`projects`, `projects/archive` and `projects/attached`, the module's profiles and its account
+`projects:system`. It assigns no profile to people.
 
 ## Who gets which profile
 
-The tenant administrator assigns all five profiles. These two go to selected groups or accounts:
+The tenant administrator assigns these three:
 
 | Profile | Assign to | Grants |
 |---|---|---|
-| `planner` | people who start projects | create projects that name themselves or one of their groups as manager; the rest follows from `manager` |
-| `admin` | the people who look after all projects | everything on all projects, steps, dependencies and rooms inside the module room, including moving these objects in and out; tasks and documents in the project rooms only as far as other profiles allow |
+| `directory` | everyone who works with projects | read accounts and groups (`base:Carrier`) in the root room, so that people can be named as manager, member or lead; without it nobody can link a member |
+| `planner` | people who start projects; includes `directory` | create projects in `projects`. The rule that a planner names itself or one of its groups as manager **waits for the kernel**; the rest follows from `manager` |
+| `admin` | the people who look after all projects; includes `directory` | read, write and create projects, steps and dependencies in the module room, delete dependencies, read the rooms there; projects and steps are deleted only through the operations; tasks and documents in the project rooms only as far as other profiles allow |
 
-The other profiles apply through the data. Assign them broadly, for example to a group of all
-staff: each one grants something only where the account or one of its groups is named in the
-project or step.
+The module's account assigns the others, each to a group the module keeps in the project's rooms
+(**waits for the kernel**). Nobody assigns them by hand.
 
-| Profile | Applies where the account or one of its groups is | Grants |
-|---|---|---|
-| `member` | in `projectMembers` | read the project, its steps, dependencies and rooms, and the tasks and documents attached to them, wherever they lie; read everything that lies in the project room or one of its step rooms |
-| `lead` | `stepLead` of a step | read and write the step and read its room; create tasks and documents attached to the step inside the module room; read the attached ones everywhere, write them inside the module room; read everything in the step's room, create and write tasks, deadlines and documents there; read the project, all its steps and the dependencies of the steps led, without changing them |
-| `manager` | `projectManager` | read, write and delete the project, its steps and dependencies; create steps and dependencies; read their rooms; create tasks and documents attached to the project or its steps inside the module room; read the attached ones everywhere, write them inside the module room; read everything in the project room and its step rooms, create and write tasks, deadlines and documents there |
+| Profile | Assigned at | To the group | Grants there and below |
+|---|---|---|---|
+| `member` | project room | `members` (everyone at `projectMembers`) | read everything in the project room and its step rooms |
+| `manager` | project room | `manager` (the carrier at `projectManager`) | read everything; write the project; create and write steps and dependencies; delete dependencies; create and write documents, tasks and deadlines |
+| `lead` | step room | `lead` of the step (the carrier at `stepLead`) | read everything in the step room; write the step; create and write documents, tasks and deadlines |
+| `planReader` | project room | `participants` (the groups `members`, `manager` and every step's `lead`) | read projects, steps and dependencies, nothing else; so a step's lead reads the whole plan but not the rooms of other steps |
+| `attachedReader` | project's read room; step's read room | `members` and `manager` at the project's read room; the step's `lead` at the step's read room | read documents, renditions, images, tasks and deadlines attached to the project or step |
+| `archived` | project room, only while the project is archived | `participants` | a block: nobody taking part writes, creates or deletes in the project's rooms |
 
-Every profile except `system` also reads accounts and groups (`base:Carrier`) in the root room, so
-that people can be named as manager, member or lead.
+Rights on a whole apply to its parts, so whoever reads or writes a project reads or writes its
+steps and dependencies. Members also read the groups, memberships and assignments in the project
+room, so they see who takes part. Who is removed from `projectMembers`, `projectManager` or
+`stepLead` loses the rights from the project when the order ends. Changing a dependency needs write
+on the project, even for the lead of its successor.
 
-Each profile also lets its holders change who else holds rights, through the data:
-
-- `lead`: whoever leads a step may hand it over to someone else by changing `stepLead`;
-- `manager`: the manager names the members and may hand the project over to another manager;
-- `admin`: administers all projects, including who manages and who takes part.
-
-`system` belongs to the module's own account and is assigned by activation. It creates and deletes
-rooms, moves items into them, and sets a done step's progress and the project's status. It never
-writes tasks or documents.
+`system` belongs to the module's own account and is assigned by activation. It creates, moves and
+deletes the rooms, keeps the groups and assignments, places items in the rooms, and sets a done
+step's progress and the project's status. It never creates or writes tasks or documents. It is not
+subject to the block of the archive.
 
 ## Rooms
 
-- `projects`: the module room. Each project gets a room below it, each step a room below its
-  project's room.
-- Projects and steps lie in the project's room. A step's own room is for what is attached to the
-  step.
-- Whatever lies in a project room or step room is shared with the people of that project or step,
-  whatever its type: putting something into such a room shares it, moving it out ends that.
-- Through a room, only tasks, deadlines and documents become writable; renditions, images and other
-  modules' types stay read-only, and nothing becomes deletable. A right that holds only because of
-  the room never lets anyone move the item out.
+- `projects`: the module room. Each project gets a project room below it, each step a step room
+  below its project's room. The project, its steps and dependencies lie in the project room.
+- `projects/attached`: each project gets a read room below it, each step a read room below its
+  project's read room. Attached items lie there for reading.
+- `projects/archive`: the project room of an archived project lies below it (moving it there
+  **waits for placement rules**).
+- Whatever lies in a project room or step room is readable for the people of that project or step,
+  whatever its type: placing something in such a room shares it, ending that placement ends the
+  sharing. Only tasks, deadlines and documents become writable through a room, and only for the
+  manager and the step's lead; renditions, images and other modules' types stay read-only, and
+  nothing but dependencies becomes deletable.
 
 ## Attached tasks and documents
 
-Tasks and documents attached to a project or step through their reference `concerns` are readable
-by the project's people wherever they lie, but writable only inside the module room. Attaching an
-item from elsewhere never makes it writable. To make an item a working item of the project, use
-`fileItem`: it attaches the item and moves it into the room, and it needs write on the item. See
-[decision 0002](../decisions/0002-attached-items-writable-only-in-the-module-room.md).
+Tasks and documents attached to a project or step are readable by the project's people, but
+writable only where they are worked on in the project's rooms. Attaching an item from elsewhere
+never makes it writable. To make an item a working item of the project, use `fileItem`: it attaches
+the item and places it in the project or step room in addition to where it lies, and it needs write
+on the item. See [decision 0002](../decisions/0002-attached-items-writable-only-in-the-module-room.md).
+
+Mails and other frozen items are attached through `attachments` of the project or step: whoever
+writes the project or step and reads the item in full may share it with everyone taking part, for
+reading. See [decision 0010](../decisions/0010-attaching-shares-only-what-the-caller-reads.md).
+
+## Archived projects
+
+A project set to `archived` is closed and kept: everyone taking part keeps reading but no longer
+writes, creates or deletes in its rooms, also not objects that lie there and elsewhere. An
+administrator who also takes part in the project is blocked like everyone else. A manager of the
+project or an administrator takes it out of the archive with `reopenProject`. All of this **waits
+for the kernel**; until then setting a project to `archived` is refused.
 
 ## Known limits
 
-- The kernel's rights paths have at most three steps. Images of a document (`dms:Image`) that lies
-  outside the project's rooms are therefore readable for members and managers only when the
-  document is attached to the project itself, not to one of its steps, and not for a step's lead.
-  Images in a project room or step room are readable through the room.
-- A step room kept by `removeStep` because something still lies in it stays linked to the project.
-  Whoever may write another step of the same project and read that room can link it as that step's
-  room; this stays within the project.
-- A room an administrator creates directly below the module room passes the module's check for a
-  project's room.
-
-## Planned changes (kernel 0.12)
-
-> **Planned.** On the kernel 0.12 line the module creates groups per project and step (members,
-> managers, everyone taking part, step leads) and assigns its profiles to them at the project and
-> step rooms; nobody needs to assign `member`, `lead` or `manager` by hand any more. `planner` and
-> `admin` stay, and people who work with projects also need to read accounts (a profile
-> of the module until the kernel brings one). An administrator can repair the groups and
-> assignments of a project with one operation, and archived projects are read-only for everyone
-> taking part. This waits for kernel features still being built; details may change.
+- Items that lie only in a deleted step's read room end up directly in `projects/attached`, where
+  only the module's account reads them; a tenant administrator can fetch them from there.
+- A project whose rooms hold content of their own (documents created or filed there) cannot be
+  removed; it is kept.
+- Nobody but a tenant administrator takes an item out of a project room again once `fileItem` has
+  placed it there.
+- Room names follow the name of the project or step at its creation, not later renamings.
+- A tenant administrator who moves a step room or read room elsewhere in the room tree triggers no
+  check of the module; the room is checked again at the next change of the step.
+- An attached item with types beyond document and task, such as a mail, is readable in a read room
+  only with its document or task parts.
+- Repairing groups and assignments that drifted, with `repairAccess`, waits for the kernel; drift
+  does not heal by itself.

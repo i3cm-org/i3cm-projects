@@ -2,8 +2,11 @@
 
 The `projects` module of i3cm: projects and project steps with their own rooms, dependencies and
 milestones, rights derived from who manages, takes part in or leads something, and a Gantt chart
-in which steps are moved by drag and drop. This documentation describes version 0.4.0, which runs
-on the kernel 0.11 line. Work for the kernel 0.12 line is marked **planned**.
+in which steps are moved by drag and drop. This documentation describes version 0.5.0 for the
+kernel 0.12 line, which is under development and not released yet. Each page says per feature
+whether it is **built** or still **waits for the kernel**: some parts need kernel support for
+groups, memberships and assignments in orders, others need placement rules. Version 0.4.0, the last
+release, runs on the kernel 0.11 line only.
 
 Where to start, by what you want to do:
 
@@ -22,8 +25,10 @@ The kernel's own documentation explains objects, rooms, profiles, orders and the
 
 ## A first project with the API
 
-With a token of an account that holds the profiles `planner` and `manager` (see
-[tenant-admin/README.md](tenant-admin/README.md)) and `H="Authorization: Bearer $TOKEN"`:
+With a token of an account that holds the profiles `planner` and `admin` (see
+[tenant-admin/README.md](tenant-admin/README.md)) and `H="Authorization: Bearer $TOKEN"`. Once the
+module keeps the project's groups and assignments, which waits for the kernel, the manager named in
+the project needs no profile of its own:
 
 ```sh
 # create a project managed by yourself; the answer names the project and its room

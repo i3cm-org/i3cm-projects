@@ -8,7 +8,7 @@ the objects it stores.
 ```mermaid
 flowchart TB
   subgraph Package["Package projects-<version>.tar.gz"]
-    Decl["Declarative part (TypeScript)<br/>types, profiles, room, carrier,<br/>filters, views, texts, templates"]
+    Decl["Declarative part (TypeScript)<br/>types, profiles, rooms, carrier,<br/>filters, views, texts, templates"]
     Wasm["WebAssembly component<br/>operations and hooks (Rust)"]
     UI["Browser code<br/>&lt;projects-gantt&gt;"]
   end
@@ -28,7 +28,7 @@ flowchart TB
 | Part | Where | What it does |
 |---|---|---|
 | Types | `i3cm/types/projects.ts` | `projects:Project`, `projects:Step`, `projects:Dependency` with their references; see [developer/types.md](developer/types.md) |
-| Manifest | `i3cm/module.ts` | the room `projects`, the profiles, the module's account `projects:system`, the operations, the hooks and the named filters |
+| Manifest | `i3cm/module.ts` | the rooms `projects`, `projects/archive` and `projects/attached`, the profiles, the module's account `projects:system`, the operations, the hooks and the named filters |
 | Views | `i3cm/aspects/projects.ts` | the views *Projects*, *My steps* and *Milestones* |
 | Texts | `i3cm/i18n/{de,en}.ftl` | German and English texts of the views, the chart and its messages |
 | Templates | `i3cm/ui/projects.html` | snippets of the views and the tool page *Gantt* |
@@ -42,52 +42,93 @@ flowchart TB
    of the module, or plain object writes through the API.
 2. The kernel checks the caller's rights for every write against the profiles.
 3. Before the order commits, the module's hooks of phase `commit` run on its end state and check
-   the schedule rules and the room links ([developer/hooks.md](developer/hooks.md)). One broken
+   the schedule rules and the room rules ([developer/hooks.md](developer/hooks.md)). One broken
    rule refuses the whole order.
 4. Hooks of phase `after` and filter hooks settle derived values in the same order: the progress
-   of a done step and the status of the project.
+   of a done step, the status of the project and the placement of attached items (and, once the
+   kernel supports it, the groups, memberships and assignments of the project).
 5. The order commits as one transaction; every changed object gets a new version.
 
 Because the rules sit in hooks on the end state, they hold for every way of writing: an operation,
 the chart, a direct `PATCH`, a file written through the file system. The operations add what a
-single write cannot do: creating rooms, checking a cycle before the dependency exists, moving
-attached items, and cleaning up rooms when steps or projects go.
+single write cannot do: creating rooms, checking a cycle before the dependency exists, moving a
+step with its rooms to another project, placing items in a project's rooms, and cleaning up rooms
+when steps or projects go.
 
-## Rooms and rights (built)
+## Rooms
 
-The module owns one room, `projects`. Each project gets a room below it, each step a room below
-the project's room. Projects and steps lie in the project's room; a step's own room is for what is
-attached to the step.
+The module owns three rooms: `projects`, `projects/archive` and `projects/attached`.
 
-Rights come from profiles whose conditions follow the data: who is named in `projectManager`,
-`projectMembers` or `stepLead`, directly or through a group. On top of that, whatever lies in a
-project room or a step room is shared with the people of that project or step. The details are in
-[tenant-admin/README.md](tenant-admin/README.md).
+```text
+projects                  module room
+├── <project>             project room: the project, its steps and dependencies, the
+│   │                     project's own documents and tasks
+│   ├── <step>            step room: what belongs to the step
+│   └── <step>
+├── archive               archived project rooms lie below it
+└── attached              root of the read rooms
+    └── <project>         read room of the project: items attached to it
+        └── <step>        read room of the step: items attached to it
+```
 
-The module's account `projects:system` creates and deletes the rooms and moves attached items. It
-acts only inside operations that have checked the caller first, and inside hooks.
+- **Built:** `createProject` creates the project room below `projects` and the read room below
+  `projects/attached`; `addStep` creates the step room below the project room and the step's read
+  room below the project's read room. Only the module's account links these rooms
+  (`room`, `attachedRoom`), and `checkSchedule` checks on every order that each lies where it
+  belongs ([developer/hooks.md](developer/hooks.md#room-rules)).
+- The read rooms lie in a branch of their own because rights flow down the room tree: below the
+  project room, the manager's write would reach what is only attached. Attached items stay
+  readable only ([decision 0002](decisions/0002-attached-items-writable-only-in-the-module-room.md)).
+- An item lies in several rooms at once. Filing an item into a project (`fileItem`) places it in
+  the project or step room in addition to where it lies; attaching it places it in a read room.
 
-## Planned: rights through room assignments (kernel 0.12)
+## Rights
 
-> **Planned.** The kernel 0.12 line drops conditions on profiles. Rights then come only from
-> profiles assigned to groups at rooms, and they flow down the room tree. Version 0.4.0 does not
-> load on that line. The design for it is decided but not built yet; it waits for kernel features
-> that are still being built. See [decision 0008](decisions/0008-rights-through-room-assignments.md).
+Profiles carry no conditions on the kernel 0.12 line. Rights come from profiles assigned to groups
+at rooms, and they flow down the room tree; rights on a whole apply to its parts. See
+[decision 0008](decisions/0008-rights-through-room-assignments.md).
 
-The planned design, in short:
+- Each project room holds the groups `members`, `manager` and `participants` (everyone taking
+  part: `members`, `manager` and the `lead` group of every step); each step room holds a group
+  `lead`. Their memberships follow `projectMembers`, `projectManager` and `stepLead`.
+- The module's account assigns the profiles `member`, `manager`, `lead`, `planReader`,
+  `attachedReader` and, while a project is archived, the block `archived` to these groups at the
+  project room, the step rooms and the read rooms. The table is in
+  [tenant-admin/README.md](tenant-admin/README.md#who-gets-which-profile).
+- The tenant administrator assigns only `planner`, `admin` and `directory`.
 
-- Each project room gets groups for its members, its managers and everyone taking part, and each
-  step room a group for the step's lead; the module creates them and keeps their memberships in
-  line with `projectManager`, `projectMembers` and `stepLead`.
-- Profiles are assigned to these groups at the project room and the step rooms, so a step's lead
-  reaches the step room but not the rooms of other steps. Rights on a project apply to its steps
-  and dependencies.
-- Tasks and documents attached to a project or step are filed by a rule of the kernel into a read
-  room of that project or step. Frozen mails and documents are attached from the project's side.
-- Removing a project archives it first: its room moves below an archive branch and a lock makes it
-  read-only for everyone taking part; it can be reopened. A plain delete is refused.
-- New operations move a step to another project and repair a project's groups and assignments.
-- The reference `stepRooms`, which exists only to carry rights, goes away.
+**Built:** the profiles, the rooms and the module's account with the rights it needs. **Waits for
+the kernel** (support for groups, memberships and assignments in orders): creating the groups,
+keeping their memberships and assigning the profiles (`settleAccess`), the full reconciliation
+(`repairAccess`, and `upgradeAccess` after an upgrade), and the rule that a project is created only
+with the caller or one of its groups as manager. Until then the module's profiles reach nobody
+through the data; only `planner`, `admin` and `directory` take effect.
+
+The module's account `projects:system` creates, moves and deletes the rooms and places and removes
+items. It acts only inside operations that have checked the caller first, and inside hooks
+([decision 0009](decisions/0009-check-the-caller-first-then-act-as-the-module.md)).
+
+## Attaching
+
+- **Frozen items**, such as an imported mail, can no longer change their own references. Projects
+  and steps therefore hold a reference `attachments` on their side. Whoever writes the project or
+  step and reads every readable part of the item may attach it; the hook `settleAttachments` places
+  it in the read room and ends that placement on unlink. **Built.** See
+  [decision 0010](decisions/0010-attaching-shares-only-what-the-caller-reads.md).
+- **Tasks and documents** point to a project or step through their own reference `concerns`.
+  Placing them in the read room is the job of the kernel's placement rules `attachedDocument` and
+  `attachedTask`. **Waits for placement rules;** until then an item attached through `concerns` is
+  shared with the project only when `fileItem` places it in the project or step room.
+
+## Archive
+
+A project with the status `archived` is closed and kept: its room lies below `projects/archive`,
+and the block `archived` at `participants` keeps everyone taking part from writing, creating and
+deleting there. The status is built and the room check already expects the archive branch. Moving
+the room there is the placement rule `archiveProject` (**waits for placement rules**), and the
+block and `reopenProject` need assignments in orders (**wait for the kernel**). Until then setting
+a project to `archived` is refused with `projects.foreign_room`, because its room is not where an
+archived project's room belongs.
 
 ## Limits by design
 

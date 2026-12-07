@@ -1,6 +1,6 @@
 # 0008 — On the kernel 0.12 line, rights come from groups and assignments at the project's rooms
 
-- Status: accepted (not yet built)
+- Status: accepted, partly built
 - Date: 2026-12-07
 
 ## Context
@@ -59,3 +59,13 @@ before release. The design
 depends on kernel features of the 0.12 line that are specified but still being built: creating
 rooms, groups, memberships and assignments from module code within an order, filing rules, the
 origin of each filing, and locks.
+
+**State in version 0.5.0.** Built: the types (read rooms, `attachments`, the status `archived`,
+`stepRooms` gone), the profiles without conditions, the rooms `projects/archive` and
+`projects/attached`, the creation of the project's and steps' rooms, `moveStep`, `fileItem` placing
+instead of moving, attaching frozen items through `attachments`
+([0010](0010-attaching-shares-only-what-the-caller-reads.md)), and the room checks. Waiting for kernel
+support for groups, memberships and assignments in orders: the groups and assignments of points 1
+and 2, the block and reopening of point 6, the removal through the archive, the repair of point 7
+and the checks of point 8. Waiting for placement rules: filing attached items into the read rooms
+(point 4) and moving an archived project's room.

@@ -17,5 +17,7 @@ the kernel's [decisions](https://github.com/i3cm-org/i3cm-base/tree/main/docs/de
 | [0005](0005-chart-saves-one-order-and-never-retries.md) | The Gantt chart saves a draft as one order and never retries by itself | accepted |
 | [0006](0006-project-status-follows-steps-only-to-done.md) | The project status follows its steps only towards done and back to active | accepted |
 | [0007](0007-calendar-days-and-finish-to-start.md) | Dates are calendar days, dependencies are finish to start | accepted |
-| [0008](0008-rights-through-room-assignments.md) | On the kernel 0.12 line, rights come from groups and assignments at the project's rooms | accepted, not yet built |
+| [0008](0008-rights-through-room-assignments.md) | On the kernel 0.12 line, rights come from groups and assignments at the project's rooms | accepted, partly built |
 | [0009](0009-check-the-caller-first-then-act-as-the-module.md) | Operations check the caller's rights first, then act as the module, and refuse with 404 | accepted |
+| [0010](0010-attaching-shares-only-what-the-caller-reads.md) | Attaching shares only what the caller reads | accepted |
+| [0011](0011-strays-from-a-deleted-steps-read-room-go-to-projects-attached.md) | Strays from a deleted step's read room go to projects/attached | accepted |

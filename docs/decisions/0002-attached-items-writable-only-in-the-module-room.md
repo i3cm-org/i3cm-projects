@@ -1,7 +1,7 @@
 # 0002 — Attached tasks and documents are readable everywhere but writable only in the module room
 
 - Status: accepted
-- Date: 2026-11-28
+- Date: 2026-11-28 (update for version 0.5.0 2026-12-07)
 
 ## Context
 
@@ -28,3 +28,9 @@ item from elsewhere (another department's document, a private task) writable for
 Attaching is safe for the owner of an item. Who wants the project to work on an item moves it in,
 with the right to do so. The rule costs a room restriction on the write rights of `lead` and
 `manager`.
+
+**Update for version 0.5.0.** The decision stands. On the kernel 0.12 line attached items are read
+in the read rooms of the project and its steps, which lie in a branch of their own so that the
+write rights at the project room do not reach them ([0008](0008-rights-through-room-assignments.md)).
+`fileItem` places the item in the project or step room in addition to where it lies, instead of
+moving it.

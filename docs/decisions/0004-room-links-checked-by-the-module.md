@@ -1,7 +1,7 @@
 # 0004 — Links between projects, steps and rooms are checked by the module
 
 - Status: accepted
-- Date: 2026-12-03
+- Date: 2026-12-03 (update for version 0.5.0 2026-12-07)
 
 ## Context
 
@@ -30,3 +30,10 @@ The module's rooms stay the only rooms its rights reach, whoever writes. The che
 room link. The part that guards `stepRooms` goes away with that reference on the kernel 0.12 line;
 the remaining checks stay as a second line next to the kernel's protection of room references
 ([0008](0008-rights-through-room-assignments.md)).
+
+**Update for version 0.5.0.** With `stepRooms` gone, the check guards the four room references
+`room` and `attachedRoom` of projects and steps: a project's room lies directly below `projects`
+(below `projects/archive` exactly while the project is archived), its read room directly below
+`projects/attached`, a step's room and read room directly below those of its project, and each
+room is the room of one project or step only. The rules are listed in
+[developer/hooks.md](../developer/hooks.md#room-rules).

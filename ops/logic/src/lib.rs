@@ -880,8 +880,8 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let step_sys = sys.get(id)?;
     let project = sys.get(&project_id)?;
     let project_room = one_ref(&project, "room").ok_or("project has no project room")?;
-    // what lies only in the step's read room goes where only the carrier reads it: placing it in
-    // the project's read room would widen who reads it
+    // what lies only in the step's read room goes where only the carrier reads it: in the
+    // project's read room it would become a project attachment that nothing links any more
     let attached_root = module_room(sys.as_ref(), ROOM_ATTACHED)?;
     let own_rooms: Vec<(String, Option<String>)> = [
         (one_ref(&step_sys, "room"), Some(project_room)),

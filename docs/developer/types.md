@@ -5,17 +5,21 @@ The module declares three types in the namespace `projects:` (`i3cm/types/projec
 references and decorators work in general is in the kernel's
 [types.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/developer/types.md).
 
+All three types carry `@noFreeze`: a plan is a living record. A project that is closed and kept
+gets the status `archived` instead of being frozen.
+
 ## `projects:Project`
 
 | Attribute or reference | Type | Meaning |
 |---|---|---|
 | `name` | string, indexed | required |
 | `description` | Markdown text | optional |
-| `status` | `planned`, `active`, `on_hold`, `done`, `cancelled`, indexed | required; becomes `done` when its steps are finished and `active` again when that no longer holds, see [hooks.md](hooks.md#project-status) |
-| `room` | reference to `base:Room`, end `roomProject`, `0..1` | the project's own room; one room belongs to at most one project |
+| `status` | `planned`, `active`, `on_hold`, `done`, `cancelled`, `archived`, indexed | required; becomes `done` when its steps are finished and `active` again when that no longer holds, see [hooks.md](hooks.md#project-status); `archived`: closed and kept, nobody taking part writes in its rooms any more ([architecture.md](../architecture.md#archive)) |
+| `room` | reference to `base:Room`, end `roomProject`, `0..1` | the project room, below `projects` (below `projects/archive` while archived); set by the module only |
+| `attachedRoom` | reference to `base:Room`, end `attachedOfProject`, `0..1` | the project's read room below `projects/attached`, where attached items lie for reading; set by the module only |
 | `projectManager` | reference to a carrier (account or group), end `managedProjects` | who manages the project; required |
 | `projectMembers` | references to carriers, end `projectMemberships` | who takes part |
-| `stepRooms` | references to `base:Room`, end `stepRoomProject`, `0..1` each | the rooms of the project's steps, kept by the module; they carry the rights to what lies in a step room (**planned** to be removed on kernel 0.12) |
+| `attachments` | references to any object, end `attachedToProjects` | items shared with the project for reading, frozen ones (a mail) included; see [operations.md](operations.md#attaching) |
 
 ## `projects:Step`
 
@@ -29,7 +33,13 @@ references and decorators work in general is in the kernel's
 | `status` | `planned`, `active`, `done`, `cancelled`, indexed | required |
 | `progress` | integer, percent | 0 to 100; set to 100 when the step becomes done |
 | `stepLead` | reference to a carrier, end `ledSteps` | who leads the step |
-| `room` | reference to `base:Room`, end `roomStep`, `0..1` | the step's own room, for what is attached to the step |
+| `room` | reference to `base:Room`, end `roomStep`, `0..1` | the step room, directly below the project room; set by the module only |
+| `attachedRoom` | reference to `base:Room`, end `attachedOfStep`, `0..1` | the step's read room, directly below the project's read room; set by the module only |
+| `attachments` | references to any object, end `attachedToSteps` | items shared with the step for reading, as at the project |
+
+The four room references are required: the operation that creates a project or step sets them in
+the same order. The reference `stepRooms` of version 0.4.0 is gone; the room tree alone links a
+project to the rooms of its steps.
 
 ## `projects:Dependency`
 
@@ -51,21 +61,20 @@ full set of rules is in [hooks.md](hooks.md#schedule-rules).
 | `openSteps` | `projects:Step` | `status in ('planned', 'active')` |
 | `doneSteps` | `projects:Step` | `status = 'done'` |
 | `closedSteps` | `projects:Step` | `status in ('done', 'cancelled')`; offered for views, the module does not use it |
+| `archivedProjects` | `projects:Project` | `status = 'archived'`; offered for views |
 
 `openSteps` and `doneSteps` also drive hooks ([hooks.md](hooks.md#project-status)).
 
 ## Attached tasks and documents
 
-The module declares no reference of its own to tasks or documents. Tasks (`tasks:Task`,
-`tasks:Deadline`) and documents (`dms:Document`, `dms:Rendition`) carry their own reference
-`concerns`, which may point to a project or a step. The views show them in the tabs *Tasks* and
-*Documents*; [operations.md](operations.md#fileitem) explains `fileItem`, which attaches an item and
-moves it into the right room in one call.
+Tasks (`tasks:Task`, `tasks:Deadline`) and documents (`dms:Document`, `dms:Rendition`) carry their
+own reference `concerns`, which may point to a project or a step. The views show them in the tabs
+*Tasks* and *Documents*. An item that can no longer change its own references, because it is
+frozen, is attached from the project's or step's side through `attachments` instead.
 
-## Planned changes (kernel 0.12)
-
-> **Planned.** `stepRooms` goes away; the project room becomes the only link between a project and
-> the rooms of its steps. Projects get the status `archived`. Projects and steps get a reference
-> `attachments` for frozen mails and documents, which cannot point to the project themselves, and
-> a reference to their read room for attached items. The roles stay the references
-> `projectManager`, `projectMembers` and `stepLead`. Names may change until it is built.
+- Items linked at `attachments` are placed in the read room of the project or step by the hook
+  `settleAttachments` (**built**).
+- Items linked through `concerns` are placed in the read room by the kernel's placement rules
+  `attachedDocument` and `attachedTask` (**waits for placement rules**).
+- [operations.md](operations.md#fileitem) explains `fileItem`, which attaches an item and also
+  places it in the project or step room, where the project's people work on it.
