@@ -3,15 +3,16 @@
 //! kernel's connection.
 //!
 //! Every operation first acts in the caller's identity and checks the caller's rights there. Only
-//! then does it switch to the module's carrier `projects:system`, and only to create and delete
-//! rooms, to move items and to read what a check needs. Everything runs in one order: all or
-//! nothing. The hooks read as the carrier and write a done step's progress and the project status
-//! as the carrier.
+//! then does it switch to the module's carrier `projects:system`, and only for what the caller may
+//! not do directly: create, move and delete rooms, place and remove items, delete steps, and read
+//! what a check needs. Everything runs in one order: all or nothing. The hooks read as the carrier
+//! and write a done step's progress, the project status and the placements of attached items as
+//! the carrier.
 //!
 //! Rights are asked with `may` before anything is written; `createProject` asks nothing, there the
 //! kernel decides on the creation in the caller's identity. A failed `order` aborts the whole order
 //! even if the code catches the error, so nothing here tries a write to find out whether it works.
-//! Schedule rules are checked on the end state of an order (phase `commit`).
+//! Schedule and room rules are checked on the end state of an order (phase `commit`).
 
 use chrono::{Duration, NaiveDate};
 use serde_json::{Map, Value, json};
@@ -24,12 +25,14 @@ pub const CARRIER: &str = "projects:system";
 pub const PROJECT: &str = "projects:Project";
 pub const STEP: &str = "projects:Step";
 pub const DEPENDENCY: &str = "projects:Dependency";
-/// The reference from a project to the rooms of its steps, which the rights over `_room` run over.
-const STEP_ROOMS: &str = "projects:Project.stepRooms";
+/// The module's rooms, by the names `rooms()` answers.
+const ROOM_PROJECTS: &str = "projects";
+const ROOM_ARCHIVE: &str = "projects/archive";
+const ROOM_ATTACHED: &str = "projects/attached";
 const DOCUMENT: &str = "dms:Document";
 const TASK: &str = "tasks:Task";
-/// Explicit types an item may carry and still be moved into a project room.
-const MOVABLE: [&str; 4] = [
+/// Explicit types an item may carry and still be placed into a project or step room.
+const PLACEABLE: [&str; 4] = [
     "dms:Document",
     "dms:Rendition",
     "tasks:Task",
@@ -66,7 +69,7 @@ pub trait Host {
 fn status_of(id: &str) -> u16 {
     match id {
         "projects.not_permitted" => 404,
-        "projects.dependency_exists" => 409,
+        "projects.dependency_exists" | "projects.rooms_not_empty" => 409,
         "projects.schedule_violated"
         | "projects.dependency_cycle"
         | "projects.too_many_dependencies"
@@ -101,10 +104,11 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "createProject" => create_project(host, params),
         "addStep" => add_step(host, params),
         "addDependency" => add_dependency(host, params),
+        "moveStep" => move_step(host, params),
         "removeStep" => remove_step(host, params),
         "removeProject" => remove_project(host, params),
         "fileItem" => file_item(host, params),
-        "linkStepRooms" => link_step_rooms(host, params),
+        "settleAttachments" => settle_attachments(host, params),
         "checkSchedule" => check_schedule_hook(host, params),
         "onStepDone" => on_step_done(host, params),
         "settleProject" => settle_project_hook(host, params),
@@ -156,19 +160,68 @@ fn carries(view: &Value, t: &str) -> bool {
         .is_some_and(|a| a.iter().any(|p| p["type"] == t))
 }
 
-/// Whether an item may be moved into a project room by the carrier: only the types it may move,
-/// and not a part of another object.
-fn movable(view: &Value) -> bool {
-    explicit_types(view)
-        .iter()
-        .all(|t| MOVABLE.contains(&t.as_str()))
+/// Whether an item may be placed into a project or step room by the carrier: only the types it may
+/// place there (otherwise every member would read the other parts through `read *`), and not a part
+/// of another object.
+fn placeable(view: &Value) -> bool {
+    only_placeable_types(view)
         && view["references"]["parent"]
             .as_array()
             .is_none_or(|a| a.is_empty())
 }
 
+fn only_placeable_types(view: &Value) -> bool {
+    explicit_types(view)
+        .iter()
+        .all(|t| PLACEABLE.contains(&t.as_str()))
+}
+
 fn room_of(view: &Value) -> Option<String> {
     view["room"].as_str().map(String::from)
+}
+
+/// The rooms an object lies in, as the handle sees them (`rooms`, else the first room).
+fn rooms_of(view: &Value) -> Vec<String> {
+    match view["rooms"].as_array() {
+        Some(a) => a
+            .iter()
+            .filter_map(|r| r.as_str().map(String::from))
+            .collect(),
+        None => room_of(view).into_iter().collect(),
+    }
+}
+
+/// The ID of one of the module's rooms, if the tenant has it.
+fn module_room(sys: &dyn Host, name: &str) -> Result<Option<String>, String> {
+    Ok(sys.rooms()?[name].as_str().map(String::from))
+}
+
+fn need_module_room(sys: &dyn Host, name: &str) -> Result<String, String> {
+    module_room(sys, name)?.ok_or_else(|| format!("module room {name} is missing"))
+}
+
+/// Everything that lies directly in a room as the handle sees it: the objects (page by page) and
+/// the child rooms.
+fn room_listing(sys: &dyn Host, room: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    let ids = |v: &Value, k: &str| -> Vec<String> {
+        v[k].as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x["id"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let first = sys.room_children(room, PAGE, "")?;
+    let rooms = ids(&first, "rooms");
+    let mut objects = ids(&first, "objects");
+    let mut next = first["next"].as_str().map(String::from);
+    while let Some(cursor) = next.filter(|c| !c.is_empty()) {
+        let page = sys.room_children(room, PAGE, &cursor)?;
+        objects.extend(ids(&page, "objects"));
+        next = page["next"].as_str().map(String::from);
+    }
+    Ok((objects, rooms))
 }
 
 /// All IDs at a reference end, page by page.
@@ -283,14 +336,6 @@ fn with_versions(ops: Value, expect: Option<Map<String, Value>>) -> Value {
         Some(m) => json!({ "ops": ops, "expectVersions": m }),
         None => ops,
     }
-}
-
-/// Whether a room holds nothing: no object, no child room, as the carrier sees it.
-fn room_empty(sys: &dyn Host, room: &str) -> Result<bool, String> {
-    let c = sys.room_children(room, 1, "")?;
-    let none = |k: &str| c[k].as_array().is_none_or(|a| a.is_empty());
-    let next = c["next"].as_str().is_some_and(|n| !n.is_empty());
-    Ok(none("objects") && none("rooms") && c["roomsMore"] != true && !next)
 }
 
 fn get_kind(host: &dyn Host, id: &str, t: &str, param: &str) -> Result<Value, String> {
@@ -518,59 +563,10 @@ fn create_room(
         .ok_or_else(|| "order returned no room".to_string())
 }
 
-/// The project a step room is linked to through `Project.stepRooms`, if any.
-fn step_room_project(sys: &dyn Host, room: &str) -> Result<Option<String>, String> {
-    Ok(sys.ends(room, "stepRoomProject", 0, 1)?.into_iter().next())
-}
-
-/// Operations that link a step room to `project` through `Project.stepRooms`, first ending a link to
-/// another project; none if it is linked to `project` already.
-fn link_step_room_ops(sys: &dyn Host, room: &str, project: &str) -> Result<Vec<Value>, String> {
-    match step_room_project(sys, room)? {
-        Some(p) if p == project => Ok(vec![]),
-        Some(other) => Ok(vec![
-            json!({ "op": "unlink", "id": other, "end": "stepRooms", "target": room }),
-            json!({ "op": "link", "reference": STEP_ROOMS, "from": project, "to": room }),
-        ]),
-        None => Ok(vec![
-            json!({ "op": "link", "reference": STEP_ROOMS, "from": project, "to": room }),
-        ]),
-    }
-}
-
-/// A step was linked to or unlinked from a project: its room follows, so that the rights over
-/// `stepRooms` name the step's current project. A step without a room, or one that is gone, changes
-/// nothing; so does a room that already points where it should.
-fn follow_step_room(
-    sys: &dyn Host,
-    step_id: &str,
-    project: &str,
-    linked: bool,
-) -> Result<(), String> {
-    let step = match sys.get(step_id) {
-        Ok(v) => v,
-        Err(e) if is_not_found(&e) => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let Some(room) = one_ref(&step, "room") else {
-        return Ok(());
-    };
-    let ops = if linked {
-        link_step_room_ops(sys, &room, project)?
-    } else if step_room_project(sys, &room)?.as_deref() == Some(project) {
-        vec![json!({ "op": "unlink", "id": project, "end": "stepRooms", "target": room })]
-    } else {
-        vec![]
-    };
-    if !ops.is_empty() {
-        sys.order(&Value::Array(ops))?;
-    }
-    Ok(())
-}
-
 /// `createProject`: `name`, `projectManager`, optional `status` (default `planned`) and
-/// `projectMembers` (one ID or a list). Creates the project as the caller, then its room below the
-/// module room as the carrier, and moves the project into it. Returns `{project, room}`.
+/// `projectMembers` (one ID or a list). Creates the project as the caller, then as the carrier its
+/// project room below `projects` and its read room below `projects/attached`, and moves the project
+/// into its project room. Returns `{project, room}`.
 pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let name =
         param_str(params, "name").ok_or_else(|| bad_params("name", "give the project a name"))?;
@@ -582,7 +578,7 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     })?;
     let status = param_str(params, "status").unwrap_or("planned");
     let mut ops = vec![
-        json!({ "op": "create", "ref": "p", "room": "projects", "types": { PROJECT: { "name": name, "status": status } } }),
+        json!({ "op": "create", "ref": "p", "room": ROOM_PROJECTS, "types": { PROJECT: { "name": name, "status": status } } }),
         json!({ "op": "link", "reference": "projects:Project.projectManager", "from": "p", "to": manager }),
     ];
     for m in ids_param(params, "projectMembers")? {
@@ -594,15 +590,19 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         .ok_or("order returned no project")?
         .to_string();
     let sys = host.system()?;
-    let module_room = sys.rooms()?["projects"]
-        .as_str()
-        .ok_or("module room projects is missing")?
-        .to_string();
+    let projects_room = need_module_room(sys.as_ref(), ROOM_PROJECTS)?;
+    let attached_root = need_module_room(sys.as_ref(), ROOM_ATTACHED)?;
     let room = create_room(
         sys.as_ref(),
         name,
-        &module_room,
+        &projects_room,
         &[("projects:Project.room", &project)],
+    )?;
+    create_room(
+        sys.as_ref(),
+        name,
+        &attached_root,
+        &[("projects:Project.attachedRoom", &project)],
     )?;
     sys.order(&json!([{ "op": "move", "id": project, "room": room }]))?;
     Ok(json!({ "project": project, "room": room }))
@@ -610,8 +610,8 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
 
 /// `addStep`: `project`, `name`, `start`, `finish`, optional `status` (default `planned`),
 /// `milestone` and `stepLead`. The caller needs write on the project. Creates the step in the
-/// project's room and a room for it below the project room, linked to the project through
-/// `stepRooms`. Returns `{step, room}`.
+/// project room, then as the carrier its step room below the project room and its read room below
+/// the project's read room. Returns `{step, room}`.
 pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let project_id = param_str(params, "project")
         .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
@@ -655,13 +655,20 @@ pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         .ok_or("order returned no step")?
         .to_string();
     let sys = host.system()?;
-    let project_room =
-        one_ref(&sys.get(project_id)?, "room").ok_or("project has no project room")?;
+    let p = sys.get(project_id)?;
+    let project_room = one_ref(&p, "room").ok_or("project has no project room")?;
+    let project_read = one_ref(&p, "attachedRoom").ok_or("project has no read room")?;
     let room = create_room(
         sys.as_ref(),
         name,
         &project_room,
-        &[("projects:Step.room", &step), (STEP_ROOMS, project_id)],
+        &[("projects:Step.room", &step)],
+    )?;
+    create_room(
+        sys.as_ref(),
+        name,
+        &project_read,
+        &[("projects:Step.attachedRoom", &step)],
     )?;
     Ok(json!({ "step": step, "room": room }))
 }
@@ -747,10 +754,82 @@ fn reaches(sys: &dyn Host, from: &str, target: &str) -> Result<bool, String> {
     Ok(false)
 }
 
-/// `removeStep`: `id`. The caller needs write on the project and delete on the step. Deletes the
-/// step with its dependencies, moves the attached items that lie in the step room and may be moved
-/// into the project room, and deletes the step room if it is then empty. Returns
-/// `{deletedRoom, keptRoom}`.
+fn archived(project: &Value) -> bool {
+    attr_str(project, PROJECT, "status") == Some("archived")
+}
+
+/// `moveStep`: `step`, `project` (the project it moves to), optional `expectVersions`. The caller
+/// needs write on both projects; neither may be archived, and the step must have no dependency.
+/// As the carrier: the step's own placement moves from the old project room into the new one, its
+/// `stepProject` is relinked, and its step room and read room are hung below the new project's
+/// rooms with everything in them. Returns `{step, project, room}`.
+pub fn move_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let step_id = param_str(params, "step")
+        .ok_or_else(|| bad_params("step", "give the ID of the step to move"))?;
+    let new_id = param_str(params, "project")
+        .ok_or_else(|| bad_params("project", "give the ID of the project the step moves to"))?;
+    let step = get_kind(host, step_id, STEP, "step")?;
+    let old_id = one_ref(&step, "stepProject").ok_or("step has no project")?;
+    let new_project = get_kind(host, new_id, PROJECT, "project")?;
+    let expect = expected(params, &[step_id, old_id.as_str(), new_id])?;
+    let hint = "moving a step to another project needs write on both projects";
+    require(host, &old_id, "write", hint)?;
+    require(host, new_id, "write", hint)?;
+    let sys = host.system()?;
+    let step_sys = sys.get(step_id)?;
+    let room = one_ref(&step_sys, "room");
+    if old_id == new_id {
+        return Ok(json!({ "step": step_id, "project": new_id, "room": room }));
+    }
+    let old_project = sys.get(&old_id)?;
+    for (id, p) in [(old_id.as_str(), &old_project), (new_id, &new_project)] {
+        if archived(p) {
+            return Err(error(
+                "projects.not_permitted",
+                "the project is archived",
+                json!({ "id": id, "art": "write" }),
+                "reopen the project first; nothing moves into or out of an archived project",
+            ));
+        }
+    }
+    if !sys.ends(step_id, "predecessorLinks", 0, 1)?.is_empty()
+        || !sys.ends(step_id, "successorLinks", 0, 1)?.is_empty()
+    {
+        return Err(violation(
+            step_id,
+            "project",
+            None,
+            None,
+            "remove the step's dependencies before moving it to another project",
+        ));
+    }
+    let new_sys = sys.get(new_id)?;
+    let old_room = one_ref(&old_project, "room").ok_or("project has no project room")?;
+    let new_room = one_ref(&new_sys, "room").ok_or("project has no project room")?;
+    let new_read = one_ref(&new_sys, "attachedRoom").ok_or("project has no read room")?;
+    // the own placement first, so that the step never lies in no room; the old project's room no
+    // longer holds it afterwards, or its manager would still write it
+    let mut ops = vec![
+        json!({ "op": "move", "id": step_id, "room": new_room, "from": old_room }),
+        json!({ "op": "unlink", "id": step_id, "end": "stepProject", "target": old_id }),
+        json!({ "op": "link", "reference": "projects:Step.stepProject", "from": step_id, "to": new_id }),
+    ];
+    // room operations last
+    if let Some(r) = &room {
+        ops.push(json!({ "op": "move", "id": r, "room": new_room }));
+    }
+    if let Some(r) = one_ref(&step_sys, "attachedRoom") {
+        ops.push(json!({ "op": "move", "id": r, "room": new_read }));
+    }
+    sys.order(&with_versions(Value::Array(ops), expect))?;
+    Ok(json!({ "step": step_id, "project": new_id, "room": room }))
+}
+
+/// `removeStep`: `id`. The caller needs write on the project. As the carrier: what lies only in the
+/// step room or the step's read room is placed into the project room or the project's read room,
+/// rooms below them are hung there as well; the dependencies whose predecessor the step is, the
+/// step (its own dependencies are parts of it and go with it), its read room and its step room are
+/// deleted. Returns `{done, deletedRoom, moved, removedDependencies}`.
 pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the step"))?;
     let step = get_kind(host, id, STEP, "id")?;
@@ -761,55 +840,71 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "write",
         "ask the project's manager to remove the step",
     )?;
-    require(
-        host,
-        id,
-        "delete",
-        "ask the project's manager to remove the step",
-    )?;
-    let outgoing = all_ends(host, id, "successorLinks")?;
-    let incoming = all_ends(host, id, "predecessorLinks")?;
+    let sys = host.system()?;
+    let outgoing = all_ends(sys.as_ref(), id, "successorLinks")?;
+    let incoming = all_ends(sys.as_ref(), id, "predecessorLinks")?;
     let mut checked: Vec<&str> = vec![id];
     checked.extend(outgoing.iter().map(String::as_str));
     checked.extend(incoming.iter().map(String::as_str));
     let expect = expected(params, &checked)?;
-    let mut items = all_ends(host, id, "documents")?;
-    items.extend(all_ends(host, id, "relatedTasks")?);
-    let mut ops: Vec<Value> = outgoing
-        .iter()
-        .map(|d| json!({ "op": "delete", "id": d }))
-        .collect();
-    // the incoming dependencies are parts of the step and go with it
-    ops.push(json!({ "op": "delete", "id": id }));
-    let sys = host.system()?;
-    let step_room = one_ref(&sys.get(id)?, "room");
-    let project_room =
-        one_ref(&sys.get(&project_id)?, "room").ok_or("project has no project room")?;
-    host.order(&with_versions(Value::Array(ops), expect))?;
-    // the project's status follows from the filter hooks of the deleted step
-    let Some(room) = step_room else {
-        return Ok(json!({ "deletedRoom": null, "keptRoom": null }));
-    };
-    let mut moves = vec![];
-    for item in items {
-        let view = sys.get(&item)?;
-        if room_of(&view).as_deref() == Some(room.as_str()) && movable(&view) {
-            moves.push(json!({ "op": "move", "id": item, "room": project_room }));
+    let step_sys = sys.get(id)?;
+    let project = sys.get(&project_id)?;
+    let project_room = one_ref(&project, "room").ok_or("project has no project room")?;
+    let project_read = one_ref(&project, "attachedRoom");
+    let own_rooms: Vec<(String, Option<String>)> = [
+        (one_ref(&step_sys, "room"), Some(project_room)),
+        (one_ref(&step_sys, "attachedRoom"), project_read),
+    ]
+    .into_iter()
+    .filter_map(|(r, to)| r.map(|r| (r, to)))
+    .collect();
+    let gone: BTreeSet<&str> = checked.iter().copied().collect();
+    let own: BTreeSet<&str> = own_rooms.iter().map(|(r, _)| r.as_str()).collect();
+    let (mut places, mut room_moves, mut deletes) = (vec![], vec![], vec![]);
+    let mut seen = BTreeSet::new();
+    for (room, to) in &own_rooms {
+        let (objects, rooms) = room_listing(sys.as_ref(), room)?;
+        for obj in objects {
+            if gone.contains(obj.as_str()) || !seen.insert(obj.clone()) {
+                continue;
+            }
+            let view = sys.get(&obj)?;
+            let stays = rooms_of(&view).iter().any(|r| !own.contains(r.as_str()));
+            if let (false, Some(to)) = (stays, to) {
+                places.push(json!({ "op": "place", "id": obj, "room": to }));
+            }
         }
+        for child in rooms {
+            if let (false, Some(to)) = (own.contains(child.as_str()), to) {
+                room_moves.push(json!({ "op": "move", "id": child, "room": to }));
+            }
+        }
+        deletes.push(json!({ "op": "delete", "id": room }));
     }
-    if !moves.is_empty() {
-        sys.order(&Value::Array(moves))?;
-    }
-    if room_empty(sys.as_ref(), &room)? {
-        sys.order(&json!([{ "op": "delete", "id": room }]))?;
-        return Ok(json!({ "deletedRoom": room, "keptRoom": null }));
-    }
-    Ok(json!({ "deletedRoom": null, "keptRoom": room }))
+    let moved = places.len() + room_moves.len();
+    let mut ops = places;
+    ops.extend(outgoing.iter().map(|d| json!({ "op": "delete", "id": d })));
+    ops.push(json!({ "op": "delete", "id": id }));
+    ops.extend(room_moves);
+    ops.extend(deletes);
+    sys.order(&with_versions(Value::Array(ops), expect))?;
+    // the project's status follows from the filter hooks of the deleted step
+    Ok(json!({
+        "done": true,
+        "deletedRoom": one_ref(&step_sys, "room"),
+        "moved": moved,
+        "removedDependencies": outgoing.len(),
+    }))
 }
 
-/// `removeProject`: `id`. The caller needs delete on the project. Deletes the project with its
-/// steps and dependencies, then every step room and the project room that is empty; rooms that
-/// still hold something are kept. Returns `{deletedRooms, keptRooms}`.
+/// Most entries a list in the parameters of an error names.
+const MAX_LISTED: usize = 50;
+
+/// `removeProject`: `id`. The caller needs write on the project. Refuses with
+/// `projects.rooms_not_empty` while something that is not part of the plan lies only in the
+/// project's rooms (project room, read room, step rooms and their read rooms). Otherwise, as the
+/// carrier, deletes the project with its steps and dependencies and then its rooms, the read rooms
+/// and step rooms first. Returns `{done, removedSteps, deletedRooms}`.
 pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id =
         param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the project"))?;
@@ -817,55 +912,95 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     require(
         host,
         id,
-        "delete",
+        "write",
         "ask the project's manager or an administrator to remove the project",
     )?;
     let expect = expected(params, &[id])?;
     let sys = host.system()?;
-    let project_room = one_ref(&sys.get(id)?, "room");
-    let mut step_rooms = vec![];
-    for step in all_ends(sys.as_ref(), id, "steps")? {
-        step_rooms.extend(one_ref(&sys.get(&step)?, "room"));
+    let project = sys.get(id)?;
+    let steps = all_ends(sys.as_ref(), id, "steps")?;
+    // children before parents: the step read rooms, the step rooms, then the project's two rooms
+    let (mut step_reads, mut step_rooms) = (vec![], vec![]);
+    for step in &steps {
+        let v = sys.get(step)?;
+        step_reads.extend(one_ref(&v, "attachedRoom"));
+        step_rooms.extend(one_ref(&v, "room"));
+    }
+    let rooms: Vec<String> = step_reads
+        .into_iter()
+        .chain(step_rooms)
+        .chain(one_ref(&project, "attachedRoom"))
+        .chain(one_ref(&project, "room"))
+        .collect();
+    let structure: BTreeSet<&str> = rooms.iter().map(String::as_str).collect();
+    let (mut items, mut total) = (vec![], 0usize);
+    for room in &rooms {
+        let (objects, children) = room_listing(sys.as_ref(), room)?;
+        let mut own: Vec<String> = children
+            .into_iter()
+            .filter(|c| !structure.contains(c.as_str()))
+            .collect();
+        for obj in objects {
+            let view = sys.get(&obj)?;
+            let plan = explicit_types(&view)
+                .iter()
+                .all(|t| [PROJECT, STEP, DEPENDENCY].contains(&t.as_str()));
+            if !plan
+                && rooms_of(&view)
+                    .iter()
+                    .all(|r| structure.contains(r.as_str()))
+            {
+                own.push(obj);
+            }
+        }
+        for obj in own {
+            if !items.contains(&obj) {
+                total += 1;
+                if items.len() < MAX_LISTED {
+                    items.push(obj);
+                }
+            }
+        }
+    }
+    if total > 0 {
+        return Err(error(
+            "projects.rooms_not_empty",
+            "something that is not part of the plan lies only in the project's rooms",
+            json!({ "items": items, "total": total }),
+            "move these items to rooms of their own first, or archive the project instead of removing it",
+        ));
     }
     // steps and their dependencies are parts of the project and go with it
-    host.order(&with_versions(
-        json!([{ "op": "delete", "id": id }]),
-        expect,
-    ))?;
-    let (mut deleted, mut kept) = (vec![], vec![]);
-    for room in step_rooms {
-        if room_empty(sys.as_ref(), &room)? {
-            deleted.push(room);
-        } else {
-            kept.push(room);
-        }
+    let mut ops = vec![json!({ "op": "delete", "id": id })];
+    ops.extend(rooms.iter().map(|r| json!({ "op": "delete", "id": r })));
+    sys.order(&with_versions(Value::Array(ops), expect))?;
+    Ok(json!({ "done": true, "removedSteps": steps.len(), "deletedRooms": rooms }))
+}
+
+/// The reference at `attachments` of a project or a step.
+fn attachments_reference(target: &Value) -> &'static str {
+    if carries(target, STEP) {
+        "projects:Step.attachments"
+    } else {
+        "projects:Project.attachments"
     }
-    if !deleted.is_empty() {
-        sys.order(&Value::Array(
-            deleted
-                .iter()
-                .map(|r| json!({ "op": "delete", "id": r }))
-                .collect(),
-        ))?;
-    }
-    // only now does the project room no longer list the deleted step rooms
-    if let Some(room) = project_room {
-        if room_empty(sys.as_ref(), &room)? {
-            sys.order(&json!([{ "op": "delete", "id": room }]))?;
-            deleted.push(room);
-        } else {
-            kept.push(room);
-        }
-    }
-    Ok(json!({ "deletedRooms": deleted, "keptRooms": kept }))
+}
+
+fn linked_to(view: &Value, end: &str, id: &str) -> bool {
+    view["references"][end]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|x| x == id))
 }
 
 /// `fileItem`: `item` (a document or task) and `target` (a project or step). The caller needs write
 /// on the target and on the item's document or task part. Links the item's `concerns` to the
-/// target unless it is linked already, then moves the item into the target's room (a step without
-/// a room: the project room). An item with another explicit type (`reason: "subtype"`) or that is
-/// a part of another object (`"part"`) is linked but stays where it is; `"already"` means it lies
-/// in the room. Returns `{linked, moved, room}` or `{linked, moved: false, reason}`.
+/// target unless it is linked already, then as the carrier also places it into the target's room
+/// (the project or step room); it stays in its other rooms. An item with another explicit type
+/// (`reason: "subtype"`) or that is a part of another object (`"part"`) is linked but not placed;
+/// `"already"` means it lies in the room. A frozen item can no longer be linked through its own
+/// `concerns`: it is linked at the target's `attachments` instead, which needs only read on it, and
+/// shared for reading (`"frozen"`). Returns `{linked, placed, room}` or
+/// `{linked, placed: false, reason}`.
 pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let item_id = param_str(params, "item")
         .ok_or_else(|| bad_params("item", "give the ID of a document or task"))?;
@@ -899,32 +1034,35 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "write",
         "only who may change the project or step files items to it",
     )?;
+    if item["frozen"] == true {
+        let already = linked_to(&target, "attachments", item_id);
+        let checked: Vec<&str> = if already { vec![] } else { vec![target_id] };
+        let expect = expected(params, &checked)?;
+        if !already {
+            host.order(&with_versions(
+                json!([{ "op": "link", "reference": attachments_reference(&target), "from": target_id, "to": item_id }]),
+                expect,
+            ))?;
+        }
+        return Ok(json!({ "linked": !already, "placed": false, "reason": "frozen" }));
+    }
     require(
         host,
         item_id,
         &format!("write@{item_type}"),
         "only who may change the item files it; attaching does not make it writable",
     )?;
-    let already = item["references"]["concerns"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|x| x == target_id));
-    let (room, must_move) = if movable(&item) {
+    let already = linked_to(&item, "concerns", target_id);
+    let place_into = if placeable(&item) {
         let sys = host.system()?;
-        let target_sys = sys.get(target_id)?;
-        let room = match one_ref(&target_sys, "room") {
-            Some(r) => r,
-            None => {
-                let project = one_ref(&target_sys, "stepProject").ok_or("step has no project")?;
-                one_ref(&sys.get(&project)?, "room").ok_or("project has no project room")?
-            }
-        };
-        let here = room_of(&sys.get(item_id)?).as_deref() == Some(room.as_str());
-        (Some(room), !here)
+        let room = one_ref(&sys.get(target_id)?, "room").ok_or("the target has no room")?;
+        let here = rooms_of(&sys.get(item_id)?).contains(&room);
+        Some((room, !here))
     } else {
-        (None, false)
+        None
     };
-    // the versions the kernel can check: those of the objects this call writes
-    let checked: Vec<&str> = match (already, must_move) {
+    // the versions the kernel can check: those of the objects this call writes or places
+    let checked: Vec<&str> = match (already, matches!(place_into, Some((_, true)))) {
         (false, _) => vec![item_id, target_id],
         (true, true) => vec![item_id],
         (true, false) => vec![],
@@ -936,59 +1074,22 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
             expect.take(),
         ))?;
     }
-    if room.is_none() {
-        let reason = if explicit_types(&item)
-            .iter()
-            .all(|t| MOVABLE.contains(&t.as_str()))
-        {
+    let Some((room, must_place)) = place_into else {
+        let reason = if only_placeable_types(&item) {
             "part"
         } else {
             "subtype"
         };
-        return Ok(json!({ "linked": !already, "moved": false, "reason": reason }));
-    }
-    let room = room.unwrap();
-    if !must_move {
-        return Ok(json!({ "linked": !already, "moved": false, "reason": "already" }));
+        return Ok(json!({ "linked": !already, "placed": false, "reason": reason }));
+    };
+    if !must_place {
+        return Ok(json!({ "linked": !already, "placed": false, "reason": "already" }));
     }
     host.system()?.order(&with_versions(
-        json!([{ "op": "move", "id": item_id, "room": room }]),
+        json!([{ "op": "place", "id": item_id, "room": room }]),
         expect,
     ))?;
-    Ok(json!({ "linked": !already, "moved": true, "room": room }))
-}
-
-/// `linkStepRooms`: `project`. The caller needs write on the project. Links the rooms of the
-/// project's steps that are not linked to it through `stepRooms` yet (steps created before the
-/// reference existed, or a room still linked to another project). Returns `{linked}`, the number of
-/// rooms linked now; a second call links none.
-pub fn link_step_rooms(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let id = param_str(params, "project")
-        .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
-    get_kind(host, id, PROJECT, "project")?;
-    require(
-        host,
-        id,
-        "write",
-        "ask the project's manager to link the step rooms",
-    )?;
-    let expect = expected(params, &[id])?;
-    let sys = host.system()?;
-    let (mut ops, mut linked) = (vec![], 0);
-    for step in all_ends(sys.as_ref(), id, "steps")? {
-        let Some(room) = one_ref(&sys.get(&step)?, "room") else {
-            continue;
-        };
-        let more = link_step_room_ops(sys.as_ref(), &room, id)?;
-        if !more.is_empty() {
-            linked += 1;
-            ops.extend(more);
-        }
-    }
-    if !ops.is_empty() {
-        sys.order(&with_versions(Value::Array(ops), expect))?;
-    }
-    Ok(json!({ "linked": linked }))
+    Ok(json!({ "linked": !already, "placed": true, "room": room }))
 }
 
 // ---------- hooks ----------
@@ -998,13 +1099,78 @@ fn hook_id(params: &Value) -> Result<&str, String> {
         .ok_or_else(|| bad_params("id", "hooks are called by the kernel with the object's ID"))
 }
 
-// ---------- rooms the rights run over ----------
+/// The object's view, or `None` if it is gone by the end of the order.
+fn get_live(sys: &dyn Host, id: &str) -> Result<Option<Value>, String> {
+    match sys.get(id) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if is_not_found(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// An item was linked at or unlinked from `attachments` of a project or step (phase `after`): as
+/// the carrier, place it into the read room of the project or step, or end that placement. An
+/// unlinked item keeps the placement when it is its last one, or when the item is still linked to
+/// the same project or step through `concerns`. Only items with a document or task part can be
+/// attached (`projects.wrong_type`).
+pub fn settle_attachments(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = hook_id(params)?;
+    let item_id = param_str(params, "other")
+        .ok_or_else(|| bad_params("other", "hooks on links are called with the other end"))?;
+    let linked = match params["on"].as_str() {
+        Some("link") => true,
+        Some("unlink") => false,
+        _ => return Ok(json!({})),
+    };
+    let sys = host.system()?;
+    let Some(holder) = get_live(sys.as_ref(), id)? else {
+        return Ok(json!({}));
+    };
+    // the carrier reads documents and tasks wherever they lie, and anything in the module's rooms
+    let item = get_live(sys.as_ref(), item_id)?;
+    let attachable = item
+        .as_ref()
+        .is_some_and(|v| carries(v, DOCUMENT) || carries(v, TASK));
+    if linked && !attachable {
+        return Err(error(
+            "projects.wrong_type",
+            "only documents and tasks can be attached",
+            json!({ "param": "attachments", "id": item_id }),
+            "attach a document, a task or an object of a subtype of them, such as a mail",
+        ));
+    }
+    let (Some(item), Some(room)) = (item, one_ref(&holder, "attachedRoom")) else {
+        return Ok(json!({}));
+    };
+    let rooms = rooms_of(&item);
+    let here = rooms.contains(&room);
+    if linked && !here {
+        sys.order(&json!([{ "op": "place", "id": item_id, "room": room }]))?;
+    } else if !linked
+        && here
+        && rooms.len() > 1
+        && !linked_to(&holder, "attachments", item_id)
+        && !linked_to(&item, "concerns", id)
+    {
+        sys.order(&json!([{ "op": "remove", "id": item_id, "room": room }]))?;
+    }
+    Ok(json!({}))
+}
+
+// ---------- rooms in their place ----------
 //
-// The rights over `_room.roomProject`, `_room.stepRoomProject` and `_room.roomStep` give the
-// project's people access to what lies in a room. Linking needs write on one end and read on the
-// other, so a manager or lead could otherwise link a room they can merely read. These checks run
-// on the end state of the order (phase `commit`) and never trust the hook's `other`: the kernel
-// calls a commit hook once per object and lists every event of the order in `triggers`.
+// Only the module's carrier links the room ends, and the kernel protects them; these checks keep
+// the rooms where the rights expect them, whoever writes. They run on the end state of the order
+// (phase `commit`) and never trust the hook's `other`: the kernel calls a commit hook once per
+// object and lists every event of the order in `triggers`.
+
+/// The ends at a room that name what it is the room of.
+const ROOM_ENDS: [&str; 4] = [
+    "roomProject",
+    "attachedOfProject",
+    "roomStep",
+    "attachedOfStep",
+];
 
 fn foreign_room(holder: &str, room: &str, hint: &str) -> String {
     error(
@@ -1015,13 +1181,109 @@ fn foreign_room(holder: &str, room: &str, hint: &str) -> String {
     )
 }
 
-/// The object's view, or `None` if it is gone by the end of the order.
-fn get_live(sys: &dyn Host, id: &str) -> Result<Option<Value>, String> {
-    match sys.get(id) {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if is_not_found(&e) => Ok(None),
-        Err(e) => Err(e),
+/// Whether `room` lies directly below `parent` and is the room (at `end`) of `holder` and nothing
+/// else. A room that is gone does not.
+fn room_in_place(
+    sys: &dyn Host,
+    room: &str,
+    parent: Option<&str>,
+    end: &str,
+    holder: &str,
+) -> Result<bool, String> {
+    let Some(r) = get_live(sys, room)? else {
+        return Ok(false);
+    };
+    let only_holder = ROOM_ENDS.iter().all(|e| {
+        let ids = r["references"][*e].as_array().cloned().unwrap_or_default();
+        if *e == end {
+            ids.len() == 1 && ids[0] == holder
+        } else {
+            ids.is_empty()
+        }
+    });
+    Ok(parent.is_some() && one_ref(&r, "parent").as_deref() == parent && only_holder)
+}
+
+/// A project's room lies directly below `projects`, or below `projects/archive` exactly while the
+/// project is archived; its read room lies directly below `projects/attached`. Each is the room of
+/// this project only.
+fn check_project_rooms(sys: &dyn Host, project: &str) -> Result<(), String> {
+    let Some(p) = get_live(sys, project)? else {
+        return Ok(());
+    };
+    if let Some(room) = one_ref(&p, "room") {
+        let (parent, hint) = if archived(&p) {
+            (
+                ROOM_ARCHIVE,
+                "an archived project's room lies directly below projects/archive",
+            )
+        } else {
+            (
+                ROOM_PROJECTS,
+                "a project's room lies directly below projects unless the project is archived; project rooms are created by createProject",
+            )
+        };
+        let parent = module_room(sys, parent)?;
+        if !room_in_place(sys, &room, parent.as_deref(), "roomProject", project)? {
+            return Err(foreign_room(project, &room, hint));
+        }
     }
+    if let Some(room) = one_ref(&p, "attachedRoom") {
+        let parent = module_room(sys, ROOM_ATTACHED)?;
+        if !room_in_place(sys, &room, parent.as_deref(), "attachedOfProject", project)? {
+            return Err(foreign_room(
+                project,
+                &room,
+                "a project's read room lies directly below projects/attached; it is created by createProject",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A step's room lies directly below its project's room, its read room directly below the
+/// project's read room; each is the room of this step only.
+fn check_step_rooms(sys: &dyn Host, step_id: &str) -> Result<(), String> {
+    let Some(step) = get_live(sys, step_id)? else {
+        return Ok(());
+    };
+    let Some(project) = one_ref(&step, "stepProject") else {
+        return Ok(());
+    };
+    let Some(p) = get_live(sys, &project)? else {
+        return Ok(());
+    };
+    if let Some(room) = one_ref(&step, "room")
+        && !room_in_place(
+            sys,
+            &room,
+            one_ref(&p, "room").as_deref(),
+            "roomStep",
+            step_id,
+        )?
+    {
+        return Err(foreign_room(
+            step_id,
+            &room,
+            "a step's room lies directly below its project's room; step rooms are created by addStep and moved by moveStep",
+        ));
+    }
+    if let Some(room) = one_ref(&step, "attachedRoom")
+        && !room_in_place(
+            sys,
+            &room,
+            one_ref(&p, "attachedRoom").as_deref(),
+            "attachedOfStep",
+            step_id,
+        )?
+    {
+        return Err(foreign_room(
+            step_id,
+            &room,
+            "a step's read room lies directly below its project's read room; it is created by addStep and moved by moveStep",
+        ));
+    }
+    Ok(())
 }
 
 /// Every event that called a commit hook: `triggers`, or the parameters themselves for a caller
@@ -1042,123 +1304,27 @@ fn others(triggers: &[Value], on: &str, end: &str) -> Vec<String> {
         .collect()
 }
 
-/// A room newly linked to a project's `stepRooms` must be the room of one of that project's steps.
-/// A link that is gone again by the end of the order needs no check.
-fn check_step_room(sys: &dyn Host, project: &str, room: &str) -> Result<(), String> {
-    let linked = match step_room_project(sys, room) {
-        Ok(p) => p,
-        Err(e) if is_not_found(&e) => None,
-        Err(e) => return Err(e),
-    };
-    if linked.as_deref() != Some(project) {
-        return Ok(());
-    }
-    let own = match sys.ends(room, "roomStep", 0, 1)?.first() {
-        Some(step) => get_live(sys, step)?
-            .is_some_and(|v| one_ref(&v, "stepProject").as_deref() == Some(project)),
-        None => false,
-    };
-    if own {
-        Ok(())
-    } else {
-        Err(foreign_room(
-            project,
-            room,
-            "step rooms are linked by addStep and linkStepRooms; do not link other rooms to stepRooms",
-        ))
-    }
-}
-
-/// A project's room lies directly below the module room and is no step room.
-fn check_project_room(sys: &dyn Host, project: &str) -> Result<(), String> {
-    let Some(p) = get_live(sys, project)? else {
-        return Ok(());
-    };
-    let Some(room) = one_ref(&p, "room") else {
-        return Ok(());
-    };
-    let r = get_live(sys, &room)?
-        .ok_or_else(|| foreign_room(project, &room, "the project's room is gone"))?;
-    let module_room = sys.rooms()?["projects"].as_str().map(String::from);
-    let ok = module_room.is_some()
-        && one_ref(&r, "parent") == module_room
-        && one_ref(&r, "roomStep").is_none()
-        && one_ref(&r, "stepRoomProject").is_none();
-    if ok {
-        Ok(())
-    } else {
-        Err(foreign_room(
-            project,
-            &room,
-            "project rooms are created by createProject; do not link other rooms as a project's room",
-        ))
-    }
-}
-
-/// A step's room is no project room, and belongs to the step's project: linked to it through
-/// `stepRooms`, or, for a room made before 0.4 and not linked yet, directly below its room.
-fn check_step_room_place(sys: &dyn Host, step_id: &str) -> Result<(), String> {
-    let Some(step) = get_live(sys, step_id)? else {
-        return Ok(());
-    };
-    let (Some(room), Some(project)) = (one_ref(&step, "room"), one_ref(&step, "stepProject"))
-    else {
-        return Ok(());
-    };
-    let r = get_live(sys, &room)?
-        .ok_or_else(|| foreign_room(step_id, &room, "the step's room is gone"))?;
-    let ok = one_ref(&r, "roomProject").is_none()
-        && match one_ref(&r, "stepRoomProject") {
-            Some(p) => p == project,
-            None => match one_ref(&r, "parent") {
-                Some(parent) => {
-                    get_live(sys, &parent)?
-                        .and_then(|v| one_ref(&v, "roomProject"))
-                        .as_deref()
-                        == Some(project.as_str())
-                }
-                None => false,
-            },
-        };
-    if ok {
-        Ok(())
-    } else {
-        Err(foreign_room(
-            step_id,
-            &room,
-            "step rooms are created by addStep; do not link other rooms as a step's room",
-        ))
-    }
-}
-
-/// Moving a step from one project to another needs write on both, as the caller: the step's room
-/// moves along, and with it who reaches what lies there. A project that is gone needs nothing.
-fn check_step_move(
+/// Refuse unless the caller (`host`, the identity of the order) may write `project`. A project or
+/// object that is gone needs nothing.
+fn caller_writes(
     host: &dyn Host,
     sys: &dyn Host,
-    step_id: &str,
     project: &str,
+    params: Value,
+    description: &str,
+    hint: &str,
 ) -> Result<(), String> {
-    if get_live(sys, step_id)?.is_none() || get_live(sys, project)?.is_none() {
+    if get_live(sys, project)?.is_none() || host.may(project, "write")? {
         return Ok(());
     }
-    if host.may(project, "write")? {
-        Ok(())
-    } else {
-        Err(error(
-            "projects.not_permitted",
-            "the caller may not move the step to or from this project",
-            json!({ "step": step_id, "project": project }),
-            "moving a step to another project needs write on both projects",
-        ))
-    }
+    Err(error("projects.not_permitted", description, params, hint))
 }
 
 /// On the end state of an order (phase `commit`, read-only), once per object with every event in
-/// `triggers`. A step: its schedule rules; on creation, a new room or a new project also its room
-/// (`check_step_room_place`); on a new or ended project the caller's write on that project
-/// (`check_step_move`). A dependency: its rules and those of its successor. A project: a new room
-/// (`check_project_room`) and each newly linked step room (`check_step_room`).
+/// `triggers`. A dependency: the caller's write on the successor's project, its rules and those of
+/// its successor. A project: its rooms (`check_project_rooms`). A step: on a new or ended project
+/// the caller's write on that project; its schedule rules; on creation, a new project or a new
+/// room also its rooms (`check_step_rooms`).
 pub fn check_schedule_hook(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
@@ -1173,31 +1339,49 @@ pub fn check_schedule_hook(host: &dyn Host, params: &Value) -> Result<Value, Str
             else {
                 return Ok(json!({}));
             };
+            // the lead of a step writes it, and with it its dependencies (parts of it); the plan's
+            // dependencies are changed only by who writes the project
+            if let Some(project) =
+                get_live(sys.as_ref(), &succ)?.and_then(|s| one_ref(&s, "stepProject"))
+            {
+                caller_writes(
+                    host,
+                    sys.as_ref(),
+                    &project,
+                    json!({ "id": project, "art": "write", "dependency": id }),
+                    "the caller may not change the project's dependencies",
+                    "ask the project's manager to change the dependency",
+                )?;
+            }
             check_dependency(sys.as_ref(), &pred, &succ, Some(id))?;
             check_step(sys.as_ref(), &succ)?;
         }
-        Some(PROJECT) => {
-            if !others(&ts, "link", "room").is_empty() {
-                check_project_room(sys.as_ref(), id)?;
-            }
-            for room in others(&ts, "link", "stepRooms") {
-                check_step_room(sys.as_ref(), id, &room)?;
-            }
-        }
+        Some(PROJECT) => check_project_rooms(sys.as_ref(), id)?,
         _ => {
             let created = ts.iter().any(|t| t["on"] == "create");
             let moved: Vec<String> = others(&ts, "link", "stepProject")
                 .into_iter()
                 .chain(others(&ts, "unlink", "stepProject"))
                 .collect();
-            if !created {
+            if !created && get_live(sys.as_ref(), id)?.is_some() {
                 for p in &moved {
-                    check_step_move(host, sys.as_ref(), id, p)?;
+                    caller_writes(
+                        host,
+                        sys.as_ref(),
+                        p,
+                        json!({ "step": id, "project": p }),
+                        "the caller may not move the step to or from this project",
+                        "moving a step to another project needs write on both projects; use moveStep",
+                    )?;
                 }
             }
             check_step(sys.as_ref(), id)?;
-            if created || !moved.is_empty() || !others(&ts, "link", "room").is_empty() {
-                check_step_room_place(sys.as_ref(), id)?;
+            if created
+                || !moved.is_empty()
+                || !others(&ts, "link", "room").is_empty()
+                || !others(&ts, "link", "attachedRoom").is_empty()
+            {
+                check_step_rooms(sys.as_ref(), id)?;
             }
         }
     }
@@ -1208,10 +1392,8 @@ pub fn check_schedule_hook(host: &dyn Host, params: &Value) -> Result<Value, Str
 pub fn on_step_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
-    let step = match sys.get(id) {
-        Ok(v) => v,
-        Err(e) if is_not_found(&e) => return Ok(json!({})),
-        Err(e) => return Err(e),
+    let Some(step) = get_live(sys.as_ref(), id)? else {
+        return Ok(json!({}));
     };
     if attr_str(&step, STEP, "status") == Some("done")
         && attr(&step, STEP, "progress").and_then(Value::as_i64) != Some(100)
@@ -1225,26 +1407,17 @@ pub fn on_step_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// A step entered or left the open or the done steps, was deleted, or was linked to or unlinked
-/// from a project: recompute the status of the project concerned. On a link or unlink the step's
-/// room follows the step first (`follow_step_room`).
+/// from a project: recompute the status of the project concerned.
 pub fn settle_project_hook(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
     let project = if params["on"] == "link" || params["on"] == "unlink" {
-        let other = param_str(params, "other").map(String::from);
-        if let Some(p) = &other {
-            follow_step_room(sys.as_ref(), id, p, params["on"] == "link")?;
-        }
-        other
+        param_str(params, "other").map(String::from)
     } else if params["deleted"] == true {
         // as the deleting identity could read it; without it there is nothing to settle
         one_ref(&params["old"], "stepProject")
     } else {
-        match sys.get(id) {
-            Ok(step) => one_ref(&step, "stepProject"),
-            Err(e) if is_not_found(&e) => None,
-            Err(e) => return Err(e),
-        }
+        get_live(sys.as_ref(), id)?.and_then(|step| one_ref(&step, "stepProject"))
     };
     if let Some(p) = project {
         settle(sys.as_ref(), &p)?;
@@ -1253,18 +1426,16 @@ pub fn settle_project_hook(host: &dyn Host, params: &Value) -> Result<Value, Str
 }
 
 /// Recompute a project's status from its steps; writes only on a change. A project that is
-/// cancelled or on hold stays. It becomes `done` when every step is done or cancelled and at least
-/// one is done; a `done` project for which that no longer holds becomes `active`.
+/// cancelled, on hold or archived stays. It becomes `done` when every step is done or cancelled and
+/// at least one is done; a `done` project for which that no longer holds becomes `active`.
 pub fn settle(sys: &dyn Host, project_id: &str) -> Result<(), String> {
-    let project = match sys.get(project_id) {
-        Ok(v) => v,
-        Err(e) if is_not_found(&e) => return Ok(()),
-        Err(e) => return Err(e),
+    let Some(project) = get_live(sys, project_id)? else {
+        return Ok(());
     };
     let current = attr_str(&project, PROJECT, "status")
         .unwrap_or("planned")
         .to_string();
-    if current == "cancelled" || current == "on_hold" {
+    if ["cancelled", "on_hold", "archived"].contains(&current.as_str()) {
         return Ok(());
     }
     let mut all_closed = true;

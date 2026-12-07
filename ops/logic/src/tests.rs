@@ -1,20 +1,24 @@
-//! Tests against an in-memory host: references with both ends, deletion with parts, and a set of
-//! objects the caller may not write (the carrier may).
+//! Tests against an in-memory host: references with both ends, deletion with parts, placements in
+//! several rooms, rooms with their parents, and a set of objects the caller may not write (the
+//! carrier may). Only the carrier places, removes and moves.
 
 use super::*;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-/// Reference name → (end at the holder, holder type, end at the target, part of the target?).
+/// Reference name → (end at the holder, end at the target, part of the target?).
 fn reference(name: &str) -> (&'static str, &'static str, bool) {
     match name {
         "projects:Project.projectManager" => ("projectManager", "managedProjects", false),
         "projects:Project.projectMembers" => ("projectMembers", "projectMemberships", false),
         "projects:Project.room" => ("room", "roomProject", false),
+        "projects:Project.attachedRoom" => ("attachedRoom", "attachedOfProject", false),
+        "projects:Project.attachments" => ("attachments", "attachedToProjects", false),
         "projects:Step.stepProject" => ("stepProject", "steps", true),
         "projects:Step.stepLead" => ("stepLead", "ledSteps", false),
         "projects:Step.room" => ("room", "roomStep", false),
-        "projects:Project.stepRooms" => ("stepRooms", "stepRoomProject", false),
+        "projects:Step.attachedRoom" => ("attachedRoom", "attachedOfStep", false),
+        "projects:Step.attachments" => ("attachments", "attachedToSteps", false),
         "projects:Dependency.successor" => ("successor", "predecessorLinks", true),
         "projects:Dependency.predecessor" => ("predecessor", "successorLinks", false),
         "base:Room.parent" => ("parent", "children", false),
@@ -27,12 +31,28 @@ fn reference(name: &str) -> (&'static str, &'static str, bool) {
 
 #[derive(Clone, Default)]
 struct Obj {
+    /// The first placement; for a room its parent.
     room: String,
+    /// Further placements.
+    more: Vec<String>,
     types: Vec<(String, bool)>,
     attrs: BTreeMap<String, Map<String, Value>>,
     refs: BTreeMap<String, Vec<String>>,
     /// Ends whose targets are parts of this object (deleted with it).
     parts: BTreeSet<String>,
+    frozen: bool,
+}
+
+impl Obj {
+    fn placements(&self) -> Vec<String> {
+        std::iter::once(self.room.clone())
+            .chain(self.more.iter().cloned())
+            .collect()
+    }
+
+    fn is_room(&self) -> bool {
+        self.types.iter().any(|(t, _)| t == "base:Room")
+    }
 }
 
 #[derive(Default)]
@@ -60,24 +80,38 @@ fn not_found(id: &str) -> String {
     json!({ "error_id": "object.not_found", "params": { "id": id } }).to_string()
 }
 
+fn kernel_error(id: &str, params: Value) -> String {
+    json!({ "error_id": id, "params": params }).to_string()
+}
+
+fn room_obj(parent: &str) -> Obj {
+    Obj {
+        room: parent.into(),
+        types: vec![("base:Room".into(), false)],
+        ..Default::default()
+    }
+}
+
 impl Fake {
+    /// The module rooms: `projects` below the root, `archive` and `attached` below it.
     fn new() -> Self {
         let f = Fake {
             state: RefCell::new(State::default()),
         };
-        f.put(
-            "room-projects",
-            Obj {
-                room: "root".into(),
-                types: vec![("base:Room".into(), false)],
-                ..Default::default()
-            },
-        );
+        f.put("room-projects", room_obj("room-root"));
+        f.room("room-archive", "room-projects");
+        f.room("room-attached", "room-projects");
         f
     }
 
     fn put(&self, id: &str, o: Obj) {
         self.state.borrow_mut().objects.insert(id.into(), o);
+    }
+
+    /// A room below `parent`, with its parent link.
+    fn room(&self, id: &str, parent: &str) {
+        self.put(id, room_obj(parent));
+        self.link("base:Room.parent", id, parent);
     }
 
     fn caller(&self) -> Handle<'_> {
@@ -109,17 +143,36 @@ impl Fake {
             .unwrap_or(Value::Null)
     }
 
+    fn set(&self, id: &str, t: &str, k: &str, v: Value) {
+        self.state
+            .borrow_mut()
+            .objects
+            .get_mut(id)
+            .unwrap()
+            .attrs
+            .entry(t.into())
+            .or_default()
+            .insert(k.into(), v);
+    }
+
+    fn refs(&self, id: &str, end: &str) -> Vec<String> {
+        self.obj(id).refs.get(end).cloned().unwrap_or_default()
+    }
+
     fn link(&self, reference_name: &str, from: &str, to: &str) {
         let (fe, te, part) = reference(reference_name);
         let mut s = self.state.borrow_mut();
         s.objects
             .get_mut(from)
-            .unwrap()
+            .unwrap_or_else(|| panic!("no object {from}"))
             .refs
             .entry(fe.into())
             .or_default()
             .push(to.into());
-        let t = s.objects.get_mut(to).unwrap();
+        let t = s
+            .objects
+            .get_mut(to)
+            .unwrap_or_else(|| panic!("no object {to}"));
         t.refs.entry(te.into()).or_default().push(from.into());
         if part {
             t.parts.insert(te.into());
@@ -147,6 +200,24 @@ impl Fake {
         }
     }
 
+    /// Hangs a room below another parent, with its parent link.
+    fn rehang(&self, room: &str, parent: &str) {
+        let old = self.obj(room).room;
+        if self.refs(room, "parent").contains(&old) {
+            self.unlink(room, "parent", &old);
+        }
+        self.state.borrow_mut().objects.get_mut(room).unwrap().room = parent.into();
+        self.link("base:Room.parent", room, parent);
+    }
+
+    fn place(&self, id: &str, room: &str) {
+        let mut s = self.state.borrow_mut();
+        let o = s.objects.get_mut(id).unwrap();
+        if !o.placements().iter().any(|r| r == room) {
+            o.more.push(room.into());
+        }
+    }
+
     fn delete(&self, id: &str) {
         let Some(o) = self.state.borrow().objects.get(id).cloned() else {
             return;
@@ -165,47 +236,44 @@ impl Fake {
         }
     }
 
-    /// A project with room, and steps (name, start, finish, status).
+    /// A project `p` with its room `room-p` below `projects` and its read room `att-p` below
+    /// `projects/attached`, and steps (name, start, finish, status), each with its room `room-<id>`
+    /// below the project room and its read room `att-<id>` below the project's read room.
     fn project(&self, steps: &[(&str, &str, &str, &str)]) {
+        self.project_named("p", "active");
+        for (id, start, finish, status) in steps {
+            self.step(id, "p", start, finish, status);
+        }
+    }
+
+    fn project_named(&self, id: &str, status: &str) {
+        let (room, read) = (format!("room-{id}"), format!("att-{id}"));
+        self.room(&room, "room-projects");
+        self.room(&read, "room-attached");
         self.put(
-            "room-p",
-            Obj {
-                room: "room-projects".into(),
-                types: vec![("base:Room".into(), false)],
-                ..Default::default()
-            },
+            id,
+            obj(PROJECT, &room, json!({ "name": id, "status": status })),
         );
+        self.link("projects:Project.room", id, &room);
+        self.link("projects:Project.attachedRoom", id, &read);
+    }
+
+    fn step(&self, id: &str, project: &str, start: &str, finish: &str, status: &str) {
+        let (room, read) = (format!("room-{id}"), format!("att-{id}"));
+        let (project_room, project_read) = (format!("room-{project}"), format!("att-{project}"));
+        self.room(&room, &project_room);
+        self.room(&read, &project_read);
         self.put(
-            "p",
+            id,
             obj(
-                PROJECT,
-                "room-p",
-                json!({ "name": "Alpha", "status": "active" }),
+                STEP,
+                &project_room,
+                json!({ "name": id, "start": start, "finish": finish, "status": status }),
             ),
         );
-        self.link("projects:Project.room", "p", "room-p");
-        for (id, start, finish, status) in steps {
-            let room = format!("room-{id}");
-            self.put(
-                &room,
-                Obj {
-                    room: "room-p".into(),
-                    types: vec![("base:Room".into(), false)],
-                    ..Default::default()
-                },
-            );
-            self.put(
-                id,
-                obj(
-                    STEP,
-                    "room-p",
-                    json!({ "name": id, "start": start, "finish": finish, "status": status }),
-                ),
-            );
-            self.link("projects:Step.stepProject", id, "p");
-            self.link("projects:Step.room", id, &room);
-            self.link("projects:Project.stepRooms", "p", &room);
-        }
+        self.link("projects:Step.stepProject", id, project);
+        self.link("projects:Step.room", id, &room);
+        self.link("projects:Step.attachedRoom", id, &read);
     }
 
     fn dependency(&self, id: &str, pred: &str, succ: &str, lag: i64) {
@@ -236,6 +304,166 @@ fn obj(t: &str, room: &str, attrs: Value) -> Obj {
     o
 }
 
+impl Handle<'_> {
+    fn carrier_only(&self, art: &str, id: &str) -> Result<(), String> {
+        if self.carrier {
+            Ok(())
+        } else {
+            Err(kernel_error(
+                "rights.denied",
+                json!({ "id": id, "art": art }),
+            ))
+        }
+    }
+
+    fn apply(&self, op: &Value, created: &mut Map<String, Value>) -> Result<(), String> {
+        let resolve = |created: &Map<String, Value>, x: &str| {
+            created
+                .get(x)
+                .and_then(Value::as_str)
+                .unwrap_or(x)
+                .to_string()
+        };
+        let module_room = |r: &str| match r {
+            "projects" => "room-projects".to_string(),
+            "projects/archive" => "room-archive".to_string(),
+            "projects/attached" => "room-attached".to_string(),
+            r => r.to_string(),
+        };
+        let s = |k: &str| op[k].as_str().map(String::from);
+        match op["op"].as_str().unwrap() {
+            "create" => {
+                let id = {
+                    let mut st = self.fake.state.borrow_mut();
+                    st.next += 1;
+                    format!("new{}", st.next)
+                };
+                let room = module_room(op["room"].as_str().unwrap());
+                let (t, a) = op["types"].as_object().unwrap().iter().next().unwrap();
+                self.fake.put(&id, obj(t, &room, a.clone()));
+                created.insert(op["ref"].as_str().unwrap().into(), json!(id));
+            }
+            "link" => {
+                let (from, to) = (
+                    resolve(created, op["from"].as_str().unwrap()),
+                    resolve(created, op["to"].as_str().unwrap()),
+                );
+                self.fake
+                    .link(op["reference"].as_str().unwrap(), &from, &to);
+            }
+            "unlink" => {
+                let (id, end, target) = (s("id").unwrap(), s("end").unwrap(), s("target").unwrap());
+                self.fake.unlink(&id, &end, &target);
+            }
+            "update" => {
+                let id = s("id").unwrap();
+                if !self.carrier && self.fake.state.borrow().read_only.contains(&id) {
+                    return Err(kernel_error(
+                        "rights.denied",
+                        json!({ "id": id, "art": "write" }),
+                    ));
+                }
+                let mut st = self.fake.state.borrow_mut();
+                let o = st.objects.get_mut(&id).ok_or_else(|| not_found(&id))?;
+                for (t, vals) in op["types"].as_object().unwrap() {
+                    let part = o.attrs.entry(t.clone()).or_default();
+                    for (k, v) in vals.as_object().unwrap() {
+                        part.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            "place" => {
+                let (id, room) = (s("id").unwrap(), module_room(&s("room").unwrap()));
+                self.carrier_only("place", &id)?;
+                assert!(self.fake.exists(&room), "no room {room}");
+                self.fake.place(&id, &room);
+            }
+            "remove" => {
+                let (id, room) = (s("id").unwrap(), s("room").unwrap());
+                self.carrier_only("remove", &id)?;
+                let mut st = self.fake.state.borrow_mut();
+                let o = st.objects.get_mut(&id).ok_or_else(|| not_found(&id))?;
+                let rooms = o.placements();
+                if !rooms.contains(&room) {
+                    return Err(kernel_error("object.not_in_room", json!({ "id": id })));
+                }
+                if rooms.len() == 1 {
+                    return Err(kernel_error("object.last_room", json!({ "id": id })));
+                }
+                if o.room == room {
+                    o.room = o.more.remove(0);
+                } else {
+                    o.more.retain(|r| *r != room);
+                }
+            }
+            "move" => {
+                let (id, room) = (s("id").unwrap(), module_room(&s("room").unwrap()));
+                self.carrier_only("place", &id)?;
+                assert!(self.fake.exists(&room), "no room {room}");
+                if self.fake.obj(&id).is_room() {
+                    self.fake.rehang(&id, &room);
+                    return Ok(());
+                }
+                let rooms = self.fake.obj(&id).placements();
+                let from = match s("from") {
+                    Some(f) => f,
+                    None if rooms.len() == 1 => rooms[0].clone(),
+                    None => {
+                        return Err(kernel_error("move.from_required", json!({ "id": id })));
+                    }
+                };
+                if !rooms.contains(&from) {
+                    return Err(kernel_error("object.not_in_room", json!({ "id": id })));
+                }
+                if from != room {
+                    self.fake.place(&id, &room);
+                    let mut st = self.fake.state.borrow_mut();
+                    let o = st.objects.get_mut(&id).unwrap();
+                    if o.room == from {
+                        o.room = o.more.remove(0);
+                    } else {
+                        o.more.retain(|r| *r != from);
+                    }
+                }
+            }
+            "delete" => {
+                let id = s("id").unwrap();
+                if !self.carrier {
+                    let st = self.fake.state.borrow();
+                    if st.read_only.contains(&id) || st.no_delete.contains(&id) {
+                        return Err(kernel_error(
+                            "rights.denied",
+                            json!({ "id": id, "art": "delete" }),
+                        ));
+                    }
+                }
+                if self.fake.exists(&id) && self.fake.obj(&id).is_room() {
+                    let mut st = self.fake.state.borrow_mut();
+                    let blocked = st.objects.values().any(|o| {
+                        if o.is_room() {
+                            o.room == id
+                        } else {
+                            o.placements() == vec![id.clone()]
+                        }
+                    });
+                    if blocked {
+                        return Err(kernel_error("room.not_empty", json!({ "id": id })));
+                    }
+                    for o in st.objects.values_mut().filter(|o| !o.is_room()) {
+                        if o.room == id {
+                            o.room = o.more.remove(0);
+                        }
+                        o.more.retain(|r| *r != id);
+                    }
+                }
+                self.fake.delete(&id);
+            }
+            other => panic!("unknown op {other}"),
+        }
+        Ok(())
+    }
+}
+
 impl Host for Handle<'_> {
     fn get(&self, id: &str) -> Result<Value, String> {
         let s = self.fake.state.borrow();
@@ -243,9 +471,11 @@ impl Host for Handle<'_> {
         Ok(json!({
             "id": id,
             "room": o.room,
+            "rooms": o.placements(),
             "types": o.types.iter().map(|(t, i)| json!({ "type": t, "implied": i })).collect::<Vec<_>>(),
             "parts": o.attrs.iter().map(|(t, a)| json!({ "type": t, "attributes": a })).collect::<Vec<_>>(),
             "references": o.refs,
+            "frozen": o.frozen,
         }))
     }
 
@@ -271,74 +501,19 @@ impl Host for Handle<'_> {
             .log
             .push((self.carrier, ops.clone()));
         let mut created = Map::new();
-        let resolve = |created: &Map<String, Value>, x: &str| {
-            created
-                .get(x)
-                .and_then(Value::as_str)
-                .unwrap_or(x)
-                .to_string()
-        };
         let list = if ops.is_object() { &ops["ops"] } else { ops };
         for op in list.as_array().unwrap() {
-            match op["op"].as_str().unwrap() {
-                "create" => {
-                    let id = {
-                        let mut s = self.fake.state.borrow_mut();
-                        s.next += 1;
-                        format!("new{}", s.next)
-                    };
-                    let room = match op["room"].as_str().unwrap() {
-                        "projects" => "room-projects".to_string(),
-                        r => r.to_string(),
-                    };
-                    let (t, a) = op["types"].as_object().unwrap().iter().next().unwrap();
-                    self.fake.put(&id, obj(t, &room, a.clone()));
-                    created.insert(op["ref"].as_str().unwrap().into(), json!(id));
-                }
-                "link" => {
-                    let (from, to) = (
-                        resolve(&created, op["from"].as_str().unwrap()),
-                        resolve(&created, op["to"].as_str().unwrap()),
-                    );
-                    self.fake
-                        .link(op["reference"].as_str().unwrap(), &from, &to);
-                }
-                "unlink" => {
-                    let (id, end, target) = (
-                        op["id"].as_str().unwrap(),
-                        op["end"].as_str().unwrap(),
-                        op["target"].as_str().unwrap(),
-                    );
-                    self.fake.unlink(id, end, target);
-                }
-                "update" => {
-                    let id = op["id"].as_str().unwrap();
-                    if !self.carrier && self.fake.state.borrow().read_only.contains(id) {
-                        return Err(json!({ "error_id": "rights.denied", "params": { "id": id, "art": "write" } }).to_string());
-                    }
-                    let mut s = self.fake.state.borrow_mut();
-                    let o = s.objects.get_mut(id).ok_or_else(|| not_found(id))?;
-                    for (t, vals) in op["types"].as_object().unwrap() {
-                        let part = o.attrs.entry(t.clone()).or_default();
-                        for (k, v) in vals.as_object().unwrap() {
-                            part.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
-                "move" => {
-                    let mut s = self.fake.state.borrow_mut();
-                    s.objects.get_mut(op["id"].as_str().unwrap()).unwrap().room =
-                        op["room"].as_str().unwrap().into();
-                }
-                "delete" => self.fake.delete(op["id"].as_str().unwrap()),
-                other => panic!("unknown op {other}"),
-            }
+            self.apply(op, &mut created)?;
         }
         Ok(Value::Object(created))
     }
 
     fn rooms(&self) -> Result<Value, String> {
-        Ok(json!({ "projects": "room-projects" }))
+        Ok(json!({
+            "projects": "room-projects",
+            "projects/archive": "room-archive",
+            "projects/attached": "room-attached",
+        }))
     }
 
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
@@ -359,17 +534,16 @@ impl Host for Handle<'_> {
 
     fn room_children(&self, room: &str, _limit: u32, _cursor: &str) -> Result<Value, String> {
         let s = self.fake.state.borrow();
-        let is_room = |o: &Obj| o.types.iter().any(|(t, _)| t == "base:Room");
         let objects: Vec<Value> = s
             .objects
             .iter()
-            .filter(|(_, o)| o.room == room && !is_room(o))
+            .filter(|(_, o)| !o.is_room() && o.placements().iter().any(|r| r == room))
             .map(|(id, _)| json!({ "id": id }))
             .collect();
         let rooms: Vec<Value> = s
             .objects
             .iter()
-            .filter(|(_, o)| o.room == room && is_room(o))
+            .filter(|(_, o)| o.is_room() && o.room == room)
             .map(|(id, _)| json!({ "id": id }))
             .collect();
         Ok(json!({ "objects": objects, "rooms": rooms, "roomsMore": false, "next": null }))
@@ -410,26 +584,58 @@ fn status(e: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// A commit hook as the kernel calls it: the first event at the top level, all in `triggers`.
+fn commit(t: &str, id: &str, events: &[(&str, &str, &str)]) -> Value {
+    let ts: Vec<Value> = events
+        .iter()
+        .map(|(on, end, other)| {
+            let mut e = json!({ "phase": "commit", "on": on, "type": t, "id": id });
+            if !end.is_empty() {
+                e["end"] = json!(end);
+                e["other"] = json!(other);
+            }
+            e
+        })
+        .collect();
+    let mut p = ts[0].clone();
+    p["triggers"] = json!(ts);
+    p
+}
+
+fn check(f: &Fake, hook: &Value) -> Result<Value, String> {
+    dispatch(&f.caller(), "checkSchedule", hook)
+}
+
+/// Replaces the link at the end of `reference_name` from `id` with one to `to`.
+fn relink(f: &Fake, id: &str, reference_name: &str, to: &str) {
+    let end = reference(reference_name).0;
+    for old in f.refs(id, end) {
+        f.unlink(id, end, &old);
+    }
+    f.link(reference_name, id, to);
+}
+
 // ---------- createProject, addStep ----------
 
 #[test]
-fn create_project_makes_room_and_moves_project_into_it() {
+fn create_project_makes_both_rooms_and_moves_the_project_into_its_room() {
     let f = Fake::new();
     f.put("mgr", Obj::default());
     let out = dispatch(
         &f.caller(),
         "createProject",
-        &json!({ "name": "Alpha", "projectManager": "mgr" }),
+        &json!({ "name": "Alpha", "projectManager": "mgr", "projectMembers": ["mgr"] }),
     )
     .unwrap();
     let (p, r) = (
         out["project"].as_str().unwrap(),
         out["room"].as_str().unwrap(),
     );
-    assert_eq!(f.obj(p).room, r);
-    assert_eq!(f.obj(r).room, "room-projects");
-    assert_eq!(f.obj(r).refs["parent"], vec!["room-projects"]);
-    assert_eq!(f.obj(p).refs["room"], vec![r.to_string()]);
+    assert_eq!(f.obj(p).placements(), vec![r.to_string()]);
+    assert_eq!(f.refs(r, "parent"), vec!["room-projects"]);
+    assert_eq!(f.refs(p, "room"), vec![r.to_string()]);
+    let read = f.refs(p, "attachedRoom")[0].clone();
+    assert_eq!(f.refs(&read, "parent"), vec!["room-attached"]);
     assert_eq!(f.attr(p, PROJECT, "status"), json!("planned"));
     let orders = f.orders();
     assert!(
@@ -440,10 +646,24 @@ fn create_project_makes_room_and_moves_project_into_it() {
         orders[1..].iter().all(|(carrier, _)| *carrier),
         "rooms and moves as the carrier"
     );
+    // the end state keeps the room rules
+    check(
+        &f,
+        &commit(
+            PROJECT,
+            p,
+            &[
+                ("create", "", ""),
+                ("link", "room", r),
+                ("link", "attachedRoom", &read),
+            ],
+        ),
+    )
+    .unwrap();
 }
 
 #[test]
-fn add_step_creates_step_and_room_without_writing_to_the_project() {
+fn add_step_creates_the_step_and_its_two_rooms_without_writing_to_the_project() {
     let f = Fake::new();
     f.project(&[]);
     let out = dispatch(
@@ -453,31 +673,20 @@ fn add_step_creates_step_and_room_without_writing_to_the_project() {
     )
     .unwrap();
     let (s, r) = (out["step"].as_str().unwrap(), out["room"].as_str().unwrap());
-    assert_eq!(f.obj(s).room, "room-p");
-    assert_eq!(f.obj(r).room, "room-p");
-    assert_eq!(f.obj(s).refs["room"], vec![r.to_string()]);
-    assert_eq!(f.obj(s).refs["stepProject"], vec!["p"]);
-    assert_eq!(
-        f.obj(r).refs["stepRoomProject"],
-        vec!["p"],
-        "the step room is linked to the project"
-    );
+    assert_eq!(f.obj(s).placements(), vec!["room-p"]);
+    assert_eq!(f.refs(r, "parent"), vec!["room-p"]);
+    assert_eq!(f.refs(s, "room"), vec![r.to_string()]);
+    assert_eq!(f.refs(s, "stepProject"), vec!["p"]);
+    let read = f.refs(s, "attachedRoom")[0].clone();
+    assert_eq!(f.refs(&read, "parent"), vec!["att-p"]);
     let orders = f.orders();
     assert!(
         !orders[0].0 && orders[0].1[0]["op"] == "create",
         "the caller's first order creates the step"
     );
-    let room_order = orders
-        .iter()
-        .find(|(_, ops)| ops[0]["types"]["base:Room"].is_object())
-        .unwrap();
     assert!(
-        room_order.0
-            && room_order
-                .1
-                .to_string()
-                .contains("projects:Project.stepRooms"),
-        "in the order that creates the room"
+        orders[1..].iter().all(|(carrier, _)| *carrier),
+        "the rooms as the carrier"
     );
     assert!(
         !orders
@@ -485,7 +694,751 @@ fn add_step_creates_step_and_room_without_writing_to_the_project() {
             .any(|(_, ops)| ops.to_string().contains("\"update\"")),
         "no write probe"
     );
+    check(
+        &f,
+        &commit(
+            STEP,
+            s,
+            &[
+                ("create", "", ""),
+                ("link", "stepProject", "p"),
+                ("link", "room", r),
+            ],
+        ),
+    )
+    .unwrap();
 }
+
+// ---------- moveStep ----------
+
+#[test]
+fn move_step_moves_the_step_and_its_rooms_to_the_other_project() {
+    let f = Fake::new();
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "planned"),
+        ("s2", "2026-12-06", "2026-12-08", "planned"),
+    ]);
+    f.project_named("q", "active");
+    let out = dispatch(
+        &f.caller(),
+        "moveStep",
+        &json!({ "step": "s1", "project": "q", "expectVersions": { "s1": 3 } }),
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        json!({ "step": "s1", "project": "q", "room": "room-s1" })
+    );
+    assert_eq!(f.refs("s1", "stepProject"), vec!["q"]);
+    assert_eq!(f.refs("q", "steps"), vec!["s1"]);
+    assert_eq!(f.refs("p", "steps"), vec!["s2"]);
+    assert_eq!(
+        f.obj("s1").placements(),
+        vec!["room-q"],
+        "no longer in the old project room"
+    );
+    assert_eq!(f.refs("room-s1", "parent"), vec!["room-q"]);
+    assert_eq!(f.refs("att-s1", "parent"), vec!["att-q"]);
+    let orders = f.orders();
+    assert_eq!(orders.len(), 1);
+    assert!(orders[0].0, "as the carrier");
+    assert_eq!(orders[0].1["expectVersions"], json!({ "s1": 3 }));
+    // the end state passes the commit check for a caller who writes both projects
+    check(
+        &f,
+        &commit(
+            STEP,
+            "s1",
+            &[("unlink", "stepProject", "p"), ("link", "stepProject", "q")],
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn move_step_needs_write_on_both_projects() {
+    for read_only in ["p", "q"] {
+        let f = Fake::new();
+        f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+        f.project_named("q", "active");
+        f.state.borrow_mut().read_only.insert(read_only.into());
+        let e = dispatch(
+            &f.caller(),
+            "moveStep",
+            &json!({ "step": "s1", "project": "q" }),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (error_id(&e).as_str(), status(&e)),
+            ("projects.not_permitted", 404)
+        );
+        assert!(f.orders().is_empty(), "nothing is written");
+    }
+}
+
+#[test]
+fn move_step_refuses_archived_projects_and_steps_with_dependencies() {
+    let f = Fake::new();
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "planned"),
+        ("s2", "2026-12-06", "2026-12-08", "planned"),
+    ]);
+    f.project_named("q", "archived");
+    let mv = |step: &str, project: &str| {
+        dispatch(
+            &f.caller(),
+            "moveStep",
+            &json!({ "step": step, "project": project }),
+        )
+    };
+    let e = mv("s1", "q").unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert!(hint(&e).contains("reopen"), "{e}");
+    f.set("q", PROJECT, "status", json!("active"));
+    f.dependency("d", "s1", "s2", 0);
+    for step in ["s1", "s2"] {
+        let e = mv(step, "q").unwrap_err();
+        assert_eq!(
+            (error_id(&e).as_str(), rule(&e).as_str()),
+            ("projects.schedule_violated", "project")
+        );
+    }
+    // to its own project: nothing to do
+    assert_eq!(mv("s2", "p").unwrap()["room"], json!("room-s2"));
+    assert!(f.orders().is_empty());
+}
+
+// ---------- checkSchedule: who changes the plan ----------
+
+#[test]
+fn check_schedule_relinking_a_step_needs_write_on_both_projects() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.project_named("q", "active");
+    dispatch(
+        &f.caller(),
+        "moveStep",
+        &json!({ "step": "s1", "project": "q" }),
+    )
+    .unwrap();
+    let hook = commit(
+        STEP,
+        "s1",
+        &[("unlink", "stepProject", "p"), ("link", "stepProject", "q")],
+    );
+    for read_only in ["p", "q"] {
+        f.state.borrow_mut().read_only = BTreeSet::from([read_only.to_string()]);
+        let e = check(&f, &hook).unwrap_err();
+        assert_eq!(
+            (error_id(&e).as_str(), status(&e)),
+            ("projects.not_permitted", 404)
+        );
+    }
+    f.state.borrow_mut().read_only.clear();
+    check(&f, &hook).unwrap();
+}
+
+#[test]
+fn check_schedule_refuses_a_step_relinked_without_its_rooms() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.project_named("q", "active");
+    f.unlink("s1", "stepProject", "p");
+    f.link("projects:Step.stepProject", "s1", "q");
+    let e = check(
+        &f,
+        &commit(
+            STEP,
+            "s1",
+            &[("unlink", "stepProject", "p"), ("link", "stepProject", "q")],
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.foreign_room");
+    assert!(hint(&e).contains("moveStep"), "{e}");
+}
+
+#[test]
+fn check_schedule_dependency_changes_need_write_on_the_project() {
+    let f = Fake::new();
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "planned"),
+        ("s2", "2026-12-06", "2026-12-08", "planned"),
+    ]);
+    f.dependency("d", "s1", "s2", 0);
+    // a lead writes the successor, but not the project
+    f.state.borrow_mut().read_only.insert("p".into());
+    for hook in [
+        commit(
+            DEPENDENCY,
+            "d",
+            &[
+                ("create", "", ""),
+                ("link", "successor", "s2"),
+                ("link", "predecessor", "s1"),
+            ],
+        ),
+        commit(DEPENDENCY, "d", &[("update", "", "")]),
+        commit(DEPENDENCY, "d", &[("link", "predecessor", "s1")]),
+    ] {
+        let e = check(&f, &hook).unwrap_err();
+        assert_eq!(
+            (error_id(&e).as_str(), status(&e)),
+            ("projects.not_permitted", 404)
+        );
+    }
+    // the lead's own step is no change of the plan's dependencies
+    check(&f, &commit(STEP, "s2", &[("update", "", "")])).unwrap();
+    f.state.borrow_mut().read_only.clear();
+    check(&f, &commit(DEPENDENCY, "d", &[("update", "", "")])).unwrap();
+}
+
+// ---------- checkSchedule: rooms in their place ----------
+
+#[test]
+fn check_schedule_accepts_project_and_step_rooms_in_their_place() {
+    let f = Fake::new();
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "planned"),
+        ("s2", "2026-12-06", "2026-12-08", "planned"),
+    ]);
+    check(&f, &commit(PROJECT, "p", &[("update", "", "")])).unwrap();
+    check(
+        &f,
+        &commit(PROJECT, "p", &[("link", "attachedRoom", "att-p")]),
+    )
+    .unwrap();
+    check(&f, &commit(STEP, "s1", &[("link", "room", "room-s1")])).unwrap();
+    check(
+        &f,
+        &commit(STEP, "s1", &[("link", "attachedRoom", "att-s1")]),
+    )
+    .unwrap();
+    assert!(f.orders().is_empty(), "the check writes nothing");
+}
+
+#[test]
+fn check_schedule_refuses_project_rooms_out_of_place() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.project_named("q", "active");
+    f.put("room-dms", room_obj("room-root"));
+    f.room("room-y", "room-projects");
+    let hook = commit(PROJECT, "p", &[("update", "", "")]);
+    // another module's room, a step's room, another project's room
+    for room in ["room-dms", "room-s1", "room-q"] {
+        relink(&f, "p", "projects:Project.room", room);
+        let e = check(&f, &hook).unwrap_err();
+        assert_eq!(
+            (error_id(&e).as_str(), status(&e)),
+            ("projects.foreign_room", 422),
+            "{room}"
+        );
+    }
+    // a room below projects that is no one else's is in place
+    relink(&f, "p", "projects:Project.room", "room-y");
+    check(&f, &hook).unwrap();
+    relink(&f, "p", "projects:Project.room", "room-p");
+    // the read room: a step's read room, another project's read room
+    for room in ["att-s1", "att-q", "room-y"] {
+        relink(&f, "p", "projects:Project.attachedRoom", room);
+        let e = check(&f, &hook).unwrap_err();
+        assert_eq!(error_id(&e), "projects.foreign_room", "{room}");
+    }
+    relink(&f, "p", "projects:Project.attachedRoom", "att-p");
+    check(&f, &hook).unwrap();
+}
+
+#[test]
+fn check_schedule_an_archived_project_room_lies_below_the_archive() {
+    let f = Fake::new();
+    f.project(&[]);
+    let hook = commit(PROJECT, "p", &[("update", "", "")]);
+    f.set("p", PROJECT, "status", json!("archived"));
+    let e = check(&f, &hook).unwrap_err();
+    assert_eq!(error_id(&e), "projects.foreign_room");
+    assert!(hint(&e).contains("projects/archive"), "{e}");
+    f.rehang("room-p", "room-archive");
+    check(&f, &hook).unwrap();
+    f.set("p", PROJECT, "status", json!("active"));
+    assert_eq!(
+        error_id(&check(&f, &hook).unwrap_err()),
+        "projects.foreign_room"
+    );
+}
+
+#[test]
+fn check_schedule_refuses_step_rooms_out_of_place() {
+    let f = Fake::new();
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "planned"),
+        ("s2", "2026-12-06", "2026-12-08", "planned"),
+    ]);
+    f.room("room-y", "room-p");
+    f.room("att-x", "room-p");
+    let room_hook = commit(STEP, "s1", &[("link", "room", "x")]);
+    // the project room, another step's room
+    for room in ["room-p", "room-s2"] {
+        relink(&f, "s1", "projects:Step.room", room);
+        let e = check(&f, &room_hook).unwrap_err();
+        assert_eq!(error_id(&e), "projects.foreign_room", "{room}");
+    }
+    // a room below the project room that is no one else's is in place
+    relink(&f, "s1", "projects:Step.room", "room-y");
+    check(&f, &room_hook).unwrap();
+    let read_hook = commit(STEP, "s1", &[("link", "attachedRoom", "x")]);
+    // the project's read room, another step's read room, a room below the project room
+    for room in ["att-p", "att-s2", "att-x"] {
+        relink(&f, "s1", "projects:Step.attachedRoom", room);
+        let e = check(&f, &read_hook).unwrap_err();
+        assert_eq!(error_id(&e), "projects.foreign_room", "{room}");
+    }
+}
+
+#[test]
+fn check_schedule_checks_every_trigger_of_an_order() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    relink(&f, "s1", "projects:Step.room", "room-p");
+    // a plain update does not look at the rooms; the room event later in the order does
+    check(&f, &commit(STEP, "s1", &[("update", "", "")])).unwrap();
+    let e = check(
+        &f,
+        &commit(
+            STEP,
+            "s1",
+            &[
+                ("update", "", ""),
+                ("unlink", "room", "room-s1"),
+                ("link", "room", "room-p"),
+            ],
+        ),
+    )
+    .unwrap_err();
+    assert!(e.contains("\"projects.foreign_room\""), "{e}");
+}
+
+// ---------- removeStep, removeProject ----------
+
+#[test]
+fn remove_step_deletes_it_with_dependencies_and_rooms_and_keeps_what_lay_only_there() {
+    let f = Fake::new();
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "done"),
+        ("s2", "2026-12-06", "2026-12-08", "planned"),
+        ("s3", "2026-12-09", "2026-12-10", "planned"),
+    ]);
+    f.dependency("d12", "s1", "s2", 0);
+    f.dependency("d23", "s2", "s3", 0);
+    // only in the step room; there and elsewhere; only in the step's read room; a room below
+    f.put("doc", obj(DOCUMENT, "room-s2", json!({ "title": "Plan" })));
+    f.link("dms:Document.concerns", "doc", "s2");
+    f.put(
+        "shared",
+        obj(DOCUMENT, "room-dms", json!({ "title": "Offer" })),
+    );
+    f.place("shared", "room-s2");
+    let mut mail = obj(DOCUMENT, "att-s2", json!({ "title": "Re: plan" }));
+    mail.types = vec![("mail:Mail".into(), false)];
+    f.put("mail", mail);
+    f.room("room-sub", "room-s2");
+    let out = dispatch(&f.caller(), "removeStep", &json!({ "id": "s2" })).unwrap();
+    assert_eq!(
+        out,
+        json!({ "done": true, "deletedRoom": "room-s2", "moved": 3, "removedDependencies": 1 })
+    );
+    assert!(!f.exists("s2") && !f.exists("d12") && !f.exists("d23"));
+    assert!(!f.exists("room-s2") && !f.exists("att-s2"));
+    assert_eq!(f.obj("doc").placements(), vec!["room-p"]);
+    assert_eq!(f.obj("shared").placements(), vec!["room-dms"]);
+    assert_eq!(f.obj("mail").placements(), vec!["att-p"]);
+    assert_eq!(f.refs("room-sub", "parent"), vec!["room-p"]);
+    let orders = f.orders();
+    assert_eq!(orders.len(), 1);
+    assert!(orders[0].0, "as the carrier, in one order");
+}
+
+#[test]
+fn remove_step_needs_only_write_on_the_project() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.state.borrow_mut().no_delete.insert("s1".into());
+    dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap();
+    assert!(!f.exists("s1") && !f.exists("room-s1") && !f.exists("att-s1"));
+}
+
+#[test]
+fn remove_project_deletes_steps_dependencies_and_all_rooms_children_first() {
+    let f = Fake::new();
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "done"),
+        ("s2", "2026-12-06", "2026-12-08", "cancelled"),
+    ]);
+    f.dependency("d12", "s1", "s2", 0);
+    // an item that also lies elsewhere only loses this placement
+    f.put(
+        "shared",
+        obj(DOCUMENT, "room-dms", json!({ "title": "Offer" })),
+    );
+    f.place("shared", "att-s1");
+    let out = dispatch(&f.caller(), "removeProject", &json!({ "id": "p" })).unwrap();
+    assert_eq!(
+        out,
+        json!({ "done": true, "removedSteps": 2, "deletedRooms": ["att-s1", "att-s2", "room-s1", "room-s2", "att-p", "room-p"] })
+    );
+    for id in [
+        "p", "s1", "s2", "d12", "att-s1", "att-s2", "room-s1", "room-s2", "att-p", "room-p",
+    ] {
+        assert!(!f.exists(id), "{id}");
+    }
+    assert_eq!(f.obj("shared").placements(), vec!["room-dms"]);
+    let orders = f.orders();
+    assert_eq!(orders.len(), 1);
+    assert!(orders[0].0, "as the carrier, in one order");
+    // the hooks the kernel then calls for the deleted closed steps end quietly
+    dispatch(&f.caller(), "settleProject", &json!({ "id": "s1" })).unwrap();
+    dispatch(&f.caller(), "onStepDone", &json!({ "id": "s1" })).unwrap();
+}
+
+#[test]
+fn remove_project_refuses_while_own_content_lies_only_in_its_rooms() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.put(
+        "note",
+        obj("other:Note", "room-s1", json!({ "text": "left behind" })),
+    );
+    f.put(
+        "both",
+        obj(DOCUMENT, "room-p", json!({ "title": "Minutes" })),
+    );
+    f.place("both", "att-s1");
+    f.put(
+        "shared",
+        obj(DOCUMENT, "room-dms", json!({ "title": "Offer" })),
+    );
+    f.place("shared", "room-p");
+    f.room("room-z", "att-p");
+    let e = dispatch(&f.caller(), "removeProject", &json!({ "id": "p" })).unwrap_err();
+    assert_eq!(
+        (error_id(&e).as_str(), status(&e)),
+        ("projects.rooms_not_empty", 409)
+    );
+    let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+    let mut items: Vec<String> = serde_json::from_value(params["items"].clone()).unwrap();
+    items.sort();
+    assert_eq!(items, vec!["both", "note", "room-z"]);
+    assert_eq!(params["total"], json!(3));
+    assert!(f.exists("p") && f.orders().is_empty());
+}
+
+// ---------- fileItem ----------
+
+#[test]
+fn file_item_links_and_places_a_rendered_document() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    let mut doc = obj(DOCUMENT, "room-dms", json!({ "title": "Offer" }));
+    doc.types.push(("dms:Rendition".into(), false));
+    f.put("doc", doc);
+    let out = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "doc", "target": "s1" }),
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        json!({ "linked": true, "placed": true, "room": "room-s1" })
+    );
+    assert_eq!(f.refs("doc", "concerns"), vec!["s1"]);
+    assert_eq!(
+        f.obj("doc").placements(),
+        vec!["room-dms", "room-s1"],
+        "it stays in its own room"
+    );
+    let orders = f.orders();
+    assert!(
+        !orders[0].0 && orders[1].0,
+        "linked by the caller, placed by the carrier"
+    );
+    assert_eq!(orders[1].1[0]["op"], json!("place"));
+    // a second call links nothing twice and does not place again
+    let out = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "doc", "target": "s1" }),
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        json!({ "linked": false, "placed": false, "reason": "already" })
+    );
+    assert_eq!(f.refs("doc", "concerns").len(), 1);
+}
+
+#[test]
+fn file_item_links_but_does_not_place_subtypes_and_parts() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    // as the kernel shows a subtype: only mail:Mail in types, the document part in parts
+    let mut mail = obj(DOCUMENT, "room-mail", json!({ "title": "Re: offer" }));
+    mail.types = vec![("mail:Mail".into(), false)];
+    f.put("mail", mail);
+    let out = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "mail", "target": "p" }),
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        json!({ "linked": true, "placed": false, "reason": "subtype" })
+    );
+    assert_eq!(f.obj("mail").placements(), vec!["room-mail"]);
+    f.put(
+        "task",
+        obj(TASK, "room-tasks", json!({ "subject": "Parent" })),
+    );
+    f.put(
+        "sub",
+        obj(TASK, "room-tasks", json!({ "subject": "Child" })),
+    );
+    f.link("tasks:Task.parent", "sub", "task");
+    let out = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "sub", "target": "s1" }),
+    )
+    .unwrap();
+    assert_eq!(out["reason"], json!("part"));
+}
+
+#[test]
+fn file_item_to_a_project_places_into_the_project_room() {
+    let f = Fake::new();
+    f.project(&[]);
+    let mut task = obj(TASK, "room-tasks", json!({ "subject": "Call" }));
+    task.types.push(("tasks:Deadline".into(), false));
+    f.put("task", task);
+    let out = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "task", "target": "p" }),
+    )
+    .unwrap();
+    assert_eq!(out["room"], json!("room-p"));
+    assert_eq!(f.obj("task").placements(), vec!["room-tasks", "room-p"]);
+}
+
+#[test]
+fn file_item_attaches_a_frozen_item_at_the_target() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    let mut mail = obj(DOCUMENT, "room-mail", json!({ "title": "Re: offer" }));
+    mail.types = vec![("mail:Mail".into(), false)];
+    mail.frozen = true;
+    f.put("mail", mail);
+    // nobody writes a frozen item; reading it is enough to share it
+    f.state.borrow_mut().read_only.insert("mail".into());
+    let file = |target: &str| {
+        dispatch(
+            &f.caller(),
+            "fileItem",
+            &json!({ "item": "mail", "target": target }),
+        )
+    };
+    assert_eq!(
+        file("s1").unwrap(),
+        json!({ "linked": true, "placed": false, "reason": "frozen" })
+    );
+    assert_eq!(f.refs("s1", "attachments"), vec!["mail"]);
+    assert!(f.refs("mail", "concerns").is_empty());
+    let orders = f.orders();
+    assert_eq!(orders.len(), 1);
+    assert!(!orders[0].0, "linked by the caller");
+    assert_eq!(
+        orders[0].1[0]["reference"],
+        json!("projects:Step.attachments")
+    );
+    assert_eq!(file("s1").unwrap()["linked"], json!(false));
+    assert_eq!(f.orders().len(), 1, "nothing written the second time");
+    file("p").unwrap();
+    assert_eq!(f.refs("p", "attachments"), vec!["mail"]);
+    assert_eq!(
+        f.orders()[1].1[0]["reference"],
+        json!("projects:Project.attachments")
+    );
+    // without write on the target
+    let f = Fake::new();
+    f.project(&[]);
+    let mut mail = obj(DOCUMENT, "room-mail", json!({ "title": "Re: offer" }));
+    mail.frozen = true;
+    f.put("mail", mail);
+    f.state.borrow_mut().read_only.insert("p".into());
+    let e = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "mail", "target": "p" }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert!(f.orders().is_empty());
+}
+
+#[test]
+fn file_item_already_linked_checks_the_version_on_the_placement() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.put("doc", obj(DOCUMENT, "room-dms", json!({ "title": "Plan" })));
+    f.link("dms:Document.concerns", "doc", "s1");
+    let out = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "doc", "target": "s1", "expectVersions": { "doc": 4 } }),
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        json!({ "linked": false, "placed": true, "room": "room-s1" })
+    );
+    let (carrier, ops) = f.orders().last().unwrap().clone();
+    assert!(carrier);
+    assert_eq!(ops["expectVersions"], json!({ "doc": 4 }));
+}
+
+// ---------- settleAttachments ----------
+
+fn attach_hook(t: &str, id: &str, on: &str, item: &str) -> Value {
+    json!({ "phase": "after", "on": on, "type": t, "id": id, "end": "attachments", "other": item })
+}
+
+fn settle_attachments(f: &Fake, t: &str, id: &str, on: &str, item: &str) -> Result<Value, String> {
+    dispatch(
+        &f.caller(),
+        "settleAttachments",
+        &attach_hook(t, id, on, item),
+    )
+}
+
+#[test]
+fn settle_attachments_places_into_the_read_room_and_removes_on_unlink() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.put(
+        "doc",
+        obj(DOCUMENT, "room-dms", json!({ "title": "Offer" })),
+    );
+    f.link("projects:Project.attachments", "p", "doc");
+    settle_attachments(&f, PROJECT, "p", "link", "doc").unwrap();
+    assert_eq!(f.obj("doc").placements(), vec!["room-dms", "att-p"]);
+    assert!(f.orders().iter().all(|(carrier, _)| *carrier));
+    let n = f.orders().len();
+    settle_attachments(&f, PROJECT, "p", "link", "doc").unwrap();
+    assert_eq!(f.orders().len(), n, "placed already: nothing to do");
+    // at a step: the step's read room
+    f.link("projects:Step.attachments", "s1", "doc");
+    settle_attachments(&f, STEP, "s1", "link", "doc").unwrap();
+    assert_eq!(
+        f.obj("doc").placements(),
+        vec!["room-dms", "att-p", "att-s1"]
+    );
+    // unlinked from the project: out of its read room
+    f.unlink("p", "attachments", "doc");
+    settle_attachments(&f, PROJECT, "p", "unlink", "doc").unwrap();
+    assert_eq!(f.obj("doc").placements(), vec!["room-dms", "att-s1"]);
+}
+
+#[test]
+fn settle_attachments_keeps_the_last_placement_and_one_through_concerns() {
+    let f = Fake::new();
+    f.project(&[]);
+    f.put("lone", obj(TASK, "att-p", json!({ "subject": "Call" })));
+    settle_attachments(&f, PROJECT, "p", "unlink", "lone").unwrap();
+    assert_eq!(f.obj("lone").placements(), vec!["att-p"]);
+    f.put(
+        "doc",
+        obj(DOCUMENT, "room-dms", json!({ "title": "Offer" })),
+    );
+    f.place("doc", "att-p");
+    f.link("dms:Document.concerns", "doc", "p");
+    settle_attachments(&f, PROJECT, "p", "unlink", "doc").unwrap();
+    assert_eq!(f.obj("doc").placements(), vec!["room-dms", "att-p"]);
+    assert!(f.orders().is_empty());
+}
+
+#[test]
+fn settle_attachments_refuses_items_without_a_document_or_task_part() {
+    let f = Fake::new();
+    f.project(&[]);
+    f.put(
+        "note",
+        obj("other:Note", "room-other", json!({ "text": "x" })),
+    );
+    // a note, and an item the carrier cannot read
+    for item in ["note", "hidden"] {
+        let e = settle_attachments(&f, PROJECT, "p", "link", item).unwrap_err();
+        assert_eq!(
+            (error_id(&e).as_str(), status(&e)),
+            ("projects.wrong_type", 400),
+            "{item}"
+        );
+    }
+    // a mail is a document
+    let mut mail = obj(DOCUMENT, "room-mail", json!({ "title": "Re: offer" }));
+    mail.types = vec![("mail:Mail".into(), false)];
+    mail.frozen = true;
+    f.put("mail", mail);
+    settle_attachments(&f, PROJECT, "p", "link", "mail").unwrap();
+    assert_eq!(f.obj("mail").placements(), vec!["room-mail", "att-p"]);
+    // unlinking something that is gone changes nothing
+    settle_attachments(&f, PROJECT, "p", "unlink", "hidden").unwrap();
+}
+
+// ---------- status hooks ----------
+
+#[test]
+fn cancelled_on_hold_and_archived_projects_keep_their_status() {
+    for status in ["cancelled", "on_hold", "archived"] {
+        let f = Fake::new();
+        f.project(&[("s1", "2026-12-01", "2026-12-05", "done")]);
+        f.set("p", PROJECT, "status", json!(status));
+        dispatch(&f.caller(), "onStepDone", &json!({ "id": "s1" })).unwrap();
+        dispatch(&f.caller(), "settleProject", &json!({ "id": "s1" })).unwrap();
+        assert_eq!(f.attr("p", PROJECT, "status"), json!(status));
+    }
+}
+
+#[test]
+fn every_module_error_has_a_hint() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    for (op, params) in [
+        ("createProject", json!({})),
+        ("addStep", json!({ "project": "p" })),
+        (
+            "addDependency",
+            json!({ "predecessor": "s1", "successor": "s1" }),
+        ),
+        ("moveStep", json!({ "step": "s1" })),
+        ("removeProject", json!({})),
+        ("fileItem", json!({ "item": "s1", "target": "s1" })),
+        ("settleAttachments", attach_hook(PROJECT, "p", "link", "s1")),
+        ("linkStepRooms", json!({ "project": "p" })),
+        ("nothing", json!({})),
+    ] {
+        let e = dispatch(&f.caller(), op, &params).unwrap_err();
+        assert!(!hint(&e).is_empty(), "{op}: {e}");
+        let want = if error_id(&e) == "projects.dependency_cycle" {
+            422
+        } else {
+            400
+        };
+        assert_eq!(status(&e), want, "{op}: {e}");
+    }
+}
+
+// ---------- kept: addStep, addDependency ----------
 
 #[test]
 fn add_step_refused_without_write_on_the_project() {
@@ -523,8 +1476,6 @@ fn add_step_checks_its_own_dates_first() {
     assert_eq!(rule(&e), "milestone");
     assert!(f.orders().is_empty());
 }
-
-// ---------- addDependency ----------
 
 #[test]
 fn add_dependency_links_two_steps() {
@@ -628,7 +1579,7 @@ fn add_dependency_refuses_steps_of_two_projects() {
     assert_eq!(rule(&e), "project");
 }
 
-// ---------- checkSchedule ----------
+// ---------- checkSchedule: schedule rules ----------
 
 #[test]
 fn check_schedule_rules() {
@@ -743,364 +1694,6 @@ fn check_schedule_reads_as_carrier_and_ignores_deleted_steps() {
     assert!(f.orders().is_empty(), "the check writes nothing");
 }
 
-// ---------- removeStep, removeProject ----------
-
-#[test]
-fn remove_step_deletes_dependencies_moves_items_and_deletes_the_empty_room() {
-    let f = Fake::new();
-    f.project(&[
-        ("s1", "2026-12-01", "2026-12-05", "done"),
-        ("s2", "2026-12-06", "2026-12-08", "planned"),
-        ("s3", "2026-12-09", "2026-12-10", "planned"),
-    ]);
-    f.dependency("d12", "s1", "s2", 0);
-    f.dependency("d23", "s2", "s3", 0);
-    f.put("doc", obj(DOCUMENT, "room-s2", json!({ "title": "Plan" })));
-    f.link("dms:Document.concerns", "doc", "s2");
-    let out = dispatch(&f.caller(), "removeStep", &json!({ "id": "s2" })).unwrap();
-    assert_eq!(out, json!({ "deletedRoom": "room-s2", "keptRoom": null }));
-    assert!(!f.exists("s2") && !f.exists("d12") && !f.exists("d23"));
-    assert!(!f.exists("room-s2"));
-    assert_eq!(f.obj("doc").room, "room-p");
-    // the caller deletes before the carrier moves
-    let orders = f.orders();
-    let first_carrier = orders.iter().position(|(c, _)| *c).unwrap();
-    assert!(
-        orders[..first_carrier]
-            .iter()
-            .any(|(_, ops)| ops.to_string().contains("\"delete\""))
-    );
-}
-
-#[test]
-fn remove_step_keeps_a_room_with_items_it_may_not_move() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    let mut mail = obj(DOCUMENT, "room-s1", json!({ "title": "Re: plan" }));
-    mail.types = vec![("mail:Mail".into(), false)];
-    f.put("mail", mail);
-    f.link("dms:Document.concerns", "mail", "s1");
-    f.put(
-        "task",
-        obj(TASK, "room-tasks", json!({ "subject": "Parent" })),
-    );
-    f.put("sub", obj(TASK, "room-s1", json!({ "subject": "Child" })));
-    f.link("tasks:Task.parent", "sub", "task");
-    f.link("tasks:Task.concerns", "sub", "s1");
-    let out = dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap();
-    assert_eq!(out, json!({ "deletedRoom": null, "keptRoom": "room-s1" }));
-    assert_eq!(
-        (f.obj("mail").room.as_str(), f.obj("sub").room.as_str()),
-        ("room-s1", "room-s1")
-    );
-    assert!(f.exists("room-s1"));
-}
-
-#[test]
-fn remove_step_leaves_the_project_status_to_the_hooks() {
-    let f = Fake::new();
-    f.project(&[
-        ("s1", "2026-12-01", "2026-12-05", "done"),
-        ("s2", "2026-12-06", "2026-12-08", "planned"),
-    ]);
-    dispatch(&f.caller(), "removeStep", &json!({ "id": "s2" })).unwrap();
-    assert_eq!(f.attr("p", PROJECT, "status"), json!("active"));
-    // the kernel then calls settleProject for the step that left @openSteps by being deleted
-    let old = json!({ "id": "s2", "references": { "stepProject": ["p"] } });
-    dispatch(&f.caller(), "settleProject", &json!({ "phase": "after", "on": "leave", "filter": "@openSteps", "type": STEP, "id": "s2", "deleted": true, "old": old })).unwrap();
-    assert_eq!(f.attr("p", PROJECT, "status"), json!("done"));
-}
-
-#[test]
-fn remove_step_needs_delete_on_the_step() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    f.state.borrow_mut().no_delete.insert("s1".into());
-    let e = dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.not_permitted");
-    assert!(f.exists("s1") && f.orders().is_empty());
-}
-
-#[test]
-fn remove_project_deletes_steps_and_empty_rooms_step_rooms_first() {
-    let f = Fake::new();
-    f.project(&[
-        ("s1", "2026-12-01", "2026-12-05", "done"),
-        ("s2", "2026-12-06", "2026-12-08", "cancelled"),
-    ]);
-    f.dependency("d12", "s1", "s2", 0);
-    let out = dispatch(&f.caller(), "removeProject", &json!({ "id": "p" })).unwrap();
-    assert!(!f.exists("p") && !f.exists("s1") && !f.exists("s2") && !f.exists("d12"));
-    assert_eq!(
-        out,
-        json!({ "deletedRooms": ["room-s1", "room-s2", "room-p"], "keptRooms": [] })
-    );
-    assert!(!f.exists("room-p") && !f.exists("room-s1"));
-    // the step rooms go in one order, the project room in a later one
-    let deletes: Vec<Value> = f
-        .orders()
-        .into_iter()
-        .filter(|(c, ops)| *c && ops.to_string().contains("\"delete\""))
-        .map(|(_, ops)| ops)
-        .collect();
-    assert_eq!(
-        deletes,
-        vec![
-            json!([{ "op": "delete", "id": "room-s1" }, { "op": "delete", "id": "room-s2" }]),
-            json!([{ "op": "delete", "id": "room-p" }])
-        ]
-    );
-    // the hooks the kernel then calls for the deleted closed steps end quietly
-    dispatch(&f.caller(), "settleProject", &json!({ "id": "s1" })).unwrap();
-    dispatch(&f.caller(), "onStepDone", &json!({ "id": "s1" })).unwrap();
-}
-
-#[test]
-fn remove_refused_without_write_on_the_project() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    f.state.borrow_mut().read_only.insert("p".into());
-    assert_eq!(
-        error_id(&dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap_err()),
-        "projects.not_permitted"
-    );
-    assert_eq!(
-        error_id(&dispatch(&f.caller(), "removeProject", &json!({ "id": "p" })).unwrap_err()),
-        "projects.not_permitted"
-    );
-    assert!(f.exists("s1") && f.orders().is_empty());
-}
-
-#[test]
-fn remove_project_keeps_rooms_that_still_hold_something() {
-    let f = Fake::new();
-    f.project(&[
-        ("s1", "2026-12-01", "2026-12-05", "planned"),
-        ("s2", "2026-12-06", "2026-12-08", "planned"),
-    ]);
-    f.put(
-        "note",
-        obj("other:Note", "room-s1", json!({ "text": "left behind" })),
-    );
-    let out = dispatch(&f.caller(), "removeProject", &json!({ "id": "p" })).unwrap();
-    // room-s1 holds an object, so the project room still holds room-s1
-    assert_eq!(
-        out,
-        json!({ "deletedRooms": ["room-s2"], "keptRooms": ["room-s1", "room-p"] })
-    );
-    assert!(f.exists("room-s1") && f.exists("room-p") && !f.exists("room-s2"));
-}
-
-// ---------- fileItem ----------
-
-#[test]
-fn file_item_links_and_moves_a_rendered_document() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    let mut doc = obj(DOCUMENT, "room-dms", json!({ "title": "Offer" }));
-    doc.types.push(("dms:Rendition".into(), false));
-    f.put("doc", doc);
-    let out = dispatch(
-        &f.caller(),
-        "fileItem",
-        &json!({ "item": "doc", "target": "s1" }),
-    )
-    .unwrap();
-    assert_eq!(
-        out,
-        json!({ "linked": true, "moved": true, "room": "room-s1" })
-    );
-    assert_eq!(f.obj("doc").refs["concerns"], vec!["s1"]);
-    assert_eq!(f.obj("doc").room, "room-s1");
-    // a second call links nothing twice and does not move again
-    let out = dispatch(
-        &f.caller(),
-        "fileItem",
-        &json!({ "item": "doc", "target": "s1" }),
-    )
-    .unwrap();
-    assert_eq!(
-        out,
-        json!({ "linked": false, "moved": false, "reason": "already" })
-    );
-    assert_eq!(f.obj("doc").refs["concerns"].len(), 1);
-}
-
-#[test]
-fn file_item_needs_write_on_item_and_target() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    f.put(
-        "doc",
-        obj(DOCUMENT, "room-dms", json!({ "title": "Offer" })),
-    );
-    f.state.borrow_mut().read_only.insert("doc".into());
-    assert_eq!(
-        error_id(
-            &dispatch(
-                &f.caller(),
-                "fileItem",
-                &json!({ "item": "doc", "target": "s1" })
-            )
-            .unwrap_err()
-        ),
-        "projects.not_permitted"
-    );
-    f.state.borrow_mut().read_only = BTreeSet::from(["s1".to_string()]);
-    assert_eq!(
-        error_id(
-            &dispatch(
-                &f.caller(),
-                "fileItem",
-                &json!({ "item": "doc", "target": "s1" })
-            )
-            .unwrap_err()
-        ),
-        "projects.not_permitted"
-    );
-    assert_eq!(f.obj("doc").room, "room-dms");
-    assert!(f.orders().is_empty(), "nothing is written");
-}
-
-#[test]
-fn file_item_links_but_does_not_move_subtypes_and_parts() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    // as the kernel shows a subtype: only mail:Mail in types, the document part in parts
-    let mut mail = obj(DOCUMENT, "room-mail", json!({ "title": "Re: offer" }));
-    mail.types = vec![("mail:Mail".into(), false)];
-    f.put("mail", mail);
-    let out = dispatch(
-        &f.caller(),
-        "fileItem",
-        &json!({ "item": "mail", "target": "p" }),
-    )
-    .unwrap();
-    assert_eq!(
-        out,
-        json!({ "linked": true, "moved": false, "reason": "subtype" })
-    );
-    assert_eq!(f.obj("mail").room, "room-mail");
-    f.put(
-        "task",
-        obj(TASK, "room-tasks", json!({ "subject": "Parent" })),
-    );
-    f.put(
-        "sub",
-        obj(TASK, "room-tasks", json!({ "subject": "Child" })),
-    );
-    f.link("tasks:Task.parent", "sub", "task");
-    let out = dispatch(
-        &f.caller(),
-        "fileItem",
-        &json!({ "item": "sub", "target": "s1" }),
-    )
-    .unwrap();
-    assert_eq!(out["reason"], json!("part"));
-}
-
-#[test]
-fn file_item_to_a_project_moves_into_the_project_room() {
-    let f = Fake::new();
-    f.project(&[]);
-    let mut task = obj(TASK, "room-tasks", json!({ "subject": "Call" }));
-    task.types.push(("tasks:Deadline".into(), false));
-    f.put("task", task);
-    let out = dispatch(
-        &f.caller(),
-        "fileItem",
-        &json!({ "item": "task", "target": "p" }),
-    )
-    .unwrap();
-    assert_eq!(out["room"], json!("room-p"));
-}
-
-// ---------- status hooks ----------
-
-#[test]
-fn step_done_sets_progress_and_project_status() {
-    let f = Fake::new();
-    f.project(&[
-        ("s1", "2026-12-01", "2026-12-05", "done"),
-        ("s2", "2026-12-06", "2026-12-08", "cancelled"),
-    ]);
-    dispatch(&f.caller(), "onStepDone", &json!({ "id": "s1" })).unwrap();
-    assert_eq!(f.attr("s1", STEP, "progress"), json!(100));
-    assert_eq!(f.attr("p", PROJECT, "status"), json!("done"));
-    // nothing to do the second time
-    let n = f.orders().len();
-    dispatch(&f.caller(), "onStepDone", &json!({ "id": "s1" })).unwrap();
-    assert_eq!(f.orders().len(), n);
-}
-
-#[test]
-fn reopening_or_cancelling_the_last_done_step_reopens_the_project() {
-    let f = Fake::new();
-    f.project(&[
-        ("s1", "2026-12-01", "2026-12-05", "done"),
-        ("s2", "2026-12-06", "2026-12-08", "cancelled"),
-    ]);
-    dispatch(&f.caller(), "settleProject", &json!({ "id": "s1" })).unwrap();
-    assert_eq!(f.attr("p", PROJECT, "status"), json!("done"));
-    f.state
-        .borrow_mut()
-        .objects
-        .get_mut("s1")
-        .unwrap()
-        .attrs
-        .get_mut(STEP)
-        .unwrap()
-        .insert("status".into(), json!("cancelled"));
-    dispatch(&f.caller(), "settleProject", &json!({ "id": "s1" })).unwrap();
-    assert_eq!(f.attr("p", PROJECT, "status"), json!("active"));
-}
-
-#[test]
-fn cancelled_and_on_hold_projects_keep_their_status() {
-    for status in ["cancelled", "on_hold"] {
-        let f = Fake::new();
-        f.project(&[("s1", "2026-12-01", "2026-12-05", "done")]);
-        f.state
-            .borrow_mut()
-            .objects
-            .get_mut("p")
-            .unwrap()
-            .attrs
-            .get_mut(PROJECT)
-            .unwrap()
-            .insert("status".into(), json!(status));
-        dispatch(&f.caller(), "onStepDone", &json!({ "id": "s1" })).unwrap();
-        assert_eq!(f.attr("p", PROJECT, "status"), json!(status));
-    }
-}
-
-#[test]
-fn every_module_error_has_a_hint() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    for (op, params) in [
-        ("createProject", json!({})),
-        ("addStep", json!({ "project": "p" })),
-        (
-            "addDependency",
-            json!({ "predecessor": "s1", "successor": "s1" }),
-        ),
-        ("fileItem", json!({ "item": "s1", "target": "s1" })),
-        ("nothing", json!({})),
-    ] {
-        let e = dispatch(&f.caller(), op, &params).unwrap_err();
-        assert!(!hint(&e).is_empty(), "{op}: {e}");
-        let want = if error_id(&e) == "projects.dependency_cycle" {
-            422
-        } else {
-            400
-        };
-        assert_eq!(status(&e), want, "{op}: {e}");
-    }
-}
-
-// ---------- checks on the end state (phase commit) ----------
-
 #[test]
 fn check_schedule_on_a_dependency_refuses_self_duplicate_and_cycle() {
     let commit = |f: &Fake, id: &str| {
@@ -1189,7 +1782,138 @@ fn check_schedule_sees_only_the_end_state() {
     }
 }
 
-// ---------- expected versions ----------
+#[test]
+fn check_schedule_keeps_the_schedule_rules_when_a_room_event_comes_first() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("s1")
+        .unwrap()
+        .attrs
+        .get_mut(STEP)
+        .unwrap()
+        .insert("finish".into(), json!("2026-11-01"));
+    let e = dispatch(
+        &f.caller(),
+        "checkSchedule",
+        &commit(
+            STEP,
+            "s1",
+            &[("link", "room", "room-s1"), ("update", "", "")],
+        ),
+    )
+    .unwrap_err();
+    assert!(e.contains("\"projects.schedule_violated\""), "{e}");
+}
+
+// ---------- removing, rights, versions, status ----------
+
+#[test]
+fn remove_step_leaves_the_project_status_to_the_hooks() {
+    let f = Fake::new();
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "done"),
+        ("s2", "2026-12-06", "2026-12-08", "planned"),
+    ]);
+    dispatch(&f.caller(), "removeStep", &json!({ "id": "s2" })).unwrap();
+    assert_eq!(f.attr("p", PROJECT, "status"), json!("active"));
+    // the kernel then calls settleProject for the step that left @openSteps by being deleted
+    let old = json!({ "id": "s2", "references": { "stepProject": ["p"] } });
+    dispatch(&f.caller(), "settleProject", &json!({ "phase": "after", "on": "leave", "filter": "@openSteps", "type": STEP, "id": "s2", "deleted": true, "old": old })).unwrap();
+    assert_eq!(f.attr("p", PROJECT, "status"), json!("done"));
+}
+
+#[test]
+fn remove_refused_without_write_on_the_project() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.state.borrow_mut().read_only.insert("p".into());
+    assert_eq!(
+        error_id(&dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap_err()),
+        "projects.not_permitted"
+    );
+    assert_eq!(
+        error_id(&dispatch(&f.caller(), "removeProject", &json!({ "id": "p" })).unwrap_err()),
+        "projects.not_permitted"
+    );
+    assert!(f.exists("s1") && f.orders().is_empty());
+}
+
+#[test]
+fn file_item_needs_write_on_item_and_target() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.put(
+        "doc",
+        obj(DOCUMENT, "room-dms", json!({ "title": "Offer" })),
+    );
+    f.state.borrow_mut().read_only.insert("doc".into());
+    assert_eq!(
+        error_id(
+            &dispatch(
+                &f.caller(),
+                "fileItem",
+                &json!({ "item": "doc", "target": "s1" })
+            )
+            .unwrap_err()
+        ),
+        "projects.not_permitted"
+    );
+    f.state.borrow_mut().read_only = BTreeSet::from(["s1".to_string()]);
+    assert_eq!(
+        error_id(
+            &dispatch(
+                &f.caller(),
+                "fileItem",
+                &json!({ "item": "doc", "target": "s1" })
+            )
+            .unwrap_err()
+        ),
+        "projects.not_permitted"
+    );
+    assert_eq!(f.obj("doc").room, "room-dms");
+    assert!(f.orders().is_empty(), "nothing is written");
+}
+
+#[test]
+fn step_done_sets_progress_and_project_status() {
+    let f = Fake::new();
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "done"),
+        ("s2", "2026-12-06", "2026-12-08", "cancelled"),
+    ]);
+    dispatch(&f.caller(), "onStepDone", &json!({ "id": "s1" })).unwrap();
+    assert_eq!(f.attr("s1", STEP, "progress"), json!(100));
+    assert_eq!(f.attr("p", PROJECT, "status"), json!("done"));
+    // nothing to do the second time
+    let n = f.orders().len();
+    dispatch(&f.caller(), "onStepDone", &json!({ "id": "s1" })).unwrap();
+    assert_eq!(f.orders().len(), n);
+}
+
+#[test]
+fn reopening_or_cancelling_the_last_done_step_reopens_the_project() {
+    let f = Fake::new();
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "done"),
+        ("s2", "2026-12-06", "2026-12-08", "cancelled"),
+    ]);
+    dispatch(&f.caller(), "settleProject", &json!({ "id": "s1" })).unwrap();
+    assert_eq!(f.attr("p", PROJECT, "status"), json!("done"));
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("s1")
+        .unwrap()
+        .attrs
+        .get_mut(STEP)
+        .unwrap()
+        .insert("status".into(), json!("cancelled"));
+    dispatch(&f.caller(), "settleProject", &json!({ "id": "s1" })).unwrap();
+    assert_eq!(f.attr("p", PROJECT, "status"), json!("active"));
+}
 
 #[test]
 fn expected_versions_go_to_the_callers_order() {
@@ -1229,29 +1953,6 @@ fn expected_versions_of_objects_not_written_are_refused() {
     .unwrap_err();
     assert!(hint(&e).contains("writes nothing"), "{e}");
 }
-
-#[test]
-fn file_item_already_linked_checks_the_version_on_the_move() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    f.put("doc", obj(DOCUMENT, "room-dms", json!({ "title": "Plan" })));
-    f.link("dms:Document.concerns", "doc", "s1");
-    let out = dispatch(
-        &f.caller(),
-        "fileItem",
-        &json!({ "item": "doc", "target": "s1", "expectVersions": { "doc": 4 } }),
-    )
-    .unwrap();
-    assert_eq!(
-        out,
-        json!({ "linked": false, "moved": true, "room": "room-s1" })
-    );
-    let (carrier, ops) = f.orders().last().unwrap().clone();
-    assert!(carrier);
-    assert_eq!(ops["expectVersions"], json!({ "doc": 4 }));
-}
-
-// ---------- project status on moving and deleting steps ----------
 
 #[test]
 fn moving_a_step_to_another_project_settles_both() {
@@ -1310,465 +2011,4 @@ fn a_deleted_step_without_a_readable_old_state_settles_nothing() {
     )
     .unwrap();
     assert!(f.orders().is_empty());
-}
-
-// ---------- step rooms (rights over _room) ----------
-
-/// A second project `q` with its room, without steps.
-fn second_project(f: &Fake) {
-    f.put(
-        "room-q",
-        Obj {
-            room: "room-projects".into(),
-            types: vec![("base:Room".into(), false)],
-            ..Default::default()
-        },
-    );
-    f.put(
-        "q",
-        obj(
-            PROJECT,
-            "room-q",
-            json!({ "name": "Beta", "status": "active" }),
-        ),
-    );
-    f.link("projects:Project.room", "q", "room-q");
-}
-
-#[test]
-fn moving_a_step_to_another_project_moves_its_room_along() {
-    let f = Fake::new();
-    f.project(&[
-        ("s1", "2026-12-01", "2026-12-05", "planned"),
-        ("s2", "2026-12-06", "2026-12-08", "planned"),
-    ]);
-    second_project(&f);
-    // the kernel ends the old link and makes the new one; the hooks run for both
-    f.unlink("s1", "stepProject", "p");
-    f.link("projects:Step.stepProject", "s1", "q");
-    dispatch(
-        &f.caller(),
-        "settleProject",
-        &json!({ "id": "s1", "on": "unlink", "end": "stepProject", "other": "p" }),
-    )
-    .unwrap();
-    dispatch(
-        &f.caller(),
-        "settleProject",
-        &json!({ "id": "s1", "on": "link", "end": "stepProject", "other": "q" }),
-    )
-    .unwrap();
-    assert_eq!(f.obj("room-s1").refs["stepRoomProject"], vec!["q"]);
-    assert!(!f.obj("p").refs["stepRooms"].contains(&"room-s1".to_string()));
-    assert_eq!(
-        f.obj("room-s1").room,
-        "room-p",
-        "the room stays where it is in the tree"
-    );
-    // the same with the link hook first
-    f.unlink("s2", "stepProject", "p");
-    f.link("projects:Step.stepProject", "s2", "q");
-    dispatch(
-        &f.caller(),
-        "settleProject",
-        &json!({ "id": "s2", "on": "link", "end": "stepProject", "other": "q" }),
-    )
-    .unwrap();
-    dispatch(
-        &f.caller(),
-        "settleProject",
-        &json!({ "id": "s2", "on": "unlink", "end": "stepProject", "other": "p" }),
-    )
-    .unwrap();
-    assert_eq!(f.obj("room-s2").refs["stepRoomProject"], vec!["q"]);
-    assert!(
-        f.orders().iter().all(|(carrier, _)| *carrier),
-        "as the carrier"
-    );
-}
-
-#[test]
-fn a_step_without_room_or_already_linked_changes_nothing() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    f.put("s0", obj(STEP, "room-p", json!({ "name": "s0", "start": "2026-12-01", "finish": "2026-12-01", "status": "planned" })));
-    f.link("projects:Step.stepProject", "s0", "p");
-    dispatch(
-        &f.caller(),
-        "settleProject",
-        &json!({ "id": "s0", "on": "link", "end": "stepProject", "other": "p" }),
-    )
-    .unwrap();
-    dispatch(
-        &f.caller(),
-        "settleProject",
-        &json!({ "id": "s1", "on": "link", "end": "stepProject", "other": "p" }),
-    )
-    .unwrap();
-    dispatch(
-        &f.caller(),
-        "settleProject",
-        &json!({ "id": "gone", "on": "unlink", "end": "stepProject", "other": "p" }),
-    )
-    .unwrap();
-    assert!(
-        !f.orders()
-            .iter()
-            .any(|(_, ops)| ops.to_string().contains("stepRooms"))
-    );
-}
-
-#[test]
-fn link_step_rooms_links_only_what_is_missing() {
-    let f = Fake::new();
-    f.project(&[
-        ("s1", "2026-12-01", "2026-12-05", "planned"),
-        ("s2", "2026-12-06", "2026-12-08", "planned"),
-    ]);
-    second_project(&f);
-    // as from 0.3: no link; and one room still linked to another project
-    f.unlink("p", "stepRooms", "room-s1");
-    f.unlink("p", "stepRooms", "room-s2");
-    f.link("projects:Project.stepRooms", "q", "room-s2");
-    let out = dispatch(&f.caller(), "linkStepRooms", &json!({ "project": "p" })).unwrap();
-    assert_eq!(out["linked"], json!(2));
-    assert_eq!(f.obj("room-s1").refs["stepRoomProject"], vec!["p"]);
-    assert_eq!(f.obj("room-s2").refs["stepRoomProject"], vec!["p"]);
-    assert!(f.obj("q").refs["stepRooms"].is_empty());
-    let n = f.orders().len();
-    assert_eq!(
-        dispatch(&f.caller(), "linkStepRooms", &json!({ "project": "p" })).unwrap()["linked"],
-        json!(0)
-    );
-    assert_eq!(f.orders().len(), n, "nothing written the second time");
-}
-
-#[test]
-fn link_step_rooms_needs_write_on_the_project() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    f.state.borrow_mut().read_only.insert("p".into());
-    let e = dispatch(&f.caller(), "linkStepRooms", &json!({ "project": "p" })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.not_permitted");
-    let e = dispatch(&f.caller(), "linkStepRooms", &json!({ "project": "s1" })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.wrong_type");
-}
-
-#[test]
-fn a_step_room_kept_after_remove_step_stays_linked() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    // something the carrier may not move: a mail
-    f.put(
-        "m",
-        Obj {
-            room: "room-s1".into(),
-            types: vec![("mail:Mail".into(), false), ("dms:Document".into(), true)],
-            ..Default::default()
-        },
-    );
-    let out = dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap();
-    assert_eq!(out["keptRoom"], json!("room-s1"));
-    assert_eq!(f.obj("room-s1").refs["stepRoomProject"], vec!["p"]);
-}
-
-// ---------- stepRooms only for the project's own step rooms ----------
-
-fn link_hook(project: &str, room: &str) -> Value {
-    json!({ "phase": "commit", "on": "link", "type": PROJECT, "id": project, "end": "stepRooms", "other": room })
-}
-
-#[test]
-fn check_schedule_accepts_the_room_of_an_own_step() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    dispatch(&f.caller(), "checkSchedule", &link_hook("p", "room-s1")).unwrap();
-    assert!(f.orders().is_empty(), "the check writes nothing");
-}
-
-#[test]
-fn check_schedule_refuses_a_room_that_is_no_room_of_an_own_step() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    // the project room itself, a room of no step, and the room of a step of another project
-    f.put(
-        "room-x",
-        Obj {
-            room: "room-projects".into(),
-            types: vec![("base:Room".into(), false)],
-            ..Default::default()
-        },
-    );
-    f.put(
-        "q",
-        obj(
-            PROJECT,
-            "room-projects",
-            json!({ "name": "Beta", "status": "active" }),
-        ),
-    );
-    f.put(
-        "room-t",
-        Obj {
-            room: "room-projects".into(),
-            types: vec![("base:Room".into(), false)],
-            ..Default::default()
-        },
-    );
-    f.put("t", obj(STEP, "room-projects", json!({ "name": "t", "start": "2026-12-01", "finish": "2026-12-02", "status": "planned" })));
-    f.link("projects:Step.stepProject", "t", "q");
-    f.link("projects:Step.room", "t", "room-t");
-    for room in ["room-p", "room-x", "room-t"] {
-        f.link("projects:Project.stepRooms", "p", room);
-        let e = dispatch(&f.caller(), "checkSchedule", &link_hook("p", room)).unwrap_err();
-        assert!(e.contains("\"projects.foreign_room\""), "{room}: {e}");
-        assert!(e.contains("\"status\":422"), "{e}");
-    }
-    // a link that is gone again by the end of the order needs no check
-    dispatch(&f.caller(), "checkSchedule", &link_hook("p", "room-gone")).unwrap();
-}
-
-// ---------- project and step rooms stay in the module's room tree ----------
-
-fn room_hook(t: &str, id: &str, room: &str) -> Value {
-    json!({ "phase": "commit", "on": "link", "type": t, "id": id, "end": "room", "other": room })
-}
-
-/// The fixture's rooms with their parents: the module room, the project room below it, the step
-/// rooms below the project room.
-fn tree(f: &Fake) {
-    f.put(
-        "room-projects",
-        Obj {
-            room: "room-root".into(),
-            types: vec![("base:Room".into(), false)],
-            ..Default::default()
-        },
-    );
-    f.link("base:Room.parent", "room-p", "room-projects");
-    f.link("base:Room.parent", "room-s1", "room-p");
-}
-
-#[test]
-fn check_schedule_accepts_project_and_step_rooms_in_their_place() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    tree(&f);
-    dispatch(
-        &f.caller(),
-        "checkSchedule",
-        &room_hook(PROJECT, "p", "room-p"),
-    )
-    .unwrap();
-    dispatch(
-        &f.caller(),
-        "checkSchedule",
-        &room_hook(STEP, "s1", "room-s1"),
-    )
-    .unwrap();
-    assert!(f.orders().is_empty(), "the check writes nothing");
-}
-
-#[test]
-fn check_schedule_refuses_project_and_step_rooms_from_elsewhere() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    tree(&f);
-    // a room of another module, and a room below the module room that is no room of this project
-    f.put(
-        "room-dms",
-        Obj {
-            room: "room-root".into(),
-            types: vec![("base:Room".into(), false)],
-            ..Default::default()
-        },
-    );
-    f.put(
-        "room-y",
-        Obj {
-            room: "room-projects".into(),
-            types: vec![("base:Room".into(), false)],
-            ..Default::default()
-        },
-    );
-    f.link("base:Room.parent", "room-y", "room-projects");
-    f.unlink("p", "room", "room-p");
-    f.link("projects:Project.room", "p", "room-dms");
-    let e = dispatch(
-        &f.caller(),
-        "checkSchedule",
-        &room_hook(PROJECT, "p", "room-dms"),
-    )
-    .unwrap_err();
-    assert!(e.contains("\"projects.foreign_room\""), "{e}");
-    f.unlink("p", "room", "room-dms");
-    f.link("projects:Project.room", "p", "room-p");
-    f.unlink("s1", "room", "room-s1");
-    f.link("projects:Step.room", "s1", "room-y");
-    let e = dispatch(
-        &f.caller(),
-        "checkSchedule",
-        &room_hook(STEP, "s1", "room-y"),
-    )
-    .unwrap_err();
-    assert!(e.contains("\"projects.foreign_room\""), "{e}");
-    // the end state counts, not the event: a hook naming the old room refuses as well
-    let e = dispatch(
-        &f.caller(),
-        "checkSchedule",
-        &room_hook(STEP, "s1", "room-s1"),
-    )
-    .unwrap_err();
-    assert!(e.contains("\"projects.foreign_room\""), "{e}");
-}
-
-/// A commit hook as the kernel calls it: the first event at the top level, all in `triggers`.
-fn commit(t: &str, id: &str, events: &[(&str, &str, &str)]) -> Value {
-    let ts: Vec<Value> = events
-        .iter()
-        .map(|(on, end, other)| {
-            let mut e = json!({ "phase": "commit", "on": on, "type": t, "id": id });
-            if !end.is_empty() {
-                e["end"] = json!(end);
-                e["other"] = json!(other);
-            }
-            e
-        })
-        .collect();
-    let mut p = ts[0].clone();
-    p["triggers"] = json!(ts);
-    p
-}
-
-#[test]
-fn check_schedule_checks_every_trigger_of_an_order() {
-    let f = Fake::new();
-    f.project(&[
-        ("s1", "2026-12-01", "2026-12-05", "planned"),
-        ("s2", "2026-12-06", "2026-12-08", "planned"),
-    ]);
-    tree(&f);
-    // update first, then the step's room swapped for the project room
-    f.unlink("s1", "room", "room-s1");
-    f.link("projects:Step.room", "s1", "room-p");
-    let e = dispatch(
-        &f.caller(),
-        "checkSchedule",
-        &commit(
-            STEP,
-            "s1",
-            &[
-                ("update", "", ""),
-                ("unlink", "room", "room-s1"),
-                ("link", "room", "room-p"),
-            ],
-        ),
-    )
-    .unwrap_err();
-    assert!(e.contains("\"projects.foreign_room\""), "{e}");
-    f.unlink("s1", "room", "room-p");
-    f.link("projects:Step.room", "s1", "room-s1");
-    // two stepRooms links in one order: an own one first, then a foreign room
-    f.put(
-        "room-q",
-        Obj {
-            room: "room-projects".into(),
-            types: vec![("base:Room".into(), false)],
-            ..Default::default()
-        },
-    );
-    f.link("projects:Project.stepRooms", "p", "room-q");
-    let e = dispatch(
-        &f.caller(),
-        "checkSchedule",
-        &commit(
-            PROJECT,
-            "p",
-            &[
-                ("link", "stepRooms", "room-s1"),
-                ("link", "stepRooms", "room-q"),
-            ],
-        ),
-    )
-    .unwrap_err();
-    assert!(e.contains("\"projects.foreign_room\""), "{e}");
-}
-
-#[test]
-fn check_schedule_keeps_the_schedule_rules_when_a_room_event_comes_first() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    tree(&f);
-    f.state
-        .borrow_mut()
-        .objects
-        .get_mut("s1")
-        .unwrap()
-        .attrs
-        .get_mut(STEP)
-        .unwrap()
-        .insert("finish".into(), json!("2026-11-01"));
-    let e = dispatch(
-        &f.caller(),
-        "checkSchedule",
-        &commit(
-            STEP,
-            "s1",
-            &[("link", "room", "room-s1"), ("update", "", "")],
-        ),
-    )
-    .unwrap_err();
-    assert!(e.contains("\"projects.schedule_violated\""), "{e}");
-}
-
-#[test]
-fn check_schedule_accepts_a_room_from_before_step_rooms_below_the_project_room() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    tree(&f);
-    f.unlink("p", "stepRooms", "room-s1");
-    dispatch(
-        &f.caller(),
-        "checkSchedule",
-        &commit(
-            STEP,
-            "s1",
-            &[("update", "", ""), ("link", "room", "room-s1")],
-        ),
-    )
-    .unwrap();
-}
-
-#[test]
-fn moving_a_step_needs_write_on_both_projects() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    tree(&f);
-    f.put(
-        "q",
-        obj(
-            PROJECT,
-            "room-projects",
-            json!({ "name": "Beta", "status": "active" }),
-        ),
-    );
-    // the step and its room moved to q, as the order and settleProject leave it
-    f.unlink("s1", "stepProject", "p");
-    f.link("projects:Step.stepProject", "s1", "q");
-    f.unlink("p", "stepRooms", "room-s1");
-    f.link("projects:Project.stepRooms", "q", "room-s1");
-    let hook = commit(
-        STEP,
-        "s1",
-        &[("unlink", "stepProject", "p"), ("link", "stepProject", "q")],
-    );
-    f.state.borrow_mut().read_only.insert("q".into());
-    let e = dispatch(&f.caller(), "checkSchedule", &hook).unwrap_err();
-    assert!(e.contains("\"projects.not_permitted\""), "{e}");
-    f.state.borrow_mut().read_only.clear();
-    f.state.borrow_mut().read_only.insert("p".into());
-    let e = dispatch(&f.caller(), "checkSchedule", &hook).unwrap_err();
-    assert!(e.contains("\"projects.not_permitted\""), "{e}");
-    f.state.borrow_mut().read_only.clear();
-    dispatch(&f.caller(), "checkSchedule", &hook).unwrap();
 }
