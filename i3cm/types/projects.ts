@@ -1,38 +1,45 @@
-import { ns, indexed, partOf, Ref, Text, LocalDate, Int, Enum } from "@i3cm/lib";
+import { ns, indexed, partOf, noFreeze, Ref, Text, LocalDate, Int, Enum, AnyObject } from "@i3cm/lib";
 import { Carrier, Room } from "@i3cm/base";
 
 /**
- * A project. It has exactly one room of its own (created by the module when the project is
- * created) below the module room `projects`; its steps get rooms below that one. Access comes from
- * the project's references: members read, the manager writes (see the profiles in module.ts), both
- * for what is attached through `concerns` and for whatever lies in the project room or a step room.
+ * A project. The module gives it two rooms when it is created: the project room below `projects`
+ * (below `projects/archive` while archived), where the project, its steps and dependencies and the
+ * project's own documents and tasks lie, and a read room below `projects/attached`, where items
+ * attached to the project lie for reading. Access comes from groups in the project room (members,
+ * manager, participants) that the module keeps in step with `projectMembers` and `projectManager`.
+ * Not frozen: a plan is a living record; an archived project is kept instead.
  */
 @ns("projects")
+@noFreeze
 export class Project {
   @indexed name!: string;
   description?: Text<"MD">;
-  @indexed status!: Enum<"planned" | "active" | "on_hold" | "done" | "cancelled">;
-  /** The room of the project; one room belongs to at most one project. */
+  /** `archived`: closed and kept; nobody taking part writes in its rooms any more. */
+  @indexed status!: Enum<"planned" | "active" | "on_hold" | "done" | "cancelled" | "archived">;
+  /** The project room; set by the module only. */
   room!: Ref<Room, "roomProject", "0..1">;
+  /** The read room of the project below `projects/attached`; set by the module only. */
+  attachedRoom!: Ref<Room, "attachedOfProject", "0..1">;
   /** Who manages the project: writes the project, its steps and dependencies. */
   projectManager!: Ref<Carrier, "managedProjects">;
-  /** Who takes part: reads the project, its steps, and the tasks and documents attached to them. */
+  /** Who takes part: reads the project, its steps and what is attached to them. */
   projectMembers!: Ref<Carrier, "projectMemberships">[];
   /**
-   * The rooms of the project's steps, kept by the module (adding a step, moving a step to another
-   * project). A right on what lies in a step room reaches the project over this reference in one
-   * step; over the step it would take one too many.
+   * Items shared with the project for reading, also frozen ones (a mail): whoever writes the
+   * project and reads the item may attach it; it is placed in the project's read room.
    */
-  stepRooms?: Ref<Room, "stepRoomProject", "0..1">[];
+  attachments?: Ref<AnyObject, "attachedToProjects">[];
 }
 
 /**
  * A step of a project, with dates. `start` and `finish` are calendar days, both inclusive; a
  * milestone is a step with `milestone` set and `start` equal to `finish`. The person or group
- * leading the step (`stepLead`) writes the step and what is attached to it. The step's room is a
- * child of the project room. Part of its project: deleted with it.
+ * leading the step (`stepLead`) writes the step and what lies in its room. The step room is a
+ * child of the project room, its read room a child of the project's read room. Part of its
+ * project: deleted with it.
  */
 @ns("projects")
+@noFreeze
 export class Step {
   @indexed name!: string;
   description?: Text<"MD">;
@@ -44,7 +51,12 @@ export class Step {
   /** Progress in percent, 0 to 100. Set to 100 by the module when the step becomes done. */
   progress?: Int;
   stepLead?: Ref<Carrier, "ledSteps">;
-  room?: Ref<Room, "roomStep", "0..1">;
+  /** The step room; set by the module only. */
+  room!: Ref<Room, "roomStep", "0..1">;
+  /** The read room of the step; set by the module only. */
+  attachedRoom!: Ref<Room, "attachedOfStep", "0..1">;
+  /** Items shared with the step for reading, as at the project. */
+  attachments?: Ref<AnyObject, "attachedToSteps">[];
 }
 
 /**
@@ -54,6 +66,7 @@ export class Step {
  * second dependency between the same steps, no cycle. Part of its successor: deleted with it.
  */
 @ns("projects")
+@noFreeze
 export class Dependency {
   @partOf successor!: Ref<Step, "predecessorLinks">;
   predecessor!: Ref<Step, "successorLinks">;

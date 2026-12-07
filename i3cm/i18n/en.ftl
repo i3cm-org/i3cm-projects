@@ -9,6 +9,7 @@ projects-Project-status-active = Active
 projects-Project-status-on_hold = On hold
 projects-Project-status-done = Done
 projects-Project-status-cancelled = Cancelled
+projects-Project-status-archived = Archived
 projects-Step-status-planned = Planned
 projects-Step-status-active = Active
 projects-Step-status-done = Done
