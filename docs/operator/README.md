@@ -16,8 +16,8 @@ itself is described in the kernel's
 | Storage | only objects in the kernel's database; the Gantt chart's zoom is kept in the viewer's browser |
 
 > **Planned.** Version 0.4.0 does not load on the kernel 0.12 line, which refuses profiles with
-> conditions. A version for that line is being specified; until then, keep instances that run this
-> module on 0.11.
+> conditions. The design for that line is decided but not built yet; until it is, keep instances
+> that run this module on 0.11.
 
 ## Installing
 

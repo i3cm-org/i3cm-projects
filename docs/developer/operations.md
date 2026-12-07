@@ -88,9 +88,13 @@ read, so the answer does not reveal whether the object exists.
 
 ## Planned operations (kernel 0.12)
 
-> **Planned, open.** The draft for the kernel 0.12 line, not yet approved, proposes: moving a step
-> to another project as an operation of its own; `removeProject` archiving a project before
-> anything is deleted, and reopening an archived project; an operation for administrators that
-> repairs the rights of a project; letting an administrator's removal break locks; and `fileItem`
-> filing an item in the project's room in addition to where it lies instead of moving it.
-> `linkStepRooms` goes away with `stepRooms`. All names, parameters and behaviour may change.
+> **Planned.** `moveStep` moves a step to another project. `removeProject` first archives a project
+> (its room moves below an archive branch and a lock makes it read-only); a further call deletes it,
+> and `reopenProject` reopens an archived project. `repairAccess` lets an administrator repair the
+> groups and assignments of a project, in sections, with a mode that only counts. An
+> administrator's removal may break locks. `fileItem` files an item in the project's room in
+> addition to where it lies, instead of moving it. `linkStepRooms` goes away with `stepRooms`.
+> `removeProject` refuses while its rooms hold content of their own, both removals refuse while
+> frozen attachments would be lost, and they name what blocks them; `removeStep` moves other
+> content up to the project's room. Names and
+> parameters may change until it is built.

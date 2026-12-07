@@ -28,5 +28,5 @@ may write everything, such as a tenant administrator, pass that check.
 
 The module's rooms stay the only rooms its rights reach, whoever writes. The check runs on every
 room link. The part that guards `stepRooms` goes away with that reference on the kernel 0.12 line;
-whether the remaining checks stay as a second line is an open question in
-[0008](0008-rights-through-room-assignments.md#open-questions).
+the remaining checks stay as a second line next to the kernel's protection of room references
+([0008](0008-rights-through-room-assignments.md)).

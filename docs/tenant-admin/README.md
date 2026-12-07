@@ -83,10 +83,10 @@ item from elsewhere never makes it writable. To make an item a working item of t
 
 ## Planned changes (kernel 0.12)
 
-> **Planned.** On the kernel 0.12 line the module will create groups per project (members,
-> managers, step leads) and assign its profiles to them at the project and step rooms; nobody needs
-> to assign `member`, `lead` or `manager` by hand any more. `planner` and `admin` stay. Which profile
-lets people read accounts and groups depends on what the kernel provides (open). An
-> administrator would be able to repair the groups and assignments of a project with one operation.
-> The design is drafted but not approved, and it depends on kernel features not yet built; details
-> may change.
+> **Planned.** On the kernel 0.12 line the module creates groups per project and step (members,
+> managers, everyone taking part, step leads) and assigns its profiles to them at the project and
+> step rooms; nobody needs to assign `member`, `lead` or `manager` by hand any more. `planner` and
+> `admin` stay, and people who work with projects also need to read accounts (a profile
+> of the module until the kernel brings one). An administrator can repair the groups and
+> assignments of a project with one operation, and archived projects are read-only for everyone
+> taking part. This waits for kernel features still being built; details may change.

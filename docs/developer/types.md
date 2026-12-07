@@ -64,7 +64,8 @@ moves it into the right room in one call.
 
 ## Planned changes (kernel 0.12)
 
-> **Planned.** `stepRooms` is dropped and the project room becomes the only link between a project
-> and the rooms of its steps. Open: whether a project gets an archived status, and whether projects
-> and steps get references to the rooms or groups that hold their attachments and people (see
-> [decision 0008](../decisions/0008-rights-through-room-assignments.md#open-questions)).
+> **Planned.** `stepRooms` goes away; the project room becomes the only link between a project and
+> the rooms of its steps. Projects get the status `archived`. Projects and steps get a reference
+> `attachments` for frozen mails and documents, which cannot point to the project themselves, and
+> a reference to their read room for attached items. The roles stay the references
+> `projectManager`, `projectMembers` and `stepLead`. Names may change until it is built.
