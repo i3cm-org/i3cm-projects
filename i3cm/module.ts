@@ -57,7 +57,7 @@ export const profiles: ProfileDef[] = [
   { name: "admin", includes: ["directory"], rights: [
     { sign: "+", art: ["read", "write", "create"], types: plan, room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:Dependency"], room: "projects" },
-    { sign: "+", art: ["read"], types: ["base:Room"], room: "root" } ] },
+    { sign: "+", art: ["read"], types: ["base:Room"], room: "projects" } ] },
   /**
    * Only for the module's account: builds and removes rooms, groups, memberships and assignments,
    * places items, and in the hooks sets a done step's progress and the project status. Holds every
