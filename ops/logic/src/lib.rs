@@ -94,7 +94,9 @@ fn status_of(id: &str) -> u16 {
         | "projects.use_operation"
         | "projects.has_frozen_items"
         | "projects.group_missing"
-        | "projects.no_read_room" => 409,
+        | "projects.no_read_room"
+        | "projects.removal_interrupted"
+        | "version.changed" => 409,
         "projects.schedule_violated"
         | "projects.dependency_cycle"
         | "projects.too_many_dependencies"
@@ -876,6 +878,37 @@ const PER_MEMBER: usize = 3;
 /// changed the versions named there.
 const GO_ON: &str = "continue";
 
+/// The first call of a removal checks every entry of `expectVersions` against the live objects
+/// before it writes anything, also those it does not write itself (it may only move items, or find
+/// the project archived): later calls leave the entries out. A mismatch is refused as the kernel
+/// refuses it, with `version.changed`.
+fn check_versions(sys: &dyn Host, expect: &Option<Map<String, Value>>) -> Result<(), String> {
+    let Some(m) = expect else {
+        return Ok(());
+    };
+    for (id, want) in m {
+        let Some(v) = get_live(sys, id)? else {
+            continue;
+        };
+        let Some(current) = v.get("_version").filter(|c| !c.is_null()) else {
+            continue;
+        };
+        let as_text = |x: &Value| match x {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        if as_text(current) != as_text(want) {
+            return Err(error(
+                "version.changed",
+                "the object changed since it was read",
+                json!({ "id": id, "expected": as_text(want), "current": as_text(current) }),
+                "read the object again and decide anew",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Whether this call goes on with a removal (`cursor` given); any other value of `cursor` is
 /// refused.
 fn going_on(params: &Value) -> Result<bool, String> {
@@ -998,6 +1031,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     checked.extend(incoming.iter().map(String::as_str));
     let expect = expected(&without_gone(sys.as_ref(), params)?, &checked)?;
     let expect = if going_on(params)? { None } else { expect };
+    check_versions(sys.as_ref(), &expect)?;
     check_frozen(
         sys.as_ref(),
         &[id.to_string()],
@@ -1174,6 +1208,17 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     let expect = expected(params, &[id])?;
     let resumed = going_on(params)?;
     let project = sys.get(id)?;
+    if resumed && !archived(&project) {
+        // someone reopened the project between two calls: that stops the removal
+        return Err(error(
+            "projects.removal_interrupted",
+            "the project was taken out of the archive while it was being removed",
+            json!({ "id": id, "status": attr_str(&project, PROJECT, "status") }),
+            "call removeProject again without cursor to start the removal anew",
+        ));
+    }
+    let expect = if resumed { None } else { expect };
+    check_versions(sys.as_ref(), &expect)?;
     let steps = all_ends(sys.as_ref(), id, "steps")?;
     let holders: Vec<String> = std::iter::once(id.to_string())
         .chain(steps.iter().cloned())
@@ -1202,7 +1247,7 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     if !archived(&project) {
         sys.order(&with_versions(
             json!([{ "op": "update", "id": id, "types": { PROJECT: { "status": "archived" } } }]),
-            if resumed { None } else { expect },
+            expect,
         ))?;
         return Ok(json!({
             "done": false,
@@ -1521,11 +1566,18 @@ pub fn settle_attachments(host: &dyn Host, params: &Value) -> Result<Value, Stri
     if linked && room.is_none() {
         // nothing would check the link later: whatever places the item afterwards (the
         // reconciliation) trusts that every link at `attachments` passed the read check here
+        let new_step = carries(&holder, STEP) && one_ref(&holder, "stepProject").is_none();
         return Err(error(
             "projects.no_read_room",
             "the project or step has no read room yet",
             json!({ "id": id, "param": "attachments" }),
-            "link the step to its project first, in an earlier order, then attach items",
+            if new_step {
+                "link the step to its project first; an earlier operation of the same order is \
+                 enough"
+            } else {
+                "ask an administrator of projects to run repairAccess for the project, which \
+                 creates the missing read room"
+            },
         ));
     }
     let (Some(item), Some(room)) = (item, room) else {

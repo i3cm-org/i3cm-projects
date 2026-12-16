@@ -55,8 +55,9 @@ steps do not come back. The estimates per kind of object are guesses until measu
 that does not split (the last order of a removal ends a group with all its memberships) may still
 go past the budget.
 
-**Update of 2026-12-16.** Points 6 and 7 were added after a review of the first build: the
-estimates of the removals left out what the kernel ends with a deleted group, the reconciliation
-read without limit (all memberships of `participants` for every step, all objects of a project's
-rooms when counting), and a removal repeated with its `expectVersions` was refused after its own
-first call had changed the versions.
+**Update of 2026-12-16.** Points 6 and 7 are part of the decision as built. The removals'
+estimates include what the kernel ends with a deleted group; the reconciliation reads a bounded
+amount per section; and `expectVersions`, which the first call's own writes change, is checked in
+full by that first call against the live objects before it writes, and left out by the calls with
+`cursor`. A `removeProject` call with `cursor` on a project taken out of the archive meanwhile is
+refused, since reopening stops the removal.

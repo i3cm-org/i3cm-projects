@@ -149,6 +149,14 @@ struct Rec<'a> {
     n: Counts,
     failed: Vec<Value>,
     duplicates: Vec<String>,
+    /// The groups that stay the module's where duplicates of their name lie beside them.
+    kept: Vec<String>,
+    /// The unit in progress wrote (cleared when a unit ends without error): an error after that
+    /// would leave a project half written in a section the kernel commits.
+    unit_wrote: bool,
+    /// Where the reconciliation stands, and the step it works on, for an error that ends the run.
+    at: String,
+    at_step: Option<String>,
     /// Per call: which project a step belongs to, and whose room a room is.
     step_project: BTreeMap<String, Option<String>>,
     room_owner: BTreeMap<String, Option<(String, bool)>>,
@@ -171,6 +179,10 @@ impl<'a> Rec<'a> {
             n: Counts::default(),
             failed: vec![],
             duplicates: vec![],
+            kept: vec![],
+            unit_wrote: false,
+            at: String::new(),
+            at_step: None,
             step_project: BTreeMap::new(),
             room_owner: BTreeMap::new(),
         }
@@ -215,6 +227,7 @@ impl<'a> Rec<'a> {
         }
         self.spent += cost;
         self.wrote = self.wrote || cost > 0;
+        self.unit_wrote = self.unit_wrote || cost > 0;
         if !self.dry {
             return self
                 .sys
@@ -280,7 +293,11 @@ impl<'a> Rec<'a> {
         let before = self.n;
         self.in_unit = true;
         self.first = self.units == 0;
+        self.unit_wrote = false;
         let out = self.spend(QUIET).and_then(|()| f(self));
+        if out.as_ref().is_ok() || out.as_ref().is_err_and(|e| e == STOP) {
+            self.unit_wrote = false;
+        }
         self.in_unit = false;
         self.first = false;
         self.floor = 0;
@@ -479,7 +496,11 @@ fn sync_group(
     rec.n.decoy_groups += decoys;
     let mut real = real.into_iter();
     if let Some(g) = real.next() {
-        for extra in real {
+        let extras: Vec<String> = real.collect();
+        if !extras.is_empty() && rec.kept.len() < MAX_LISTED && !rec.kept.contains(&g) {
+            rec.kept.push(g.clone());
+        }
+        for extra in extras {
             rec.n.duplicate_groups += 1;
             if rec.duplicates.len() < MAX_LISTED && !rec.duplicates.contains(&extra) {
                 rec.duplicates.push(extra.clone());
@@ -893,6 +914,11 @@ fn reconcile_project(
         Ok(items)
     };
     loop {
+        rec.at = pos.encode().unwrap_or_else(|| "core".into());
+        rec.at_step = match &pos {
+            Pos::StepAttach(s, _) => Some(s.clone()),
+            _ => None,
+        };
         if pos != Pos::Core && ctx.is_none() {
             match project_ctx(rec, id)? {
                 Some(c) => ctx = Some(c),
@@ -938,6 +964,7 @@ fn reconcile_project(
                     None => Pos::Clean(0),
                     Some(step) => {
                         let c = ctx.as_ref().expect("context of the project");
+                        rec.at_step = Some(step.clone());
                         if !rec.unit(|rec| sync_step(rec, c, id, &step))? {
                             return Ok(Some(pos));
                         }
@@ -1258,7 +1285,41 @@ fn answer(rec: &Rec, keys: &[&str]) -> Map<String, Value> {
         .collect();
     out.insert("failedItems".into(), json!(rec.failed));
     out.insert("duplicateGroupIds".into(), json!(rec.duplicates));
+    out.insert("keptGroupIds".into(), json!(rec.kept));
     out
+}
+
+/// Refuses a cursor that leads out of `project`: a step or holder in it must be one of the
+/// project's steps (a step deleted meanwhile passes, it only marks a place in the order).
+fn check_cursor(sys: &dyn Host, project: &str, pos: &Pos) -> Result<bool, String> {
+    let step = match pos {
+        Pos::Steps(Some(s)) | Pos::StepAttach(s, _) => Some(s),
+        Pos::Count(h, _, _) if h != project => Some(h),
+        _ => None,
+    };
+    let Some(step) = step else {
+        return Ok(true);
+    };
+    Ok(match get_live(sys, step)? {
+        None => true,
+        Some(v) => carries(&v, STEP) && one_ref(&v, "stepProject").as_deref() == Some(project),
+    })
+}
+
+/// An error that ends the upgrade, with where it happened: the project, the step and the position,
+/// and the original error id.
+fn located(e: &str, rec: &Rec, project: &str) -> String {
+    let cause = serde_json::from_str::<Value>(e).unwrap_or_else(|_| json!(e));
+    let id = cause["error_id"].as_str().unwrap_or("").to_string();
+    error(
+        "projects.upgrade_failed",
+        "the upgrade stopped at a project",
+        json!({
+            "project": project, "step": rec.at_step, "position": rec.at,
+            "errorId": id, "cause": cause,
+        }),
+        "mend the project named in params.project (see params.cause), then run the upgrade again",
+    )
 }
 
 /// `repairAccess`: optional `project`, `cursor` and `count`. Only for a holder of `projects:admin`
@@ -1314,6 +1375,9 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
     }
     let pos = Pos::decode(cursor).ok_or_else(bad_cursor)?;
+    if !check_cursor(sys.as_ref(), project, &pos)? {
+        return Err(bad_cursor());
+    }
     let mut rec = Rec::new(sys.as_ref(), count);
     let next = reconcile_project(&mut rec, project, pos, false)?;
     let mut out = answer(&rec, &REPAIR_KEYS);
@@ -1423,14 +1487,18 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
     let mut rec = Rec::new(sys, false);
     rec.n = Counts::from_json(&state["totals"]);
     rec.failed = state["failedItems"].as_array().cloned().unwrap_or_default();
-    rec.duplicates = state["duplicateGroupIds"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let ids = |k: &str| -> Vec<String> {
+        state[k]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    rec.duplicates = ids("duplicateGroupIds");
+    rec.kept = ids("keptGroupIds");
     let mut after = state["after"].as_str().map(String::from);
     let mut current = state["project"].as_str().map(String::from);
     let mut position = state["step"].as_str().map(String::from);
@@ -1445,7 +1513,7 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
             "state": {
                 "after": after, "project": project, "step": step, "scan": scan,
                 "totals": rec.n.to_json(), "failedItems": rec.failed,
-                "duplicateGroupIds": rec.duplicates,
+                "duplicateGroupIds": rec.duplicates, "keptGroupIds": rec.kept,
             },
         })
     };
@@ -1469,8 +1537,10 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
                 return Ok(more(&rec, &after, Some(&project), p.encode(), None));
             }
             Ok(None) => {}
-            Err(e) if !rec.order_failed => rec.fail(&project, None, &e),
-            Err(e) => return Err(e),
+            // a unit that wrote and then failed would leave the project half written in a section
+            // the kernel commits: that ends the hook, as a refused order does
+            Err(e) if !rec.order_failed && !rec.unit_wrote => rec.fail(&project, None, &e),
+            Err(e) => return Err(located(&e, &rec, &project)),
         }
         after = Some(project);
         position = None;

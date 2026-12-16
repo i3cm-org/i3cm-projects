@@ -117,7 +117,9 @@ rendition, image, task, deadline) that the identity of the order cannot read
 [decision 0010](../decisions/0010-attaching-shares-only-what-the-caller-reads.md).
 
 It also refuses a link while the project or step has no read room yet (`projects.no_read_room`),
-such as a step created and given attachments in one order before it is linked to its project:
+such as at a new step not yet linked to its project (hooks run after each operation, so linking
+`stepProject` in an earlier operation of the same order is enough), or at a project or step whose
+read room is missing (an administrator runs `repairAccess` for the project):
 nothing would check that link later, and the reconciliation places what lies at `attachments`
 trusting that every link passed the checks above. When a project or step is built, `settleAccess`
 checks the items already linked at its `attachments` the same way, as the identity of the order,
@@ -253,19 +255,24 @@ work past the budget (weighted as for `repairAccess`, see
 {...}}`; the kernel commits the section and calls again with `state` and `section`. `state` holds
 the last project done (`after`), the one in progress (`project`), where it stands (`step`), where
 the counting of the module rooms stands (`scan`), the counts so far (`totals`) and the failures
-(`failedItems`, `duplicateGroupIds`). Each piece of work finds what exists by the room ends and the
+(`failedItems`, `duplicateGroupIds`, `keptGroupIds`). Each piece of work finds what exists by the room ends and the
 group names, so a section run twice, or a run that starts over, ends in the same state.
 
 One broken project does not stop the upgrade. A project whose reconciliation fails with an error of
-the module or of a read is left out, listed in `failedItems` (at most 50, each `{project, step,
-errorId}`) and counted in `failed`, and the hook goes on with the next project. A step that breaks
-a schedule rule is left out the same way before anything is written for it, because the schedule
-check would refuse the whole section. A refused order cannot be caught: the kernel aborts the whole
-order of the section at its end, so such an error ends the hook. Run `repairAccess` on each project
-in `failedItems` once its cause is mended.
+the module or of a read, before the failing piece of work has written anything, is left out,
+listed in `failedItems` (at most 50, each `{project, step, errorId}`) and counted in `failed`, and
+the hook goes on with the next project. A step that breaks a schedule rule is left out the same way
+before anything is written for it, because the schedule check would refuse the whole section. Two
+errors end the hook instead: a refused order, because the kernel aborts the whole order of the
+section at its end, and an error after the failing piece has written, which would leave the
+project half written in a section the kernel commits. The hook then answers
+`projects.upgrade_failed` with `params.project`, `params.step` (if a step was in progress),
+`params.position`, the original `params.errorId` and the whole error in `params.cause`. Run
+`repairAccess` on each project in `failedItems` once its cause is mended.
 
 The last section answers `{projects, steps, created, ended, moved, legacyFiled, orphanRooms,
-strandedItems, duplicateGroups, decoyGroups, failed, failedItems, duplicateGroupIds}` over the
+strandedItems, duplicateGroups, decoyGroups, failed, failedItems, duplicateGroupIds,
+keptGroupIds}` over the
 whole run. `legacyFiled` counts documents and tasks lying only in a project's room or step rooms:
 those `fileItem` moved there in 0.4.0, and those created there. The module cannot tell the two
 apart. They stay, and such a project can only be archived, not removed.

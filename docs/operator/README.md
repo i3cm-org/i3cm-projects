@@ -66,7 +66,7 @@ first and then the placement rules for the stock. The hook is **built** and unit
   items are only placed; the kernel leaves out what would change a frozen object.
 - When it is done, the hook answers `{projects, steps, created, ended, moved, legacyFiled,
   orphanRooms, strandedItems, duplicateGroups, decoyGroups, failed, failedItems,
-  duplicateGroupIds}`. `legacyFiled` counts documents and tasks that lie only in a project's room
+  duplicateGroupIds, keptGroupIds}`. `legacyFiled` counts documents and tasks that lie only in a project's room
   or step rooms: those 0.4.0 moved there with `fileItem`, and those created there (the module cannot
   tell them apart). They stay there and lie nowhere else, so their project can no longer be removed,
   only archived. `orphanRooms` counts rooms that belong
@@ -80,9 +80,13 @@ first and then the placement rules for the stock. The hook is **built** and unit
   example it ends before it starts), are left out and the hook goes on. `failed` counts them,
   `failedItems` lists the first 50 as `{project, step, errorId}`. For each, mend the cause (correct
   the step's dates, remove a decoy group), then have a tenant administrator run `repairAccess` with
-  that `project` until it answers `done: true`. A refused order cannot be caught this way: the
-  kernel aborts the whole section, and the upgrade stays pending with the kernel's error; see the
-  kernel's operator guide for a pending upgrade.
+  that `project` until it answers `done: true`. A refused order, or an error after a piece of work
+  has written, cannot be caught this way: the hook ends with `projects.upgrade_failed`, and the
+  upgrade stays pending; see the kernel's operator guide for a pending upgrade. To find the project,
+  read the error's `params`: `project` is its ID, `step` the step in progress (if any), `position`
+  where the hook stood, `errorId` and `cause` the original error. Mend that project (for example
+  its dates or a decoy group), then let the kernel run the upgrade again; it starts over and
+  finds what is done.
 - The profiles change shape. In 0.4.0 `member`, `manager`, `lead` and `planner` carry conditions,
   which the 0.12 line refuses; reading accounts moves from `planner` into the new profile
   `directory`. The module's own assignments replace those of `member`, `manager` and `lead`. The

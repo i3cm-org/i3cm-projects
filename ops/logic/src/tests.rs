@@ -81,6 +81,8 @@ struct Obj {
     frozen: bool,
     /// Placements a placement rule made (origin `rule`).
     rule: Vec<String>,
+    /// `_version` as `get` shows it, where a test sets one.
+    version: Option<u64>,
 }
 
 impl Obj {
@@ -138,6 +140,9 @@ struct State {
     /// What the kernel ends with a deleted object or room: every object deleted (the one an
     /// operation names included) and every placement ended with a room.
     cascade: usize,
+    /// Objects whose reading fails, and objects an operation on which refuses the order.
+    broken_reads: BTreeSet<String>,
+    broken_writes: BTreeSet<String>,
 }
 
 impl State {
@@ -824,6 +829,9 @@ impl Handle<'_> {
 impl Host for Handle<'_> {
     fn get(&self, id: &str) -> Result<Value, String> {
         let s = self.fake.state.borrow();
+        if s.broken_reads.contains(id) {
+            return Err(kernel_error("store.unavailable", json!({ "id": id })));
+        }
         let o = s.objects.get(id).ok_or_else(|| not_found(id))?;
         let rooms = if o.is_room() {
             vec![o.room.clone()]
@@ -858,6 +866,7 @@ impl Host for Handle<'_> {
             "parts": o.attrs.iter().map(|(t, a)| json!({ "type": t, "attributes": a })).collect::<Vec<_>>(),
             "references": o.refs,
             "frozen": o.frozen,
+            "_version": o.version,
         }))
     }
 
@@ -899,6 +908,12 @@ impl Host for Handle<'_> {
             ));
         }
         for op in all {
+            if op["id"]
+                .as_str()
+                .is_some_and(|id| self.fake.state.borrow().broken_writes.contains(id))
+            {
+                return Err(kernel_error("store.refused", json!({ "id": op["id"] })));
+            }
             if let Some(p) = self.before_hook(op) {
                 self.run_hook("guardDelete", p)?;
             }
@@ -3518,7 +3533,7 @@ fn repair_access_only_for_an_admin() {
     let out = repair(&f, json!({ "project": p })).unwrap();
     assert_eq!(
         out,
-        json!({ "done": true, "cursor": null, "created": 0, "ended": 0, "moved": 0, "duplicateGroups": 0, "decoyGroups": 0, "strandedItems": 0, "orphanRooms": 0, "failed": 0, "failedItems": [], "duplicateGroupIds": [] }),
+        json!({ "done": true, "cursor": null, "created": 0, "ended": 0, "moved": 0, "duplicateGroups": 0, "decoyGroups": 0, "strandedItems": 0, "orphanRooms": 0, "failed": 0, "failedItems": [], "duplicateGroupIds": [], "keptGroupIds": [] }),
         "a project the hooks built needs nothing"
     );
 }
@@ -3911,7 +3926,7 @@ fn every_operation_of_the_manifest_is_known() {
     }
 }
 
-// ---------- review round: checks before placing, failures, sections ----------
+// ---------- checks before placing, failures, sections ----------
 
 #[test]
 fn attaching_waits_for_the_read_room() {
@@ -4067,6 +4082,7 @@ fn repair_ends_the_assignments_of_a_second_group_and_names_it() {
     let out = repair(&f, json!({ "project": p })).unwrap();
     assert_eq!(out["duplicateGroups"], json!(1));
     assert_eq!(out["duplicateGroupIds"], json!(["zz-second"]));
+    assert_eq!(out["keptGroupIds"], json!([f.find(&p, "members").unwrap()]));
     assert!(f.assignments("zz-second").is_empty());
     assert_ne!(
         f.find(&p, "members").unwrap(),
@@ -4129,4 +4145,134 @@ fn repair_of_a_large_project_goes_in_sections_and_ends() {
             "{k}"
         );
     }
+}
+
+// ---------- interrupted removals, cursors, upgrade errors ----------
+
+#[test]
+fn a_removal_stopped_by_reopening_is_not_taken_up_again() {
+    let f = Fake::new();
+    f.admin();
+    f.project(&[("s1", "2026-12-01", "2026-12-02", "planned")]);
+    let first = dispatch(&f.caller(), "removeProject", &json!({ "id": "p" })).unwrap();
+    assert_eq!(first["cursor"], json!("continue"));
+    dispatch(&f.caller(), "reopenProject", &json!({ "project": "p" })).unwrap();
+    let e = dispatch(
+        &f.caller(),
+        "removeProject",
+        &json!({ "id": "p", "cursor": "continue" }),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (error_id(&e), status(&e)),
+        ("projects.removal_interrupted".into(), 409)
+    );
+    assert!(f.exists("p") && f.exists("s1"));
+    assert_eq!(f.attr("p", PROJECT, "status"), json!("active"));
+}
+
+#[test]
+fn the_first_call_of_a_removal_checks_every_expected_version() {
+    let f = Fake::new();
+    f.admin();
+    f.project(&[("s1", "2026-12-01", "2026-12-02", "planned")]);
+    f.state.borrow_mut().objects.get_mut("s1").unwrap().version = Some(7);
+    f.state.borrow_mut().objects.get_mut("p").unwrap().version = Some(4);
+    // removeStep: the first call would only move items, but the step's version is checked
+    f.put("only", obj(DOCUMENT, "room-s1", json!({ "title": "Note" })));
+    let e = dispatch(
+        &f.caller(),
+        "removeStep",
+        &json!({ "id": "s1", "expectVersions": { "s1": 6 } }),
+    )
+    .unwrap_err();
+    assert_eq!((error_id(&e), status(&e)), ("version.changed".into(), 409));
+    assert!(f.orders().is_empty(), "nothing written");
+    // removeProject on a project archived already
+    f.set("p", PROJECT, "status", json!("archived"));
+    let e = dispatch(
+        &f.caller(),
+        "removeProject",
+        &json!({ "id": "p", "expectVersions": { "p": 3 } }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "version.changed");
+    assert!(f.orders().is_empty());
+    // the version as read passes
+    dispatch(
+        &f.caller(),
+        "removeStep",
+        &json!({ "id": "s1", "expectVersions": { "s1": 7 } }),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_repair_cursor_stays_in_its_project() {
+    let f = Fake::new();
+    f.admin();
+    f.project(&[("s1", "2026-12-01", "2026-12-02", "planned")]);
+    f.project_named("q", "active");
+    f.step("t1", "q", "2026-12-01", "2026-12-02", "planned");
+    for cursor in ["t:t1|", "s:t1", "k:t1|r|", "k:q|o|0", "p"] {
+        let e = repair(&f, json!({ "project": "p", "cursor": cursor })).unwrap_err();
+        assert_eq!(error_id(&e), "projects.bad_params", "{cursor}");
+    }
+    repair(&f, json!({ "project": "p", "cursor": "s:s1" })).unwrap();
+}
+
+/// Runs the upgrade to its end, or to the error that ends it.
+fn upgrade_result(f: &Fake) -> Result<Value, String> {
+    let mut params =
+        json!({ "on": "upgrade", "module": "projects", "from": "0.4.0", "to": "0.5.0" });
+    for section in 0..1000 {
+        let out = dispatch(&f.caller(), "upgradeAccess", &params)?;
+        if out["more"] != true {
+            return Ok(out);
+        }
+        params["state"] = out["state"].clone();
+        params["section"] = json!(section + 1);
+    }
+    panic!("the upgrade never ends");
+}
+
+#[test]
+fn an_upgrade_leaves_out_a_project_that_fails_before_it_writes() {
+    let f = Fake::new();
+    stock_040(&f);
+    f.state.borrow_mut().broken_reads.insert("p0".into());
+    let out = upgrade_result(&f).unwrap();
+    assert_eq!(out["failed"], json!(1));
+    assert_eq!(out["failedItems"][0]["project"], json!("p0"));
+    assert_eq!(out["failedItems"][0]["errorId"], json!("store.unavailable"));
+    assert!(f.find("q", "participants").is_some(), "the others go on");
+}
+
+#[test]
+fn an_upgrade_error_after_a_write_ends_the_hook_and_names_the_project() {
+    let f = Fake::new();
+    stock_040(&f);
+    // the dependency's placement cannot be set right: an order of the step's unit is refused
+    f.state.borrow_mut().broken_writes.insert("dep".into());
+    let e = upgrade_result(&f).unwrap_err();
+    assert_eq!(error_id(&e), "projects.upgrade_failed");
+    let p = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+    assert_eq!(p["project"], json!("q"));
+    assert_eq!(p["errorId"], json!("store.refused"));
+    assert!(p["step"].is_string() && p["position"].is_string(), "{p}");
+}
+
+#[test]
+fn attaching_to_a_project_without_a_read_room_names_repair() {
+    let f = Fake::new();
+    f.project(&[]);
+    f.unlink("p", "attachedRoom", "att-p");
+    f.put(
+        "doc",
+        obj(DOCUMENT, "room-dms", json!({ "title": "Offer" })),
+    );
+    f.link("projects:Project.attachments", "p", "doc");
+    let e = settle_attachments(&f, PROJECT, "p", "link", "doc").unwrap_err();
+    assert_eq!(error_id(&e), "projects.no_read_room");
+    assert!(hint(&e).contains("repairAccess"), "{e}");
 }
