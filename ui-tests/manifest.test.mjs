@@ -90,6 +90,8 @@ test("placement rules have unique names and aim at the module's rooms or at room
       if (f?.startsWith("@")) assert.ok(rooms.includes(f.slice(1)), `${r.name}: ${f} is not a room of the module`);
     }
     assert.equal(r.room !== undefined, r.action === "reparent", `${r.name}: room only with reparent`);
-    if (r.is !== undefined) assert.ok(r.fallback, `${r.name}: an attribute trigger needs a fallback`);
+    // the kernel waives the fallback only for a reference trigger with a minimum of 1; none of the
+    // module's triggers is one (room, concerns and status may all be empty)
+    assert.ok(r.fallback?.startsWith("@"), `${r.name}: needs a fallback room`);
   }
 });

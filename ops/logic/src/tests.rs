@@ -96,6 +96,8 @@ struct State {
     hidden_from_caller: BTreeSet<String>,
     /// Every order as (carrier?, ops).
     log: Vec<(bool, Value)>,
+    /// The caller's account, if not `me`.
+    caller_as: Option<String>,
     /// Whether orders run the module's hooks `settleAccess` (after) and `guardDelete` (before).
     hooks: bool,
 }
@@ -761,7 +763,21 @@ impl Host for Handle<'_> {
             .push((self.carrier, ops.clone()));
         let mut created = Map::new();
         let list = if ops.is_object() { &ops["ops"] } else { ops };
-        for op in list.as_array().unwrap() {
+        let all = list.as_array().unwrap();
+        // as the kernel: an assignment only alone in its order, with its holder link
+        if all
+            .iter()
+            .any(|o| o["op"] == "create" && o["types"].get("base:Assignment").is_some())
+            && (all.len() != 2 || all[1]["reference"] != "base:Assignment.holder")
+        {
+            return Err(error(
+                "assignment.alone",
+                "an assignment is created alone",
+                json!({}),
+                "",
+            ));
+        }
+        for op in all {
             if let Some(p) = self.before_hook(op) {
                 self.run_hook("guardDelete", p)?;
             }
@@ -777,7 +793,12 @@ impl Host for Handle<'_> {
         if self.carrier {
             CARRIER.into()
         } else {
-            "me".into()
+            self.fake
+                .state
+                .borrow()
+                .caller_as
+                .clone()
+                .unwrap_or_else(|| "me".into())
         }
     }
 
@@ -2828,4 +2849,141 @@ fn check_schedule_refuses_a_step_or_dependency_placed_outside_the_project_room()
     f.state.borrow_mut().objects.get_mut("d").unwrap().room = "room-o".into();
     let e = check(&f, &commit(DEPENDENCY, "d", &[("create", "", "")])).unwrap_err();
     assert_eq!(error_id(&e), "projects.foreign_room");
+}
+
+#[test]
+fn a_group_of_the_modules_name_outside_the_owners_room_is_not_the_modules() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let real = f.find(&p, "manager").unwrap();
+    // someone makes a group of the same name elsewhere, with a smaller id
+    f.room("room-o", "room-projects");
+    let name = format!("projects:{p}:manager");
+    f.put(
+        "aaa-decoy",
+        obj("base:Group", "room-o", json!({ "name": name })),
+    );
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    assert_eq!(
+        access::find_group(sys.as_ref(), &p, "manager").unwrap(),
+        Some(real.clone())
+    );
+    // with the real group gone, the decoy is still not taken
+    f.delete(&real);
+    assert_eq!(
+        access::find_group(sys.as_ref(), &p, "manager").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_link_that_replaces_the_lead_drops_the_old_one_from_the_group() {
+    let f = Fake::new();
+    let (_, s) = built(&f);
+    f.put("bo", obj("base:PersonAccount", "room-root", json!({})));
+    let lead = f.find(&s, "lead").unwrap();
+    // the kernel replaces the single target without an unlink hook
+    relink(&f, &s, "projects:Step.stepLead", "bo");
+    dispatch(
+        &f.caller(),
+        "settleAccess",
+        &json!({ "phase": "after", "on": "link", "type": STEP, "id": s, "end": "stepLead", "other": "bo" }),
+    )
+    .unwrap();
+    assert_eq!(f.members(&lead), vec!["bo"]);
+}
+
+#[test]
+fn projects_admin_counts_only_unmasked_and_at_or_above_the_project() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let (q, _) = built(&f);
+    f.put("bob", obj("base:PersonAccount", "room-root", json!({})));
+    relink(&f, &p, "projects:Project.projectManager", "bob");
+    let created = commit(PROJECT, &p, &[("create", "", "")]);
+    assert!(check(&f, &created).is_err());
+    // admin at another project's room, and a masked copy at projects, do not count
+    let other = f.refs(&q, "room")[0].clone();
+    for (id, room, attrs) in [
+        (
+            "asg-x",
+            other.as_str(),
+            json!({ "profile": "projects:admin" }),
+        ),
+        (
+            "asg-m",
+            "room-projects",
+            json!({ "profile": "projects:admin", "mask": "read" }),
+        ),
+    ] {
+        f.put(id, obj("base:Assignment", room, attrs));
+        f.link("base:Assignment.holder", id, "me");
+        assert!(check(&f, &created).is_err(), "{id}");
+    }
+    f.admin();
+    check(&f, &created).unwrap();
+}
+
+#[test]
+fn only_the_manager_or_an_admin_names_members_and_manager_and_members_name_leads() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    f.put("eve", obj("base:PersonAccount", "room-root", json!({})));
+    let manager = f.find(&p, "manager").unwrap();
+    let lead = f.find(&s, "lead").unwrap();
+    // ann is a member: write on the project, but no say over who takes part
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    for (reference, to) in [
+        ("projects:Project.projectManager", "ann"),
+        ("projects:Project.projectMembers", "eve"),
+    ] {
+        let e = f
+            .caller()
+            .order(&json!([{ "op": "link", "reference": reference, "from": p, "to": to }]))
+            .unwrap_err();
+        assert_eq!(
+            (error_id(&e), status(&e)),
+            ("projects.not_permitted".into(), 404),
+            "{reference}"
+        );
+    }
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "unlink", "id": p, "end": "projectManager", "target": "me" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert_eq!(f.members(&manager), vec!["me"]);
+    // but a member names a step's lead
+    f.caller().order(&json!([{ "op": "link", "reference": "projects:Step.stepLead", "from": s, "to": "eve" }])).unwrap();
+    assert!(f.members(&lead).contains(&"eve".to_string()));
+    // someone outside the project does not, not even through a new step
+    f.state.borrow_mut().caller_as = Some("eve".into());
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "unlink", "id": s, "end": "stepLead", "target": "lee" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    let room = f.refs(&p, "room")[0].clone();
+    let e = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "t", "room": room, "types": { STEP: { "name": "T", "start": "2026-12-01", "finish": "2026-12-02", "status": "planned" } } },
+            { "op": "link", "reference": "projects:Step.stepLead", "from": "t", "to": "eve" },
+            { "op": "link", "reference": "projects:Step.stepProject", "from": "t", "to": p },
+        ]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+}
+
+#[test]
+fn a_project_whose_manager_group_is_empty_takes_a_manager_from_anyone_who_writes_it() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.caller()
+        .order(&json!([{ "op": "unlink", "id": p, "end": "projectManager", "target": "me" }]))
+        .unwrap();
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    f.caller().order(&json!([{ "op": "link", "reference": "projects:Project.projectManager", "from": p, "to": "ann" }])).unwrap();
+    assert_eq!(f.members(&f.find(&p, "manager").unwrap()), vec!["ann"]);
 }

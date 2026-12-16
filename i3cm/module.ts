@@ -86,7 +86,7 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] }
  *   below `projects`.
  */
 export const placements = [
-  { name: "stepInRoom", type: "projects:Step", on: "room", action: "place", target: "room" },
+  { name: "stepInRoom", type: "projects:Step", on: "room", action: "place", target: "room", fallback: "@projects" },
   { name: "attachedDocument", type: "dms:Document", on: "concerns", action: "place", target: "concerns.attachedRoom", fallback: "@projects/attached" },
   { name: "attachedTask", type: "tasks:Task", on: "concerns", action: "place", target: "concerns.attachedRoom", fallback: "@projects/attached" },
   { name: "archiveProject", type: "projects:Project", on: "status", is: ["archived"], action: "reparent", room: "room", target: "@projects/archive", fallback: "@projects" },

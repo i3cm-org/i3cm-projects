@@ -44,14 +44,29 @@ pub(crate) fn find_group(
     owner: &str,
     role: &str,
 ) -> Result<Option<String>, String> {
+    // only a group in the owner's own room counts: a group of that name elsewhere was made by
+    // someone else and must not receive the module's assignments
+    let Ok(view) = sys.get(owner) else {
+        return Ok(None);
+    };
+    let Some(room) = one_ref(&view, "room") else {
+        return Ok(None);
+    };
     let found = sys.query(
         GROUP,
         &json!({ "equals": { "name": group_name(owner, role) } }),
     )?;
-    Ok(found
+    let mut ids: Vec<&str> = found
         .as_array()
-        .and_then(|a| a.iter().filter_map(|g| g["id"].as_str()).min())
-        .map(String::from))
+        .map(|a| a.iter().filter_map(|g| g["id"].as_str()).collect())
+        .unwrap_or_default();
+    ids.sort_unstable();
+    for g in ids {
+        if own_rooms(&sys.get(g)?).contains(&room) {
+            return Ok(Some(g.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 /// The group `role` of `owner` in `room`: the one there is, or a new one.
@@ -139,23 +154,24 @@ fn assignment_ops(local: &str, profile: &str, room: &str, holder: &str) -> Vec<V
     ]
 }
 
-/// Operations for the assignments `(profile, room, holder)` the holder lacks; a holder that is new
-/// in this run (`fresh`) has none yet, so it is not read.
+/// One order each for the assignments `(profile, room, holder)` the holder lacks; a holder that is
+/// new in this run (`fresh`) has none yet, so it is not read.
 fn missing_assignments(
     sys: &dyn Host,
     wanted: &[(&str, &str, &str, bool)],
 ) -> Result<Vec<Value>, String> {
-    let mut ops = vec![];
-    for (i, (profile, room, holder, fresh)) in wanted.iter().enumerate() {
+    // the kernel takes an assignment only alone in its order, with its holder link
+    let mut orders = vec![];
+    for (profile, room, holder, fresh) in wanted {
         let has = !fresh
             && assignments(sys, holder)?
                 .iter()
                 .any(|(_, p, r)| p == profile && r == room);
         if !has {
-            ops.extend(assignment_ops(&format!("a{i}"), profile, room, holder));
+            orders.push(Value::Array(assignment_ops("a", profile, room, holder)));
         }
     }
-    Ok(ops)
+    Ok(orders)
 }
 
 /// A room below `parent` named `name`, linked from `holder` at `reference` (a room end only the
@@ -263,9 +279,9 @@ pub(crate) fn build_project(sys: &dyn Host, id: &str) -> Result<usize, String> {
         ));
     }
     let ops = missing_assignments(sys, &wanted)?;
-    created += ops.len() / 2;
-    if !ops.is_empty() {
-        sys.order(&Value::Array(ops))?;
+    created += ops.len();
+    for o in &ops {
+        sys.order(o)?;
     }
     for (end, group) in [("projectMembers", &members), ("projectManager", &manager)] {
         for who in all_ends(sys, id, end)? {
@@ -337,9 +353,9 @@ pub(crate) fn build_step(sys: &dyn Host, id: &str) -> Result<usize, String> {
             (PROFILE_ATTACHED_READER, read.as_str(), lead.as_str(), fresh),
         ],
     )?;
-    created += ops.len() / 2;
-    if !ops.is_empty() {
-        sys.order(&Value::Array(ops))?;
+    created += ops.len();
+    for o in &ops {
+        sys.order(o)?;
     }
     if let Some(participants) = find_group(sys, &project, PARTICIPANTS)?
         && ensure_member(sys, &participants, &lead, &project_room)?
@@ -406,6 +422,23 @@ fn settle_member(
             .and_then(|g| room_of(&g))
             .ok_or("group has no room")?;
         ensure_member(sys, &group, other, &room)?;
+        // a link may replace the target of a single end (`projectManager`, `stepLead`) without an
+        // unlink of its own: whoever the end no longer names leaves the group
+        let end = match role {
+            MEMBERS => "projectMembers",
+            MANAGER => "projectManager",
+            LEAD => "stepLead",
+            _ => return Ok(()),
+        };
+        let named = all_ends(sys, owner, end)?;
+        let gone: Vec<Value> = memberships(sys, &group)?
+            .into_iter()
+            .filter(|(_, m)| !named.contains(m))
+            .map(|(id, _)| json!({ "op": "delete", "id": id }))
+            .collect();
+        if !gone.is_empty() {
+            sys.order(&Value::Array(gone))?;
+        }
     } else {
         end_member(sys, &group, other)?;
     }
@@ -449,9 +482,16 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             } else {
                 MANAGER
             };
+            check_appoint(host, sys.as_ref(), id, false, end)?;
             settle_member(sys.as_ref(), id, role, other, on == "link")?;
         }
         (Some(STEP), "link" | "unlink", "stepLead", Some(other)) => {
+            // a step without a project has no group yet; its first project checks the lead
+            if let Some(project) =
+                get_live(sys.as_ref(), id)?.and_then(|s| one_ref(&s, "stepProject"))
+            {
+                check_appoint(host, sys.as_ref(), &project, true, end)?;
+            }
             settle_member(sys.as_ref(), id, LEAD, other, on == "link")?;
         }
         (Some(STEP), "link", "stepProject", Some(project)) => {
@@ -459,6 +499,9 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 return Ok(json!({}));
             };
             if one_ref(&s, "room").is_none() {
+                if !all_ends(sys.as_ref(), id, "stepLead")?.is_empty() {
+                    check_appoint(host, sys.as_ref(), project, true, "stepLead")?;
+                }
                 build_step(sys.as_ref(), id)?;
             } else if let Some(lead) = find_group(sys.as_ref(), id, LEAD)? {
                 settle_member(sys.as_ref(), project, PARTICIPANTS, &lead, true)?;
@@ -472,6 +515,47 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         _ => {}
     }
     Ok(json!({}))
+}
+
+/// Whether the caller may change who is named at `end` of the project (or of one of its steps,
+/// `step`): linking there grants through the module account, so plain `write` is not enough. Allowed
+/// are the module account itself, a member of the project's `manager` group, a holder of
+/// `projects:admin` at the project, for a step's lead also a member of `members`, and anyone while
+/// the project has no `manager` group or an empty one (a project being created; the manager rule
+/// at commit then checks its creator). Hooks run in the order's identity, before this link has
+/// changed a group, so the check sees the groups as they were.
+fn check_appoint(
+    host: &dyn Host,
+    sys: &dyn Host,
+    project: &str,
+    step: bool,
+    end: &str,
+) -> Result<(), String> {
+    let me = host.me();
+    if me == sys.me() || manager_or_admin(sys, &me, project)? {
+        return Ok(());
+    }
+    match find_group(sys, project, MANAGER)? {
+        None => return Ok(()),
+        Some(g) if memberships(sys, &g)?.is_empty() => return Ok(()),
+        _ => {}
+    }
+    if step
+        && let Some(members) = find_group(sys, project, MEMBERS)?
+        && carriers_of(sys, &me)?.contains(&members)
+    {
+        return Ok(());
+    }
+    Err(error(
+        "projects.not_permitted",
+        "only the project's manager or an administrator of projects names its members and manager",
+        json!({ "id": project, "art": "appoint", "end": end }),
+        if step {
+            "ask a member or the manager of the project to name the step's lead"
+        } else {
+            "ask the project's manager to change who takes part"
+        },
+    ))
 }
 
 /// Hook `guardDelete` (phase `before`, delete of a project or step): refuses while the project's
@@ -523,11 +607,42 @@ fn carriers_of(sys: &dyn Host, account: &str) -> Result<Vec<String>, String> {
     Ok(seen)
 }
 
-/// Whether one of `carriers` holds the profile `profile` (at any room).
-fn holds(sys: &dyn Host, carriers: &[String], profile: &str) -> Result<bool, String> {
+/// The project's room and every room above it, up to the root.
+fn rooms_above(sys: &dyn Host, project: &str) -> Result<Vec<String>, String> {
+    let mut out = vec![];
+    let mut next = get_live(sys, project)?.and_then(|v| one_ref(&v, "room"));
+    while let Some(r) = next {
+        if out.contains(&r) || out.len() > 64 {
+            break;
+        }
+        next = get_live(sys, &r)?.and_then(|v| one_ref(&v, "parent"));
+        out.push(r);
+    }
+    Ok(out)
+}
+
+/// Whether one of `carriers` holds the profile `profile` so that it acts at the project: an
+/// assignment without a mask (an agent's read-only copy grants no more than reading) at the
+/// project's room or a room above it.
+fn holds(
+    sys: &dyn Host,
+    carriers: &[String],
+    profile: &str,
+    project: &str,
+) -> Result<bool, String> {
+    let above = rooms_above(sys, project)?;
     for c in carriers {
-        if assignments(sys, c)?.iter().any(|(_, p, _)| p == profile) {
-            return Ok(true);
+        for a in all_ends(sys, c, "assignments")? {
+            let Some(v) = get_live(sys, &a)? else {
+                continue;
+            };
+            let masked = attr_str(&v, ASSIGNMENT, "mask").is_some_and(|m| !m.is_empty());
+            if attr_str(&v, ASSIGNMENT, "profile") == Some(profile)
+                && !masked
+                && room_of(&v).is_some_and(|r| above.contains(&r))
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -539,7 +654,10 @@ fn holds(sys: &dyn Host, carriers: &[String], profile: &str) -> Result<bool, Str
 pub(crate) fn manages(sys: &dyn Host, account: &str, project: &str) -> Result<bool, String> {
     let carriers = carriers_of(sys, account)?;
     let named = all_ends(sys, project, "projectManager")?;
-    Ok(named.iter().any(|m| carriers.contains(m)) || holds(sys, &carriers, PROFILE_ADMIN)?)
+    Ok(
+        named.iter().any(|m| carriers.contains(m))
+            || holds(sys, &carriers, PROFILE_ADMIN, project)?,
+    )
 }
 
 /// Whether `account` belongs to the project's group `manager` (also through groups), or holds
@@ -556,7 +674,7 @@ pub(crate) fn manager_or_admin(
     {
         return Ok(true);
     }
-    holds(sys, &carriers, PROFILE_ADMIN)
+    holds(sys, &carriers, PROFILE_ADMIN, project)
 }
 
 /// The manager rule, on the end state of an order that created the project (phase `commit`): the
