@@ -7,7 +7,7 @@ the kernel's [ui.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/develo
 
 ## Views
 
-- **Projects** (`projects`): projects grouped by status, archived projects included (archiving itself waits for the kernel). A project node has the attributes name,
+- **Projects** (`projects`): projects grouped by status, archived projects included. A project node has the attributes name,
   status and number of steps, its steps as sub nodes, and tabs for steps (name, start, finish,
   status, progress), members, manager, tasks and documents. Its snippet shows status, number of
   steps and the Gantt chart. A step node has the attributes name, start, finish, milestone, status
@@ -69,8 +69,8 @@ When the server refuses:
   start or finish and steps you cannot read are left out, and so are dependencies to them.
 - Per step and side the chart reads at most 200 dependencies.
 - Who only leads a step is to see the whole plan with all its arrows (the profile `planReader`),
-  and can change only the steps they lead. The profile is built; assigning it waits for the kernel.
-  Until then a lead reads only what other profiles give.
+  and can change only the steps they lead. The module assigns the profile to the project's group
+  `participants`, of which every step's `lead` group is a member.
 
 ## Code layout
 
@@ -87,10 +87,9 @@ order that the server checks.
 
 ## Planned changes
 
-> **Planned; details are open.** With the rights of the kernel 0.12 line, the chart is to keep
-> archived projects read-only and offer *Reopen* to managers and administrators, and to repeat
-> removals that work in sections until they are done; both wait for the kernel features they rest
-> on. Projects and steps are to get a tab for their `attachments`. After the kernel ships the
+> **Planned; details are open.** The chart is to keep archived projects read-only and offer
+> *Reopen* to managers and administrators (`reopenProject` is built), and to repeat removals that
+> work in sections until they are done, once those are built. Projects and steps are to get a tab for their `attachments`. After the kernel ships the
 > features for it, the chart's colours move to the kernel's colour roles instead of fixed
 > fallbacks, each type gets an icon, the zoom setting moves from the browser to the person's
 > settings, and the tool page moves to the kernel's new page declaration.

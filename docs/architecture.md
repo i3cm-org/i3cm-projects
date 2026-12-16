@@ -44,16 +44,17 @@ flowchart TB
 3. Before the order commits, the module's hooks of phase `commit` run on its end state and check
    the schedule rules and the room rules ([developer/hooks.md](developer/hooks.md)). One broken
    rule refuses the whole order.
-4. Hooks of phase `after` and filter hooks settle derived values in the same order: the progress
-   of a done step, the status of the project and the placement of attached items (and, once the
-   kernel supports it, the groups, memberships and assignments of the project).
+4. Hooks of phase `after` and filter hooks settle derived values in the same order: the rooms,
+   groups, memberships and assignments of the project, the progress of a done step, the status of
+   the project and the placement of attached items. At the end of the order the kernel applies the
+   module's placement rules.
 5. The order commits as one transaction; every changed object gets a new version.
 
 Because the rules sit in hooks on the end state, they hold for every way of writing: an operation,
 the chart, a direct `PATCH`, a file written through the file system. The operations add what a
-single write cannot do: creating rooms, checking a cycle before the dependency exists, moving a
-step with its rooms to another project, placing items in a project's rooms, and cleaning up rooms
-when steps or projects go.
+single write cannot do: checking a cycle before the dependency exists, moving a step with its
+rooms to another project, placing items in a project's rooms, taking a project out of the archive,
+and cleaning up rooms and groups when steps or projects go.
 
 ## Rooms
 
@@ -71,13 +72,16 @@ projects                  module room
         └── <step>        read room of the step: items attached to it
 ```
 
-- **Built:** `createProject` creates the project room below `projects` and the read room below
-  `projects/attached`; `addStep` creates the step room below the project room and the step's read
-  room below the project's read room. On an instance both operations are refused for now, because
-  creating a project or step triggers the access hooks that wait for the kernel. Only the module's
-  account links these rooms
-  (`room`, `attachedRoom`), and `checkSchedule` checks on every order that each lies where it
-  belongs ([developer/hooks.md](developer/hooks.md#room-rules)).
+- **Built:** the hook `settleAccess` creates, in the order that creates a project, its project
+  room below `projects` and its read room below `projects/attached`, and moves the project into its
+  project room. In the order that first links a step to its project, it creates the step room below
+  the project room and the step's read room below the project's read room. `createProject` and
+  `addStep` set these orders off; a plain create through the API does the same. Only the module's
+  account links these rooms (`room`, `attachedRoom`), and `checkSchedule` checks on every order
+  that each lies where it belongs ([developer/hooks.md](developer/hooks.md#room-rules)).
+- A project lies of its own only in its project room, a step only in its project's room, and a
+  dependency only in the project room. The placement rule `stepInRoom` places every step in its
+  step room as well. **Built.**
 - The read rooms lie in a branch of their own because rights flow down the room tree: below the
   project room, the manager's write would reach what is only attached. Attached items stay
   readable only ([decision 0002](decisions/0002-attached-items-writable-only-in-the-module-room.md)).
@@ -98,17 +102,28 @@ at rooms, and they flow down the room tree; rights on a whole apply to its parts
   project room, the step rooms and the read rooms. The table is in
   [tenant-admin/README.md](tenant-admin/README.md#who-gets-which-profile).
 - The tenant administrator assigns only `planner`, `admin` and `directory`.
+- Groups are found by name. The kernel keeps group names unique in a tenant, so each name carries
+  the ID of the project or step: `projects:<id>:members`, `projects:<id>:manager`,
+  `projects:<id>:participants`, `projects:<step id>:lead`
+  ([decision 0012](decisions/0012-group-names-carry-the-project-or-step-id.md)).
 
-**Built:** the profiles, the rooms and the module's account with the rights it needs. **Waits for
-the kernel** (support for groups, memberships and assignments in orders): creating the groups,
-keeping their memberships and assigning the profiles (`settleAccess`), the full reconciliation
-(`repairAccess`, and `upgradeAccess` after an upgrade), and the rule that a project is created only
-with the caller or one of its groups as manager. Until then the module's profiles reach nobody
-through the data, and 0.5.0 is not to be activated in a tenant.
+**Built:** the profiles, the rooms, the module's account with the rights it needs, creating the
+groups, keeping their memberships and assigning the profiles (`settleAccess`), the rule that a
+project is created only with the caller or one of its groups as manager (the manager rule in
+`checkSchedule`), and the rule on who may change `projectMembers`, `projectManager` and
+`stepLead`: the project's manager or an administrator, for a lead also a member, because such a
+link grants rights ([developer/hooks.md](developer/hooks.md#who-may-appoint)). **Not built yet:** the full reconciliation (`repairAccess`, and `upgradeAccess`
+after an upgrade). Drift does not heal by itself.
 
-The module's account `projects:system` creates, moves and deletes the rooms and places and removes
-items. It acts only inside operations that have checked the caller first, and inside hooks
-([decision 0009](decisions/0009-check-the-caller-first-then-act-as-the-module.md)).
+The module's account `projects:system` creates, moves and deletes the rooms, groups, memberships
+and assignments and places and removes items. It reads every type in the root room, so that it
+sees every part of an item before placing it. It acts only inside operations that have checked the
+caller first, and inside hooks
+([decision 0009](decisions/0009-check-the-caller-first-then-act-as-the-module.md)). The operations
+that make or end memberships, assignments or the block through it run only on a person's own
+request; agents and drones cannot call them. A plain order still sets off the granting hooks, so
+this does not keep every agent from creating a project
+([decision 0013](decisions/0013-granting-operations-only-on-a-persons-request.md)).
 
 ## Attaching
 
@@ -121,19 +136,25 @@ items. It acts only inside operations that have checked the caller first, and in
   step's lead. **Built.** See
   [decision 0010](decisions/0010-attaching-shares-only-what-the-caller-reads.md).
 - **Tasks and documents** point to a project or step through their own reference `concerns`.
-  Placing them in the read room is the job of the kernel's placement rules `attachedDocument` and
-  `attachedTask`. **Waits for placement rules;** until then an item attached through `concerns` is
-  shared with the project only when `fileItem` places it in the project or step room.
+  The placement rules `attachedDocument` and `attachedTask` place them in the read room of that
+  project or step while the link lasts. **Built.** Linking `concerns` needs write on the item and
+  read on the project or step, not write: whoever may write their own document or task and reads a
+  project or step can attach it, and the rule then places it, as the module's account, where every
+  holder of `attachedReader` there reads it. Only `fileItem` and `attachments` need write on the
+  project or step
+  ([decision 0010](decisions/0010-attaching-shares-only-what-the-caller-reads.md)). Telling, on unlink, a placement made by
+  `settleAttachments` from one made by a placement rule, so that each takes back only its own, is
+  **not built yet**.
 
 ## Archive
 
 A project with the status `archived` is closed and kept: its room lies below `projects/archive`,
 and the block `archived` at `participants` keeps everyone taking part from writing, creating and
-deleting there. The status is built and the room check already expects the archive branch. Moving
-the room there is the placement rule `archiveProject` (**waits for placement rules**), and the
-block and `reopenProject` need assignments in orders (**wait for the kernel**). Until then setting
-a project to `archived` is refused with `projects.foreign_room`, because its room is not where an
-archived project's room belongs.
+deleting there. Archiving is setting the status. The placement rule `archiveProject` hangs the
+room below `projects/archive`, and `settleAccess` assigns the block. `reopenProject` sets another
+status as the module's account, for a member of the project's group `manager` or a holder of
+`projects:admin` at the project (an unmasked assignment at the project's room or a room above it);
+the block ends and the room hangs below `projects` again. **Built.**
 
 ## Limits by design
 

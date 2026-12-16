@@ -19,19 +19,27 @@ through the file system.
 | `projects:Step` linked to or unlinked from a project | after | `settleProject` | built |
 | a step enters `@doneSteps` | filter | `onStepDone` | built |
 | a step leaves `@doneSteps`, enters or leaves `@openSteps` | filter | `settleProject` | built |
-| `projects:Project` created or updated, linked to or unlinked from `projectMembers` or `projectManager` | after | `settleAccess` | waits for the kernel |
-| `projects:Step` created, linked to or unlinked from `stepLead`, linked to a project | after | `settleAccess` | waits for the kernel |
-| `projects:Project` or `projects:Step` deleted | before | `guardDelete` | waits for the kernel |
-| the module is upgraded | lifecycle | `upgradeAccess` | waits for the kernel |
+| `projects:Project` created or updated, linked to or unlinked from `projectMembers` or `projectManager` | after | `settleAccess` | built |
+| `projects:Step` linked to or unlinked from `stepLead` or a project (`stepProject`) | after | `settleAccess` | built |
+| `projects:Project` or `projects:Step` deleted | before | `guardDelete` | built |
+| the module is upgraded | lifecycle | `upgradeAccess` | not built yet |
 
 `checkSchedule` reads as the module's account, so the rules hold even where the caller cannot read
 every step concerned. Where a rule is about the caller's rights, it asks the kernel about the
 identity of the order.
 
-The manifest already declares the hooks for `settleAccess`, `guardDelete` and `upgradeAccess`, but
-their handlers are not built yet: until they are, the module answers them with
-`projects.unknown_operation`, which refuses the order that triggered them. Version 0.5.0 is not
-usable on an instance before that.
+The manifest already declares the upgrade hook `upgradeAccess`, but its handler is not built yet:
+the module answers it with `projects.unknown_operation`, which refuses the upgrade from 0.4.0.
+
+Besides the hooks, the kernel applies the module's placement rules as the module's account at the
+end of every order:
+
+| Rule | Type | Does |
+|---|---|---|
+| `stepInRoom` | `projects:Step` | places the step in its step room (`room`) as well; its fallback `projects` applies only when taking back the rule's placement would leave the step in no room |
+| `attachedDocument` | `dms:Document` | places a document whose `concerns` names a project or step in its read room, while the link lasts; otherwise in `projects/attached` |
+| `attachedTask` | `tasks:Task` | the same for a task |
+| `archiveProject` | `projects:Project` | hangs the project room below `projects/archive` while the status is `archived`, otherwise below `projects` |
 
 ## Schedule rules
 
@@ -70,19 +78,19 @@ otherwise):
   the read room of its project;
 - each of these rooms is the room of this one project or step and of nothing else.
 
+Placements are checked as well:
+
+- a project lies of its own only in its project room;
+- a step lies of its own only in its project's room (in its step room it lies through the rule
+  `stepInRoom`);
+- a new dependency lies of its own only in the project room of its successor's project.
+
 The project's rooms are checked when the project is created, updated or linked to a room; the
-step's rooms when the step is created, moved to another project or linked to a room. Only the
+step's rooms when the step is created, moved to another project or linked to a room; a
+dependency's room when it is created. Only the
 module's account links these references; the checks stay beside the kernel's own protection as
 rules of the module, so they also hold for callers who may write everything, such as a tenant
 administrator. See [decision 0004](../decisions/0004-room-links-checked-by-the-module.md).
-
-Because the room check expects an archived project's room below `projects/archive`, and moving it
-there is the placement rule `archiveProject` that **waits for placement rules**, setting a project
-to `archived` is refused for now.
-
-**Waits for placement rules:** the rule that the project lies only in its project room, a step in
-the project room and, by the rule `stepInRoom`, in its step room, and a dependency only in the
-project room. Its check needs to know which rule made which placement.
 
 **Not seen by any hook:** a tenant administrator who moves a step room or read room elsewhere in
 the room tree triggers no hook; the room is checked again at the next change of the step.
@@ -97,6 +105,9 @@ placement stays when it is the item's last one, or when the item is still attach
 project or step otherwise (at `attachments` or through `concerns`). See
 [decision 0010](../decisions/0010-attaching-shares-only-what-the-caller-reads.md).
 
+**Not built yet:** telling, on unlink, a placement made by `settleAttachments` from one made by a
+placement rule, so that each takes back only its own.
+
 ## Project status
 
 - A step that becomes `done` gets progress 100 (`onStepDone`).
@@ -107,19 +118,87 @@ project or step otherwise (at `attachments` or through `concerns`). See
 - `planned`, `on_hold`, `cancelled` and `archived` are only set by hand. See
   [decision 0006](../decisions/0006-project-status-follows-steps-only-to-done.md).
 
-## Waiting for the kernel
+## Access
 
-These hooks need kernel support for groups, memberships and assignments in orders:
+**`settleAccess`** (phase `after`, as the module's account) writes, for each change, what that
+change needs and leaves alone what exists already. One exception: a link at `projectManager` or
+`stepLead` also ends the memberships of whoever that end no longer names, in case the kernel
+replaces the single target without an unlink:
 
-- **`settleAccess`** writes, for each change, only what that change needs: the groups `members`,
-  `manager` and `participants` of a new project and the group `lead` of a new step, one membership
-  for each linked or unlinked member, manager or lead, the assignments of the profiles, the block
-  `archived` while a project is archived, and the step's groups when it moves to another project.
-  It reads no overall state, so concurrent orders do not undo each other. Drift does not heal by
-  itself; `repairAccess` finds and repairs it.
-- **The manager rule** at the creation of a project: the caller must be named as `projectManager`,
-  belong to a group named there, or hold `admin`. The check reads the groups, memberships and
-  assignments as they stand within the order, because rights count from the start of an order.
-- **`guardDelete`** refuses a plain delete of a project or step with `projects.use_operation`,
-  pointing to `removeProject` or `removeStep`, as long as the project's or step's groups exist.
-- **`upgradeAccess`** reconciles every project in full after an upgrade from 0.4.0, in sections.
+- **A project is created:** it must be created directly in `projects` (`projects.foreign_room`
+  otherwise). The hook creates its project room and read room, the groups `members`, `manager` and
+  `participants` in the project room (`members` and `manager` become members of `participants`),
+  the memberships of what is linked at `projectMembers` and `projectManager`, and the assignments
+  of `member`, `manager` and `planReader` at the project room and of `attachedReader` at the read
+  room. Then it moves the project into its project room.
+- **A step is linked to its first project:** if the step already names a lead, the caller's right
+  to appoint the lead is checked first. Then the hook creates its step room and read room, the
+  group `lead` in the step room, the memberships of what is linked at `stepLead`, the assignments
+  of `lead` at the step room and of `attachedReader` at the step's read room, and makes `lead` a
+  member of the project's `participants`.
+- **A link or unlink at `projectMembers`, `projectManager` or `stepLead`:** first the caller's
+  right to appoint is checked ([below](#who-may-appoint)). Then one membership in `members`,
+  `manager` or the step's `lead` is made or ended. A link at `projectManager` or `stepLead` also
+  ends the membership of anyone the end no longer names, in case the kernel replaces the single
+  target without an unlink.
+- **A step is linked to a later project or unlinked from one:** its group `lead` joins or leaves
+  that project's `participants` (this is how `moveStep` moves it).
+- **A project is updated:** the block `archived` at the project room for `participants` follows the
+  status: assigned while the project is archived, ended otherwise.
+
+A plain create of a project with the status `archived` is not refused, unlike `createProject`: the
+hook builds the project as usual and assigns the block at once.
+
+Each assignment is created in an order of its own, with its link to the holder, as the kernel
+requires.
+
+The groups are found by name, `projects:<project or step id>:<role>`, because the kernel keeps
+group names unique in a tenant
+([decision 0012](../decisions/0012-group-names-carry-the-project-or-step-id.md)). Only a group of
+that name in the owner's own room counts: the project room for the project's groups, the step room
+for `lead`. A group of the same name elsewhere is ignored; but because names are unique, it stops
+the module from creating its own group, and the order is refused. The hook reads no overall
+state. Drift does not heal by itself; `repairAccess`, which is to find and repair it, is
+**not built yet**.
+
+### Who may appoint
+
+A link or unlink at `projectMembers` or `projectManager` grants or takes rights through the
+module's account, so write on the project is not enough. It is allowed for:
+
+- a member of the project's group `manager` (also through groups);
+- a holder of `projects:admin` at the project;
+- the module's account itself.
+
+At `stepLead` the members of the project's group `members` may also appoint. While the project has
+an empty group `manager`, or is not built yet (no project room), anyone who may write the project
+may link at these ends. A built project whose group `manager` is missing (moved or deleted by
+hand) refuses instead. This
+covers the order that creates a project; the manager rule then checks the creator at the end of
+the order. It also means that a project left without a manager can be claimed by anyone who writes
+it: when the last manager leaves, an administrator should name a new one.
+
+Otherwise the order is refused with `projects.not_permitted` (404), `params.art: "appoint"` and
+`params.end` naming the end. The check runs in the identity of the order, before the link has
+changed a group.
+
+`projects:admin` counts only as an assignment without a mask at the project's room or a room above
+it. A masked copy, such as an agent's read-only copy of a person's assignments, does not count.
+This holds for every check of the module that names `projects:admin`.
+
+### The manager rule
+
+In `checkSchedule`, when a project is created: the caller must be named at `projectManager`,
+belong to a group named there (also through groups), or hold `projects:admin` at the project;
+otherwise `projects.not_permitted`. The check reads the groups, memberships and assignments as
+they stand within the order, because rights count from the start of an order. It looks through at
+most 500 groups of the caller (`projects.too_many_groups` beyond that).
+
+### Deletes and the upgrade
+
+**`guardDelete`** (phase `before`) refuses a plain delete of a project or step with
+`projects.use_operation` (409), naming `removeProject` or `removeStep`, as long as the project's
+group `participants` or the step's group `lead` exists. The operations delete that group first.
+
+**`upgradeAccess`**, which is to reconcile every project in full after an upgrade from 0.4.0, in
+sections, is **not built yet**.

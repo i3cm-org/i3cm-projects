@@ -79,3 +79,19 @@ support for groups, memberships and assignments in orders: the groups and assign
 and 2, the block and reopening of point 6, the removal through the archive, the repair of point 7
 and the checks of point 8. Waiting for placement rules: placing items attached through `concerns`
 into the read rooms (point 4) and moving an archived project's room.
+
+**Update of 2026-12-16.** The kernel features this design depends on are released with the kernel
+0.12 line; 0.5.0 needs kernel 0.12.4 or later. This replaces the state above. Built: the groups,
+memberships and assignments of points 1 and 2 (hook `settleAccess`); the placement rules of point 4
+and moving an archived project's room (`archiveProject`); the block and reopening of point 6
+(`reopenProject`); the refusal of a plain delete of a project or step (`guardDelete`); and the
+checks of point 8 (the manager rule when a project is created, and who may reopen or remove a
+project). Point 1 changes in one detail: the kernel keeps group names unique in the tenant, not in
+a room, so each group name carries the ID of its project or step
+([0012](0012-group-names-carry-the-project-or-step-id.md)). The operations that grant through the
+module's account run only on a person's own request
+([0013](0013-granting-operations-only-on-a-persons-request.md)). Not built yet: removing a project
+through the archive (point 6; `removeProject` deletes at once, for a member of the project's group
+`manager` or an administrator), the repair of point 7 (`repairAccess`), the upgrade from 0.4.0
+(`upgradeAccess`), and telling, on unlink, a placement made by the module from one made by a
+placement rule.

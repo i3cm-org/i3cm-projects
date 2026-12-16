@@ -21,3 +21,5 @@ the kernel's [decisions](https://github.com/i3cm-org/i3cm-base/tree/main/docs/de
 | [0009](0009-check-the-caller-first-then-act-as-the-module.md) | Operations check the caller's rights first, then act as the module, and refuse with 404 | accepted |
 | [0010](0010-attaching-shares-only-what-the-caller-reads.md) | Attaching shares only what the caller reads | accepted |
 | [0011](0011-strays-from-a-deleted-steps-read-room-go-to-projects-attached.md) | Strays from a deleted step's read room go to projects/attached | accepted |
+| [0012](0012-group-names-carry-the-project-or-step-id.md) | Group names carry the ID of their project or step | accepted |
+| [0013](0013-granting-operations-only-on-a-persons-request.md) | Operations that grant through the module's account run only on a person's own request | accepted |

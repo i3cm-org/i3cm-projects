@@ -49,3 +49,12 @@ The check runs when the item is attached: parts that a mutable item gets later, 
 rendition or image, are shared too, without a new check. The check runs as the identity of the
 order, so an order that attaches several items is refused as a whole when one of them is not
 readable in full.
+
+**Update of 2026-12-16.** The placement rules `attachedDocument` and `attachedTask` are built.
+They cover the other way of attaching: anyone who may write their own document or task and reads a
+project or step can link the item's `concerns` to it. The rule then places the item, as the
+module's account, in the read room of that project or step, where every holder of
+`attachedReader` there reads it. This needs no write on the project or step; only `fileItem` and
+`attachments` do. Unlike point 2, no hook checks that the caller reads every part of the item of
+the five readable types; the caller chooses who reads it next: everyone who reads what is attached
+to that project or step.

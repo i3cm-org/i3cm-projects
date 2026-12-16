@@ -2987,3 +2987,17 @@ fn a_project_whose_manager_group_is_empty_takes_a_manager_from_anyone_who_writes
     f.caller().order(&json!([{ "op": "link", "reference": "projects:Project.projectManager", "from": p, "to": "ann" }])).unwrap();
     assert_eq!(f.members(&f.find(&p, "manager").unwrap()), vec!["ann"]);
 }
+
+#[test]
+fn a_built_project_without_its_manager_group_does_not_open_appointing() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let manager = f.find(&p, "manager").unwrap();
+    f.delete(&manager);
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "link", "reference": "projects:Project.projectManager", "from": p, "to": "ann" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+}

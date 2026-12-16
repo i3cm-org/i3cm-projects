@@ -46,7 +46,7 @@ pub(crate) fn find_group(
 ) -> Result<Option<String>, String> {
     // only a group in the owner's own room counts: a group of that name elsewhere was made by
     // someone else and must not receive the module's assignments
-    let Ok(view) = sys.get(owner) else {
+    let Some(view) = get_live(sys, owner)? else {
         return Ok(None);
     };
     let Some(room) = one_ref(&view, "room") else {
@@ -424,8 +424,8 @@ fn settle_member(
         ensure_member(sys, &group, other, &room)?;
         // a link may replace the target of a single end (`projectManager`, `stepLead`) without an
         // unlink of its own: whoever the end no longer names leaves the group
+        // `projectMembers` takes many targets, so a link there never replaces one
         let end = match role {
-            MEMBERS => "projectMembers",
             MANAGER => "projectManager",
             LEAD => "stepLead",
             _ => return Ok(()),
@@ -536,7 +536,11 @@ fn check_appoint(
         return Ok(());
     }
     match find_group(sys, project, MANAGER)? {
-        None => return Ok(()),
+        // a project that is gone or not built yet has no group to grant through; a built one
+        // without its manager group (moved or deleted by hand) does not open the door
+        None if get_live(sys, project)?.is_none_or(|p| one_ref(&p, "room").is_none()) => {
+            return Ok(());
+        }
         Some(g) if memberships(sys, &g)?.is_empty() => return Ok(()),
         _ => {}
     }
@@ -548,7 +552,11 @@ fn check_appoint(
     }
     Err(error(
         "projects.not_permitted",
-        "only the project's manager or an administrator of projects names its members and manager",
+        if step {
+            "only a member or the manager of the project, or an administrator of projects, names a step's lead"
+        } else {
+            "only the project's manager or an administrator of projects names its members and manager"
+        },
         json!({ "id": project, "art": "appoint", "end": end }),
         if step {
             "ask a member or the manager of the project to name the step's lead"

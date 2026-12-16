@@ -11,8 +11,8 @@ and `ui/`.
   Cargo fetches.
 - Node 22.18 or later for the kernel's tools and the UI tests.
 - Checkouts of the base and of the required modules `tasks` and `dms`.
-- To run the module: a kernel of the 0.12 line. Version 0.5.0 is not released and not usable on
-  an instance yet ([operator/README.md](../operator/README.md#requirements)).
+- To run the module: a kernel of the 0.12 line, 0.12.4 or later (`minKernel` in the manifest).
+  Version 0.5.0 is not released ([operator/README.md](../operator/README.md#requirements)).
 
 ## Crates
 
@@ -21,8 +21,8 @@ and `ui/`.
 | `projects-logic` | `ops/logic/` | operations and hooks in plain Rust behind a small host trait; all unit tests live here |
 | `projects-ops` | `ops/component/` | the WebAssembly component (`cdylib`) that implements the trait with the kernel's WIT world; builds only for `wasm32-wasip2` |
 
-`ops/wit/` holds a copy of the kernel's WIT world `i3cm:module` 0.6.6, and CI checks against the
-kernel 0.11.3 tools; both move to the 0.12 line together with the kernel features 0.5.0 waits for.
+`ops/wit/` holds a copy of the kernel's WIT world `i3cm:module` 0.11.0 from kernel v0.12.6, and
+CI checks against the kernel v0.12.6.
 
 ## Testing
 
@@ -43,10 +43,13 @@ I3CM_BASE=<base> node --import ./ui-tests/setup.mjs --test ui-tests/*.test.mjs
 ```
 
 `ui-tests/manifest.test.mjs` checks invariants of `i3cm/module.ts` that the rights rest on: no
-profile carries a condition or a minus right; the module's account holds every right of each
+profile carries a condition or a minus right; the profiles the module assigns name no room and
+carry `assign: "data"`, the others name a room; the module's account holds every right of each
 profile it assigns; only the module's account deletes projects and steps; no user profile places or
 removes; only the profile `archived` blocks; rights name only the module's rooms or the root; every
-hook-only operation has a hook, and no other operation is called by one.
+hook-only operation has a hook, and no other operation is called by one; exactly the operations
+that grant through the module's account are `humanOnly`; placement rules have unique names and aim
+at the module's rooms or at room ends.
 
 ## Building the component
 
@@ -65,10 +68,14 @@ The kernel's type compiler checks types, views, profiles, texts, templates and t
 reports all issues with their positions as JSON.
 
 > **Not yet checked for 0.5.0.** The declarative part of 0.5.0 uses kernel 0.12 features: the block
-> in the profile `archived`, the rights `place`, `remove` and `grant`, and the `upgrade` hook. It
-> stays unchecked by the type compiler until the kernel 0.12 tools and the 0.12 packages of `tasks`
-> and `dms` exist.
-
+> in the profile `archived`, the rights `place`, `remove` and `grant`, profiles with
+> `assign: "data"`, placement rules, `humanOnly` operations and the `upgrade` hook. The type
+> compiler check runs in CI once the 0.12 packages of `tasks` and `dms` are published.
+>
+> The type compiler warns with `operation.grants_without_human` for every operation of the module
+> that is not `humanOnly`, because the module's account holds `grant`. This includes the hook
+> operations, which cannot be `humanOnly`, and `addDependency` and `fileItem`. The warning is
+> expected and accepted.
 
 ```sh
 cd <base>
