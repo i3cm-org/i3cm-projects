@@ -10,11 +10,13 @@
 //! step the same way (step room, read room, group `lead`, its assignments and memberships, `lead`
 //! in `participants`, the step and its dependencies lying of their own in the project room only).
 //!
-//! The work goes in units, the project first and then its steps by ID. Every unit is idempotent:
-//! it finds what exists by the room ends and by the group name, so a unit cut short and run again
-//! ends in the same state. A call stops before a write that would go past the write budget and
-//! answers where to go on; every state between two calls is a valid one. Counting mode (`count:
-//! true`) runs the same code and writes nothing.
+//! The work goes in small units, each with a position to go on from: the project's core, its
+//! attachments one by one, each step's core and its attachments one by one, the memberships of
+//! `participants` page by page, and the counting of what the rooms hold page by page. Every unit is
+//! idempotent: it finds what exists by the room ends and by the group name, so a unit cut short and
+//! run again ends in the same state. A call stops before a unit would go past the budget, which
+//! counts writes, reads and every unit looked at, and answers where to go on; every state between
+//! two calls is a valid one. Counting mode (`count: true`) runs the same code and writes nothing.
 
 use super::*;
 use access::{
@@ -22,26 +24,34 @@ use access::{
     PROFILE_ATTACHED_READER, PROFILE_LEAD, PROFILE_MANAGER, PROFILE_MEMBER, PROFILE_PLAN_READER,
     assignment_ops, assignments, carriers_of, group_name, holds_at, membership_ops, memberships,
 };
+use std::collections::BTreeMap;
 
 /// Most writes one call of `removeStep`, `removeProject`, `repairAccess` or one section of
-/// `upgradeAccess` may cause (a starting value until measured on a kernel). Every project and step
-/// the reconciliation looks at counts one besides its writes, so that a call that writes little
-/// still ends in time.
+/// `upgradeAccess` may cause (a starting value until measured on a kernel).
 pub const BUDGET: usize = 50;
+
+/// The reconciliation counts in tenths of a write: a write is 10, a read 1, a unit looked at 2
+/// (a project or step that needs nothing costs a fifth of a write besides its reads).
+const WRITE: usize = 10;
+const READ: usize = 1;
+const QUIET: usize = 2;
+/// Room for the reads between reserving writes and making them.
+const RESERVE_READS: usize = 20;
 
 /// The answer of a write that would go past the budget; never leaves this module.
 const STOP: &str = "\u{1}projects.section_full";
 /// The prefix of the IDs counting mode makes up for what it would create.
 const DRY: &str = "dry:";
-/// Projects the reconciliation of a tenant (no `project`) looks at per call.
-const TENANT_PAGE: u32 = 100;
+/// Objects or child rooms one counting unit looks at.
+const COUNT_PAGE: u32 = 20;
 
 fn dry_id(id: &str) -> bool {
     id.starts_with(DRY)
 }
 
-/// What a run did and found. `created`, `ended` and `moved` count writes; the others count what was
-/// read and are taken back when a unit is cut short, so that a unit run again counts once.
+/// What a run did and found. `created`, `ended` and `moved` count writes, `failed` the projects and
+/// steps left out; the others count what was read and are taken back when a unit is cut short, so
+/// that a unit run again counts once.
 #[derive(Default, Clone, Copy)]
 struct Counts {
     created: usize,
@@ -54,9 +64,10 @@ struct Counts {
     legacy_filed: usize,
     projects: usize,
     steps: usize,
+    failed: usize,
 }
 
-const COUNT_KEYS: [&str; 10] = [
+const COUNT_KEYS: [&str; 11] = [
     "created",
     "ended",
     "moved",
@@ -67,10 +78,11 @@ const COUNT_KEYS: [&str; 10] = [
     "legacyFiled",
     "projects",
     "steps",
+    "failed",
 ];
 
 impl Counts {
-    fn fields(&mut self) -> [&mut usize; 10] {
+    fn fields(&mut self) -> [&mut usize; 11] {
         [
             &mut self.created,
             &mut self.ended,
@@ -82,6 +94,7 @@ impl Counts {
             &mut self.legacy_filed,
             &mut self.projects,
             &mut self.steps,
+            &mut self.failed,
         ]
     }
 
@@ -107,16 +120,9 @@ impl Counts {
             created: self.created,
             ended: self.ended,
             moved: self.moved,
+            failed: self.failed,
             ..before
         }
-    }
-
-    /// The fields one answer names.
-    fn pick(self, keys: &[&str]) -> Map<String, Value> {
-        let all = self.to_json();
-        keys.iter()
-            .map(|k| (k.to_string(), all[*k].clone()))
-            .collect()
     }
 }
 
@@ -126,11 +132,26 @@ struct Rec<'a> {
     /// Counting mode: nothing is written, and what would be created gets a made-up ID.
     dry: bool,
     limit: usize,
-    /// Writes reserved by the unit in progress; it may go up to here even past `limit`.
+    /// What the unit in progress reserved; it may go up to here even past `limit`.
     floor: usize,
-    writes: usize,
+    spent: usize,
+    /// A unit is running, and whether it is the first of the call: its reads never stop it, so
+    /// that it reaches its writes.
+    in_unit: bool,
+    first: bool,
+    /// Whether this call wrote yet: its first write always goes through, so that every call makes
+    /// progress; a unit cut short after it runs again in the next call and finds what exists.
+    wrote: bool,
+    units: usize,
     fresh: usize,
+    /// An order failed: the kernel aborts the whole order at its end, so nothing may go on.
+    order_failed: bool,
     n: Counts,
+    failed: Vec<Value>,
+    duplicates: Vec<String>,
+    /// Per call: which project a step belongs to, and whose room a room is.
+    step_project: BTreeMap<String, Option<String>>,
+    room_owner: BTreeMap<String, Option<(String, bool)>>,
 }
 
 impl<'a> Rec<'a> {
@@ -138,37 +159,67 @@ impl<'a> Rec<'a> {
         Rec {
             sys,
             dry,
-            limit: if dry { usize::MAX } else { BUDGET },
+            limit: BUDGET * WRITE,
             floor: 0,
-            writes: 0,
+            spent: 0,
+            in_unit: false,
+            first: false,
+            wrote: false,
+            units: 0,
             fresh: 0,
+            order_failed: false,
             n: Counts::default(),
+            failed: vec![],
+            duplicates: vec![],
+            step_project: BTreeMap::new(),
+            room_owner: BTreeMap::new(),
         }
     }
 
-    fn fits(&self, n: usize) -> bool {
-        self.writes == 0 || self.writes.saturating_add(n) <= self.limit.max(self.floor)
+    /// Spend `n` tenths of a read or a unit, or stop here: inside a unit that is not the first of
+    /// the call, before the budget (or what the unit reserved) would be passed. Outside units
+    /// nothing stops.
+    fn spend(&mut self, n: usize) -> Result<(), String> {
+        if self.in_unit && !self.first && self.over(n) {
+            return Err(STOP.into());
+        }
+        self.spent += n;
+        Ok(())
+    }
+
+    fn over(&self, n: usize) -> bool {
+        self.spent + n > self.limit.max(self.floor)
+    }
+
+    fn write_cost(&self, ops: usize) -> usize {
+        if self.dry { 0 } else { ops * WRITE }
     }
 
     /// Make room for `n` writes that must land in the same call (a room end is checked on the end
     /// state of the order together with the placements it relies on), or stop here.
     fn reserve(&mut self, n: usize) -> Result<(), String> {
-        if !self.fits(n) {
+        let need = self.write_cost(n) + RESERVE_READS;
+        if self.in_unit && self.wrote && self.over(need) {
             return Err(STOP.into());
         }
-        self.floor = self.floor.max(self.writes + n);
+        self.floor = self.floor.max(self.spent + need);
         Ok(())
     }
 
     /// One order, counted with one write per operation; stops before it if the budget is spent.
     fn write(&mut self, ops: Value) -> Result<Value, String> {
         let n = ops.as_array().map_or(1, Vec::len);
-        if !self.fits(n) {
+        let cost = self.write_cost(n);
+        if self.in_unit && self.wrote && self.over(cost) {
             return Err(STOP.into());
         }
-        self.writes += n;
+        self.spent += cost;
+        self.wrote = self.wrote || cost > 0;
         if !self.dry {
-            return self.sys.order(&ops);
+            return self
+                .sys
+                .order(&ops)
+                .inspect_err(|_| self.order_failed = true);
         }
         let mut out = Map::new();
         for op in ops.as_array().into_iter().flatten() {
@@ -180,39 +231,60 @@ impl<'a> Rec<'a> {
         Ok(Value::Object(out))
     }
 
-    /// Every project or step looked at counts one against the budget.
-    fn tick(&mut self) -> Result<(), String> {
-        if !self.fits(1) {
-            return Err(STOP.into());
-        }
-        self.writes += 1;
-        Ok(())
+    fn read(&mut self) -> Result<(), String> {
+        self.spend(READ)
     }
 
-    fn ends(&self, id: &str, end: &str) -> Result<Vec<String>, String> {
+    fn ends(&mut self, id: &str, end: &str) -> Result<Vec<String>, String> {
         if dry_id(id) {
             return Ok(vec![]);
         }
+        self.read()?;
         all_ends(self.sys, id, end)
     }
 
-    fn view(&self, id: &str) -> Result<Option<Value>, String> {
+    fn view(&mut self, id: &str) -> Result<Option<Value>, String> {
         if dry_id(id) {
             return Ok(None);
         }
+        self.read()?;
         get_live(self.sys, id)
     }
 
     /// The parent of a room, `None` for one made up in counting mode.
-    fn parent_of(&self, room: &str) -> Result<Option<String>, String> {
+    fn parent_of(&mut self, room: &str) -> Result<Option<String>, String> {
         Ok(self.view(room)?.and_then(|v| one_ref(&v, "parent")))
     }
 
-    /// Run one unit; `false` if the budget cut it short (its read counts are taken back).
+    fn memberships(&mut self, group: &str) -> Result<Vec<(String, String)>, String> {
+        if dry_id(group) {
+            return Ok(vec![]);
+        }
+        let out = memberships(self.sys, group)?;
+        self.spend(READ * (out.len() + 1))?;
+        Ok(out)
+    }
+
+    fn assignments(&mut self, holder: &str) -> Result<Vec<(String, String, String)>, String> {
+        if dry_id(holder) {
+            return Ok(vec![]);
+        }
+        let out = assignments(self.sys, holder)?;
+        self.spend(READ * (out.len() + 1))?;
+        Ok(out)
+    }
+
+    /// Run one unit; `false` if the budget cut it short (its read counts are taken back). Every
+    /// unit costs `QUIET` besides its reads and writes.
     fn unit(&mut self, f: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<bool, String> {
         let before = self.n;
-        let out = f(self);
+        self.in_unit = true;
+        self.first = self.units == 0;
+        let out = self.spend(QUIET).and_then(|()| f(self));
+        self.in_unit = false;
+        self.first = false;
         self.floor = 0;
+        self.units += 1;
         match out {
             Ok(()) => Ok(true),
             Err(e) if e == STOP => {
@@ -222,18 +294,65 @@ impl<'a> Rec<'a> {
             Err(e) => Err(e),
         }
     }
+
+    /// A project or step left out with its error; the run goes on.
+    fn fail(&mut self, project: &str, step: Option<&str>, e: &str) {
+        self.n.failed += 1;
+        if self.failed.len() < MAX_LISTED {
+            let id = serde_json::from_str::<Value>(e)
+                .ok()
+                .and_then(|v| v["error_id"].as_str().map(String::from))
+                .unwrap_or_else(|| e.chars().take(80).collect());
+            self.failed
+                .push(json!({ "project": project, "step": step, "errorId": id }));
+        }
+    }
+
+    /// The project of a step (cached per call).
+    fn project_of(&mut self, step: &str) -> Result<Option<String>, String> {
+        if let Some(p) = self.step_project.get(step) {
+            return Ok(p.clone());
+        }
+        let p = self.view(step)?.and_then(|v| one_ref(&v, "stepProject"));
+        self.step_project.insert(step.to_string(), p.clone());
+        Ok(p)
+    }
+
+    /// The project whose room (`false`) or read room (`true`) a room is, through the project or one
+    /// of its steps (cached per call).
+    fn owner_of(&mut self, room: &str) -> Result<Option<(String, bool)>, String> {
+        if let Some(o) = self.room_owner.get(room) {
+            return Ok(o.clone());
+        }
+        let v = self.view(room)?;
+        let one = |end: &str| v.as_ref().and_then(|v| one_ref(v, end));
+        let owner = if let Some(p) = one("roomProject") {
+            Some((p, false))
+        } else if let Some(p) = one("attachedOfProject") {
+            Some((p, true))
+        } else if let Some(s) = one("roomStep") {
+            self.project_of(&s)?.map(|p| (p, false))
+        } else if let Some(s) = one("attachedOfStep") {
+            self.project_of(&s)?.map(|p| (p, true))
+        } else {
+            None
+        };
+        self.room_owner.insert(room.to_string(), owner.clone());
+        Ok(owner)
+    }
 }
 
 /// The groups named after `role` of `owner`: those with a placement of their own in `room` (the
 /// module's; more than one would be a duplicate), and how many lie elsewhere (decoys: someone
 /// else made them, and their name keeps the module from creating its own).
 fn groups_named(
-    sys: &dyn Host,
+    rec: &mut Rec,
     owner: &str,
     role: &str,
     room: Option<&str>,
 ) -> Result<(Vec<String>, usize), String> {
-    let found = sys.query(
+    rec.read()?;
+    let found = rec.sys.query(
         GROUP,
         &json!({ "equals": { "name": group_name(owner, role) } }),
     )?;
@@ -248,11 +367,17 @@ fn groups_named(
     ids.sort_unstable();
     let (mut real, mut decoys) = (vec![], 0);
     for g in ids {
-        match room {
-            Some(r) if !dry_id(r) && own_rooms(&sys.get(&g)?).iter().any(|x| x == r) => {
-                real.push(g)
+        let here = match room {
+            Some(r) if !dry_id(r) => {
+                rec.read()?;
+                own_rooms(&rec.sys.get(&g)?).iter().any(|x| x == r)
             }
-            _ => decoys += 1,
+            _ => false,
+        };
+        if here {
+            real.push(g);
+        } else {
+            decoys += 1;
         }
     }
     Ok((real, decoys))
@@ -292,7 +417,7 @@ fn sync_room(
 }
 
 /// How many writes `sync_room` needs at most for the room at `end` below `parent`.
-fn room_writes(rec: &Rec, view: &Value, end: &str, parent: &str) -> Result<usize, String> {
+fn room_writes(rec: &mut Rec, view: &Value, end: &str, parent: &str) -> Result<usize, String> {
     Ok(match one_ref(view, end) {
         None => 3,
         Some(_) if dry_id(parent) => 0,
@@ -324,12 +449,16 @@ fn placement_writes(own: &[String], room: &str) -> usize {
     usize::from(!own.iter().any(|r| r == room)) + own.iter().filter(|r| *r != room).count()
 }
 
-/// An item at `attachments` has a placement of the module's own in the read room.
+/// An item at `attachments` has a placement of the module's own in the read room. Only what
+/// passes the checks of `settleAttachments` that can be made again is placed: a document or task.
+/// The read check of the one who attached is not made again; every link at `attachments` passed it
+/// when it was made, because `settleAttachments` refuses a link while the holder has no read room
+/// and building a project or step checks what was linked before.
 fn ensure_placed(rec: &mut Rec, item: &str, room: &str) -> Result<(), String> {
     let Some(v) = rec.view(item)? else {
         return Ok(());
     };
-    if !own_rooms(&v).iter().any(|r| r == room) {
+    if attachable(&v) && !own_rooms(&v).iter().any(|r| r == room) {
         rec.write(json!([{ "op": "place", "id": item, "room": room }]))?;
         rec.n.moved += 1;
     }
@@ -337,17 +466,26 @@ fn ensure_placed(rec: &mut Rec, item: &str, room: &str) -> Result<(), String> {
 }
 
 /// The module's group `role` of `owner` in `room`: the one there is, or a new one. `None` when a
-/// decoy of the same name blocks it; that is counted, not attempted.
+/// decoy of the same name blocks it; that is counted, not attempted. Of two or more groups of the
+/// name in `room` (which the kernel's unique names rule out) the one with the lowest ID stays; the
+/// others lose the module's assignments and are reported.
 fn sync_group(
     rec: &mut Rec,
     owner: &str,
     role: &str,
     room: &str,
 ) -> Result<Option<String>, String> {
-    let (real, decoys) = groups_named(rec.sys, owner, role, Some(room))?;
+    let (real, decoys) = groups_named(rec, owner, role, Some(room))?;
     rec.n.decoy_groups += decoys;
-    rec.n.duplicate_groups += real.len().saturating_sub(1);
-    if let Some(g) = real.into_iter().next() {
+    let mut real = real.into_iter();
+    if let Some(g) = real.next() {
+        for extra in real {
+            rec.n.duplicate_groups += 1;
+            if rec.duplicates.len() < MAX_LISTED && !rec.duplicates.contains(&extra) {
+                rec.duplicates.push(extra.clone());
+            }
+            sync_assignments(rec, &extra, &[])?;
+        }
         return Ok(Some(g));
     }
     if decoys > 0 {
@@ -363,18 +501,8 @@ fn sync_group(
 /// The group's members are exactly `want`: missing memberships are created (in `room`), those of
 /// anyone else and second ones of the same member end.
 fn sync_members(rec: &mut Rec, group: &str, room: &str, want: &[String]) -> Result<(), String> {
-    let current = if dry_id(group) {
-        vec![]
-    } else {
-        memberships(rec.sys, group)?
-    };
-    let mut done = BTreeSet::new();
-    for w in want {
-        if done.insert(w.clone()) && !current.iter().any(|(_, m)| m == w) {
-            rec.write(Value::Array(membership_ops("m", group, w, room)))?;
-            rec.n.created += 1;
-        }
-    }
+    let current = rec.memberships(group)?;
+    add_members(rec, group, room, want, &current)?;
     let mut kept = BTreeSet::new();
     for (m, member) in &current {
         if !want.contains(member) || !kept.insert(member.clone()) {
@@ -385,15 +513,29 @@ fn sync_members(rec: &mut Rec, group: &str, room: &str, want: &[String]) -> Resu
     Ok(())
 }
 
+/// Memberships of `want` in the group, created where missing.
+fn add_members(
+    rec: &mut Rec,
+    group: &str,
+    room: &str,
+    want: &[String],
+    current: &[(String, String)],
+) -> Result<(), String> {
+    let mut done = BTreeSet::new();
+    for w in want {
+        if done.insert(w.clone()) && !current.iter().any(|(_, m)| m == w) {
+            rec.write(Value::Array(membership_ops("m", group, w, room)))?;
+            rec.n.created += 1;
+        }
+    }
+    Ok(())
+}
+
 /// The group holds exactly the module's assignments `want` (profile, room): missing ones are
 /// created, each alone in its order; other assignments of the module's profiles and second ones
 /// end. Assignments of other profiles stay.
 fn sync_assignments(rec: &mut Rec, holder: &str, want: &[(&str, &str)]) -> Result<(), String> {
-    let current = if dry_id(holder) {
-        vec![]
-    } else {
-        assignments(rec.sys, holder)?
-    };
+    let current = rec.assignments(holder)?;
     for (profile, room) in want {
         if !current.iter().any(|(_, p, r)| p == profile && r == room) {
             rec.write(Value::Array(assignment_ops("a", profile, room, holder)))?;
@@ -414,16 +556,19 @@ fn sync_assignments(rec: &mut Rec, holder: &str, want: &[(&str, &str)]) -> Resul
     Ok(())
 }
 
-/// What the steps of a project need of it.
+/// What the later units of a project need of it.
 struct Ctx {
     room: String,
     read: String,
     participants: Option<String>,
+    members: Option<String>,
+    manager: Option<String>,
 }
 
-/// The project unit: rooms, its own placement, groups, memberships, assignments, attachments.
+/// The project's core unit: rooms, its own placement, groups, the memberships of `members` and
+/// `manager` and of these two in `participants`, assignments. The rest of `participants` (the
+/// steps' `lead`) is settled by the step units and the cleaning of `participants`.
 fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
-    rec.tick()?;
     let Some(p) = rec.view(id)? else {
         return Ok(None);
     };
@@ -464,14 +609,9 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
         }
     }
     if let Some(g) = &participants {
-        let mut want: Vec<String> = members.iter().chain(manager.iter()).cloned().collect();
-        for s in rec.ends(id, "steps")? {
-            let step_room = rec.view(&s)?.and_then(|v| one_ref(&v, "room"));
-            if let (Some(_), Some(lead)) = (&step_room, find_group(rec.sys, &s, LEAD)?) {
-                want.push(lead);
-            }
-        }
-        sync_members(rec, g, &room, &want)?;
+        let want: Vec<String> = members.iter().chain(manager.iter()).cloned().collect();
+        let current = rec.memberships(g)?;
+        add_members(rec, g, &room, &want, &current)?;
     }
     if let Some(g) = &members {
         sync_assignments(
@@ -494,42 +634,61 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
         }
         sync_assignments(rec, g, &want)?;
     }
-    for item in rec.ends(id, "attachments")? {
-        ensure_placed(rec, &item, &read)?;
-    }
     Ok(Some(Ctx {
         room,
         read,
         participants,
+        members,
+        manager,
     }))
 }
 
-/// The context of a project whose unit ran in an earlier call.
-fn project_ctx(rec: &Rec, id: &str) -> Result<Option<Ctx>, String> {
+/// The context of a project whose core unit ran in an earlier call. `None` when the project is
+/// gone, or (writing) when its rooms went missing since: its core runs again. In counting mode a
+/// missing room stands for the one a run would create.
+fn project_ctx(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
     let Some(p) = rec.view(id)? else {
         return Ok(None);
     };
-    let (Some(room), Some(read)) = (one_ref(&p, "room"), one_ref(&p, "attachedRoom")) else {
-        return Ok(None);
+    let (room, read) = match (one_ref(&p, "room"), one_ref(&p, "attachedRoom")) {
+        (Some(r), Some(a)) => (r, a),
+        (r, a) if rec.dry => (
+            r.unwrap_or_else(|| format!("{DRY}room")),
+            a.unwrap_or_else(|| format!("{DRY}read")),
+        ),
+        _ => return Ok(None),
     };
-    let participants = groups_named(rec.sys, id, PARTICIPANTS, Some(&room))?
-        .0
-        .into_iter()
-        .next();
+    let mut groups = vec![];
+    for role in [PARTICIPANTS, MEMBERS, MANAGER] {
+        let (real, decoys) = groups_named(rec, id, role, Some(&room))?;
+        groups.push(match real.into_iter().next() {
+            Some(g) => Some(g),
+            None if rec.dry && decoys == 0 => Some(format!("{DRY}{role}")),
+            None => None,
+        });
+    }
+    let mut groups = groups.into_iter();
     Ok(Some(Ctx {
         room,
         read,
-        participants,
+        participants: groups.next().flatten(),
+        members: groups.next().flatten(),
+        manager: groups.next().flatten(),
     }))
 }
 
-/// A step unit: its own placement and those of its dependencies, its rooms, the group `lead` with
-/// its assignments and memberships, `lead` in `participants`, its attachments.
-fn sync_step(rec: &mut Rec, ctx: &Ctx, id: &str) -> Result<(), String> {
-    rec.tick()?;
+/// A step's core unit: its own placement and those of its dependencies, its rooms, the group `lead`
+/// with its assignments and memberships, `lead` in `participants`. A step that breaks a schedule
+/// rule is left out: writing its rooms would set off the schedule check, which would refuse the
+/// whole order; it is reported in `failed`.
+fn sync_step(rec: &mut Rec, ctx: &Ctx, project: &str, id: &str) -> Result<(), String> {
     let Some(s) = rec.view(id)? else {
         return Ok(());
     };
+    if let Err(e) = check_step(rec.sys, id) {
+        rec.fail(project, Some(id), &e);
+        return Ok(());
+    }
     let own = own_rooms(&s);
     let need = placement_writes(&own, &ctx.room)
         + room_writes(rec, &s, "room", &ctx.room)?
@@ -558,131 +717,465 @@ fn sync_step(rec: &mut Rec, ctx: &Ctx, id: &str) -> Result<(), String> {
         )?;
         let want = rec.ends(id, "stepLead")?;
         sync_members(rec, &lead, &room, &want)?;
-        if let Some(pg) = &ctx.participants {
-            let member = !dry_id(pg)
-                && !dry_id(&lead)
-                && memberships(rec.sys, pg)?.iter().any(|(_, m)| *m == lead);
-            if !member {
-                rec.write(Value::Array(membership_ops("m", pg, &lead, &ctx.room)))?;
-                rec.n.created += 1;
-            }
+        if let Some(pg) = &ctx.participants
+            && !in_group(rec, &lead, pg)?
+        {
+            rec.write(Value::Array(membership_ops("m", pg, &lead, &ctx.room)))?;
+            rec.n.created += 1;
         }
-    }
-    for item in rec.ends(id, "attachments")? {
-        ensure_placed(rec, &item, &read)?;
     }
     rec.n.steps += 1;
     Ok(())
 }
 
-/// Whether a room is the room or read room of some project or step.
-fn owned_room(rec: &Rec, room: &str) -> Result<bool, String> {
-    Ok(rec.view(room)?.is_some_and(|v| {
-        ROOM_ENDS.iter().any(|e| {
-            v["references"][*e]
-                .as_array()
-                .is_some_and(|a| !a.is_empty())
-        })
-    }))
-}
-
-/// What the project's rooms hold that nobody looks after (reads only, after its steps): rooms below
-/// the project room or read room that belong to no project or step (left from deleted steps, or
-/// hung there by hand); items lying only
-/// in the read rooms that neither the project nor one of its steps links (`attachments` or
-/// `concerns`), which only the carrier and the readers of that room still see; with `legacy`, the
-/// documents and tasks lying only in the project's working rooms (filed into them in 0.4.0).
-fn count_project(rec: &mut Rec, id: &str, legacy: bool) -> Result<(), String> {
-    let Some(p) = rec.view(id)? else {
-        return Ok(());
-    };
-    let (Some(room), Some(read)) = (one_ref(&p, "room"), one_ref(&p, "attachedRoom")) else {
-        return Ok(());
-    };
-    let steps = rec.ends(id, "steps")?;
-    let (mut work, mut reads) = (vec![room.clone()], vec![read.clone()]);
-    for s in &steps {
-        if let Some(v) = rec.view(s)? {
-            work.extend(one_ref(&v, "room"));
-            reads.extend(one_ref(&v, "attachedRoom"));
+/// Whether `member` (a group) has a membership in `group`, read from the member's side, which holds
+/// few.
+fn in_group(rec: &mut Rec, member: &str, group: &str) -> Result<bool, String> {
+    if dry_id(member) || dry_id(group) {
+        return Ok(false);
+    }
+    for m in rec.ends(member, "groupMemberships")? {
+        if rec.view(&m)?.and_then(|v| one_ref(&v, "group")).as_deref() == Some(group) {
+            return Ok(true);
         }
     }
-    let structure: BTreeSet<&str> = work.iter().chain(&reads).map(String::as_str).collect();
-    let linkers: BTreeSet<&str> = std::iter::once(id)
-        .chain(steps.iter().map(String::as_str))
-        .collect();
-    for r in [&room, &read] {
-        for child in room_listing(rec.sys, r)?.1 {
-            if !structure.contains(child.as_str()) && !owned_room(rec, &child)? {
+    Ok(false)
+}
+
+/// One membership of `participants`: it stays if its member is the project's `members` or
+/// `manager` or the group `lead` of one of its steps, and is the first membership of that member
+/// there; otherwise it ends. Returns whether it ended.
+fn clean_participant(rec: &mut Rec, ctx: &Ctx, project: &str, m: &str) -> Result<bool, String> {
+    let Some(pg) = &ctx.participants else {
+        return Ok(false);
+    };
+    let Some(member) = rec.view(m)?.and_then(|v| one_ref(&v, "member")) else {
+        return Ok(false);
+    };
+    let wanted = ctx.members.as_deref() == Some(member.as_str())
+        || ctx.manager.as_deref() == Some(member.as_str())
+        || is_lead_of_project(rec, &member, project)?;
+    let mut first = true;
+    if wanted {
+        // a second membership of the same member ends; the lowest ID stays
+        for other in rec.ends(&member, "groupMemberships")? {
+            if other.as_str() < m
+                && rec
+                    .view(&other)?
+                    .and_then(|v| one_ref(&v, "group"))
+                    .as_deref()
+                    == Some(pg)
+            {
+                first = false;
+                break;
+            }
+        }
+    }
+    if wanted && first {
+        return Ok(false);
+    }
+    rec.write(json!([{ "op": "delete", "id": m }]))?;
+    rec.n.ended += 1;
+    Ok(true)
+}
+
+/// Whether `group` is the module's group `lead` of a step of `project`, in that step's room.
+fn is_lead_of_project(rec: &mut Rec, group: &str, project: &str) -> Result<bool, String> {
+    let Some(v) = rec.view(group)? else {
+        return Ok(false);
+    };
+    let name = attr_str(&v, GROUP, "name").unwrap_or("");
+    let Some(step) = name
+        .strip_prefix("projects:")
+        .and_then(|r| r.strip_suffix(":lead"))
+    else {
+        return Ok(false);
+    };
+    if rec.project_of(step)?.as_deref() != Some(project) {
+        return Ok(false);
+    }
+    let room = rec.view(step)?.and_then(|s| one_ref(&s, "room"));
+    Ok(room.is_some_and(|r| own_rooms(&v).contains(&r)))
+}
+
+/// Where a project's reconciliation stands. The cursor of `repairAccess` and the `step` of the
+/// upgrade's state carry it as a string.
+#[derive(Clone, PartialEq, Debug)]
+enum Pos {
+    /// The project's core is next.
+    Core,
+    /// The project's attachments, after this item.
+    Attach(Option<String>),
+    /// The steps by ID, after this step.
+    Steps(Option<String>),
+    /// This step's attachments, after this item; its core is done.
+    StepAttach(String, Option<String>),
+    /// The memberships of `participants`, from this offset among those kept.
+    Clean(usize),
+    /// Counting what the rooms hold: holder (the project or one of its steps), kind (`o` rooms
+    /// below the project's rooms, `r` objects in the read room, `w` objects in the working room)
+    /// and where in it (an index for `o`, the kernel's page cursor otherwise).
+    Count(String, char, String),
+}
+
+impl Pos {
+    fn encode(&self) -> Option<String> {
+        let opt = |o: &Option<String>| o.clone().unwrap_or_default();
+        Some(match self {
+            Pos::Core => return None,
+            Pos::Attach(a) => format!("a:{}", opt(a)),
+            Pos::Steps(a) => format!("s:{}", opt(a)),
+            Pos::StepAttach(s, a) => format!("t:{s}|{}", opt(a)),
+            Pos::Clean(n) => format!("c:{n}"),
+            Pos::Count(h, k, at) => format!("k:{h}|{k}|{at}"),
+        })
+    }
+
+    fn decode(s: Option<&str>) -> Option<Pos> {
+        let Some(s) = s else {
+            return Some(Pos::Core);
+        };
+        let some = |x: &str| (!x.is_empty()).then(|| x.to_string());
+        let (tag, rest) = s.split_once(':')?;
+        Some(match tag {
+            "a" => Pos::Attach(some(rest)),
+            "s" => Pos::Steps(some(rest)),
+            "t" => {
+                let (step, item) = rest.split_once('|')?;
+                Pos::StepAttach(step.to_string(), some(item))
+            }
+            "c" => Pos::Clean(rest.parse().ok()?),
+            "k" => {
+                let mut it = rest.splitn(3, '|');
+                let holder = it.next()?.to_string();
+                let kind = it.next()?.chars().next()?;
+                let at = it.next()?.to_string();
+                if !"orw".contains(kind) {
+                    return None;
+                }
+                Pos::Count(holder, kind, at)
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// The first ID of `ids` (sorted) after `after`.
+fn next_after(ids: &[String], after: Option<&str>) -> Option<String> {
+    ids.iter()
+        .find(|x| after.is_none_or(|a| x.as_str() > a))
+        .cloned()
+}
+
+/// One project in full, from `pos` on, unit by unit, until the budget stops it. Returns where it
+/// stands if not done. With `legacy` the counting also counts what 0.4.0 filed into the project's
+/// working rooms.
+fn reconcile_project(
+    rec: &mut Rec,
+    id: &str,
+    pos: Pos,
+    legacy: bool,
+) -> Result<Option<Pos>, String> {
+    let mut pos = pos;
+    let mut ctx: Option<Ctx> = None;
+    let mut steps: Option<Vec<String>> = None;
+    // the attachments of the project or step in progress, read once per call
+    let mut listed: Option<(String, Vec<String>)> = None;
+    let mut attached = |rec: &mut Rec, holder: &str| -> Result<Vec<String>, String> {
+        if let Some((h, items)) = &listed
+            && h == holder
+        {
+            return Ok(items.clone());
+        }
+        let mut items = rec.ends(holder, "attachments")?;
+        items.sort_unstable();
+        listed = Some((holder.to_string(), items.clone()));
+        Ok(items)
+    };
+    loop {
+        if pos != Pos::Core && ctx.is_none() {
+            match project_ctx(rec, id)? {
+                Some(c) => ctx = Some(c),
+                None if rec.view(id)?.is_none() => return Ok(None),
+                None => pos = Pos::Core,
+            }
+        }
+        let next = match &pos {
+            Pos::Core => {
+                let mut out = None;
+                if !rec.unit(|rec| {
+                    out = sync_project(rec, id)?;
+                    Ok(())
+                })? {
+                    return Ok(Some(pos));
+                }
+                let Some(c) = out else {
+                    return Ok(None);
+                };
+                ctx = Some(c);
+                Pos::Attach(None)
+            }
+            Pos::Attach(after) => {
+                let items = attached(rec, id)?;
+                match next_after(&items, after.as_deref()) {
+                    None => Pos::Steps(None),
+                    Some(item) => {
+                        let read = ctx.as_ref().map(|c| c.read.clone()).unwrap_or_default();
+                        if !rec.unit(|rec| ensure_placed(rec, &item, &read))? {
+                            return Ok(Some(pos));
+                        }
+                        Pos::Attach(Some(item))
+                    }
+                }
+            }
+            Pos::Steps(after) => {
+                if steps.is_none() {
+                    let mut s = rec.ends(id, "steps")?;
+                    s.sort_unstable();
+                    steps = Some(s);
+                }
+                match next_after(steps.as_deref().unwrap_or_default(), after.as_deref()) {
+                    None => Pos::Clean(0),
+                    Some(step) => {
+                        let c = ctx.as_ref().expect("context of the project");
+                        if !rec.unit(|rec| sync_step(rec, c, id, &step))? {
+                            return Ok(Some(pos));
+                        }
+                        Pos::StepAttach(step, None)
+                    }
+                }
+            }
+            Pos::StepAttach(step, after) => {
+                let read = rec.view(step)?.and_then(|v| one_ref(&v, "attachedRoom"));
+                let items = match &read {
+                    Some(_) => attached(rec, step)?,
+                    None => vec![],
+                };
+                match (next_after(&items, after.as_deref()), read) {
+                    (Some(item), Some(read)) => {
+                        if !rec.unit(|rec| ensure_placed(rec, &item, &read))? {
+                            return Ok(Some(pos));
+                        }
+                        Pos::StepAttach(step.clone(), Some(item))
+                    }
+                    _ => Pos::Steps(Some(step.clone())),
+                }
+            }
+            Pos::Clean(offset) => {
+                let c = ctx.as_ref().expect("context of the project");
+                let page = match &c.participants {
+                    Some(pg) if !dry_id(pg) => {
+                        rec.read()?;
+                        rec.sys
+                            .ends(pg, "memberships", *offset as u32, COUNT_PAGE)?
+                    }
+                    _ => vec![],
+                };
+                if page.is_empty() {
+                    Pos::Count(id.to_string(), 'o', String::new())
+                } else {
+                    let mut kept = 0;
+                    if !rec.unit(|rec| {
+                        for m in &page {
+                            // counting mode ends nothing, so every membership stays in the list
+                            if !clean_participant(rec, c, id, m)? || rec.dry {
+                                kept += 1;
+                            }
+                        }
+                        Ok(())
+                    })? {
+                        return Ok(Some(pos));
+                    }
+                    Pos::Clean(offset + kept)
+                }
+            }
+            Pos::Count(holder, kind, at) => {
+                let c = ctx.as_ref().expect("context of the project");
+                if dry_id(&c.room) || dry_id(&c.read) {
+                    break;
+                }
+                if steps.is_none() {
+                    let mut s = rec.ends(id, "steps")?;
+                    s.sort_unstable();
+                    steps = Some(s);
+                }
+                let step_list = steps.clone().unwrap_or_default();
+                let (holder, kind, at) = (holder.clone(), *kind, at.clone());
+                let mut next = None;
+                if !rec.unit(|rec| {
+                    next = count_unit(rec, c, id, &holder, kind, &at, legacy)?;
+                    Ok(())
+                })? {
+                    return Ok(Some(pos));
+                }
+                match next {
+                    Some(at) => Pos::Count(holder, kind, at),
+                    None => match next_kind(id, &holder, kind, legacy) {
+                        Some(k) => Pos::Count(holder, k, String::new()),
+                        None => {
+                            let after = (holder != id).then_some(holder.as_str());
+                            match next_after(&step_list, after) {
+                                Some(s) => Pos::Count(s, 'r', String::new()),
+                                None => break,
+                            }
+                        }
+                    },
+                }
+            }
+        };
+        pos = next;
+    }
+    rec.n.projects += 1;
+    Ok(None)
+}
+
+/// The kind of counting that follows `kind` for `holder`.
+fn next_kind(project: &str, holder: &str, kind: char, legacy: bool) -> Option<char> {
+    match kind {
+        'o' if holder == project => Some('r'),
+        'r' if legacy => Some('w'),
+        _ => None,
+    }
+}
+
+/// One counting unit. `o`: up to a page of the child rooms of the project's two rooms from index
+/// `at`, counting those that belong to no project or step (left from deleted steps, or hung there
+/// by hand). `r`: a page of the objects in the holder's read room, counting those that lie only in
+/// the project's read rooms and that neither the project nor one of its steps links (`attachments`
+/// or `concerns`): only the readers of that room still see them. `w` (with `legacy`): a page of
+/// the objects in the holder's working room, counting documents and tasks that lie only in the
+/// project's working rooms (filed into them in 0.4.0, or created there). Each object is counted in
+/// the first of its rooms only. Returns where the next unit goes on, `None` when this kind is done.
+fn count_unit(
+    rec: &mut Rec,
+    ctx: &Ctx,
+    project: &str,
+    holder: &str,
+    kind: char,
+    at: &str,
+    legacy: bool,
+) -> Result<Option<String>, String> {
+    if kind == 'o' {
+        let start: usize = at.parse().unwrap_or(0);
+        let mut children = vec![];
+        for r in [&ctx.room, &ctx.read] {
+            rec.read()?;
+            children.extend(room_ids(&rec.sys.room_children(r, 1, "")?, "rooms"));
+        }
+        let end = (start + COUNT_PAGE as usize).min(children.len());
+        for child in &children[start.min(end)..end] {
+            if owned_room(rec, child)?.is_none() {
                 rec.n.orphan_rooms += 1;
             }
         }
+        return Ok((end < children.len()).then(|| end.to_string()));
     }
-    let read_set: BTreeSet<&str> = reads.iter().map(String::as_str).collect();
-    let mut seen = BTreeSet::new();
-    for r in &reads {
-        for obj in room_listing(rec.sys, r)?.0 {
-            if !seen.insert(obj.clone()) {
-                continue;
+    let view = if holder == project {
+        rec.view(project)?
+    } else {
+        rec.view(holder)?
+    };
+    let room = view.and_then(|v| one_ref(&v, if kind == 'r' { "attachedRoom" } else { "room" }));
+    let Some(room) = room else {
+        return Ok(None);
+    };
+    rec.read()?;
+    let page = rec.sys.room_children(&room, COUNT_PAGE, at)?;
+    for obj in room_ids(&page, "objects") {
+        rec.read()?;
+        let v = rec.sys.get(&obj)?;
+        let rooms = rooms_of(&v);
+        if rooms.iter().min() != Some(&room) || is_plan_or_access(&v) {
+            continue;
+        }
+        let mut only_project = true;
+        for r in &rooms {
+            if rec.owner_of(r)? != Some((project.to_string(), kind == 'r')) {
+                only_project = false;
+                break;
             }
-            let v = rec.sys.get(&obj)?;
-            let only_here = rooms_of(&v).iter().all(|x| read_set.contains(x.as_str()));
-            let linked = ["concerns", "attachedToProjects", "attachedToSteps"]
-                .iter()
-                .any(|end| {
-                    v["references"][*end].as_array().is_some_and(|a| {
-                        a.iter()
-                            .any(|x| x.as_str().is_some_and(|x| linkers.contains(x)))
-                    })
-                });
-            if only_here && !linked && !is_plan_or_access(&v) {
+        }
+        if !only_project {
+            continue;
+        }
+        if kind == 'r' {
+            let mut linked = false;
+            'ends: for end in ["concerns", "attachedToProjects", "attachedToSteps"] {
+                for t in v["references"][end].as_array().into_iter().flatten() {
+                    let Some(t) = t.as_str() else { continue };
+                    if t == project || rec.project_of(t)?.as_deref() == Some(project) {
+                        linked = true;
+                        break 'ends;
+                    }
+                }
+            }
+            if !linked {
                 rec.n.stranded += 1;
             }
+        } else if legacy && (carries(&v, DOCUMENT) || carries(&v, TASK)) {
+            rec.n.legacy_filed += 1;
         }
     }
-    if legacy {
-        let mut seen = BTreeSet::new();
-        for r in &work {
-            for obj in room_listing(rec.sys, r)?.0 {
-                if !seen.insert(obj.clone()) {
-                    continue;
-                }
-                let v = rec.sys.get(&obj)?;
-                if (carries(&v, DOCUMENT) || carries(&v, TASK))
-                    && rooms_of(&v).iter().all(|x| structure.contains(x.as_str()))
-                {
-                    rec.n.legacy_filed += 1;
-                }
-            }
-        }
-    }
-    Ok(())
+    Ok(page["next"]
+        .as_str()
+        .filter(|n| !n.is_empty())
+        .map(String::from))
 }
 
-/// What the module rooms hold that belongs to no project (reads only): rooms below `projects` and
-/// `projects/archive` that are no project's room, rooms below `projects/attached` that are no
-/// project's read room, and items lying directly in `projects/attached` (stranded: only the carrier
-/// reads them there).
-fn count_tenant(rec: &mut Rec) -> Result<(), String> {
-    let projects = need_module_room(rec.sys, ROOM_PROJECTS)?;
-    let archive = module_room(rec.sys, ROOM_ARCHIVE)?;
-    let attached = module_room(rec.sys, ROOM_ATTACHED)?;
-    let module: Vec<&str> = [archive.as_deref(), attached.as_deref()]
-        .into_iter()
-        .flatten()
-        .collect();
-    for (parent, end) in [
-        (Some(projects.as_str()), "roomProject"),
-        (archive.as_deref(), "roomProject"),
-        (attached.as_deref(), "attachedOfProject"),
-    ] {
-        let Some(parent) = parent else { continue };
-        for child in room_listing(rec.sys, parent)?.1 {
-            if module.contains(&child.as_str()) {
+fn room_ids(v: &Value, k: &str) -> Vec<String> {
+    v[k].as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x["id"].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whose room a room is: the project or step at one of the room ends, if any.
+fn owned_room(rec: &mut Rec, room: &str) -> Result<Option<String>, String> {
+    Ok(rec.view(room)?.and_then(|v| {
+        ROOM_ENDS
+            .iter()
+            .find_map(|e| v["references"][*e][0].as_str().map(String::from))
+    }))
+}
+
+/// Where the counting of the module rooms stands: stage (0 to 2: the child rooms of `projects`,
+/// `projects/archive`, `projects/attached`; 3: the objects lying directly in `projects/attached`)
+/// and where in it (an index, or the kernel's page cursor).
+fn scan_decode(s: Option<&str>) -> Option<(usize, String)> {
+    let s = s?.strip_prefix("m:")?;
+    let (stage, at) = s.split_once('|')?;
+    Some((stage.parse().ok()?, at.to_string()))
+}
+
+/// One unit of counting the module rooms: rooms below `projects` and `projects/archive` that are
+/// no project's room, rooms below `projects/attached` that are no project's read room (at most the
+/// first 500 child rooms of each, which the kernel lists), and items lying directly in
+/// `projects/attached` (stranded: only the carrier reads them there). Returns the next position,
+/// `None` when done.
+fn scan_unit(rec: &mut Rec, stage: usize, at: &str) -> Result<Option<(usize, String)>, String> {
+    let names = [ROOM_PROJECTS, ROOM_ARCHIVE, ROOM_ATTACHED];
+    let ends = ["roomProject", "roomProject", "attachedOfProject"];
+    if stage < 3 {
+        let Some(parent) = module_room(rec.sys, names[stage])? else {
+            return Ok(Some((stage + 1, String::new())));
+        };
+        let module: Vec<String> = [ROOM_ARCHIVE, ROOM_ATTACHED]
+            .iter()
+            .filter_map(|n| module_room(rec.sys, n).ok().flatten())
+            .collect();
+        rec.read()?;
+        let children = room_ids(&rec.sys.room_children(&parent, 1, "")?, "rooms");
+        let start: usize = at.parse().unwrap_or(0);
+        let end = (start + COUNT_PAGE as usize).min(children.len());
+        for child in &children[start.min(end)..end] {
+            if module.contains(child) {
                 continue;
             }
-            let owned = rec.view(&child)?.is_some_and(|v| {
-                v["references"][end]
+            let owned = rec.view(child)?.is_some_and(|v| {
+                v["references"][ends[stage]]
                     .as_array()
                     .is_some_and(|a| !a.is_empty())
             });
@@ -690,68 +1183,50 @@ fn count_tenant(rec: &mut Rec) -> Result<(), String> {
                 rec.n.orphan_rooms += 1;
             }
         }
+        return Ok(Some(if end < children.len() {
+            (stage, end.to_string())
+        } else {
+            (stage + 1, String::new())
+        }));
     }
-    if let Some(a) = &attached {
-        for obj in room_listing(rec.sys, a)?.0 {
-            if own_rooms(&rec.sys.get(&obj)?).iter().any(|r| r == a) {
-                rec.n.stranded += 1;
-            }
+    let Some(attached) = module_room(rec.sys, ROOM_ATTACHED)? else {
+        return Ok(None);
+    };
+    rec.read()?;
+    let page = rec.sys.room_children(&attached, COUNT_PAGE, at)?;
+    for obj in room_ids(&page, "objects") {
+        rec.read()?;
+        if own_rooms(&rec.sys.get(&obj)?).contains(&attached) {
+            rec.n.stranded += 1;
         }
     }
-    Ok(())
+    Ok(page["next"]
+        .as_str()
+        .filter(|n| !n.is_empty())
+        .map(|n| (3, n.to_string())))
 }
 
-/// Where a project's reconciliation stands between two calls: `None` before the project unit,
-/// `p` after it, `s:<step>` after that step (steps go by ID).
-fn steps_after(position: Option<&str>) -> Option<&str> {
-    position?.strip_prefix("s:")
-}
-
-/// One project in full, from `position` on: the project unit, its steps by ID, then the counts.
-/// Returns whether it is done, and where it stands if not.
-fn reconcile_project(
-    rec: &mut Rec,
-    id: &str,
-    position: Option<&str>,
-    legacy: bool,
-) -> Result<(bool, Option<String>), String> {
-    let mut ctx = None;
-    if position.is_none() {
-        let mut out = None;
+/// Counts the module rooms from `at` on, unit by unit; returns where it stands if the budget stops
+/// it.
+fn scan(rec: &mut Rec, at: (usize, String)) -> Result<Option<(usize, String)>, String> {
+    let mut at = at;
+    loop {
+        let mut next = None;
         if !rec.unit(|rec| {
-            out = sync_project(rec, id)?;
+            next = scan_unit(rec, at.0, &at.1)?;
             Ok(())
         })? {
-            return Ok((false, None));
+            return Ok(Some(at));
         }
-        let Some(c) = out else {
-            return Ok((true, None));
-        };
-        ctx = Some(c);
-    }
-    let ctx = match ctx {
-        Some(c) => c,
-        None => match project_ctx(rec, id)? {
-            Some(c) => c,
-            None => return Ok((true, None)),
-        },
-    };
-    let mut at = position.unwrap_or("p").to_string();
-    let mut steps = rec.ends(id, "steps")?;
-    steps.sort_unstable();
-    let after = steps_after(position).map(String::from);
-    for s in steps
-        .iter()
-        .filter(|s| after.as_ref().is_none_or(|a| s.as_str() > a.as_str()))
-    {
-        if !rec.unit(|rec| sync_step(rec, &ctx, s))? {
-            return Ok((false, Some(at)));
+        match next {
+            Some(n) => at = n,
+            None => return Ok(None),
         }
-        at = format!("s:{s}");
     }
-    count_project(rec, id, legacy)?;
-    rec.n.projects += 1;
-    Ok((true, None))
+}
+
+fn scan_encode(at: &(usize, String)) -> String {
+    format!("m:{}|{}", at.0, at.1)
 }
 
 fn not_admin(id: Option<&str>) -> String {
@@ -763,20 +1238,45 @@ fn not_admin(id: Option<&str>) -> String {
     )
 }
 
+/// The counts one answer of `repairAccess` names.
+const REPAIR_KEYS: [&str; 8] = [
+    "created",
+    "ended",
+    "moved",
+    "duplicateGroups",
+    "decoyGroups",
+    "strandedItems",
+    "orphanRooms",
+    "failed",
+];
+
+fn answer(rec: &Rec, keys: &[&str]) -> Map<String, Value> {
+    let all = rec.n.to_json();
+    let mut out: Map<String, Value> = keys
+        .iter()
+        .map(|k| (k.to_string(), all[*k].clone()))
+        .collect();
+    out.insert("failedItems".into(), json!(rec.failed));
+    out.insert("duplicateGroupIds".into(), json!(rec.duplicates));
+    out
+}
+
 /// `repairAccess`: optional `project`, `cursor` and `count`. Only for a holder of `projects:admin`
-/// (without a mask) at the project's room or a room above it, or, for a project without a project
-/// room and without `project`, at the module room `projects` or above.
+/// (without a mask) at the module room `projects` or a room above it, or at the project's room or
+/// a room above it (so a project room hung outside `projects` can still be repaired by an
+/// administrator of all projects).
 ///
 /// With `project`: the full reconciliation of that project in sections (see the module's
 /// description). Returns `{done, cursor, created, ended, moved, duplicateGroups, decoyGroups,
-/// strandedItems, orphanRooms}` for this call; while `done` is `false`, call again with `cursor`.
-/// With `count: true` it writes nothing and counts in one call what a full run would do. After a
-/// complete run a second one gives `created: 0, ended: 0, moved: 0`.
+/// strandedItems, orphanRooms, failed, failedItems, duplicateGroupIds}` for this call; while `done`
+/// is `false`, call again with `cursor`. `count: true` writes nothing and counts the same way, also
+/// in sections. After a complete run a second one gives `created: 0, ended: 0, moved: 0`.
 ///
-/// Without `project`: writes nothing and counts, page by page over the projects (`cursor`), the
-/// projects without their group `participants` (`withoutParticipants`, the first 50 in `items`),
-/// groups of the module's name outside their owner's room (`decoyGroups`), and in the first call
-/// the module rooms' orphan rooms and stranded items.
+/// Without `project`: writes nothing and counts in sections along `cursor`: per project, the
+/// projects without their group `participants` (`withoutParticipants`, the first 50 in `items`)
+/// and groups of the module's name outside their owner's room (`decoyGroups`), then the module
+/// rooms' orphan rooms and stranded items. A project whose counting fails is listed in
+/// `failedItems` and left out.
 pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys = host.system()?;
     let carriers = carriers_of(sys.as_ref(), &host.me())?;
@@ -791,95 +1291,106 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             ));
         }
     };
+    let bad_cursor = || {
+        bad_params(
+            "cursor",
+            "pass the cursor the previous call answered, or leave it out to start",
+        )
+    };
+    let start = need_module_room(sys.as_ref(), ROOM_PROJECTS)?;
+    let admin_of_all = holds_at(sys.as_ref(), &carriers, PROFILE_ADMIN, Some(start))?;
     let Some(project) = param_str(params, "project") else {
-        let start = need_module_room(sys.as_ref(), ROOM_PROJECTS)?;
-        if !holds_at(sys.as_ref(), &carriers, PROFILE_ADMIN, Some(start))? {
+        if !admin_of_all {
             return Err(not_admin(None));
         }
-        return tenant_counts(sys.as_ref(), cursor);
+        return tenant_counts(sys.as_ref(), cursor).and_then(|v| v.ok_or_else(bad_cursor));
     };
     // the caller must see the project; whether it may repair it is asked as the carrier
     get_kind(host, project, PROJECT, "project")?;
-    let room = match one_ref(&sys.get(project)?, "room") {
-        Some(r) => r,
-        None => need_module_room(sys.as_ref(), ROOM_PROJECTS)?,
-    };
-    if !holds_at(sys.as_ref(), &carriers, PROFILE_ADMIN, Some(room))? {
-        return Err(not_admin(Some(project)));
+    if !admin_of_all {
+        let room = one_ref(&sys.get(project)?, "room");
+        if room.is_none() || !holds_at(sys.as_ref(), &carriers, PROFILE_ADMIN, room)? {
+            return Err(not_admin(Some(project)));
+        }
     }
-    if let Some(c) = cursor
-        && c != "p"
-        && !c.starts_with("s:")
-    {
-        return Err(bad_params(
-            "cursor",
-            "pass the cursor the previous call answered, or leave it out to start",
-        ));
-    }
+    let pos = Pos::decode(cursor).ok_or_else(bad_cursor)?;
     let mut rec = Rec::new(sys.as_ref(), count);
-    let (done, next) = reconcile_project(&mut rec, project, cursor, false)?;
-    let mut out = rec.n.pick(&[
-        "created",
-        "ended",
-        "moved",
-        "duplicateGroups",
-        "decoyGroups",
-        "strandedItems",
-        "orphanRooms",
-    ]);
-    out.insert("done".into(), json!(done));
-    out.insert("cursor".into(), json!(next));
+    let next = reconcile_project(&mut rec, project, pos, false)?;
+    let mut out = answer(&rec, &REPAIR_KEYS);
+    out.insert("done".into(), json!(next.is_none()));
+    out.insert("cursor".into(), json!(next.and_then(|p| p.encode())));
     Ok(Value::Object(out))
 }
 
-/// `repairAccess` without `project`: counts only.
-fn tenant_counts(sys: &dyn Host, cursor: Option<&str>) -> Result<Value, String> {
+/// `repairAccess` without `project`: counts only. The cursor is `p:<last project>` while it goes
+/// through the projects, then the position in the module rooms. `None` for a cursor it does not
+/// know.
+fn tenant_counts(sys: &dyn Host, cursor: Option<&str>) -> Result<Option<Value>, String> {
     let mut rec = Rec::new(sys, true);
-    if cursor.is_none() {
-        count_tenant(&mut rec)?;
-    }
-    let mut filter = json!({ "limit": TENANT_PAGE });
-    if let Some(c) = cursor {
-        filter["after"] = json!(c);
-    }
-    let page = sys.query(PROJECT, &filter)?;
     let (mut items, mut without) = (vec![], 0usize);
-    for p in page["items"].as_array().into_iter().flatten() {
-        let Some(id) = p["id"].as_str() else { continue };
-        let room = get_live(sys, id)?.and_then(|v| one_ref(&v, "room"));
-        for role in [MEMBERS, MANAGER, PARTICIPANTS] {
-            let (real, decoys) = groups_named(sys, id, role, room.as_deref())?;
-            rec.n.decoy_groups += decoys;
-            rec.n.duplicate_groups += real.len().saturating_sub(1);
-            if role == PARTICIPANTS && real.is_empty() {
-                without += 1;
-                if items.len() < MAX_LISTED {
-                    items.push(id.to_string());
+    let mut after = match cursor {
+        None => Some(None),
+        Some(c) => c.strip_prefix("p:").map(|p| Some(p.to_string())),
+    };
+    let mut at = match (cursor, &after) {
+        (Some(c), None) => match scan_decode(Some(c)) {
+            Some(a) => Some(a),
+            None => return Ok(None),
+        },
+        _ => None,
+    };
+    let mut next: Option<String> = None;
+    while let Some(a) = after.clone() {
+        let Some(project) = next_project(sys, a.as_deref())? else {
+            at = Some((0, String::new()));
+            break;
+        };
+        let mut missing = false;
+        let out = rec.unit(|rec| {
+            let room = rec.view(&project)?.and_then(|v| one_ref(&v, "room"));
+            for role in [MEMBERS, MANAGER, PARTICIPANTS] {
+                let (real, decoys) = groups_named(rec, &project, role, room.as_deref())?;
+                rec.n.decoy_groups += decoys;
+                rec.n.duplicate_groups += real.len().saturating_sub(1);
+                if role == PARTICIPANTS && real.is_empty() {
+                    missing = true;
                 }
             }
+            Ok(())
+        });
+        match out {
+            Ok(true) => {}
+            Ok(false) => {
+                next = Some(format!("p:{}", a.unwrap_or_default()));
+                break;
+            }
+            Err(e) => rec.fail(&project, None, &e),
         }
+        if missing {
+            without += 1;
+            if items.len() < MAX_LISTED {
+                items.push(project.clone());
+            }
+        }
+        after = Some(Some(project));
     }
-    let next = page["next"].as_str().filter(|n| !n.is_empty());
-    let mut out = rec.n.pick(&[
-        "created",
-        "ended",
-        "moved",
-        "duplicateGroups",
-        "decoyGroups",
-        "strandedItems",
-        "orphanRooms",
-    ]);
+    if next.is_none()
+        && let Some(a) = at
+    {
+        next = scan(&mut rec, a)?.map(|a| scan_encode(&a));
+    }
+    let mut out = answer(&rec, &REPAIR_KEYS);
     out.insert("done".into(), json!(next.is_none()));
     out.insert("cursor".into(), json!(next));
     out.insert("withoutParticipants".into(), json!(without));
     out.insert("items".into(), json!(items));
-    Ok(Value::Object(out))
+    Ok(Some(Value::Object(out)))
 }
 
 /// The project after `after` by ID, or the first.
 fn next_project(sys: &dyn Host, after: Option<&str>) -> Result<Option<String>, String> {
     let mut filter = json!({ "limit": 1 });
-    if let Some(a) = after {
+    if let Some(a) = after.filter(|a| !a.is_empty()) {
         filter["after"] = json!(a);
     }
     Ok(sys.query(PROJECT, &filter)?["items"][0]["id"]
@@ -888,13 +1399,17 @@ fn next_project(sys: &dyn Host, after: Option<&str>) -> Result<Option<String>, S
 }
 
 /// Lifecycle hook `upgrade` (`upgradeAccess`), as the carrier: every project of the tenant in full,
-/// by ID, each step by ID, in sections. A section stops before a write past the budget and answers
-/// `{"more": true, "state": {after, project, step, totals}}` (`after` the last project done,
-/// `project` the one in progress and `step` where it stands); the kernel commits the section and
-/// calls again with `state`. A project without a project room gets its rooms first. The last
-/// section counts the module rooms' orphan rooms and stranded items and answers `{projects, steps,
-/// created, ended, moved, legacyFiled, orphanRooms, strandedItems, duplicateGroups, decoyGroups}`
-/// over the whole run. Runs again from the start, it ends in the same state.
+/// by ID, each in its units, then the counting of the module rooms, in sections. A section stops
+/// before a unit past the budget and answers `{"more": true, "state": {after, project, step, scan,
+/// totals, failedItems}}` (`after` the last project done, `project` the one in progress, `step`
+/// where it stands, `scan` where the counting of the module rooms stands); the kernel commits the
+/// section and calls again with `state`. A project whose reconciliation fails other than by a
+/// refused order is left out and listed in `failedItems` (at most 50, all counted in `failed`), and
+/// the run goes on; so is a step that breaks a schedule rule. A refused order aborts the kernel's
+/// whole section, so that error ends the hook. The last section answers `{projects, steps, created,
+/// ended, moved, legacyFiled, orphanRooms, strandedItems, duplicateGroups, decoyGroups, failed,
+/// failedItems, duplicateGroupIds}` over the whole run. Run again from the start, it ends in the
+/// same state.
 pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // a lifecycle hook runs as the module's carrier already
     let boxed;
@@ -907,41 +1422,78 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
     let state = &params["state"];
     let mut rec = Rec::new(sys, false);
     rec.n = Counts::from_json(&state["totals"]);
+    rec.failed = state["failedItems"].as_array().cloned().unwrap_or_default();
+    rec.duplicates = state["duplicateGroupIds"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut after = state["after"].as_str().map(String::from);
     let mut current = state["project"].as_str().map(String::from);
     let mut position = state["step"].as_str().map(String::from);
-    loop {
+    let mut at = scan_decode(state["scan"].as_str());
+    let more = |rec: &Rec,
+                after: &Option<String>,
+                project: Option<&str>,
+                step: Option<String>,
+                scan: Option<String>| {
+        json!({
+            "more": true,
+            "state": {
+                "after": after, "project": project, "step": step, "scan": scan,
+                "totals": rec.n.to_json(), "failedItems": rec.failed,
+                "duplicateGroupIds": rec.duplicates,
+            },
+        })
+    };
+    while at.is_none() {
         let project = match current.take() {
             Some(p) => p,
             None => {
                 position = None;
                 match next_project(sys, after.as_deref())? {
                     Some(p) => p,
-                    None => break,
+                    None => {
+                        at = Some((0, String::new()));
+                        break;
+                    }
                 }
             }
         };
-        let (done, at) = reconcile_project(&mut rec, &project, position.as_deref(), true)?;
-        if !done {
-            return Ok(json!({
-                "more": true,
-                "state": { "after": after, "project": project, "step": at, "totals": rec.n.to_json() },
-            }));
+        let pos = Pos::decode(position.as_deref()).unwrap_or(Pos::Core);
+        match reconcile_project(&mut rec, &project, pos, true) {
+            Ok(Some(p)) => {
+                return Ok(more(&rec, &after, Some(&project), p.encode(), None));
+            }
+            Ok(None) => {}
+            Err(e) if !rec.order_failed => rec.fail(&project, None, &e),
+            Err(e) => return Err(e),
         }
         after = Some(project);
         position = None;
     }
-    count_tenant(&mut rec)?;
-    Ok(Value::Object(rec.n.pick(&[
-        "projects",
-        "steps",
-        "created",
-        "ended",
-        "moved",
-        "legacyFiled",
-        "orphanRooms",
-        "strandedItems",
-        "duplicateGroups",
-        "decoyGroups",
-    ])))
+    if let Some(a) = at
+        && let Some(stop) = scan(&mut rec, a)?
+    {
+        return Ok(more(&rec, &after, None, None, Some(scan_encode(&stop))));
+    }
+    Ok(Value::Object(answer(
+        &rec,
+        &[
+            "projects",
+            "steps",
+            "created",
+            "ended",
+            "moved",
+            "legacyFiled",
+            "orphanRooms",
+            "strandedItems",
+            "duplicateGroups",
+            "decoyGroups",
+            "failed",
+        ],
+    )))
 }

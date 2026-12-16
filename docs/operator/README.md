@@ -65,14 +65,24 @@ first and then the placement rules for the stock. The hook is **built** and unit
   twice, or a run that starts over after a newer version arrives, ends in the same state. Frozen
   items are only placed; the kernel leaves out what would change a frozen object.
 - When it is done, the hook answers `{projects, steps, created, ended, moved, legacyFiled,
-  orphanRooms, strandedItems, duplicateGroups, decoyGroups}`. `legacyFiled` counts documents and
-  tasks that 0.4.0 moved into a project room with `fileItem`: they stay there and lie nowhere else,
-  so their project can no longer be removed, only archived. `orphanRooms` counts rooms that belong
+  orphanRooms, strandedItems, duplicateGroups, decoyGroups, failed, failedItems,
+  duplicateGroupIds}`. `legacyFiled` counts documents and tasks that lie only in a project's room
+  or step rooms: those 0.4.0 moved there with `fileItem`, and those created there (the module cannot
+  tell them apart). They stay there and lie nowhere else, so their project can no longer be removed,
+  only archived. `orphanRooms` counts rooms that belong
   to no project or step, such as step rooms of steps deleted in 0.4.0 and rooms of deleted projects;
   they stay, readable as before, and an administrator can remove them by hand. `decoyGroups` counts
   groups that carry the name of one of the module's groups but lie elsewhere; they block the
   module's group of that name, and the tenant administrator removes them and runs `repairAccess`
   for the project concerned.
+- **Failed projects.** One broken project does not stop the upgrade: a project whose reconciliation
+  fails with an error of the module or of a read, and a step that breaks a schedule rule (for
+  example it ends before it starts), are left out and the hook goes on. `failed` counts them,
+  `failedItems` lists the first 50 as `{project, step, errorId}`. For each, mend the cause (correct
+  the step's dates, remove a decoy group), then have a tenant administrator run `repairAccess` with
+  that `project` until it answers `done: true`. A refused order cannot be caught this way: the
+  kernel aborts the whole section, and the upgrade stays pending with the kernel's error; see the
+  kernel's operator guide for a pending upgrade.
 - The profiles change shape. In 0.4.0 `member`, `manager`, `lead` and `planner` carry conditions,
   which the 0.12 line refuses; reading accounts moves from `planner` into the new profile
   `directory`. The module's own assignments replace those of `member`, `manager` and `lead`. The

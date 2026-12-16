@@ -135,6 +135,9 @@ struct State {
     caller_as: Option<String>,
     /// Whether orders run the module's hooks `settleAccess` (after) and `guardDelete` (before).
     hooks: bool,
+    /// What the kernel ends with a deleted object or room: every object deleted (the one an
+    /// operation names included) and every placement ended with a room.
+    cascade: usize,
 }
 
 impl State {
@@ -450,6 +453,7 @@ impl Fake {
         }
         let mut s = self.state.borrow_mut();
         s.objects.remove(id);
+        s.cascade += 1;
         for other in s.objects.values_mut() {
             for v in other.refs.values_mut() {
                 v.retain(|x| x != id);
@@ -726,12 +730,21 @@ impl Handle<'_> {
                     if blocked {
                         return Err(kernel_error("room.not_empty", json!({ "id": id })));
                     }
+                    let mut ended = 0;
                     for o in st.objects.values_mut().filter(|o| !o.is_room()) {
-                        o.drop_own(&id);
+                        ended += usize::from(o.drop_own(&id));
+                        let n = o.rule.len();
                         o.rule.retain(|r| *r != id);
+                        ended += n - o.rule.len();
                     }
+                    st.cascade += ended;
                 }
+                let existed = self.fake.exists(&id);
                 self.fake.delete(&id);
+                // the operation itself counts as its write
+                if existed {
+                    self.fake.state.borrow_mut().cascade -= 1;
+                }
             }
             other => panic!("unknown op {other}"),
         }
@@ -1622,7 +1635,7 @@ fn remove_step_deletes_it_with_dependencies_and_rooms_and_keeps_what_lay_only_th
     let out = dispatch(&f.caller(), "removeStep", &json!({ "id": "s2" })).unwrap();
     assert_eq!(
         out,
-        json!({ "done": true, "deletedRoom": "room-s2", "moved": 3, "removedDependencies": 2 })
+        json!({ "done": true, "cursor": null, "deletedRoom": "room-s2", "moved": 3, "removedDependencies": 2 })
     );
     assert!(!f.exists("s2") && !f.exists("d12") && !f.exists("d23"));
     assert!(!f.exists("room-s2") && !f.exists("att-s2"));
@@ -1667,15 +1680,20 @@ fn remove_project_deletes_steps_dependencies_and_all_rooms_children_first() {
     let out = dispatch(&f.caller(), "removeProject", &json!({ "id": "p" })).unwrap();
     assert_eq!(
         out,
-        json!({ "done": false, "archived": true, "removedSteps": 0, "deletedRooms": [] })
+        json!({ "done": false, "cursor": "continue", "archived": true, "previousStatus": "active", "removedSteps": 0, "deletedRooms": [] })
     );
     assert_eq!(f.attr("p", PROJECT, "status"), json!("archived"));
     assert!(f.exists("s1") && f.exists("s2"));
     let n = f.orders().len();
-    let out = dispatch(&f.caller(), "removeProject", &json!({ "id": "p" })).unwrap();
+    let out = dispatch(
+        &f.caller(),
+        "removeProject",
+        &json!({ "id": "p", "cursor": "continue" }),
+    )
+    .unwrap();
     assert_eq!(
         out,
-        json!({ "done": true, "removedSteps": 2, "deletedRooms": ["att-s1", "room-s1", "att-s2", "room-s2", "att-p", "room-p"] })
+        json!({ "done": true, "cursor": null, "removedSteps": 2, "deletedRooms": ["att-s1", "room-s1", "att-s2", "room-s2", "att-p", "room-p"] })
     );
     for id in [
         "p", "s1", "s2", "d12", "att-s1", "att-s2", "room-s1", "room-s2", "att-p", "room-p",
@@ -3233,16 +3251,23 @@ fn a_built_project_without_its_manager_group_does_not_open_appointing() {
 
 // ---------- sections and the write budget ----------
 
-/// The writes of the carrier's orders in `orders`, one per operation.
-fn writes(orders: &[(bool, Value)]) -> usize {
-    orders
+/// Where the writes stand: the orders so far, and what the kernel ended with deletions.
+fn mark(f: &Fake) -> (usize, usize) {
+    (f.orders().len(), f.state.borrow().cascade)
+}
+
+/// The writes since `mark`: one per operation of the carrier's orders, and every object and
+/// placement the kernel ended with what those deleted.
+fn writes(f: &Fake, mark: (usize, usize)) -> usize {
+    let ops: usize = f.orders()[mark.0..]
         .iter()
         .filter(|(carrier, _)| *carrier)
         .map(|(_, ops)| {
             let list = if ops.is_object() { &ops["ops"] } else { ops };
             list.as_array().map_or(0, Vec::len)
         })
-        .sum()
+        .sum();
+    ops + f.state.borrow().cascade - mark.1
 }
 
 /// Calls `op` with `params` until it answers `done`; returns the answers. Each call stays within
@@ -3251,9 +3276,9 @@ fn until_done(f: &Fake, op: &str, params: Value, slack: usize) -> Vec<Value> {
     let mut answers: Vec<Value> = vec![];
     let mut params = params;
     for _ in 0..200 {
-        let before = f.orders().len();
+        let before = mark(f);
         let out = dispatch(&f.caller(), op, &params).unwrap();
-        let w = writes(&f.orders()[before..]);
+        let w = writes(f, before);
         assert!(w <= BUDGET + slack, "{op}: {w} writes in one call");
         answers.push(out.clone());
         if out["done"] == true {
@@ -3294,6 +3319,8 @@ fn remove_step_works_in_sections_and_the_step_goes_last() {
         json!({ "d01": 1 }),
         "only what this call writes"
     );
+    let mut params = params;
+    params["cursor"] = first["cursor"].clone();
     let rest = until_done(&f, "removeStep", params, 0);
     let last = rest.last().unwrap();
     assert_eq!(last["deletedRoom"], json!("room-s0"));
@@ -3305,8 +3332,74 @@ fn remove_step_works_in_sections_and_the_step_goes_last() {
     );
     assert!(!f.exists("s0") && !f.exists("room-s0") && !f.exists("att-s0"));
     assert!((1..=60).all(|i| !f.exists(&format!("d{i:02}")) && f.exists(&format!("t{i:02}"))));
+    // deleting a dependency changes the step's version: the calls with the cursor leave it out
+    assert_eq!(first["cursor"], json!("continue"));
     let (_, ops) = f.orders().last().unwrap().clone();
-    assert_eq!(ops["expectVersions"], json!({ "s0": 3 }));
+    assert!(ops["expectVersions"].is_null(), "{ops}");
+}
+
+#[test]
+fn remove_project_checks_expected_versions_only_when_it_archives() {
+    let f = Fake::new();
+    f.admin();
+    f.project(&[("s1", "2026-12-01", "2026-12-02", "planned")]);
+    let params = json!({ "id": "p", "expectVersions": { "p": 4 } });
+    let first = dispatch(&f.caller(), "removeProject", &params).unwrap();
+    assert_eq!(first["previousStatus"], json!("active"));
+    assert_eq!(f.orders()[0].1["expectVersions"], json!({ "p": 4 }));
+    let n = f.orders().len();
+    let rest = until_done(&f, "removeProject", params, 0);
+    assert!(rest.last().unwrap()["done"] == true && !f.exists("p"));
+    for (_, ops) in &f.orders()[n..] {
+        assert!(ops["expectVersions"].is_null(), "{ops}");
+    }
+    // a cursor of the caller's own making is refused
+    let g = Fake::new();
+    g.project(&[("s1", "2026-12-01", "2026-12-02", "planned")]);
+    let e = dispatch(
+        &g.caller(),
+        "removeStep",
+        &json!({ "id": "s1", "cursor": "later" }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.bad_params");
+}
+
+#[test]
+fn removing_stays_within_the_budget_with_what_the_kernel_ends() {
+    // many members and leads: deleting their groups ends their memberships as well
+    let f = Fake::new();
+    f.admin();
+    f.project(&[]);
+    for i in 0..8 {
+        let who = format!("m{i:02}");
+        f.put(&who, obj("base:PersonAccount", "room-root", json!({})));
+    }
+    let p = dispatch(
+        &f.caller(),
+        "createProject",
+        &json!({ "name": "Big", "projectManager": "me", "status": "active" }),
+    )
+    .unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for i in 0..8 {
+        f.caller()
+            .order(&json!([{ "op": "link", "reference": "projects:Project.projectMembers", "from": p, "to": format!("m{i:02}") }]))
+            .unwrap();
+    }
+    for i in 0..6 {
+        dispatch(
+            &f.caller(),
+            "addStep",
+            &json!({ "project": p, "name": format!("S{i}"), "start": "2026-12-01", "finish": "2026-12-02", "stepLead": format!("m{i:02}") }),
+        )
+        .unwrap();
+    }
+    let answers = until_done(&f, "removeProject", json!({ "id": p }), 0);
+    assert!(answers.len() >= 3, "{answers:?}");
+    assert!(!f.exists(&p));
 }
 
 #[test]
@@ -3425,7 +3518,7 @@ fn repair_access_only_for_an_admin() {
     let out = repair(&f, json!({ "project": p })).unwrap();
     assert_eq!(
         out,
-        json!({ "done": true, "cursor": null, "created": 0, "ended": 0, "moved": 0, "duplicateGroups": 0, "decoyGroups": 0, "strandedItems": 0, "orphanRooms": 0 }),
+        json!({ "done": true, "cursor": null, "created": 0, "ended": 0, "moved": 0, "duplicateGroups": 0, "decoyGroups": 0, "strandedItems": 0, "orphanRooms": 0, "failed": 0, "failedItems": [], "duplicateGroupIds": [] }),
         "a project the hooks built needs nothing"
     );
 }
@@ -3652,9 +3745,9 @@ fn upgrade(f: &Fake, stop_after: Option<usize>) -> (Value, usize) {
     let mut params =
         json!({ "on": "upgrade", "module": "projects", "from": "0.4.0", "to": "0.5.0" });
     for section in 0..1000 {
-        let before = f.orders().len();
+        let before = mark(f);
         let out = dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
-        let w = writes(&f.orders()[before..]);
+        let w = writes(f, before);
         assert!(w <= BUDGET + 8, "section {section}: {w} writes");
         if out["more"] != true || stop_after == Some(section + 1) {
             return (out, section + 1);
@@ -3815,5 +3908,225 @@ fn every_operation_of_the_manifest_is_known() {
         if let Err(e) = dispatch(&f.caller(), &name, &json!({})) {
             assert_ne!(error_id(&e), "projects.unknown_operation", "{name}");
         }
+    }
+}
+
+// ---------- review round: checks before placing, failures, sections ----------
+
+#[test]
+fn attaching_waits_for_the_read_room() {
+    let f = Fake::new();
+    f.project(&[]);
+    f.put(
+        "bare",
+        obj(STEP, "room-p", json!({ "name": "Bare", "start": "2026-12-01", "finish": "2026-12-02", "status": "planned" })),
+    );
+    f.put(
+        "doc",
+        obj(DOCUMENT, "room-dms", json!({ "title": "Offer" })),
+    );
+    f.link("projects:Step.attachments", "bare", "doc");
+    let e = settle_attachments(&f, STEP, "bare", "link", "doc").unwrap_err();
+    assert_eq!(
+        (error_id(&e), status(&e)),
+        ("projects.no_read_room".into(), 409)
+    );
+}
+
+#[test]
+fn building_a_step_checks_what_was_attached_before() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.put(
+        "doc",
+        obj(DOCUMENT, "room-dms", json!({ "title": "Secret" })),
+    );
+    f.state.borrow_mut().no_read.insert("doc".into());
+    let room = f.refs(&p, "room")[0].clone();
+    // the stand-in does not run settleAttachments, as a kernel would not for a step without a
+    // read room before this round's check; building the step catches it
+    let e = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "t", "room": room, "types": { STEP: { "name": "T", "start": "2026-12-01", "finish": "2026-12-02", "status": "planned" } } },
+            { "op": "link", "reference": "projects:Step.attachments", "from": "t", "to": "doc" },
+            { "op": "link", "reference": "projects:Step.stepProject", "from": "t", "to": p },
+        ]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+}
+
+#[test]
+fn repair_places_only_documents_and_tasks() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.admin();
+    f.put("odd", obj("base:Note", "room-dms", json!({})));
+    f.link("projects:Project.attachments", &p, "odd");
+    let out = repair(&f, json!({ "project": p })).unwrap();
+    assert_eq!(out["moved"], json!(0));
+    assert_eq!(f.obj("odd").placements(), vec!["room-dms"]);
+}
+
+#[test]
+fn a_step_moves_only_into_a_project_with_participants() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.project_named("q", "active");
+    f.delete("grp-q-participants");
+    let e = dispatch(
+        &f.caller(),
+        "moveStep",
+        &json!({ "step": "s1", "project": "q" }),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (error_id(&e), status(&e)),
+        ("projects.group_missing".into(), 409)
+    );
+    assert!(hint(&e).contains("decoy"), "{e}");
+}
+
+#[test]
+fn a_lead_hands_over_with_one_link() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    f.put("eve", obj("base:PersonAccount", "room-root", json!({})));
+    f.set(&p, PROJECT, "leadMayHandOver", json!(true));
+    let lead = f.find(&s, "lead").unwrap();
+    let hook = |to: &str| json!({ "phase": "after", "on": "link", "type": STEP, "id": s, "end": "stepLead", "other": to });
+    f.state.borrow_mut().caller_as = Some("lee".into());
+    // the kernel replaces the single target: one link, no unlink
+    relink(&f, &s, "projects:Step.stepLead", "eve");
+    dispatch(&f.caller(), "settleAccess", &hook("eve")).unwrap();
+    assert_eq!(f.members(&lead), vec!["eve"]);
+    relink(&f, &s, "projects:Step.stepLead", "lee");
+    let e = dispatch(&f.caller(), "settleAccess", &hook("lee")).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+}
+
+#[test]
+fn create_project_takes_lead_may_hand_over() {
+    let f = Fake::new();
+    let p = dispatch(
+        &f.caller(),
+        "createProject",
+        &json!({ "name": "A", "projectManager": "me", "leadMayHandOver": true }),
+    )
+    .unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(f.attr(&p, PROJECT, "leadMayHandOver"), json!(true));
+    let e = dispatch(
+        &f.caller(),
+        "createProject",
+        &json!({ "name": "B", "projectManager": "me", "leadMayHandOver": "yes" }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.bad_params");
+}
+
+#[test]
+fn repair_by_an_admin_of_all_projects_reaches_a_room_hung_outside() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.admin();
+    let room = f.refs(&p, "room")[0].clone();
+    f.put("room-out", room_obj("room-root"));
+    f.rehang(&room, "room-out");
+    let out = repair(&f, json!({ "project": p })).unwrap();
+    assert!(out["moved"].as_u64().unwrap() >= 1, "{out}");
+    assert_eq!(f.refs(&room, "parent"), vec!["room-projects"]);
+}
+
+#[test]
+fn repair_ends_the_assignments_of_a_second_group_and_names_it() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.admin();
+    let room = f.refs(&p, "room")[0].clone();
+    // the kernel keeps names unique; a second group of the name would come from outside it
+    f.put(
+        "zz-second",
+        obj(
+            "base:Group",
+            &room,
+            json!({ "name": format!("projects:{p}:members") }),
+        ),
+    );
+    f.put(
+        "asg-second",
+        obj(
+            "base:Assignment",
+            &room,
+            json!({ "profile": "projects:member" }),
+        ),
+    );
+    f.link("base:Assignment.holder", "asg-second", "zz-second");
+    let out = repair(&f, json!({ "project": p })).unwrap();
+    assert_eq!(out["duplicateGroups"], json!(1));
+    assert_eq!(out["duplicateGroupIds"], json!(["zz-second"]));
+    assert!(f.assignments("zz-second").is_empty());
+    assert_ne!(
+        f.find(&p, "members").unwrap(),
+        "zz-second",
+        "the lowest ID stays"
+    );
+}
+
+#[test]
+fn a_step_that_breaks_a_rule_is_left_out_and_reported() {
+    let f = Fake::new();
+    stock_040(&f);
+    // a step that ends before it starts: writing its rooms would set off the schedule check
+    f.put(
+        "bad",
+        obj(STEP, "room-q", json!({ "name": "Bad", "start": "2026-12-09", "finish": "2026-12-01", "status": "planned" })),
+    );
+    f.link("projects:Step.stepProject", "bad", "q");
+    let (out, _) = upgrade(&f, None);
+    assert_eq!(out["failed"], json!(1));
+    assert_eq!(out["failedItems"][0]["step"], json!("bad"));
+    assert_eq!(
+        out["failedItems"][0]["errorId"],
+        json!("projects.schedule_violated")
+    );
+    assert!(f.refs("bad", "room").is_empty(), "left as it was");
+    assert_upgraded(&f);
+}
+
+#[test]
+fn repair_of_a_large_project_goes_in_sections_and_ends() {
+    let f = Fake::new();
+    f.admin();
+    f.project(&[]);
+    for i in 0..40 {
+        let s = format!("s{i:02}");
+        f.step(&s, "p", "2026-12-01", "2026-12-02", "planned");
+        let d = format!("doc{i:02}");
+        f.put(&d, obj(DOCUMENT, "room-dms", json!({ "title": d })));
+        f.link("projects:Step.attachments", &s, &d);
+    }
+    let answers = until_done(&f, "repairAccess", json!({ "project": "p" }), 0);
+    assert!(answers.len() > 2, "{}", answers.len());
+    for i in 0..40 {
+        let s = format!("s{i:02}");
+        assert!(f.find(&s, "lead").is_some(), "{s}");
+        assert!(
+            f.obj(&format!("doc{i:02}"))
+                .placements()
+                .contains(&format!("att-{s}"))
+        );
+    }
+    let counted = repair(&f, json!({ "project": "p", "count": true })).unwrap();
+    let again = until_done(&f, "repairAccess", json!({ "project": "p" }), 0);
+    for k in ["created", "ended", "moved"] {
+        assert_eq!(counted[k], json!(0), "{k}");
+        assert_eq!(
+            again.iter().map(|a| a[k].as_u64().unwrap()).sum::<u64>(),
+            0,
+            "{k}"
+        );
     }
 }

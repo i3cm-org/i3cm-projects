@@ -62,8 +62,8 @@ room, so they see who takes part. Who is removed from `projectMembers`, `project
 Writing the project is not enough to change who takes part, because such a link grants rights.
 Members and the manager are named by a member of the project's group `manager` or by a holder of
 `admin` at the project; a step's lead also by a member of the project and, where the project has
-`leadMayHandOver` set, by the step's current lead, who so hands the step over and loses its say
-once it has left. `admin` counts only as an
+`leadMayHandOver` set, by the step's current lead, who so hands the step over with one link of the
+new lead and loses its say once it has left. `admin` counts only as an
 assignment without a mask at the project's room or a room above it. While a project has no
 manager, anyone who writes it may name one; so when the last manager leaves, an administrator
 should name a new one
@@ -133,15 +133,15 @@ made past it: a group deleted or moved by hand, a room hung elsewhere, a members
 A holder of `projects:admin` (without a mask, at `projects` or above, or at the project's room or
 above for one project) finds and repairs such drift with the operation `repairAccess`:
 
-- `{}`: counts only, across the tenant, 100 projects per call (pass the answer's `cursor` until
-  `done`): the projects without their group `participants` (`withoutParticipants`, the first 50 in
-  `items`), groups that carry the name of a module group but lie elsewhere (`decoyGroups`), and in
-  the first call rooms that belong to no project (`orphanRooms`) and items lying directly in
+- `{}`: counts only, across the tenant, in sections (pass the answer's `cursor` until `done`, and
+  add up the counts): the projects without their group `participants` (`withoutParticipants`, the
+  first 50 in `items`), groups that carry the name of a module group but lie elsewhere
+  (`decoyGroups`), then rooms that belong to no project (`orphanRooms`) and items lying directly in
   `projects/attached` (`strandedItems`).
 - `{"project": "<id>", "count": true}`: counts what a repair of that project would create, end
-  and move, and writes nothing.
+  and move, and writes nothing; in sections as well.
 - `{"project": "<id>"}`: repairs the project in full, in sections; while the answer has `done:
-  false`, call again with its `cursor`. It recreates missing rooms, groups, memberships and
+  false`, call again with its `cursor` (when that is `null`, call again without one). It recreates missing rooms, groups, memberships and
   assignments, ends memberships and module assignments that nothing calls for, and sets rooms and
   placements right, also for the project's steps. After a complete repair, a second one answers
   `created: 0, ended: 0, moved: 0`.
@@ -149,9 +149,11 @@ above for one project) finds and repairs such drift with the operation `repairAc
 A group that carries the name of one of the module's groups but lies outside its project or step
 room blocks the module's own group, because group names are unique in a tenant. `repairAccess`
 does not touch it; it reports it in `decoyGroups` and leaves out that group's memberships and
-assignments. Remove or rename the decoy, then repair again. A step cannot be added to a project
-whose group `participants` is missing (`projects.group_missing`); repair the project first.
-Details are in [developer/operations.md](../developer/operations.md#repairaccess).
+assignments. Remove or rename the decoy, then repair again. A step cannot be added to or moved into
+a project whose group `participants` is missing (`projects.group_missing`); repair the project
+first, after removing a decoy of that name if `repairAccess` reports one.
+A step whose dates break a schedule rule is left out and listed in `failedItems`; correct it and
+repair again. Details are in [developer/operations.md](../developer/operations.md#repairaccess).
 
 ## Known limits
 

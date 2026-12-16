@@ -341,14 +341,8 @@ pub(crate) fn build_step(sys: &dyn Host, id: &str) -> Result<usize, String> {
     };
     // the lead joins the project's participants; without that group the step would be built
     // half, so the order is refused instead
-    let participants = find_group(sys, &project, PARTICIPANTS)?.ok_or_else(|| {
-        error(
-            "projects.group_missing",
-            "the project's group participants is missing",
-            json!({ "project": project, "group": group_name(&project, PARTICIPANTS) }),
-            "ask an administrator of projects to run repairAccess for the project",
-        )
-    })?;
+    let participants =
+        find_group(sys, &project, PARTICIPANTS)?.ok_or_else(|| group_missing(&project))?;
     let name = attr_str(&s, STEP, "name").unwrap_or(id).to_string();
     let mut created = 0;
     let room = match one_ref(&s, "room") {
@@ -389,6 +383,18 @@ pub(crate) fn build_step(sys: &dyn Host, id: &str) -> Result<usize, String> {
         }
     }
     Ok(created)
+}
+
+/// The project's group `participants` is missing: a step would be built or moved there half.
+pub(crate) fn group_missing(project: &str) -> String {
+    error(
+        "projects.group_missing",
+        "the project's group participants is missing",
+        json!({ "project": project, "group": group_name(project, PARTICIPANTS) }),
+        "ask an administrator of projects to run repairAccess for the project; if it reports a \
+         decoy group (a group of the same name elsewhere), the tenant administrator removes or \
+         renames that group first, which repairAccess cannot do",
+    )
 }
 
 /// The block `archived` at the project room for `participants` while the project is archived, and
@@ -494,6 +500,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     "create a project directly in the room projects, or use createProject",
                 ));
             }
+            check_attached_before(host, sys.as_ref(), id)?;
             build_project(sys.as_ref(), id)?;
         }
         (Some(PROJECT), "update", _, _) => settle_archive_block(sys.as_ref(), id)?,
@@ -524,9 +531,16 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     // the step has no group `lead` yet, so no current lead may hand over here
                     check_appoint(host, sys.as_ref(), project, Some(id), "stepLead")?;
                 }
+                check_attached_before(host, sys.as_ref(), id)?;
                 build_step(sys.as_ref(), id)?;
-            } else if let Some(lead) = find_group(sys.as_ref(), id, LEAD)? {
-                settle_member(sys.as_ref(), project, PARTICIPANTS, &lead, true)?;
+            } else {
+                // a step moved here: its lead joins this project's participants, which must exist
+                if find_group(sys.as_ref(), project, PARTICIPANTS)?.is_none() {
+                    return Err(group_missing(project));
+                }
+                if let Some(lead) = find_group(sys.as_ref(), id, LEAD)? {
+                    settle_member(sys.as_ref(), project, PARTICIPANTS, &lead, true)?;
+                }
             }
         }
         (Some(STEP), "unlink", "stepProject", Some(project)) => {

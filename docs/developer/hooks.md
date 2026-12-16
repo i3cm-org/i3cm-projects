@@ -116,6 +116,17 @@ rendition, image, task, deadline) that the identity of the order cannot read
 (`projects.not_permitted`). See
 [decision 0010](../decisions/0010-attaching-shares-only-what-the-caller-reads.md).
 
+It also refuses a link while the project or step has no read room yet (`projects.no_read_room`),
+such as a step created and given attachments in one order before it is linked to its project:
+nothing would check that link later, and the reconciliation places what lies at `attachments`
+trusting that every link passed the checks above. When a project or step is built, `settleAccess`
+checks the items already linked at its `attachments` the same way, as the identity of the order,
+before anything places them.
+
+**Not tried on a kernel yet:** that the kernel's `remove` ends only the ordinary placement where a
+rule's placement of the same object lies in the same room, and takes back only the rule's when
+`concerns` is unlinked. The rule above rests on it.
+
 Items attached before this rule, which lie in the read room only through `concerns`, get their own
 placement from `repairAccess` or from the upgrade.
 
@@ -172,10 +183,12 @@ the module from creating its own group, and the order is refused. The hook reads
 state. Drift does not heal by itself; an administrator finds and repairs it with `repairAccess`
 ([operations.md](operations.md#repairaccess)), which also reports such decoys.
 
-**`build_step` needs `participants`:** when a step is linked to its first project and that project
-has no group `participants` (deleted by hand), the hook refuses the order with
-`projects.group_missing` (409) instead of building the step without it, because the step's lead
-would then not read the plan. An administrator runs `repairAccess` for the project first.
+**A step needs its project's `participants`:** when a step is linked to its first project, or moved
+to another one (`moveStep`), and that project has no group `participants` (deleted by hand, or
+blocked by a decoy of the same name), the hook refuses the order with `projects.group_missing`
+(409) instead of leaving the step's lead without the plan. An administrator runs `repairAccess` for
+the project first; if it reports a decoy, the tenant administrator removes or renames the decoy
+before that, since the module cannot.
 
 ### Who may appoint
 
@@ -189,8 +202,11 @@ module's account, so write on the project is not enough. It is allowed for:
 At `stepLead` the members of the project's group `members` may also appoint. Where the project has
 `leadMayHandOver` set to `true`, the step's current lead (a member of the step's group `lead`, also
 through groups) may also change that step's `stepLead`, to hand the step over; once it has left the
-group, it no longer may. A missing value counts as `false`. It applies only to a step that has its
-group `lead`: when a step is first linked to its project, the lead it names is checked as before.
+group, it no longer may. A hand-over is one link of the new lead at `stepLead`: the kernel replaces
+the single lead, and the hook ends the former lead's membership in `lead` in the same order. A
+missing value counts as `false`; `createProject` takes it as a parameter. It applies only to a step
+that has its group `lead`: when a step is first linked to its project, the lead it names is checked
+as before.
 While the project has
 an empty group `manager`, or is not built yet (no project room), anyone who may write the project
 may link at these ends. A built project whose group `manager` is missing (moved or deleted by
@@ -231,17 +247,28 @@ first), groups, memberships and assignments, and every project, step and depende
 own in its project room only (a step moved to another project in 0.4.0 still lay in the old
 project room). Decoy groups are counted, not fought.
 
-It works in sections, as the kernel provides for lifecycle hooks: a section stops before a write
-past the budget (50 writes; each project and step looked at counts one) and answers `{"more": true,
-"state": {...}}`; the kernel commits the section and calls again with `state` and `section`.
-`state` holds the last project done (`after`), the one in progress (`project`), where it stands
-(`step`) and the counts so far (`totals`). Each piece of work finds what exists by the room ends and
-the group names, so a section run twice, or a run that starts over, ends in the same state.
+It works in sections, as the kernel provides for lifecycle hooks: a section stops before a piece of
+work past the budget (weighted as for `repairAccess`, see
+[operations.md](operations.md#sections-and-the-write-budget)) and answers `{"more": true, "state":
+{...}}`; the kernel commits the section and calls again with `state` and `section`. `state` holds
+the last project done (`after`), the one in progress (`project`), where it stands (`step`), where
+the counting of the module rooms stands (`scan`), the counts so far (`totals`) and the failures
+(`failedItems`, `duplicateGroupIds`). Each piece of work finds what exists by the room ends and the
+group names, so a section run twice, or a run that starts over, ends in the same state.
 
-The last section counts the module rooms and answers `{projects, steps, created, ended, moved,
-legacyFiled, orphanRooms, strandedItems, duplicateGroups, decoyGroups}` over the whole run.
-`legacyFiled` counts documents and tasks lying only in a project's room or step rooms, which
-`fileItem` moved there in 0.4.0: they stay, and such a project can only be archived, not removed.
+One broken project does not stop the upgrade. A project whose reconciliation fails with an error of
+the module or of a read is left out, listed in `failedItems` (at most 50, each `{project, step,
+errorId}`) and counted in `failed`, and the hook goes on with the next project. A step that breaks
+a schedule rule is left out the same way before anything is written for it, because the schedule
+check would refuse the whole section. A refused order cannot be caught: the kernel aborts the whole
+order of the section at its end, so such an error ends the hook. Run `repairAccess` on each project
+in `failedItems` once its cause is mended.
+
+The last section answers `{projects, steps, created, ended, moved, legacyFiled, orphanRooms,
+strandedItems, duplicateGroups, decoyGroups, failed, failedItems, duplicateGroupIds}` over the
+whole run. `legacyFiled` counts documents and tasks lying only in a project's room or step rooms:
+those `fileItem` moved there in 0.4.0, and those created there. The module cannot tell the two
+apart. They stay, and such a project can only be archived, not removed.
 `orphanRooms` counts rooms that belong to no project or step (step rooms of steps deleted in 0.4.0,
 rooms of deleted projects), `strandedItems` items only the module's account still reads. After the
 hook, the kernel applies the placement rules to the stock, which puts each step into its step room

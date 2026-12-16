@@ -29,6 +29,13 @@ to handle.
    part writes while it is taken down; then it deletes steps a few at a time and the project last.
 5. The checks before a removal (frozen attachments, content of its own) run in every call, before
    anything is written.
+6. The removals estimate what the kernel ends with what they delete (3 per member of a deleted
+   group besides a fixed cost). The reconciliation also weighs its reads (a tenth of a write) and
+   every piece of work it looks at (a fifth), and splits its work into small pieces with positions
+   (each attachment, each step, a page of memberships or of objects to count), so that a section
+   reads a bounded amount; the first write of a call always goes through.
+7. `expectVersions` is checked by the first call of a removal; later calls carry the answer's
+   `cursor` and leave it out, because the first call's writes changed those versions.
 
 ## Alternatives considered
 
@@ -47,3 +54,9 @@ calls (a frozen item attached meanwhile) leaves an archived project with fewer s
 steps do not come back. The estimates per kind of object are guesses until measured; a piece of work
 that does not split (the last order of a removal ends a group with all its memberships) may still
 go past the budget.
+
+**Update of 2026-12-16.** Points 6 and 7 were added after a review of the first build: the
+estimates of the removals left out what the kernel ends with a deleted group, the reconciliation
+read without limit (all memberships of `participants` for every step, all objects of a project's
+rooms when counting), and a removal repeated with its `expectVersions` was refused after its own
+first call had changed the versions.
