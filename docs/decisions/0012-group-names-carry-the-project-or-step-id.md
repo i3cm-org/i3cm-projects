@@ -41,3 +41,12 @@ A decoy is not used, but it still gets in the way: someone who may grant in anot
 a group with the name the module will need. Because names are unique in the tenant, the module
 then cannot create its own group, and the order that needs it is refused. Repairing drift and
 reporting such groups is the job of `repairAccess`, which is not built yet.
+
+**Update of 2026-12-16.** `repairAccess` and the upgrade hook `upgradeAccess` are built. They
+count a group of the module's name that lies outside its owner's room as `decoyGroups`, apart from
+`duplicateGroups` (second groups of one name in the owner's room, which unique names rule out).
+They do not try to create the module's group beside a decoy, since the kernel would refuse the
+order; they leave out that group's memberships and assignments and go on with the rest. The tenant
+administrator removes or renames the decoy and repairs the project again. A step whose project
+lacks its group `participants` is no longer built half: the hook refuses the order with
+`projects.group_missing`.

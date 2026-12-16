@@ -22,6 +22,7 @@ projects-projects--label-stepCount = Schritte
 projects-projects--label-steps = Schritte
 projects-projects--label-projectMembers = Mitglieder
 projects-projects--label-projectManager = Projektleitung
+projects-projects--label-leadMayHandOver = Verantwortliche dürfen übergeben
 projects-projects--label-relatedTasks = Aufgaben
 projects-projects--label-documents = Dokumente
 projects-projects--label-start = Beginn

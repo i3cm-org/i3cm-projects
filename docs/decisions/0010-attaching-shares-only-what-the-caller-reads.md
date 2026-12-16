@@ -58,3 +58,12 @@ module's account, in the read room of that project or step, where every holder o
 `attachments` do. Unlike point 2, no hook checks that the caller reads every part of the item of
 the five readable types; the caller chooses who reads it next: everyone who reads what is attached
 to that project or step.
+
+**Second update of 2026-12-16.** An item can be attached both ways at once, through its
+`concerns` and through `attachments` of the same project or step. The hook `settleAttachments`
+now keeps a placement of its own in the read room, also where the rule of `concerns` has placed the
+item there already, and on unlink ends only its own placement, once `attachments` no longer names
+the item. The kernel keeps both placements side by side and takes each back on its own, so the
+item stays readable while either link lasts; before, unlinking `concerns` could drop the item from
+the read room although `attachments` still named it. An own placement that is the item's last
+placement anywhere stays, and `repairAccess` counts the item as stranded.

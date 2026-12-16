@@ -44,3 +44,8 @@ items by listing the objects that lie directly in the room `projects/attached` (
 `GET /v1/rooms/{id}/objects`) and can place them where they belong. The same room is the place
 where the kernel's placement rules put attached items whose last link ends, once they are in use,
 so a later repair can find and count all such items in one room.
+
+**Update of 2026-12-16.** The repair is built: `repairAccess` without a project counts the items
+that lie directly in `projects/attached` as `strandedItems`, and so does the upgrade hook
+`upgradeAccess`. `removeStep` now works in sections; what lies only in the step's read room still
+goes to `projects/attached`, in the first calls, before the step is deleted.

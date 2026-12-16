@@ -99,19 +99,23 @@ export const placements = [
  * own request (humanOnly).
  * - createProject, addStep, addDependency, moveStep: build the plan; the hook settleAccess builds the
  *   rooms, groups and assignments of a new project or step in the same order.
- * - removeStep, removeProject: removeProject refuses while own content lies only in the project's
- *   rooms. Planned: check frozen attachments and locks first, then delete in sections within a
- *   write budget (`done: false` asks the caller to call again).
+ * - removeStep, removeProject: refuse while frozen items are attached through concerns, and
+ *   removeProject while own content lies only in the project's rooms; then delete in sections
+ *   within a write budget (`done: false` asks the caller to call again). removeProject archives
+ *   the project first.
  * - fileItem: attaches a document or task to a project or step and places it in its room.
- * - reopenProject takes a project out of the archive. Planned: repairAccess, full reconciliation of
- *   rooms, groups and assignments of a project, or counts what it would change.
+ * - reopenProject takes a project out of the archive.
+ * - repairAccess (projects:admin): full reconciliation of a project's rooms, groups, memberships,
+ *   assignments and placements in sections, or counts what it would change; without a project it
+ *   counts across the tenant.
  * Hook handlers (hookOnly):
  * - settleAccess: the rooms, groups, memberships and assignments a single change needs.
- * - settleAttachments: places an item linked at `attachments` in the read room, removes it on unlink.
+ * - settleAttachments: keeps a placement of its own in the read room for an item linked at
+ *   `attachments`, beside the placement of the rule of `concerns`, and ends only its own on unlink.
  * - checkSchedule: on the end state, dates, dependencies, rooms and placements, and the manager rule.
  * - onStepDone, settleProject: progress of a done step and project status from the steps.
  * - guardDelete refuses deleting a project or step past the module's operations.
- * - Planned: upgradeAccess, full reconciliation of every project after an upgrade, in sections.
+ * - upgradeAccess (lifecycle upgrade): full reconciliation of every project, in sections.
  */
 const op = (name: string): OperationDef => ({ name, impersonates: ["system"] });
 const humanOp = (name: string): OperationDef => ({ name, impersonates: ["system"], humanOnly: true });

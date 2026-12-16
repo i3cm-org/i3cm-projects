@@ -1,11 +1,12 @@
 # Operating the module
 
 > **Status:** 0.5.0 is in development and not released. It needs kernel 0.12.4 or later. Its
-> access hooks are built: on such a kernel it creates, changes, moves, archives, reopens and
-> removes projects and steps, keeping their groups and assignments. It is unit-tested but has not
-> run on a kernel yet. The upgrade from 0.4.0 (`upgradeAccess`) is not built yet, so an instance
-> with 0.4.0 data cannot move to 0.5.0. For production use 0.4.0
-> ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11 line.
+> access hooks, the removals in sections, the repair of drifted access (`repairAccess`) and the
+> upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it creates, changes, moves,
+> archives, reopens and removes projects and steps, keeping their groups and assignments. It is
+> unit-tested but has not run on a kernel yet, the upgrade from 0.4.0 included. For production use
+> 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
+> line.
 
 The module needs nothing of its own to run: no service, no container, no configuration file, no
 database table outside the kernel's. It is a package that the kernel loads. Running the kernel
@@ -26,11 +27,11 @@ The two lines do not mix: 0.5.0 does not load on the kernel 0.11 line, and 0.4.0
 the kernel 0.12 line, which refuses profiles with conditions, as 0.4.0 uses them.
 
 > **Not released.** Version 0.5.0 is under development. The hooks that keep a project's rooms,
-> groups and assignments are built, and so are the placement rules, archiving and reopening. Not
-> built yet: the upgrade from 0.4.0 (`upgradeAccess`; the module refuses the upgrade hook),
-> repairing drifted groups and assignments (`repairAccess`), and removing in sections within a
-> write budget. Keep instances that run this module on the kernel 0.11 line with 0.4.0 until
-> 0.5.0 is released.
+> groups and assignments are built, and so are the placement rules, archiving and reopening,
+> removing in sections within a write budget, repairing drifted groups and assignments
+> (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`). None of it has run on a kernel
+> yet, the upgrade included. Keep instances that run this module on the kernel 0.11 line with 0.4.0
+> until 0.5.0 is released.
 
 ## Installing
 
@@ -48,22 +49,37 @@ instance started for development.
 ## Upgrades
 
 Upgrading the package follows the kernel's procedure for modules. The upgrade from 0.4.0 to 0.5.0
-comes with the kernel's upgrade to the 0.12 line. It is **not built yet**: the module refuses the
-upgrade hook, so an instance with 0.4.0 data cannot move to 0.5.0. It is planned as follows; the
-details will be described with the release:
+comes with the kernel's upgrade to the 0.12 line, which runs per tenant the module's `upgrade` hook
+first and then the placement rules for the stock. The hook is **built** and unit-tested against
+0.4.0-shaped data; it has not run on a kernel yet, so try it on a copy of an instance first.
 
-- The module's hook `upgradeAccess` will reconcile every project in sections: it will create the
-  read rooms, the missing step rooms, the groups, memberships and assignments, and put steps and
-  step rooms that 0.4.0 left below a former project where they belong. The module's placement rules
-  will then place every step in its step room and every attached item in its read room.
+- The module's hook `upgradeAccess` reconciles every project, by ID, and each project's steps, by
+  ID: it creates the read rooms, the missing project and step rooms, the groups, memberships and
+  assignments; it hangs step rooms that 0.4.0 left below a former project below the step's project
+  room now, and makes every project, step and dependency lie of its own in its project room only,
+  so that the manager of the former project no longer writes a moved step. The module's placement
+  rules then place every step in its step room and every item attached through `concerns` in its
+  read room.
+- The hook works in sections within a write budget, as the kernel provides for lifecycle hooks
+  (`more` and `state`); the module answers `module.upgrade_pending` until it is done. A section run
+  twice, or a run that starts over after a newer version arrives, ends in the same state. Frozen
+  items are only placed; the kernel leaves out what would change a frozen object.
+- When it is done, the hook answers `{projects, steps, created, ended, moved, legacyFiled,
+  orphanRooms, strandedItems, duplicateGroups, decoyGroups}`. `legacyFiled` counts documents and
+  tasks that 0.4.0 moved into a project room with `fileItem`: they stay there and lie nowhere else,
+  so their project can no longer be removed, only archived. `orphanRooms` counts rooms that belong
+  to no project or step, such as step rooms of steps deleted in 0.4.0 and rooms of deleted projects;
+  they stay, readable as before, and an administrator can remove them by hand. `decoyGroups` counts
+  groups that carry the name of one of the module's groups but lie elsewhere; they block the
+  module's group of that name, and the tenant administrator removes them and runs `repairAccess`
+  for the project concerned.
 - The profiles change shape. In 0.4.0 `member`, `manager`, `lead` and `planner` carry conditions,
   which the 0.12 line refuses; reading accounts moves from `planner` into the new profile
-  `directory`. The module's own assignments will replace those of `member`, `manager` and `lead`.
-  Which assignments of 0.4.0 the kernel's upgrade carries over will be described with the release;
-  plan to assign `planner` and `directory` again afterwards
-  ([tenant-admin/README.md](../tenant-admin/README.md#who-gets-which-profile)).
-- Documents and tasks that 0.4.0 moved into a project room with `fileItem` will stay there and lie
-  nowhere else, so their project can no longer be removed, only kept.
+  `directory`. The module's own assignments replace those of `member`, `manager` and `lead`. The
+  kernel's upgrade does not carry over assignments of profiles whose conditions were dropped and
+  lists them; assign `planner` and `directory` again afterwards
+  ([tenant-admin/README.md](../tenant-admin/README.md#who-gets-which-profile)). `admin` had no
+  condition and is carried over.
 - The reference `stepRooms` and the operation `linkStepRooms` are gone in 0.5.0.
 
 ## Load and limits
@@ -73,7 +89,9 @@ concerned; limits for reading are listed in
 [developer/operations.md](../developer/operations.md#limits). Very large projects (hundreds of steps
 with many dependencies each) can reach the kernel's time limit for module code in `removeProject`,
 `removeStep` and the schedule check; the order is then refused as a whole and nothing changes.
-Working in sections within a write budget, which avoids this, is not built yet. Moving a step to
+`removeStep`, `removeProject`, `repairAccess` and the upgrade hook write in sections within a
+budget of 50 writes per call (a starting value until measured on a kernel), but their reads still
+grow with the project. Moving a step to
 another project, and archiving and reopening a project, make the kernel recompute the rooms of the
 moved subtree, which grows with the number of step rooms.
 

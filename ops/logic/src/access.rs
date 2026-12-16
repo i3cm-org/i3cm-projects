@@ -11,7 +11,7 @@
 
 use super::*;
 
-const GROUP: &str = "base:Group";
+pub(crate) const GROUP: &str = "base:Group";
 const ASSIGNMENT: &str = "base:Assignment";
 const MEMBERSHIP: &str = "base:GroupMembership";
 /// The types that make up access; they are structure, not content of a room.
@@ -22,13 +22,22 @@ pub(crate) const MANAGER: &str = "manager";
 pub(crate) const PARTICIPANTS: &str = "participants";
 pub(crate) const LEAD: &str = "lead";
 
-const PROFILE_MEMBER: &str = "projects:member";
-const PROFILE_MANAGER: &str = "projects:manager";
-const PROFILE_LEAD: &str = "projects:lead";
-const PROFILE_PLAN_READER: &str = "projects:planReader";
-const PROFILE_ATTACHED_READER: &str = "projects:attachedReader";
-const PROFILE_ARCHIVED: &str = "projects:archived";
+pub(crate) const PROFILE_MEMBER: &str = "projects:member";
+pub(crate) const PROFILE_MANAGER: &str = "projects:manager";
+pub(crate) const PROFILE_LEAD: &str = "projects:lead";
+pub(crate) const PROFILE_PLAN_READER: &str = "projects:planReader";
+pub(crate) const PROFILE_ATTACHED_READER: &str = "projects:attachedReader";
+pub(crate) const PROFILE_ARCHIVED: &str = "projects:archived";
 pub(crate) const PROFILE_ADMIN: &str = "projects:admin";
+/// The profiles the module assigns to its groups.
+pub(crate) const MODULE_PROFILES: [&str; 6] = [
+    PROFILE_MEMBER,
+    PROFILE_MANAGER,
+    PROFILE_LEAD,
+    PROFILE_PLAN_READER,
+    PROFILE_ATTACHED_READER,
+    PROFILE_ARCHIVED,
+];
 
 /// Most groups a search through an account's memberships visits.
 const MAX_GROUPS: usize = 500;
@@ -90,7 +99,7 @@ fn ensure_group(
 }
 
 /// The memberships of a group as `(membership, member)`.
-fn memberships(sys: &dyn Host, group: &str) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn memberships(sys: &dyn Host, group: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = vec![];
     for m in all_ends(sys, group, "memberships")? {
         if let Some(member) = get_live(sys, &m)?.and_then(|v| one_ref(&v, "member")) {
@@ -101,7 +110,7 @@ fn memberships(sys: &dyn Host, group: &str) -> Result<Vec<(String, String)>, Str
 }
 
 /// Operations that make `member` a member of `group`, the membership lying in `room`.
-fn membership_ops(local: &str, group: &str, member: &str, room: &str) -> Vec<Value> {
+pub(crate) fn membership_ops(local: &str, group: &str, member: &str, room: &str) -> Vec<Value> {
     vec![
         json!({ "op": "create", "ref": local, "room": room, "types": { MEMBERSHIP: {} } }),
         json!({ "op": "link", "reference": "base:GroupMembership.group", "from": local, "to": group }),
@@ -134,7 +143,10 @@ fn end_member(sys: &dyn Host, group: &str, member: &str) -> Result<usize, String
 }
 
 /// The assignments of `holder` as `(assignment, profile, room)`.
-fn assignments(sys: &dyn Host, holder: &str) -> Result<Vec<(String, String, String)>, String> {
+pub(crate) fn assignments(
+    sys: &dyn Host,
+    holder: &str,
+) -> Result<Vec<(String, String, String)>, String> {
     let mut out = vec![];
     for a in all_ends(sys, holder, "assignments")? {
         let Some(v) = get_live(sys, &a)? else {
@@ -147,7 +159,7 @@ fn assignments(sys: &dyn Host, holder: &str) -> Result<Vec<(String, String, Stri
     Ok(out)
 }
 
-fn assignment_ops(local: &str, profile: &str, room: &str, holder: &str) -> Vec<Value> {
+pub(crate) fn assignment_ops(local: &str, profile: &str, room: &str, holder: &str) -> Vec<Value> {
     vec![
         json!({ "op": "create", "ref": local, "room": room, "types": { ASSIGNMENT: { "profile": profile } } }),
         json!({ "op": "link", "reference": "base:Assignment.holder", "from": local, "to": holder }),
@@ -309,8 +321,9 @@ pub(crate) fn build_project(sys: &dyn Host, id: &str) -> Result<usize, String> {
 /// Everything a step needs: its step room below its project's room and its read room below the
 /// project's read room, the group `lead` in the step room with the assignments of `lead` and
 /// `attachedReader`, `lead` as a member of the project's `participants`, and the membership of what
-/// is linked at `stepLead`. Nothing while the step has no project or its project no rooms. Returns
-/// how many objects it created.
+/// is linked at `stepLead`. Nothing while the step has no project or its project no rooms; refused
+/// with `projects.group_missing` while the project lacks its group `participants`. Returns how many
+/// objects it created.
 pub(crate) fn build_step(sys: &dyn Host, id: &str) -> Result<usize, String> {
     let Some(s) = get_live(sys, id)? else {
         return Ok(0);
@@ -326,6 +339,16 @@ pub(crate) fn build_step(sys: &dyn Host, id: &str) -> Result<usize, String> {
     else {
         return Ok(0);
     };
+    // the lead joins the project's participants; without that group the step would be built
+    // half, so the order is refused instead
+    let participants = find_group(sys, &project, PARTICIPANTS)?.ok_or_else(|| {
+        error(
+            "projects.group_missing",
+            "the project's group participants is missing",
+            json!({ "project": project, "group": group_name(&project, PARTICIPANTS) }),
+            "ask an administrator of projects to run repairAccess for the project",
+        )
+    })?;
     let name = attr_str(&s, STEP, "name").unwrap_or(id).to_string();
     let mut created = 0;
     let room = match one_ref(&s, "room") {
@@ -357,9 +380,7 @@ pub(crate) fn build_step(sys: &dyn Host, id: &str) -> Result<usize, String> {
     for o in &ops {
         sys.order(o)?;
     }
-    if let Some(participants) = find_group(sys, &project, PARTICIPANTS)?
-        && ensure_member(sys, &participants, &lead, &project_room)?
-    {
+    if ensure_member(sys, &participants, &lead, &project_room)? {
         created += 1;
     }
     for who in all_ends(sys, id, "stepLead")? {
@@ -482,7 +503,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             } else {
                 MANAGER
             };
-            check_appoint(host, sys.as_ref(), id, false, end)?;
+            check_appoint(host, sys.as_ref(), id, None, end)?;
             settle_member(sys.as_ref(), id, role, other, on == "link")?;
         }
         (Some(STEP), "link" | "unlink", "stepLead", Some(other)) => {
@@ -490,7 +511,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             if let Some(project) =
                 get_live(sys.as_ref(), id)?.and_then(|s| one_ref(&s, "stepProject"))
             {
-                check_appoint(host, sys.as_ref(), &project, true, end)?;
+                check_appoint(host, sys.as_ref(), &project, Some(id), end)?;
             }
             settle_member(sys.as_ref(), id, LEAD, other, on == "link")?;
         }
@@ -500,7 +521,8 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             };
             if one_ref(&s, "room").is_none() {
                 if !all_ends(sys.as_ref(), id, "stepLead")?.is_empty() {
-                    check_appoint(host, sys.as_ref(), project, true, "stepLead")?;
+                    // the step has no group `lead` yet, so no current lead may hand over here
+                    check_appoint(host, sys.as_ref(), project, Some(id), "stepLead")?;
                 }
                 build_step(sys.as_ref(), id)?;
             } else if let Some(lead) = find_group(sys.as_ref(), id, LEAD)? {
@@ -517,20 +539,23 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({}))
 }
 
-/// Whether the caller may change who is named at `end` of the project (or of one of its steps,
-/// `step`): linking there grants through the module account, so plain `write` is not enough. Allowed
-/// are the module account itself, a member of the project's `manager` group, a holder of
-/// `projects:admin` at the project, for a step's lead also a member of `members`, and anyone while
-/// the project has no `manager` group or an empty one (a project being created; the manager rule
-/// at commit then checks its creator). Hooks run in the order's identity, before this link has
-/// changed a group, so the check sees the groups as they were.
+/// Whether the caller may change who is named at `end` of the project (or, with `step`, at
+/// `stepLead` of that step): linking there grants through the module account, so plain `write` is
+/// not enough. Allowed are the module account itself, a member of the project's `manager` group, a
+/// holder of `projects:admin` at the project, for a step's lead also a member of `members` and,
+/// while the project has `leadMayHandOver` set, the step's current lead (a member of its group
+/// `lead`, also through groups), and anyone while the project has no `manager` group or an empty
+/// one (a project being created; the manager rule at commit then checks its creator). Hooks run in
+/// the order's identity, before this link has changed a group, so the check sees the groups as
+/// they were.
 fn check_appoint(
     host: &dyn Host,
     sys: &dyn Host,
     project: &str,
-    step: bool,
+    step_id: Option<&str>,
     end: &str,
 ) -> Result<(), String> {
+    let step = step_id.is_some();
     let me = host.me();
     if me == sys.me() || manager_or_admin(sys, &me, project)? {
         return Ok(());
@@ -547,6 +572,16 @@ fn check_appoint(
     if step
         && let Some(members) = find_group(sys, project, MEMBERS)?
         && carriers_of(sys, &me)?.contains(&members)
+    {
+        return Ok(());
+    }
+    // the current lead hands the step over, where the project allows it
+    if let Some(s) = step_id
+        && get_live(sys, project)?.is_some_and(|p| {
+            attr(&p, PROJECT, "leadMayHandOver").and_then(Value::as_bool) == Some(true)
+        })
+        && let Some(lead) = find_group(sys, s, LEAD)?
+        && carriers_of(sys, &me)?.contains(&lead)
     {
         return Ok(());
     }
@@ -590,7 +625,7 @@ pub fn guard_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
 
 /// The groups `account` belongs to, directly or through groups it belongs to (at most
 /// `MAX_GROUPS`), the account itself first.
-fn carriers_of(sys: &dyn Host, account: &str) -> Result<Vec<String>, String> {
+pub(crate) fn carriers_of(sys: &dyn Host, account: &str) -> Result<Vec<String>, String> {
     let mut seen = vec![account.to_string()];
     let mut queue = VecDeque::from([account.to_string()]);
     while let Some(c) = queue.pop_front() {
@@ -615,10 +650,10 @@ fn carriers_of(sys: &dyn Host, account: &str) -> Result<Vec<String>, String> {
     Ok(seen)
 }
 
-/// The project's room and every room above it, up to the root.
-fn rooms_above(sys: &dyn Host, project: &str) -> Result<Vec<String>, String> {
+/// A room and every room above it, up to the root.
+fn rooms_above(sys: &dyn Host, room: Option<String>) -> Result<Vec<String>, String> {
     let mut out = vec![];
-    let mut next = get_live(sys, project)?.and_then(|v| one_ref(&v, "room"));
+    let mut next = room;
     while let Some(r) = next {
         if out.contains(&r) || out.len() > 64 {
             break;
@@ -638,7 +673,18 @@ fn holds(
     profile: &str,
     project: &str,
 ) -> Result<bool, String> {
-    let above = rooms_above(sys, project)?;
+    let room = get_live(sys, project)?.and_then(|v| one_ref(&v, "room"));
+    holds_at(sys, carriers, profile, room)
+}
+
+/// Whether one of `carriers` holds `profile` without a mask at `room` or a room above it.
+pub(crate) fn holds_at(
+    sys: &dyn Host,
+    carriers: &[String],
+    profile: &str,
+    room: Option<String>,
+) -> Result<bool, String> {
+    let above = rooms_above(sys, room)?;
     for c in carriers {
         for a in all_ends(sys, c, "assignments")? {
             let Some(v) = get_live(sys, &a)? else {

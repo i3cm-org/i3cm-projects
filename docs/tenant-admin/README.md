@@ -1,11 +1,12 @@
 # Setting up the module in a tenant
 
 > **Status:** 0.5.0 is in development and not released. It needs kernel 0.12.4 or later. Its
-> access hooks are built: on such a kernel it creates, changes, moves, archives, reopens and
-> removes projects and steps, keeping their groups and assignments. It is unit-tested but has not
-> run on a kernel yet. The upgrade from 0.4.0 (`upgradeAccess`) is not built yet, so an instance
-> with 0.4.0 data cannot move to 0.5.0. For production use 0.4.0
-> ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11 line.
+> access hooks, the removals in sections, the repair of drifted access (`repairAccess`) and the
+> upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it creates, changes, moves,
+> archives, reopens and removes projects and steps, keeping their groups and assignments. It is
+> unit-tested but has not run on a kernel yet, the upgrade from 0.4.0 included. For production use
+> 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
+> line.
 
 A tenant administrator activates the module and assigns three of its profiles. The rights of the
 people who work in projects follow from the data: the module keeps groups in each project's rooms
@@ -15,8 +16,8 @@ profiles, rooms, groups and assignments work in general is in the kernel's
 and [profiles-and-rights.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/tenant-admin/profiles-and-rights.md).
 
 This page describes version 0.5.0 of the module, for the kernel 0.12 line; 0.5.0 is not released yet. Keeping the
-groups and assignments is built but has not run on a kernel yet; do not activate 0.5.0 in a tenant
-used for production.
+groups and assignments, repairing them and the upgrade from 0.4.0 are built but have not run on a
+kernel yet; do not activate 0.5.0 in a tenant used for production.
 
 ## Activating
 
@@ -60,7 +61,9 @@ room, so they see who takes part. Who is removed from `projectMembers`, `project
 
 Writing the project is not enough to change who takes part, because such a link grants rights.
 Members and the manager are named by a member of the project's group `manager` or by a holder of
-`admin` at the project; a step's lead also by a member of the project. `admin` counts only as an
+`admin` at the project; a step's lead also by a member of the project and, where the project has
+`leadMayHandOver` set, by the step's current lead, who so hands the step over and loses its say
+once it has left. `admin` counts only as an
 assignment without a mask at the project's room or a room above it. While a project has no
 manager, anyone who writes it may name one; so when the last manager leaves, an administrator
 should name a new one
@@ -123,6 +126,33 @@ administrator who also takes part in the project is blocked like everyone else. 
 project or an administrator takes it out of the archive with `reopenProject`. A manager of the
 project or an administrator can also remove an archived project with `removeProject`.
 
+## Repairing access
+
+The module keeps groups and assignments in step with each change, but it does not notice changes
+made past it: a group deleted or moved by hand, a room hung elsewhere, a membership added directly.
+A holder of `projects:admin` (without a mask, at `projects` or above, or at the project's room or
+above for one project) finds and repairs such drift with the operation `repairAccess`:
+
+- `{}`: counts only, across the tenant, 100 projects per call (pass the answer's `cursor` until
+  `done`): the projects without their group `participants` (`withoutParticipants`, the first 50 in
+  `items`), groups that carry the name of a module group but lie elsewhere (`decoyGroups`), and in
+  the first call rooms that belong to no project (`orphanRooms`) and items lying directly in
+  `projects/attached` (`strandedItems`).
+- `{"project": "<id>", "count": true}`: counts what a repair of that project would create, end
+  and move, and writes nothing.
+- `{"project": "<id>"}`: repairs the project in full, in sections; while the answer has `done:
+  false`, call again with its `cursor`. It recreates missing rooms, groups, memberships and
+  assignments, ends memberships and module assignments that nothing calls for, and sets rooms and
+  placements right, also for the project's steps. After a complete repair, a second one answers
+  `created: 0, ended: 0, moved: 0`.
+
+A group that carries the name of one of the module's groups but lies outside its project or step
+room blocks the module's own group, because group names are unique in a tenant. `repairAccess`
+does not touch it; it reports it in `decoyGroups` and leaves out that group's memberships and
+assignments. Remove or rename the decoy, then repair again. A step cannot be added to a project
+whose group `participants` is missing (`projects.group_missing`); repair the project first.
+Details are in [developer/operations.md](../developer/operations.md#repairaccess).
+
 ## Known limits
 
 - Items that lie only in a deleted step's read room end up directly in `projects/attached`, where
@@ -138,11 +168,16 @@ project or an administrator can also remove an archived project with `removeProj
   check of the module; the room is checked again at the next change of the step.
 - An attached item with types beyond the five readable types (document, rendition, image, task, deadline), such as a mail, is readable in a read room only
   with the parts of these types.
-- Repairing groups and assignments that drifted, with `repairAccess`, is not built yet; drift
-  does not heal by itself. Do not rename, move or delete the module's groups by hand: the module
-  finds them by name in the project's or step's room, and deleting a project's `participants` or a
-  step's `lead` lets a plain delete of the project or step through, which leaves its rooms behind.
+- Drift does not heal by itself; it shows only when an administrator runs `repairAccess`
+  ([above](#repairing-access)). Do not rename, move or delete the module's groups by hand: the
+  module finds them by name in the project's or step's room, and deleting a project's
+  `participants` or a step's `lead` lets a plain delete of the project or step through, which
+  leaves its rooms behind.
 - A group named like one of the module's groups but lying elsewhere, made by someone who may grant
   there, is ignored by the module but stops it from creating its own group, because group names
-  are unique in a tenant; the order is then refused. The planned `repairAccess` is to report such
-  groups.
+  are unique in a tenant; the order is then refused. `repairAccess` reports such groups as
+  `decoyGroups`.
+- A project with frozen items attached through `concerns` cannot be removed, only archived; a step
+  with such items cannot be removed, only cancelled. Removing a project archives it first and then
+  works over several calls; if it stops between two calls, the project stays archived with the
+  steps that are left.

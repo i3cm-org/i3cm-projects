@@ -3,11 +3,12 @@
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
 > **Status:** 0.5.0 is in development and not released. It needs kernel 0.12.4 or later. Its
-> access hooks are built: on such a kernel it creates, changes, moves, archives, reopens and
-> removes projects and steps, keeping their groups and assignments. It is unit-tested but has not
-> run on a kernel yet. The upgrade from 0.4.0 (`upgradeAccess`) is not built yet, so an instance
-> with 0.4.0 data cannot move to 0.5.0. For production use 0.4.0
-> ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11 line.
+> access hooks, the removals in sections, the repair of drifted access (`repairAccess`) and the
+> upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it creates, changes, moves,
+> archives, reopens and removes projects and steps, keeping their groups and assignments. It is
+> unit-tested but has not run on a kernel yet, the upgrade from 0.4.0 included. For production use
+> 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
+> line.
 
 **i3cm brings agentic work to systems of record.** AI agents are fast, flexible and productive. Business software has to be traceable, true to its data and reliable. i3cm joins the two. Every change is a transaction and creates a new version, nothing is overwritten, and every state can be traced and restored. That makes it safe to let agents work directly on the data a business depends on. The same base scales from one person's knowledge store to replacing an ERP.
 
@@ -44,7 +45,7 @@ step also with its lead; mails and other frozen items
 can be attached as well.
 
 Version 0.5.0 for the kernel 0.12 line (0.12.4 or later), under development and not released yet;
-some parts are not built yet, and [docs/](docs/README.md) says which. The last release, 0.4.0, runs
+[docs/](docs/README.md) says per feature what is built. The last release, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).
 

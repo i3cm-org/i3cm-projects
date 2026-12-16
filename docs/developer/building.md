@@ -34,6 +34,17 @@ cargo test -p projects-logic
 cargo clippy -p projects-logic --all-targets -- -D warnings
 ```
 
+They run against an in-memory stand-in for the kernel (`ops/logic/src/tests.rs`). It models what
+the module relies on: references with both ends and parts deleted with their whole; placements in
+several rooms with their origin (`own`, `rule`, `whole`), as `get` reports them in `placements`,
+and the placement rule of `concerns` taking back only its own placement; rooms with their parents;
+the hooks `settleAccess` and `guardDelete` running inside each order; an assignment accepted only
+alone in its order; group names unique in the tenant; `query` by attribute and by page; and the
+caller's rights. Every order is logged, so a test counts the writes of one call against the write
+budget, and the lifecycle hook `upgradeAccess` is driven over its sections the way the kernel does
+(`more`, `state`, `section`). One test reads `i3cm/module.ts` and checks that every operation the
+manifest declares is known to the code.
+
 The tests of the browser code and of the manifest run without a browser, on Node 22.18 or later, which runs the
 TypeScript sources directly. `I3CM_BASE` is the base checkout; the frame's module `@i3cm/ui` and
 the test helpers come from there:
@@ -48,8 +59,8 @@ carry `assign: "data"`, the others name a room; the module's account holds every
 profile it assigns; only the module's account deletes projects and steps; no user profile places or
 removes; only the profile `archived` blocks; rights name only the module's rooms or the root; every
 hook-only operation has a hook, and no other operation is called by one; exactly the operations
-that grant through the module's account are `humanOnly`; placement rules have unique names and aim
-at the module's rooms or at room ends.
+that grant through the module's account are `humanOnly` (`repairAccess` among them); placement
+rules have unique names and aim at the module's rooms or at room ends.
 
 ## Building the component
 

@@ -22,6 +22,7 @@ projects-projects--label-stepCount = Steps
 projects-projects--label-steps = Steps
 projects-projects--label-projectMembers = Members
 projects-projects--label-projectManager = Manager
+projects-projects--label-leadMayHandOver = Lead may hand over
 projects-projects--label-relatedTasks = Tasks
 projects-projects--label-documents = Documents
 projects-projects--label-start = Start

@@ -1,0 +1,49 @@
+# 0014 — Long work runs in sections within a write budget
+
+- Status: accepted
+- Date: 2026-12-16
+
+## Context
+
+Module code has a fixed time per order. Removing a step with many dependencies, removing a project
+with many steps, repairing a project with many members, and upgrading a tenant with many projects
+touch a number of objects that grows with the data, and so does what the kernel does in their wake:
+a deleted room ends the groups, memberships, assignments and placements in it. An order that runs
+out of time is refused as a whole. No call of the module should fail for the amount of data it has
+to handle.
+
+## Decision
+
+1. `removeStep`, `removeProject` and `repairAccess` work in sections over several calls, the
+   lifecycle hook `upgradeAccess` in the kernel's sections (`more`, `state`). Each call estimates
+   the writes of each piece of work before doing it and stops before going past a budget of 50
+   writes, a starting value until it is measured on a kernel. The first piece of a call is always
+   done, so every call makes progress.
+2. A call that leaves work answers `done: false` (with a `cursor` where the position cannot be
+   read from the data); the caller calls again with the same parameters. Every state between two
+   calls is a valid one: a step with fewer dependencies, an archived project with fewer steps, a
+   project with part of its access repaired.
+3. Every piece of work finds what exists (by the room ends, by the group names), so a piece cut
+   short and run again ends in the same state, and a run started over does too.
+4. `removeProject` archives the project in its first call, after its checks, so that nobody taking
+   part writes while it is taken down; then it deletes steps a few at a time and the project last.
+5. The checks before a removal (frozen attachments, content of its own) run in every call, before
+   anything is written.
+
+## Alternatives considered
+
+- **One order per call, as before:** simple, but a large project cannot be removed or repaired at
+  all once it passes the time limit.
+- **A schedule that works off a queue in the background:** no caller has to repeat, but the work
+  would run apart from the person who started it, and what is still pending would need a state of
+  its own.
+- **Removing the project first and its steps later:** the steps and rooms would remain without a
+  project between the calls, with rights nobody manages.
+
+## Consequences
+
+Callers, the Gantt chart among them, repeat a call until `done`. A removal that stops between two
+calls (a frozen item attached meanwhile) leaves an archived project with fewer steps; the removed
+steps do not come back. The estimates per kind of object are guesses until measured; a piece of work
+that does not split (the last order of a removal ends a group with all its memberships) may still
+go past the budget.

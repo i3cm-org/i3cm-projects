@@ -19,6 +19,7 @@ gets the status `archived` instead of being frozen.
 | `attachedRoom` | reference to `base:Room`, end `attachedOfProject`, `0..1` | the project's read room below `projects/attached`, where attached items lie for reading; set by the module only |
 | `projectManager` | reference to a carrier (account or group), end `managedProjects` | who manages the project; required |
 | `projectMembers` | references to carriers, end `projectMemberships` | who takes part |
+| `leadMayHandOver` | boolean, optional | `true`: a step's current lead may change the step's `stepLead` itself and so hand the step over ([hooks.md](hooks.md#who-may-appoint)); missing means `false` |
 | `attachments` | references to any object, end `attachedToProjects` | items shared with the project for reading, frozen ones (a mail) included; see [operations.md](operations.md#attaching) |
 
 ## `projects:Step`
@@ -75,8 +76,9 @@ own reference `concerns`, which may point to a project or a step. The views show
 *Tasks* and *Documents*. An item that can no longer change its own references, because it is
 frozen, is attached from the project's or step's side through `attachments` instead.
 
-- Items linked at `attachments` are placed in the read room of the project or step by the hook
-  `settleAttachments` (**built**).
+- Items linked at `attachments` get a placement of the module's own in the read room of the
+  project or step from the hook `settleAttachments`, beside a placement the rule below may have
+  made there; each link takes back only its own (**built**).
 - Items linked through `concerns` are placed in the read room by the placement rules
   `attachedDocument` and `attachedTask` while the link lasts (**built**).
 - [operations.md](operations.md#fileitem) explains `fileItem`, which attaches an item and also

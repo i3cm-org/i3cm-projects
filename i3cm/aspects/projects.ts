@@ -1,7 +1,7 @@
 import { aspect } from "@i3cm/lib";
 
 const projectNode = {
-  attributes: { name: "name", status: "status", stepCount: "steps.count()" },
+  attributes: { name: "name", status: "status", stepCount: "steps.count()", leadMayHandOver: "leadMayHandOver" },
   subNodes: { steps: { path: "steps", folder: true } },
   tabs: {
     steps: { path: "steps", columns: { name: "name", start: "start", finish: "finish", status: "status", progress: "progress" } },

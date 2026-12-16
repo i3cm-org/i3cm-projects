@@ -8,7 +8,7 @@ the kernel's [ui.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/develo
 ## Views
 
 - **Projects** (`projects`): projects grouped by status, archived projects included. A project node has the attributes name,
-  status and number of steps, its steps as sub nodes, and tabs for steps (name, start, finish,
+  status, number of steps and whether a lead may hand over its step, its steps as sub nodes, and tabs for steps (name, start, finish,
   status, progress), members, manager, tasks and documents. Its snippet shows status, number of
   steps and the Gantt chart. A step node has the attributes name, start, finish, milestone, status
   and progress, and tabs for predecessors, successors, lead, tasks and documents. Its snippet
@@ -89,7 +89,7 @@ order that the server checks.
 
 > **Planned; details are open.** The chart is to keep archived projects read-only and offer
 > *Reopen* to managers and administrators (`reopenProject` is built), and to repeat removals that
-> work in sections until they are done, once those are built. Projects and steps are to get a tab for their `attachments`. After the kernel ships the
+> work in sections (`removeStep`, `removeProject`, built) until they answer `done: true`. Projects and steps are to get a tab for their `attachments`. After the kernel ships the
 > features for it, the chart's colours move to the kernel's colour roles instead of fixed
 > fallbacks, each type gets an icon, the zoom setting moves from the browser to the person's
 > settings, and the tool page moves to the kernel's new page declaration.

@@ -22,14 +22,11 @@ through the file system.
 | `projects:Project` created or updated, linked to or unlinked from `projectMembers` or `projectManager` | after | `settleAccess` | built |
 | `projects:Step` linked to or unlinked from `stepLead` or a project (`stepProject`) | after | `settleAccess` | built |
 | `projects:Project` or `projects:Step` deleted | before | `guardDelete` | built |
-| the module is upgraded | lifecycle | `upgradeAccess` | not built yet |
+| the module is upgraded | lifecycle | `upgradeAccess` | built |
 
 `checkSchedule` reads as the module's account, so the rules hold even where the caller cannot read
 every step concerned. Where a rule is about the caller's rights, it asks the kernel about the
 identity of the order.
-
-The manifest already declares the upgrade hook `upgradeAccess`, but its handler is not built yet:
-the module answers it with `projects.unknown_operation`, which refuses the upgrade from 0.4.0.
 
 Besides the hooks, the kernel applies the module's placement rules as the module's account at the
 end of every order:
@@ -97,16 +94,30 @@ the room tree triggers no hook; the room is checked again at the next change of 
 
 ## Attachments
 
-`settleAttachments` (phase `after`, as the module's account) places an item linked at
-`attachments` in the read room of the project or step, and on unlink ends that placement. It
-refuses items without a document or task part (`projects.wrong_type`) and items with a part of
-the five readable types (document, rendition, image, task, deadline) that the identity of the order cannot read (`projects.not_permitted`). On unlink the
-placement stays when it is the item's last one, or when the item is still attached to the same
-project or step otherwise (at `attachments` or through `concerns`). See
+### `settleAttachments`
+
+`settleAttachments` (phase `after`, as the module's account) keeps a placement of its own (origin
+`own` in the kernel's `placements`) in the read room of the project or step for every item linked
+at `attachments`. It places the item there even when the item lies there already through the
+placement rule of `concerns` (origin `rule`): the kernel keeps an ordinary placement and a rule's
+placement in the same room side by side, and takes each back on its own. On unlink it ends only its
+own placement, and only once that project's or step's `attachments` no longer names the item. So
+the item stays in the read room as long as either link lasts:
+
+- `concerns` unlinked while `attachments` still names the item: the kernel takes back the rule's
+  placement, the hook's own placement keeps the item in the read room;
+- `attachments` unlinked while `concerns` still names the project or step: the hook ends its own
+  placement, the rule's stays.
+
+An own placement that is the item's last placement anywhere stays on unlink; the item is then
+stranded in the read room and `repairAccess` counts it. The hook refuses items without a document
+or task part (`projects.wrong_type`) and items with a part of the five readable types (document,
+rendition, image, task, deadline) that the identity of the order cannot read
+(`projects.not_permitted`). See
 [decision 0010](../decisions/0010-attaching-shares-only-what-the-caller-reads.md).
 
-**Not built yet:** telling, on unlink, a placement made by `settleAttachments` from one made by a
-placement rule, so that each takes back only its own.
+Items attached before this rule, which lie in the read room only through `concerns`, get their own
+placement from `repairAccess` or from the upgrade.
 
 ## Project status
 
@@ -158,8 +169,13 @@ group names unique in a tenant
 that name in the owner's own room counts: the project room for the project's groups, the step room
 for `lead`. A group of the same name elsewhere is ignored; but because names are unique, it stops
 the module from creating its own group, and the order is refused. The hook reads no overall
-state. Drift does not heal by itself; `repairAccess`, which is to find and repair it, is
-**not built yet**.
+state. Drift does not heal by itself; an administrator finds and repairs it with `repairAccess`
+([operations.md](operations.md#repairaccess)), which also reports such decoys.
+
+**`build_step` needs `participants`:** when a step is linked to its first project and that project
+has no group `participants` (deleted by hand), the hook refuses the order with
+`projects.group_missing` (409) instead of building the step without it, because the step's lead
+would then not read the plan. An administrator runs `repairAccess` for the project first.
 
 ### Who may appoint
 
@@ -170,7 +186,12 @@ module's account, so write on the project is not enough. It is allowed for:
 - a holder of `projects:admin` at the project;
 - the module's account itself.
 
-At `stepLead` the members of the project's group `members` may also appoint. While the project has
+At `stepLead` the members of the project's group `members` may also appoint. Where the project has
+`leadMayHandOver` set to `true`, the step's current lead (a member of the step's group `lead`, also
+through groups) may also change that step's `stepLead`, to hand the step over; once it has left the
+group, it no longer may. A missing value counts as `false`. It applies only to a step that has its
+group `lead`: when a step is first linked to its project, the lead it names is checked as before.
+While the project has
 an empty group `manager`, or is not built yet (no project room), anyone who may write the project
 may link at these ends. A built project whose group `manager` is missing (moved or deleted by
 hand) refuses instead. This
@@ -200,5 +221,28 @@ most 500 groups of the caller (`projects.too_many_groups` beyond that).
 `projects.use_operation` (409), naming `removeProject` or `removeStep`, as long as the project's
 group `participants` or the step's group `lead` exists. The operations delete that group first.
 
-**`upgradeAccess`**, which is to reconcile every project in full after an upgrade from 0.4.0, in
-sections, is **not built yet**.
+**`upgradeAccess`** (lifecycle `upgrade`, as the module's account) reconciles every project of the
+tenant in full when a new version of the module comes into it, the upgrade from 0.4.0 in
+particular. It goes through the projects by ID and through each project's steps by ID and does for
+each what `repairAccess` does ([operations.md](operations.md#repairaccess)): rooms created where
+missing and hung where they belong (a step room still below the room of the project the step
+belonged to in 0.4.0 moves below its project's room now; a project without a project room gets one
+first), groups, memberships and assignments, and every project, step and dependency lying of its
+own in its project room only (a step moved to another project in 0.4.0 still lay in the old
+project room). Decoy groups are counted, not fought.
+
+It works in sections, as the kernel provides for lifecycle hooks: a section stops before a write
+past the budget (50 writes; each project and step looked at counts one) and answers `{"more": true,
+"state": {...}}`; the kernel commits the section and calls again with `state` and `section`.
+`state` holds the last project done (`after`), the one in progress (`project`), where it stands
+(`step`) and the counts so far (`totals`). Each piece of work finds what exists by the room ends and
+the group names, so a section run twice, or a run that starts over, ends in the same state.
+
+The last section counts the module rooms and answers `{projects, steps, created, ended, moved,
+legacyFiled, orphanRooms, strandedItems, duplicateGroups, decoyGroups}` over the whole run.
+`legacyFiled` counts documents and tasks lying only in a project's room or step rooms, which
+`fileItem` moved there in 0.4.0: they stay, and such a project can only be archived, not removed.
+`orphanRooms` counts rooms that belong to no project or step (step rooms of steps deleted in 0.4.0,
+rooms of deleted projects), `strandedItems` items only the module's account still reads. After the
+hook, the kernel applies the placement rules to the stock, which puts each step into its step room
+and each item attached through `concerns` into its read room.

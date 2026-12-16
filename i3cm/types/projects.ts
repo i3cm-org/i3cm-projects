@@ -25,6 +25,11 @@ export class Project {
   /** Who takes part: reads the project, its steps and what is attached to them. */
   projectMembers!: Ref<Carrier, "projectMemberships">[];
   /**
+   * Whether a step's current lead may hand the step over, changing `stepLead` itself. Missing means
+   * no: then only the manager, a member and an administrator of projects name a step's lead.
+   */
+  leadMayHandOver?: boolean;
+  /**
    * Items shared with the project for reading, also frozen ones (a mail): whoever writes the
    * project and reads the item may attach it; it is placed in the project's read room.
    */

@@ -1,6 +1,6 @@
 # 0008 — On the kernel 0.12 line, rights come from groups and assignments at the project's rooms
 
-- Status: accepted, partly built
+- Status: accepted
 - Date: 2026-12-07
 
 ## Context
@@ -95,3 +95,13 @@ through the archive (point 6; `removeProject` deletes at once, for a member of t
 `manager` or an administrator), the repair of point 7 (`repairAccess`), the upgrade from 0.4.0
 (`upgradeAccess`), and telling, on unlink, a placement made by the module from one made by a
 placement rule.
+
+**Second update of 2026-12-16.** What the first update of this day listed as not built is built
+now, unit-tested but not yet run on a kernel: removing a project through the archive (point 6;
+`removeProject` archives first, then deletes in sections), the repair of point 7 (`repairAccess`,
+in full or counting only), the upgrade from 0.4.0 (`upgradeAccess`, in sections), and the module's
+own placement of items attached through `attachments`, beside the placement of a rule, each taken
+back on its own ([0010](0010-attaching-shares-only-what-the-caller-reads.md)). Removing and
+repairing work in sections within a write budget
+([0014](0014-long-work-runs-in-sections-within-a-write-budget.md)). Locks are still not checked
+before a removal: module code cannot read them, so the kernel's `lock.held` refuses the order.

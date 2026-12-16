@@ -112,8 +112,23 @@ groups, keeping their memberships and assigning the profiles (`settleAccess`), t
 project is created only with the caller or one of its groups as manager (the manager rule in
 `checkSchedule`), and the rule on who may change `projectMembers`, `projectManager` and
 `stepLead`: the project's manager or an administrator, for a lead also a member, because such a
-link grants rights ([developer/hooks.md](developer/hooks.md#who-may-appoint)). **Not built yet:** the full reconciliation (`repairAccess`, and `upgradeAccess`
-after an upgrade). Drift does not heal by itself.
+link grants rights ([developer/hooks.md](developer/hooks.md#who-may-appoint)), and the full
+reconciliation. The hooks write only the difference a single change asks for, so drift does not
+heal by itself: an administrator repairs a project with `repairAccess`, and the lifecycle hook
+`upgradeAccess` reconciles every project when a new version comes into a tenant, the upgrade from
+0.4.0 included. Both create what is missing and end what is too much, in sections within a write
+budget ([developer/operations.md](developer/operations.md#repairaccess),
+[developer/hooks.md](developer/hooks.md#deletes-and-the-upgrade)).
+
+## Removing in sections
+
+Removing a step or a project can touch many objects, and module code has a fixed time per order.
+`removeStep`, `removeProject` and `repairAccess` therefore work in sections: each call does what
+fits into a write budget and answers `done: false` until the work is done, and every state between
+two calls is a valid one. `removeProject` first archives the project, so that nobody taking part
+writes while it is taken down, then deletes its steps a few at a time and the project last. Both
+removals first refuse while frozen items are attached through `concerns`
+([developer/operations.md](developer/operations.md#sections-and-the-write-budget)). **Built.**
 
 The module's account `projects:system` creates, moves and deletes the rooms, groups, memberships
 and assignments and places and removes items. It reads every type in the root room, so that it
@@ -131,7 +146,7 @@ this does not keep every agent from creating a project
   and steps therefore hold a reference `attachments` on their side, open to items that are not
   frozen as well. Whoever writes the project or step and reads every part of the item of the five
   readable types (document, rendition, image, task, deadline) may attach it; the hook
-  `settleAttachments` places it in the read room and ends that placement on unlink. What is
+  `settleAttachments` keeps a placement of its own in the read room while the link lasts. What is
   attached to a project is read by its members and manager, what is attached to a step also by the
   step's lead. **Built.** See
   [decision 0010](decisions/0010-attaching-shares-only-what-the-caller-reads.md).
@@ -142,9 +157,10 @@ this does not keep every agent from creating a project
   project or step can attach it, and the rule then places it, as the module's account, where every
   holder of `attachedReader` there reads it. Only `fileItem` and `attachments` need write on the
   project or step
-  ([decision 0010](decisions/0010-attaching-shares-only-what-the-caller-reads.md)). Telling, on unlink, a placement made by
-  `settleAttachments` from one made by a placement rule, so that each takes back only its own, is
-  **not built yet**.
+  ([decision 0010](decisions/0010-attaching-shares-only-what-the-caller-reads.md)). An item
+  attached both ways lies in the read room twice, once through the rule and once through the hook;
+  each link takes back only its own placement, so the item stays readable while either lasts.
+  **Built.**
 
 ## Archive
 
@@ -161,5 +177,6 @@ the block ends and the room hangs below `projects` again. **Built.**
 - Dates are calendar days; there are no working calendars, hours or resources.
 - The only kind of dependency is finish to start, with a lag in days.
 - Operations and hooks run under the kernel's limits for module code (time per order, depth of a
-  chain of hooks). The module adds its own limits for reading dependencies and steps; see
+  chain of hooks). The module adds its own limits for reading dependencies and steps and a write
+  budget per call for the operations in sections; see
   [developer/operations.md](developer/operations.md#limits).
