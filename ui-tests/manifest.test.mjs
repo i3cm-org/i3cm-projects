@@ -1,10 +1,11 @@
 // Invariants of the module manifest (i3cm/module.ts) that the rights design rests on.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { profiles, operations, hooks, rooms } from "../i3cm/module.ts";
+import { profiles, operations, hooks, rooms, placements } from "../i3cm/module.ts";
 
 const byName = Object.fromEntries(profiles.map((p) => [p.name, p]));
 const assigned = ["member", "manager", "lead", "planReader", "attachedReader"];
+const data = [...assigned, "archived"];
 const within = (room, outer) => outer === "root" || room === outer || room.startsWith(`${outer}/`);
 const grants = (p) => p.rights.filter((r) => r.sign === "+");
 
@@ -15,11 +16,20 @@ test("profiles carry no conditions and no minus rights", () => {
   }
 });
 
-test("the module account holds every right of each profile it assigns", () => {
+test("profiles the module assigns name no room and are meant for data; the others name one", () => {
+  for (const p of profiles) {
+    const isData = data.includes(p.name);
+    assert.equal(p.assign, isData ? "data" : undefined, `${p.name}: assign`);
+    for (const r of p.rights) assert.equal(r.room === undefined, isData, `${p.name}: room ${r.room}`);
+  }
+});
+
+test("the module account holds every right of each profile it assigns, in every room below projects", () => {
+  // the module assigns them at project rooms, step rooms and read rooms, all below `projects`
   const sys = grants(byName.system);
   for (const name of assigned) for (const r of grants(byName[name])) for (const art of r.art) for (const type of r.types) {
-    const held = sys.some((s) => s.art.includes(art) && (s.types.includes("*") || s.types.includes(type)) && within(r.room, s.room));
-    assert.ok(held, `system lacks ${art} on ${type} at ${r.room} (from ${name})`);
+    const held = sys.some((s) => s.art.includes(art) && (s.types.includes("*") || s.types.includes(type)) && within("projects", s.room));
+    assert.ok(held, `system lacks ${art} on ${type} below projects (from ${name})`);
   }
 });
 
@@ -47,7 +57,7 @@ test("blocks only in the profile archived, and the module account blocks nothing
 
 test("rights name rooms of the module or the root, includes name existing profiles", () => {
   for (const p of profiles) {
-    for (const r of p.rights) assert.ok(r.room === "root" || rooms.includes(r.room), `${p.name}: room ${r.room}`);
+    for (const r of p.rights) assert.ok(r.room === undefined || r.room === "root" || rooms.includes(r.room), `${p.name}: room ${r.room}`);
     for (const i of p.includes ?? []) assert.ok(byName[i], `${p.name} includes ${i}`);
   }
 });
@@ -59,4 +69,27 @@ test("hook handlers are hook-only and each has a hook; requests reach only the o
     else assert.ok(!hooked.has(o.name), `${o.name} runs as a hook but is not hook-only`);
   }
   for (const h of hooks) assert.ok(operations.some((o) => o.name === h.op), `hook op ${h.op} is not an operation`);
+});
+
+test("operations that grant through the module account run only on a person's own request", () => {
+  // they make or end memberships, assignments or the block (directly or through the hooks they set off)
+  const granting = ["createProject", "addStep", "moveStep", "removeStep", "removeProject", "reopenProject", "repairAccess"];
+  for (const o of operations) {
+    assert.equal(o.humanOnly === true, granting.includes(o.name), `${o.name}: humanOnly`);
+    if (o.humanOnly) assert.ok(!o.hookOnly, `${o.name}: humanOnly and hookOnly`);
+  }
+});
+
+test("placement rules have unique names and aim at the module's rooms or at room ends", () => {
+  const names = placements.map((r) => r.name);
+  assert.equal(new Set(names).size, names.length);
+  for (const r of placements) {
+    assert.ok(r.name && !r.name.includes(":"), `bad name ${r.name}`);
+    assert.ok(["place", "reparent"].includes(r.action), `${r.name}: action`);
+    for (const f of [r.target, r.fallback]) {
+      if (f?.startsWith("@")) assert.ok(rooms.includes(f.slice(1)), `${r.name}: ${f} is not a room of the module`);
+    }
+    assert.equal(r.room !== undefined, r.action === "reparent", `${r.name}: room only with reparent`);
+    if (r.is !== undefined) assert.ok(r.fallback, `${r.name}: an attribute trigger needs a fallback`);
+  }
 });

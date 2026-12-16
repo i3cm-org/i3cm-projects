@@ -1,0 +1,578 @@
+//! Who reaches a project: its rooms, the groups in them, their memberships and the assignments of
+//! the module's profiles (hook `settleAccess`); who counts as the manager of a project or as an
+//! administrator of the module; and the guard against deleting a project or step past the module's
+//! operations (hook `guardDelete`).
+//!
+//! Everything here is written by the module's carrier. The hooks write only the difference their
+//! trigger asks for (one membership, the rooms of one step) and leave alone what exists already, so
+//! that two orders running side by side take nothing from each other. Groups are found by name: the
+//! kernel keeps group names unique in the tenant, so each name carries the ID of the project or
+//! step the group belongs to (`projects:<id>:members`).
+
+use super::*;
+
+const GROUP: &str = "base:Group";
+const ASSIGNMENT: &str = "base:Assignment";
+const MEMBERSHIP: &str = "base:GroupMembership";
+/// The types that make up access; they are structure, not content of a room.
+pub(crate) const ACCESS_TYPES: [&str; 3] = [GROUP, MEMBERSHIP, ASSIGNMENT];
+
+pub(crate) const MEMBERS: &str = "members";
+pub(crate) const MANAGER: &str = "manager";
+pub(crate) const PARTICIPANTS: &str = "participants";
+pub(crate) const LEAD: &str = "lead";
+
+const PROFILE_MEMBER: &str = "projects:member";
+const PROFILE_MANAGER: &str = "projects:manager";
+const PROFILE_LEAD: &str = "projects:lead";
+const PROFILE_PLAN_READER: &str = "projects:planReader";
+const PROFILE_ATTACHED_READER: &str = "projects:attachedReader";
+const PROFILE_ARCHIVED: &str = "projects:archived";
+pub(crate) const PROFILE_ADMIN: &str = "projects:admin";
+
+/// Most groups a search through an account's memberships visits.
+const MAX_GROUPS: usize = 500;
+
+/// The name of the group `role` of the project or step `owner`.
+pub(crate) fn group_name(owner: &str, role: &str) -> String {
+    format!("projects:{owner}:{role}")
+}
+
+/// The group `role` of the project or step `owner`, if there is one.
+pub(crate) fn find_group(
+    sys: &dyn Host,
+    owner: &str,
+    role: &str,
+) -> Result<Option<String>, String> {
+    let found = sys.query(
+        GROUP,
+        &json!({ "equals": { "name": group_name(owner, role) } }),
+    )?;
+    Ok(found
+        .as_array()
+        .and_then(|a| a.iter().filter_map(|g| g["id"].as_str()).min())
+        .map(String::from))
+}
+
+/// The group `role` of `owner` in `room`: the one there is, or a new one.
+fn ensure_group(
+    sys: &dyn Host,
+    owner: &str,
+    role: &str,
+    room: &str,
+) -> Result<(String, bool), String> {
+    if let Some(g) = find_group(sys, owner, role)? {
+        return Ok((g, false));
+    }
+    let out = sys.order(&json!([
+        { "op": "create", "ref": "g", "room": room, "types": { GROUP: { "name": group_name(owner, role) } } },
+    ]))?;
+    let g = out["g"]
+        .as_str()
+        .ok_or("order returned no group")?
+        .to_string();
+    Ok((g, true))
+}
+
+/// The memberships of a group as `(membership, member)`.
+fn memberships(sys: &dyn Host, group: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out = vec![];
+    for m in all_ends(sys, group, "memberships")? {
+        if let Some(member) = get_live(sys, &m)?.and_then(|v| one_ref(&v, "member")) {
+            out.push((m, member));
+        }
+    }
+    Ok(out)
+}
+
+/// Operations that make `member` a member of `group`, the membership lying in `room`.
+fn membership_ops(local: &str, group: &str, member: &str, room: &str) -> Vec<Value> {
+    vec![
+        json!({ "op": "create", "ref": local, "room": room, "types": { MEMBERSHIP: {} } }),
+        json!({ "op": "link", "reference": "base:GroupMembership.group", "from": local, "to": group }),
+        json!({ "op": "link", "reference": "base:GroupMembership.member", "from": local, "to": member }),
+    ]
+}
+
+/// Make `member` a member of `group` unless it is one; the membership lies in the group's room.
+/// Returns whether it wrote.
+fn ensure_member(sys: &dyn Host, group: &str, member: &str, room: &str) -> Result<bool, String> {
+    if memberships(sys, group)?.iter().any(|(_, m)| m == member) {
+        return Ok(false);
+    }
+    sys.order(&Value::Array(membership_ops("m", group, member, room)))?;
+    Ok(true)
+}
+
+/// End every membership of `member` in `group`; none is no error. Returns how many it ended.
+fn end_member(sys: &dyn Host, group: &str, member: &str) -> Result<usize, String> {
+    let ops: Vec<Value> = memberships(sys, group)?
+        .into_iter()
+        .filter(|(_, m)| m == member)
+        .map(|(id, _)| json!({ "op": "delete", "id": id }))
+        .collect();
+    let n = ops.len();
+    if n > 0 {
+        sys.order(&Value::Array(ops))?;
+    }
+    Ok(n)
+}
+
+/// The assignments of `holder` as `(assignment, profile, room)`.
+fn assignments(sys: &dyn Host, holder: &str) -> Result<Vec<(String, String, String)>, String> {
+    let mut out = vec![];
+    for a in all_ends(sys, holder, "assignments")? {
+        let Some(v) = get_live(sys, &a)? else {
+            continue;
+        };
+        if let (Some(p), Some(r)) = (attr_str(&v, ASSIGNMENT, "profile"), room_of(&v)) {
+            out.push((a, p.to_string(), r));
+        }
+    }
+    Ok(out)
+}
+
+fn assignment_ops(local: &str, profile: &str, room: &str, holder: &str) -> Vec<Value> {
+    vec![
+        json!({ "op": "create", "ref": local, "room": room, "types": { ASSIGNMENT: { "profile": profile } } }),
+        json!({ "op": "link", "reference": "base:Assignment.holder", "from": local, "to": holder }),
+    ]
+}
+
+/// Operations for the assignments `(profile, room, holder)` the holder lacks; a holder that is new
+/// in this run (`fresh`) has none yet, so it is not read.
+fn missing_assignments(
+    sys: &dyn Host,
+    wanted: &[(&str, &str, &str, bool)],
+) -> Result<Vec<Value>, String> {
+    let mut ops = vec![];
+    for (i, (profile, room, holder, fresh)) in wanted.iter().enumerate() {
+        let has = !fresh
+            && assignments(sys, holder)?
+                .iter()
+                .any(|(_, p, r)| p == profile && r == room);
+        if !has {
+            ops.extend(assignment_ops(&format!("a{i}"), profile, room, holder));
+        }
+    }
+    Ok(ops)
+}
+
+/// A room below `parent` named `name`, linked from `holder` at `reference` (a room end only the
+/// carrier links).
+fn new_room(
+    sys: &dyn Host,
+    name: &str,
+    parent: &str,
+    reference: &str,
+    holder: &str,
+) -> Result<String, String> {
+    let out = sys.order(&json!([
+        { "op": "create", "ref": "r", "room": parent, "types": { "base:Room": { "name": name } } },
+        { "op": "link", "reference": "base:Room.parent", "from": "r", "to": parent },
+        { "op": "link", "reference": reference, "from": holder, "to": "r" },
+    ]))?;
+    out["r"]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| "order returned no room".to_string())
+}
+
+/// The rooms an object lies in of its own (not through a whole or a placement rule). A view
+/// without `placements` names its rooms only.
+pub(crate) fn own_rooms(view: &Value) -> Vec<String> {
+    match view["placements"].as_array() {
+        Some(a) => a
+            .iter()
+            .filter(|p| p["origin"] == "own")
+            .filter_map(|p| p["room"].as_str().map(String::from))
+            .collect(),
+        None => rooms_of(view),
+    }
+}
+
+/// Everything a project needs to be reached: its project room below `projects` and its read room
+/// below `projects/attached`, the groups `members`, `manager` and `participants` in the project
+/// room (the first two members of the third), the memberships of what is linked at
+/// `projectMembers` and `projectManager`, the assignments of `member`, `manager`, `planReader` and
+/// `attachedReader`, and the block `archived` while the project is archived. The project ends up
+/// lying in its project room only. What exists already stays as it is. Returns how many objects it
+/// created.
+pub(crate) fn build_project(sys: &dyn Host, id: &str) -> Result<usize, String> {
+    let Some(p) = get_live(sys, id)? else {
+        return Ok(0);
+    };
+    let name = attr_str(&p, PROJECT, "name").unwrap_or(id).to_string();
+    let mut created = 0;
+    let room = match one_ref(&p, "room") {
+        Some(r) => r,
+        None => {
+            created += 1;
+            let parent = need_module_room(sys, ROOM_PROJECTS)?;
+            new_room(sys, &name, &parent, "projects:Project.room", id)?
+        }
+    };
+    let read = match one_ref(&p, "attachedRoom") {
+        Some(r) => r,
+        None => {
+            created += 1;
+            let parent = need_module_room(sys, ROOM_ATTACHED)?;
+            new_room(sys, &name, &parent, "projects:Project.attachedRoom", id)?
+        }
+    };
+    let (members, m_new) = ensure_group(sys, id, MEMBERS, &room)?;
+    let (manager, g_new) = ensure_group(sys, id, MANAGER, &room)?;
+    let (participants, p_new) = ensure_group(sys, id, PARTICIPANTS, &room)?;
+    created += [m_new, g_new, p_new].iter().filter(|x| **x).count();
+    for g in [&members, &manager] {
+        if p_new {
+            sys.order(&Value::Array(membership_ops("m", &participants, g, &room)))?;
+            created += 1;
+        } else if ensure_member(sys, &participants, g, &room)? {
+            created += 1;
+        }
+    }
+    let mut wanted = vec![
+        (PROFILE_MEMBER, room.as_str(), members.as_str(), m_new),
+        (PROFILE_MANAGER, room.as_str(), manager.as_str(), g_new),
+        (
+            PROFILE_PLAN_READER,
+            room.as_str(),
+            participants.as_str(),
+            p_new,
+        ),
+        (
+            PROFILE_ATTACHED_READER,
+            read.as_str(),
+            members.as_str(),
+            m_new,
+        ),
+        (
+            PROFILE_ATTACHED_READER,
+            read.as_str(),
+            manager.as_str(),
+            g_new,
+        ),
+    ];
+    if archived(&p) {
+        wanted.push((
+            PROFILE_ARCHIVED,
+            room.as_str(),
+            participants.as_str(),
+            p_new,
+        ));
+    }
+    let ops = missing_assignments(sys, &wanted)?;
+    created += ops.len() / 2;
+    if !ops.is_empty() {
+        sys.order(&Value::Array(ops))?;
+    }
+    for (end, group) in [("projectMembers", &members), ("projectManager", &manager)] {
+        for who in all_ends(sys, id, end)? {
+            if ensure_member(sys, group, &who, &room)? {
+                created += 1;
+            }
+        }
+    }
+    // the project lies in its project room, and only there of its own
+    let own = own_rooms(&sys.get(id)?);
+    if !own.contains(&room) {
+        sys.order(&json!([{ "op": "place", "id": id, "room": room }]))?;
+    }
+    let others: Vec<Value> = own
+        .iter()
+        .filter(|r| **r != room)
+        .map(|r| json!({ "op": "remove", "id": id, "room": r }))
+        .collect();
+    if !others.is_empty() {
+        sys.order(&Value::Array(others))?;
+    }
+    Ok(created)
+}
+
+/// Everything a step needs: its step room below its project's room and its read room below the
+/// project's read room, the group `lead` in the step room with the assignments of `lead` and
+/// `attachedReader`, `lead` as a member of the project's `participants`, and the membership of what
+/// is linked at `stepLead`. Nothing while the step has no project or its project no rooms. Returns
+/// how many objects it created.
+pub(crate) fn build_step(sys: &dyn Host, id: &str) -> Result<usize, String> {
+    let Some(s) = get_live(sys, id)? else {
+        return Ok(0);
+    };
+    let Some(project) = one_ref(&s, "stepProject") else {
+        return Ok(0);
+    };
+    let Some(p) = get_live(sys, &project)? else {
+        return Ok(0);
+    };
+    let (Some(project_room), Some(project_read)) =
+        (one_ref(&p, "room"), one_ref(&p, "attachedRoom"))
+    else {
+        return Ok(0);
+    };
+    let name = attr_str(&s, STEP, "name").unwrap_or(id).to_string();
+    let mut created = 0;
+    let room = match one_ref(&s, "room") {
+        Some(r) => r,
+        None => {
+            created += 1;
+            new_room(sys, &name, &project_room, "projects:Step.room", id)?
+        }
+    };
+    let read = match one_ref(&s, "attachedRoom") {
+        Some(r) => r,
+        None => {
+            created += 1;
+            new_room(sys, &name, &project_read, "projects:Step.attachedRoom", id)?
+        }
+    };
+    let (lead, fresh) = ensure_group(sys, id, LEAD, &room)?;
+    if fresh {
+        created += 1;
+    }
+    let ops = missing_assignments(
+        sys,
+        &[
+            (PROFILE_LEAD, room.as_str(), lead.as_str(), fresh),
+            (PROFILE_ATTACHED_READER, read.as_str(), lead.as_str(), fresh),
+        ],
+    )?;
+    created += ops.len() / 2;
+    if !ops.is_empty() {
+        sys.order(&Value::Array(ops))?;
+    }
+    if let Some(participants) = find_group(sys, &project, PARTICIPANTS)?
+        && ensure_member(sys, &participants, &lead, &project_room)?
+    {
+        created += 1;
+    }
+    for who in all_ends(sys, id, "stepLead")? {
+        if ensure_member(sys, &lead, &who, &room)? {
+            created += 1;
+        }
+    }
+    Ok(created)
+}
+
+/// The block `archived` at the project room for `participants` while the project is archived, and
+/// none otherwise.
+fn settle_archive_block(sys: &dyn Host, id: &str) -> Result<(), String> {
+    let Some(p) = get_live(sys, id)? else {
+        return Ok(());
+    };
+    let (Some(room), Some(participants)) =
+        (one_ref(&p, "room"), find_group(sys, id, PARTICIPANTS)?)
+    else {
+        return Ok(());
+    };
+    let blocks: Vec<String> = assignments(sys, &participants)?
+        .into_iter()
+        .filter(|(_, profile, r)| profile == PROFILE_ARCHIVED && *r == room)
+        .map(|(a, _, _)| a)
+        .collect();
+    if archived(&p) && blocks.is_empty() {
+        sys.order(&Value::Array(assignment_ops(
+            "a",
+            PROFILE_ARCHIVED,
+            &room,
+            &participants,
+        )))?;
+    } else if !archived(&p) && !blocks.is_empty() {
+        sys.order(&Value::Array(
+            blocks
+                .iter()
+                .map(|a| json!({ "op": "delete", "id": a }))
+                .collect(),
+        ))?;
+    }
+    Ok(())
+}
+
+/// The membership of `other` in the group `role` of `owner` after a link (`true`) or an unlink at
+/// the end that feeds the group. Nothing while the group does not exist (yet).
+fn settle_member(
+    sys: &dyn Host,
+    owner: &str,
+    role: &str,
+    other: &str,
+    linked: bool,
+) -> Result<(), String> {
+    let Some(group) = find_group(sys, owner, role)? else {
+        return Ok(());
+    };
+    if linked {
+        // hooks run right after each operation: an unlink later in the same order ends it again
+        let room = get_live(sys, &group)?
+            .and_then(|g| room_of(&g))
+            .ok_or("group has no room")?;
+        ensure_member(sys, &group, other, &room)?;
+    } else {
+        end_member(sys, &group, other)?;
+    }
+    Ok(())
+}
+
+/// Hook `settleAccess` (phase `after`, as the carrier), by trigger:
+/// - a project created: it must be created directly in `projects`; then its rooms, groups and
+///   assignments (`build_project`);
+/// - a project updated: the block `archived` follows its status;
+/// - a link or unlink at `projectMembers`, `projectManager` or `stepLead`: one membership in
+///   `members`, `manager` or the step's `lead`;
+/// - a step linked to a project: on its first project the step's rooms, group and assignments
+///   (`build_step`), on a later one `lead` joins the new project's `participants`;
+/// - a step unlinked from a project: `lead` leaves that project's `participants`.
+pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = hook_id(params)?;
+    let sys = host.system()?;
+    let on = params["on"].as_str().unwrap_or("");
+    let end = params["end"].as_str().unwrap_or("");
+    let other = param_str(params, "other");
+    match (params["type"].as_str(), on, end, other) {
+        (Some(PROJECT), "create", _, _) => {
+            let Some(p) = get_live(sys.as_ref(), id)? else {
+                return Ok(json!({}));
+            };
+            let projects = need_module_room(sys.as_ref(), ROOM_PROJECTS)?;
+            if own_rooms(&p) != vec![projects.clone()] {
+                return Err(foreign_room(
+                    id,
+                    own_rooms(&p).first().map(String::as_str).unwrap_or(""),
+                    "create a project directly in the room projects, or use createProject",
+                ));
+            }
+            build_project(sys.as_ref(), id)?;
+        }
+        (Some(PROJECT), "update", _, _) => settle_archive_block(sys.as_ref(), id)?,
+        (Some(PROJECT), "link" | "unlink", "projectMembers" | "projectManager", Some(other)) => {
+            let role = if end == "projectMembers" {
+                MEMBERS
+            } else {
+                MANAGER
+            };
+            settle_member(sys.as_ref(), id, role, other, on == "link")?;
+        }
+        (Some(STEP), "link" | "unlink", "stepLead", Some(other)) => {
+            settle_member(sys.as_ref(), id, LEAD, other, on == "link")?;
+        }
+        (Some(STEP), "link", "stepProject", Some(project)) => {
+            let Some(s) = get_live(sys.as_ref(), id)? else {
+                return Ok(json!({}));
+            };
+            if one_ref(&s, "room").is_none() {
+                build_step(sys.as_ref(), id)?;
+            } else if let Some(lead) = find_group(sys.as_ref(), id, LEAD)? {
+                settle_member(sys.as_ref(), project, PARTICIPANTS, &lead, true)?;
+            }
+        }
+        (Some(STEP), "unlink", "stepProject", Some(project)) => {
+            if let Some(lead) = find_group(sys.as_ref(), id, LEAD)? {
+                settle_member(sys.as_ref(), project, PARTICIPANTS, &lead, false)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(json!({}))
+}
+
+/// Hook `guardDelete` (phase `before`, delete of a project or step): refuses while the project's
+/// `participants` or the step's `lead` exists. The module's operations delete that group first;
+/// anyone else deleting past them would leave rooms, groups and assignments without their project.
+pub fn guard_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = hook_id(params)?;
+    let sys = host.system()?;
+    let (role, operation) = match params["type"].as_str() {
+        Some(PROJECT) => (PARTICIPANTS, "removeProject"),
+        Some(STEP) => (LEAD, "removeStep"),
+        _ => return Ok(json!({})),
+    };
+    if find_group(sys.as_ref(), id, role)?.is_some() {
+        return Err(error(
+            "projects.use_operation",
+            "projects and steps are deleted through the module's operations",
+            json!({ "id": id, "operation": format!("projects:{operation}") }),
+            &format!("call {operation}; it removes the rooms, groups and assignments as well"),
+        ));
+    }
+    Ok(json!({}))
+}
+
+/// The groups `account` belongs to, directly or through groups it belongs to (at most
+/// `MAX_GROUPS`), the account itself first.
+fn carriers_of(sys: &dyn Host, account: &str) -> Result<Vec<String>, String> {
+    let mut seen = vec![account.to_string()];
+    let mut queue = VecDeque::from([account.to_string()]);
+    while let Some(c) = queue.pop_front() {
+        for m in all_ends(sys, &c, "groupMemberships")? {
+            let Some(g) = get_live(sys, &m)?.and_then(|v| one_ref(&v, "group")) else {
+                continue;
+            };
+            if !seen.contains(&g) {
+                if seen.len() > MAX_GROUPS {
+                    return Err(error(
+                        "projects.too_many_groups",
+                        "the account belongs to more groups than the module looks through",
+                        json!({ "max": MAX_GROUPS }),
+                        "ask the tenant administrator to simplify the groups",
+                    ));
+                }
+                seen.push(g.clone());
+                queue.push_back(g);
+            }
+        }
+    }
+    Ok(seen)
+}
+
+/// Whether one of `carriers` holds the profile `profile` (at any room).
+fn holds(sys: &dyn Host, carriers: &[String], profile: &str) -> Result<bool, String> {
+    for c in carriers {
+        if assignments(sys, c)?.iter().any(|(_, p, _)| p == profile) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `account` is named at `projectManager` of the project, belongs to a group named there
+/// (also through groups), or holds `projects:admin`. Read as the carrier on the state of the open
+/// order: rights the order itself grants do not count for the caller until it ends.
+pub(crate) fn manages(sys: &dyn Host, account: &str, project: &str) -> Result<bool, String> {
+    let carriers = carriers_of(sys, account)?;
+    let named = all_ends(sys, project, "projectManager")?;
+    Ok(named.iter().any(|m| carriers.contains(m)) || holds(sys, &carriers, PROFILE_ADMIN)?)
+}
+
+/// Whether `account` belongs to the project's group `manager` (also through groups), or holds
+/// `projects:admin`. Unlike `may`, this holds in an archived project as well, where the block
+/// stops every participant from writing.
+pub(crate) fn manager_or_admin(
+    sys: &dyn Host,
+    account: &str,
+    project: &str,
+) -> Result<bool, String> {
+    let carriers = carriers_of(sys, account)?;
+    if let Some(g) = find_group(sys, project, MANAGER)?
+        && carriers.contains(&g)
+    {
+        return Ok(true);
+    }
+    holds(sys, &carriers, PROFILE_ADMIN)
+}
+
+/// The manager rule, on the end state of an order that created the project (phase `commit`): the
+/// caller must manage it (`manages`).
+pub(crate) fn check_manager_rule(
+    host: &dyn Host,
+    sys: &dyn Host,
+    project: &str,
+) -> Result<(), String> {
+    if get_live(sys, project)?.is_none() || manages(sys, &host.me(), project)? {
+        return Ok(());
+    }
+    Err(error(
+        "projects.not_permitted",
+        "a new project names its creator, or a group of the creator, as its manager",
+        json!({ "id": project, "art": "manage" }),
+        "name yourself or one of your groups at projectManager; an administrator of projects may name anyone",
+    ))
+}

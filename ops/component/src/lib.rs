@@ -28,8 +28,16 @@ fn parse(text: Result<String, String>) -> Result<Value, String> {
 }
 
 impl Host for Kernel<'_> {
+    fn me(&self) -> String {
+        self.conn().me()
+    }
+
     fn get(&self, id: &str) -> Result<Value, String> {
         parse(self.conn().get(id))
+    }
+
+    fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
+        parse(self.conn().query(t, &filter.to_string()))
     }
 
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
@@ -52,7 +60,7 @@ impl Host for Kernel<'_> {
     }
 
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
-        self.conn().may(id, art)
+        self.conn().may(id, art, None)
     }
 
     fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String> {
