@@ -55,10 +55,13 @@ test("blocks only in the profile archived, and the module account blocks nothing
   assert.ok(byName.system.rights.every((r) => r.sign === "+"));
 });
 
-test("rights name rooms of the module or the root, includes name existing profiles", () => {
+test("rights name rooms of the module or the root, includes name existing profiles, qualified", () => {
   for (const p of profiles) {
     for (const r of p.rights) assert.ok(r.room === undefined || r.room === "root" || rooms.includes(r.room), `${p.name}: room ${r.room}`);
-    for (const i of p.includes ?? []) assert.ok(byName[i], `${p.name} includes ${i}`);
+    for (const i of p.includes ?? []) {
+      assert.ok(i.startsWith("projects:"), `${p.name} includes ${i}: name it with the namespace`);
+      assert.ok(byName[i.slice("projects:".length)], `${p.name} includes ${i}`);
+    }
   }
 });
 

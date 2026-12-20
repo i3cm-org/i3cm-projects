@@ -12,10 +12,6 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef } from "@
 export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.5.0", minKernel: "0.12.4" };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached"];
 
-const docsAndTasks = ["dms:Document", "tasks:Task", "tasks:Deadline"];
-const readable = ["dms:Document", "dms:Rendition", "dms:Image", "tasks:Task", "tasks:Deadline"];
-const plan = ["projects:Project", "projects:Step", "projects:Dependency"];
-
 /*
  * The profiles member, manager, lead, planReader, attachedReader and archived name no room and are
  * assigned only by the module's account (hook settleAccess), at a project room, step room or read
@@ -31,18 +27,18 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["write"], types: ["projects:Project"] },
     { sign: "+", art: ["create", "write"], types: ["projects:Step", "projects:Dependency"] },
     { sign: "+", art: ["delete"], types: ["projects:Dependency"] },
-    { sign: "+", art: ["create", "write"], types: docsAndTasks } ] },
+    { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"] } ] },
   /** Writes the step and creates and writes documents and tasks in its room. Assigned to the group `lead` at the step room. */
   { name: "lead", assign: "data", rights: [
     { sign: "+", art: ["read"], types: ["*"] },
     { sign: "+", art: ["write"], types: ["projects:Step"] },
-    { sign: "+", art: ["create", "write"], types: docsAndTasks } ] },
+    { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"] } ] },
   /** Reads the plan of the project, nothing else. Assigned to the group `participants`. */
   { name: "planReader", assign: "data", rights: [
-    { sign: "+", art: ["read"], types: plan } ] },
+    { sign: "+", art: ["read"], types: ["projects:Project", "projects:Step", "projects:Dependency"] } ] },
   /** Reads the documents and tasks attached to a project or step. Assigned at its read rooms. */
   { name: "attachedReader", assign: "data", rights: [
-    { sign: "+", art: ["read"], types: readable } ] },
+    { sign: "+", art: ["read"], types: ["dms:Document", "dms:Rendition", "dms:Image", "tasks:Task", "tasks:Deadline"] } ] },
   /** Nobody taking part writes, creates or deletes in an archived project. Assigned to `participants` while archived. */
   { name: "archived", assign: "data", rights: [
     { sign: "block", art: ["write", "create", "delete"], types: ["*"] } ] },
@@ -50,11 +46,11 @@ export const profiles: ProfileDef[] = [
   { name: "directory", rights: [
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
   /** Creates projects. The module refuses one that does not name the caller or one of its groups as manager. */
-  { name: "planner", includes: ["directory"], rights: [
+  { name: "planner", includes: ["projects:directory"], rights: [
     { sign: "+", art: ["create"], types: ["projects:Project"], room: "projects" } ] },
   /** Administers every project of the tenant. Deletes projects and steps only through the operations. */
-  { name: "admin", includes: ["directory"], rights: [
-    { sign: "+", art: ["read", "write", "create"], types: plan, room: "projects" },
+  { name: "admin", includes: ["projects:directory"], rights: [
+    { sign: "+", art: ["read", "write", "create"], types: ["projects:Project", "projects:Step", "projects:Dependency"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:Dependency"], room: "projects" },
     { sign: "+", art: ["read"], types: ["base:Room"], room: "projects" } ] },
   /**
@@ -69,8 +65,8 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read", "place", "remove"], types: ["*"], room: "projects" },
     { sign: "+", art: ["create", "write", "delete", "place", "remove"], types: ["base:Room"], room: "projects" },
     { sign: "+", art: ["grant"], types: ["base:Group", "base:GroupMembership", "base:Assignment"], room: "projects" },
-    { sign: "+", art: ["create", "write", "delete"], types: plan, room: "projects" },
-    { sign: "+", art: ["create", "write"], types: docsAndTasks, room: "projects" },
+    { sign: "+", art: ["create", "write", "delete"], types: ["projects:Project", "projects:Step", "projects:Dependency"], room: "projects" },
+    { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects" },
     { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
 ];
 
@@ -80,15 +76,11 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] }
 /**
  * Placement rules, applied by the kernel as the module's account at the end of every order:
  * - stepInRoom: a step lies in its step room as well;
- * - attachedDocument, attachedTask: a document or task whose `concerns` names a project or step
- *   lies in its read room as well, until the link ends;
  * - archiveProject: the room of an archived project hangs below `projects/archive`, otherwise
  *   below `projects`.
  */
 export const placements = [
   { name: "stepInRoom", type: "projects:Step", on: "room", action: "place", target: "room", fallback: "@projects" },
-  { name: "attachedDocument", type: "dms:Document", on: "concerns", action: "place", target: "concerns.attachedRoom", fallback: "@projects/attached" },
-  { name: "attachedTask", type: "tasks:Task", on: "concerns", action: "place", target: "concerns.attachedRoom", fallback: "@projects/attached" },
   { name: "archiveProject", type: "projects:Project", on: "status", is: ["archived"], action: "reparent", room: "room", target: "@projects/archive", fallback: "@projects" },
 ];
 
@@ -100,32 +92,41 @@ export const placements = [
  * - createProject, addStep, addDependency, moveStep: build the plan; the hook settleAccess builds the
  *   rooms, groups and assignments of a new project or step in the same order.
  * - removeStep, removeProject: refuse while frozen items are attached through concerns, and
- *   removeProject while own content lies only in the project's rooms; then delete in sections
- *   within a write budget (`done: false` asks the caller to call again). removeProject archives
- *   the project first.
- * - fileItem: attaches a document or task to a project or step and places it in its room.
+ *   removeProject while own content lies only in the project's rooms; these checks and then the
+ *   deletion run in sections within a budget of reads and writes (`done: false` asks the caller to
+ *   call again). removeProject archives the project once the checks pass, before it deletes.
+ * - fileItem: attaches a document or task to a project or step and places it in its room; a
+ *   frozen item it links at `attachments` instead. A link at `concerns` alone places nothing.
  * - reopenProject takes a project out of the archive.
  * - repairAccess (projects:admin): full reconciliation of a project's rooms, groups, memberships,
  *   assignments and placements in sections, or counts what it would change; without a project it
  *   counts across the tenant.
  * Hook handlers (hookOnly):
  * - settleAccess: the rooms, groups, memberships and assignments a single change needs.
- * - settleAttachments: keeps a placement of its own in the read room for an item linked at
- *   `attachments`, beside the placement of the rule of `concerns`, and ends only its own on unlink.
+ * - settleAttachments: places an item linked at `attachments` in the read room of the project or
+ *   step, a placement of the module's own, and ends only that placement on unlink.
  * - checkSchedule: on the end state, dates, dependencies, rooms and placements, and the manager rule.
  * - onStepDone, settleProject: progress of a done step and project status from the steps.
  * - guardDelete refuses deleting a project or step past the module's operations.
  * - upgradeAccess (lifecycle upgrade): full reconciliation of every project, in sections.
  */
-const op = (name: string): OperationDef => ({ name, impersonates: ["system"] });
-const humanOp = (name: string): OperationDef => ({ name, impersonates: ["system"], humanOnly: true });
-const hookOp = (name: string): OperationDef => ({ name, impersonates: ["system"], hookOnly: true });
 export const operations: OperationDef[] = [
-  humanOp("createProject"), humanOp("addStep"), op("addDependency"), humanOp("moveStep"),
-  humanOp("removeStep"), humanOp("removeProject"), op("fileItem"), humanOp("reopenProject"),
-  humanOp("repairAccess"),
-  hookOp("settleAccess"), hookOp("settleAttachments"), hookOp("checkSchedule"), hookOp("onStepDone"),
-  hookOp("settleProject"), hookOp("guardDelete"), hookOp("upgradeAccess"),
+  { name: "createProject", impersonates: ["system"], humanOnly: true },
+  { name: "addStep", impersonates: ["system"], humanOnly: true },
+  { name: "addDependency", impersonates: ["system"] },
+  { name: "moveStep", impersonates: ["system"], humanOnly: true },
+  { name: "removeStep", impersonates: ["system"], humanOnly: true },
+  { name: "removeProject", impersonates: ["system"], humanOnly: true },
+  { name: "fileItem", impersonates: ["system"] },
+  { name: "reopenProject", impersonates: ["system"], humanOnly: true },
+  { name: "repairAccess", impersonates: ["system"], humanOnly: true },
+  { name: "settleAccess", impersonates: ["system"], hookOnly: true },
+  { name: "settleAttachments", impersonates: ["system"], hookOnly: true },
+  { name: "checkSchedule", impersonates: ["system"], hookOnly: true },
+  { name: "onStepDone", impersonates: ["system"], hookOnly: true },
+  { name: "settleProject", impersonates: ["system"], hookOnly: true },
+  { name: "guardDelete", impersonates: ["system"], hookOnly: true },
+  { name: "upgradeAccess", impersonates: ["system"], hookOnly: true },
 ];
 export const hooks: HookDef[] = [
   { type: "projects:Project", on: "create", phase: "after", op: "settleAccess" },
@@ -173,4 +174,8 @@ export const filters: Record<string, FilterDef> = {
   doneSteps: { type: "projects:Step", where: "status = 'done'" },
   closedSteps: { type: "projects:Step", where: "status in ('done', 'cancelled')" },
   archivedProjects: { type: "projects:Project", where: "status = 'archived'" },
+  /** Projects with a step that is planned or active; the hook settleProject asks it for one project. */
+  withOpenSteps: { type: "projects:Project", where: "steps.status in ('planned', 'active')" },
+  /** Projects with a step that is done; the hook settleProject asks it for one project. */
+  withDoneSteps: { type: "projects:Project", where: "steps.status = 'done'" },
 };
