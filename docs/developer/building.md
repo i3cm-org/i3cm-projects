@@ -45,6 +45,9 @@ budget, and the lifecycle hook `upgradeAccess` is driven over its sections the w
 (`more`, `state`, `section`). One test reads `i3cm/module.ts` and checks that every operation the
 manifest declares is known to the code.
 
+What only a real kernel can show (cascades, placements, locks, lifecycle sections, rights) is
+listed as a test plan in [runtime-checks.md](runtime-checks.md).
+
 The tests of the browser code and of the manifest run without a browser, on Node 22.18 or later, which runs the
 TypeScript sources directly. `I3CM_BASE` is the base checkout; the frame's module `@i3cm/ui` and
 the test helpers come from there:

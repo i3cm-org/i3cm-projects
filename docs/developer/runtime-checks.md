@@ -1,0 +1,361 @@
+# Runtime checks on a real kernel
+
+This is the test plan for running `projects` 0.5.0 on a real kernel. The unit tests in
+`ops/logic/src/tests.rs` already cover the logic against an in-memory stand-in for the kernel (see
+[building.md](building.md#testing)). This plan names what only a real kernel can show: what its
+cascades cost, how its placements, locks and lifecycle sections behave, and whether the rights
+come out as planned.
+
+## Setup
+
+- Kernel v0.12.8 with its embedded PostgreSQL.
+- The bundled modules `tasks` 0.6.0 and `dms` 0.5.4.
+- `projects` 0.5.0: a package built and packed from the branch `build-0.5.0` as described in
+  [building.md](building.md). It is unsigned; the kernel must accept unsigned packages.
+
+Accounts and assignments. All persons hold `projects:directory` unless stated.
+
+| Account | Kind | Assignments and role in the fixture |
+|---|---|---|
+| `owner` | person | `projects:planner`; manager of project P |
+| `second` | person | `projects:planner`; manager of project Q, member of P |
+| `mem` | person | member of P |
+| `lead1` | person | lead of step S1 |
+| `lead2` | person | lead of step S2 |
+| `outsider` | person | no relation to any project |
+| `padmin` | person | `projects:admin` at the module room `projects`; takes part in no project |
+| `tadmin` | person | the kernel's tenant administrator |
+| `nodir` | person | `projects:planner` without `projects:directory` |
+| `agent` | agent account | `projects:planner`; for the person-only checks |
+| `drone` | drone | `projects:planner`; for the person-only checks |
+
+Fixture: project P created by `owner` (manager `owner`, members `mem` and `second`), with steps S1
+(lead `lead1`) and S2 (lead `lead2`) and the dependency S1 → S2. Project Q created by `second`. Each
+check starts from this fixture unless it says otherwise.
+
+Operations are called with `POST /v1/modules/projects/ops/<name>`. A "plain order" is an order sent
+to the kernel directly, not through an operation of the module.
+
+When a check fails, report the order (or the operation call with its parameters), the full answer
+and the kernel log for that order.
+
+## Priority checks
+
+These four feed open questions about the kernel. Run them first.
+
+### R1. Write budget, weights and the kernel's section cap
+
+The module stops each call or section before a budget of 50 writes. It estimates the cost of its
+writes with fixed weights: deleting a step counts 10 plus 3 for its lead, a dependency 1, a moved
+placement or room 1, the last call of `removeProject` 16 plus 3 per member or manager. The repair
+and the upgrade count each operation 1, each read 0.1 and each piece of work looked at 0.2. These
+are estimates. The kernel allows at most 10 000 sections per lifecycle hook and run
+(`module.too_many_sections`).
+
+Steps:
+
+1. Create a project with 500 steps, each with a lead, and 499 dependencies (a chain).
+2. Measure `archive` (set `status = archived`) and `reopenProject`, `addStep` and one change of
+   `projectMembers`, each on this project.
+3. Call `removeProject` on it, then again with `cursor: "continue"` until `done: true`.
+4. Build a second tenant with 60 projects, one of them with 500 steps, and make the project
+   access need work (for example delete the group `lead` of many steps by hand). Upgrade the module
+   so that the lifecycle hook `upgradeAccess` runs (install a repack of the same build with a higher
+   version, or use the harness's own way to trigger the upgrade hook).
+5. While the upgrade runs, call any operation of the module, and an operation of `tasks`.
+
+Record for each call or section: the number of calls or sections, `removedSteps`,
+`removedDependencies`, the writes the kernel counted for the order (including cascades), and the
+time.
+
+Expected:
+
+- Archive and `reopenProject` each make one assignment change in the module and take less than
+  2 s, including the move of the room subtree. `addStep` and the member change take less than 2 s.
+- `removeProject` takes several calls; no call takes more than 5 s; every call stays within the
+  budget as the kernel counts it; every state between two calls is readable and valid (an
+  archived project with fewer steps).
+- The upgrade runs in sections, none longer than 10 s; the large project spreads over several
+  sections; the number of sections stays well below 10 000.
+- During the upgrade, operations of `projects` answer `module.upgrade_pending`; `tasks` works.
+
+Report the measured numbers even when everything passes: they fix the budget and the weights.
+
+### R2. `remove` beside a rule's placement
+
+An item can lie in a read room twice: once placed by the placement rule of `concerns` (origin
+`rule`) and once by the hook `settleAttachments` (origin `own`), when it is also linked at the
+project's `attachments`. The module expects that the kernel's `remove` ends only the ordinary
+placement and leaves the rule's.
+
+Steps:
+
+1. `mem` creates document D in the room `dms` and sets its `concerns` to P. D now lies in P's read
+   room by the rule.
+2. `owner` links D at `P.attachments`. Check with `get` that D has two placements in the read
+   room, one `rule`, one `own`.
+3. `mem` unlinks `concerns`.
+4. Restore both links. `owner` unlinks D from `attachments`.
+
+Expected: after step 3, D still lies in the read room (origin `own`), and `mem` and `second` still
+read it. After step 4, D still lies in the read room (origin `rule`). Each unlink ends exactly one
+placement.
+
+### R3. Upgrade with one project whose order is refused
+
+The upgrade hook skips a project that fails before anything is written for it. A refused order is
+different: the kernel aborts the whole order of the section, so the hook stops and answers
+`projects.upgrade_failed` with `params.project`, `params.step`, `params.position`,
+`params.errorId` and the whole error in `params.cause`.
+
+Steps: build a stock of several projects where the upgrade must write for one of them, and make
+the kernel refuse that write (for example a lock held by a person on the object the hook writes).
+Run the upgrade.
+
+Expected today: the hook ends with `projects.upgrade_failed` naming that project and position.
+
+Record what the kernel then does with the upgrade: whether it stays open, whether the module is
+usable, whether the other projects were reconciled, and whether a second run after the cause is
+mended starts from the beginning and creates nothing twice. This feeds a wish to the kernel: to
+let a lifecycle hook skip one project instead of failing the run.
+
+### R4. More than 500 child rooms below `projects`
+
+Steps: as `tadmin`, create 600 rooms directly below the module room `projects` that are no
+project's room. As `padmin`, call `repairAccess` without `project`, repeating with `cursor` until
+`done: true`. Add up the counts.
+
+Expected: nothing is written. `orphanRooms` counts at most 500 of these rooms, because the module
+looks at the first 500 child rooms the kernel lists. Record the number reported. This feeds a wish
+to the kernel for paging through child rooms.
+
+## Acceptance cases
+
+Each case is: action → expected. "Plain order" means not through an operation. Cases marked
+"unit tests, skip" are covered by the unit tests and cannot be seen from outside.
+
+### Create and roles
+
+- C1. `owner` calls `createProject` naming `owner` as manager → project room, read room and the
+  three groups `members`, `manager`, `participants`; the project lies only in its project room;
+  `owner` writes P, `mem` reads it, `outsider` gets 404.
+- C2. `owner` creates a project (a) with `mem` as manager, (b) with a group `owner` is not in,
+  (c) with a group `owner` is in; (a) and (b) also as plain orders → (a), (b)
+  `projects.not_permitted` and nothing is left; (c) works. `padmin` may do all three.
+- C3. `second` creates a project by plain order inside P's project room → `projects.foreign_room`,
+  nothing is left.
+- C4. Person only: `agent` and `drone` call `createProject`; an agent with write on P calls
+  `addStep`, `moveStep`, `removeStep`, `removeProject`, `reopenProject` → `operation.human_only`
+  each time. An agent invited by `owner` links `outsider` at `P.projectMembers` in a plain order →
+  refused by the hook with `grant.reserved`; `outsider` is no member. `addDependency` and
+  `fileItem` work for an agent with enough rights.
+- C5. `owner` calls `addStep` with lead `lead1` → step room, read room, group `lead` with `lead1`,
+  `lead` in `participants`; the step lies in the project room and the step room. `mem` gets
+  `projects.not_permitted`.
+- C6. Structure at the first link of a step (order of `stepProject` and `stepLead`, group names
+  per project) → unit tests, skip.
+- C7. `tadmin` deletes P's group `participants`. `owner` calls `addStep` on P; `second` moves a
+  step from Q to P with `moveStep` → both `projects.group_missing` with `params.project` and
+  `params.group`, nothing written. After `padmin` runs `repairAccess` for P, both work.
+- C8. `lead1` loads P in the Gantt → reads the project, both steps and S1 → S2; moves S1; moving
+  S2 gives `rights.denied`; cannot change P.
+- C9. `lead1` changes `lag` of S1 → S2, changes a dependency whose successor is S1, and deletes
+  one → all refused (`projects.not_permitted` or `rights.denied`). `owner` may.
+- C10. In S2's step room lie a task, a document with an image and a sub-room → `lead1` reads and
+  writes in S1's step room; in S2's he reads none of it (404) and creates nothing; he still reads
+  S1 → S2.
+- C11. A document without `concerns` in P's project room, a `dms:Image` in a step room → `mem`
+  reads both, writes neither.
+- C12. `owner` writes a document and a task with a deadline in a step room → works; the rendition
+  is refused (`rights.denied`); the document's image works.
+- C13. `mem` and `owner` try `move`, `place`, `remove` on a document in P's project room →
+  `rights.denied`.
+- C14. `tadmin` takes a document out of P's project room (it still lies elsewhere) → `mem` no
+  longer reads it.
+
+### Appointing
+
+- C15. `owner` unlinks `mem` from `projectMembers` → `mem` reads neither P, its step rooms nor
+  anything attached.
+- C16. `owner` hands `projectManager` to `second` (unlink `owner` and link `second` in one order)
+  → `second` writes P, `owner` does not and cannot take it back.
+- C17. `tadmin` assigns the profile `manager` to `outsider` at P's project room, without
+  membership in the group `manager`. `outsider` in plain orders links himself at
+  `projectMembers`, takes `projectManager` (unlink and link in one order), unlinks `mem`, takes
+  `stepLead` of S1 → each time `projects.not_permitted` with `params.art: "appoint"`; no
+  membership starts or ends. `mem` may set a step's lead only where he writes the step. `padmin`
+  may do all of it; an account with `projects:admin` only as a masked copy, or at a room beside
+  P, may not. Project R whose group `manager` is empty: `outsider` with write on R makes himself
+  manager.
+- C18. `owner` hands `stepLead` of S1 to `lead2` → `lead2` writes S1 and reads its step room;
+  `lead1` reads neither the step room nor the plan.
+- C19. Hand-over by the lead: (a) P without `leadMayHandOver`: `lead1` hands S1 to `lead2` →
+  `projects.not_permitted` with `art: "appoint"`, `lead1` stays in `lead`. (b) `owner` sets
+  `P.leadMayHandOver = true`; `lead1` cannot set it (`rights.denied`). `lead1` hands S1 to `lead2`
+  (unlink and link in one order) → works; `lead2` is in `lead`, `lead1` is not, reads neither step
+  room nor plan, and cannot take S1 back. (c) With the flag set, `lead1` hands over S2 → refused.
+  (d) `createProject` with `leadMayHandOver: true` sets it; a non-boolean value gives
+  `projects.bad_params`.
+- C20. A group G with `outsider` linked at `projectMembers` → `outsider` reads P; removed from G,
+  he no longer reads it, and nothing is written on P.
+- C21. `nodir`, manager of his own project, tries to add `mem` as member and to name a lead; a lead
+  without `projects:directory` in a project with `leadMayHandOver = true` tries to hand over →
+  all refused (404 at the carrier); with `projects:directory` they work.
+
+### Foreign rooms
+
+- C22. `second` links `Q.room` or `Q.attachedRoom` to a room of P, also together with an `update`
+  and with a room created in the same order; `tadmin` tries the same → refused by the kernel with
+  `placement.end_reserved`.
+- C23. The module's own rule against a carrier's order doing the same → unit tests, skip.
+- C24. `owner` creates a step by plain order directly in S1's step room → `projects.foreign_room`.
+- C25. A new dependency lies in the successor's project room only → unit tests, skip.
+
+### Moving steps
+
+- C26. `second` is manager of P and Q (through a group with `owner`); S1 has no dependency.
+  `moveStep` S1 to Q → step room and read room hang below Q; S1 no longer lies in P's project
+  room; members of Q read the step room's content, members of P no longer do; `lead1` reads Q's
+  plan, not P's. With a dependency: `projects.schedule_violated`.
+- C27. As C26, then `owner` alone becomes P's manager again → `owner` neither reads nor writes S1.
+- C28. `owner` (only P) calls `moveStep` to Q; `lead1` and `second` relink `stepProject` in plain
+  orders → `projects.not_permitted`; `rights.denied` for both plain orders.
+- C29. Order of the operations inside `moveStep`, a step placed only through its project,
+  `lead` leaving and joining `participants` → unit tests, skip.
+
+### Attaching and placing
+
+- C30. `mem` sets `concerns` of his document D in `dms` to S1 → D also lies in S1's read room;
+  `lead1`, `owner` and `second` read D, `lead2` does not; nobody of P except `mem` writes D; the
+  kernel reports at least one movement. The same with a task with a deadline.
+- C31. `tadmin` tries `remove` on the rule's placement → `placement.owned`. Then `mem` unlinks
+  `concerns` → the placement is gone, `lead1` no longer reads D.
+- C32. `outsider` sets `concerns` of his document to P → 404.
+- C33. `fileItem`: (a) `owner` with D (write from `dms`) to P → D lies in the project room, the
+  read room and still in `dms`; every manager of P writes D; `placed: true`. (b) `lead1` with his
+  own document to S1 → placed in the step room. (c) `owner` without write on the item →
+  `projects.not_permitted`. (d) `owner` with a document in Q's room attached to P → she reads it,
+  does not write it.
+- C34. A mail (a document that also carries the mail type), document part writable by `owner`;
+  `fileItem` to P → `placed: false, reason: "subtype"`; the mail is not in the project room; `mem`
+  reads the mail part by no path. The same mail where `owner` cannot read the mail part and that
+  lies outside `projects` → also `reason: "subtype"`.
+- C35. Frozen items: mail M frozen and not linked; document D3 with `concerns` to P, then frozen.
+  `fileItem` M to P → linked at `P.attachments`, M lies in the read room, `mem` reads the document
+  part, `reason: "frozen"`; read on M is enough for `owner`. `fileItem` D3 →
+  `{linked: false, placed: false, reason: "frozen"}`, `P.attachments` stays without D3, D3 stays in
+  the read room. `mem` cannot set `attachments`. `owner` links at `attachments` an object of which
+  she cannot read one of the five readable types → `projects.not_permitted`.
+- C36. Attachments on a step before and after `stepProject` is linked → unit tests, skip. Both
+  links on one item → priority check R2.
+
+### Removal
+
+- C37. A task lying only in S2's step room; `owner` calls `removeStep` S2 → the task lies in the
+  project room; step, dependency, step room, read room and group `lead` are gone; `moved` is 1. A
+  document lying only in S2's read room → afterwards it lies directly in `projects/attached`, not
+  in the project room; nobody taking part reads it; `repairAccess` counts it in `strandedItems`.
+- C38. `owner` calls `removeStep` S1 → S1 → S2 is gone, S2 is unchanged. A step with 120
+  dependencies (60 on each side) → several calls until `done`; the step disappears only in the
+  last; each earlier answer has `done: false, cursor: "continue"`; the `removedDependencies` add
+  up to 120. A first call with an outdated version in `expectVersions` → `version.changed`,
+  nothing written. A follow-up call with `cursor` and the same `expectVersions` works.
+  `cursor: "x"` → `projects.bad_params`.
+- C39. D3 attached to P through `concerns`, a frozen document attached to S1. `removeProject` P,
+  `removeStep` S1 → both `projects.has_frozen_items` with the list; nothing written. A frozen
+  item attached only through `attachments` does not hinder.
+- C40. `mem` holds a delete lock on S1, then a write lock on S1 → S2. `owner` calls `removeStep`,
+  `removeProject` → the kernel's `lock.held`. (There is no pre-check for locks and no
+  `breakLocks`; skip that part.)
+- C41. A project without frozen attachments, (a) with a document lying only in the project room,
+  (b) with one lying only in the read room, (c) with neither → (a), (b) `projects.rooms_not_empty`,
+  the project is not archived; (c) the first call answers `{done: false, archived: true,
+  cursor: "continue", previousStatus: "active"}` and deletes nothing; after the last call project,
+  steps, all rooms, groups and assignments are gone; attached documents of other rooms remain
+  without a placement in the module.
+- C42. `owner`, `padmin` and `tadmin` delete P and S1 by plain order → `owner` and `padmin`
+  `rights.denied`; `tadmin` `projects.use_operation` naming the operation; nothing written, all
+  rights as before. `owner` deletes a dependency by plain order → allowed.
+- C43. `removeProject` on a project with 60 steps; after the second call `mem` takes a delete lock
+  on a remaining step → the third call gives `lock.held`; the project is archived, readable, with
+  fewer steps; nobody taking part writes; after the lock is released the removal runs to `done`.
+  Reopened: after the second call `owner` calls `reopenProject` with `status: previousStatus` → the
+  next call with `cursor` gives `projects.removal_interrupted` and changes nothing; the project is
+  open with fewer steps. A call without `cursor` starts over and archives again.
+
+### Archive
+
+- C44. `owner` sets `status = archived` on P (with D3 attached) → the project room hangs below
+  `projects/archive`; exactly one new assignment; `owner`, `mem`, `lead1` read everything as
+  before; the view `activeProjects` no longer lists P.
+- C45. On archived P: `owner` calls `addStep`, `addDependency`, `removeStep`, `fileItem`,
+  `moveStep` of S1 to Q and of a step from Q to P; `lead1` changes S1 and creates a task in its step
+  room; `owner` writes a document in the project room that also lies in `dms`, where she could write
+  it; `mem` sets `concerns` of his own document to P → all refused except `mem`'s `concerns` (placed
+  in the read room). `padmin` may call `addStep`. `removeProject` gives `projects.has_frozen_items`
+  (D3) for `padmin` and `owner`; on a second archived project without frozen items it works for
+  both. `owner` calls `reopenProject` → room back below `projects`, block gone, rights as before;
+  `mem` gets `projects.not_permitted`.
+- C46. A second account with `projects:admin` that is also a member of archived P → `addStep` and a
+  plain `update` fail; `reopenProject` works, and afterwards everything as for `padmin`.
+- C47. Sample, not proof: 50 times in parallel, `owner` archives P while `second` (second manager
+  through a group) calls `addStep` with lead `lead1` → in no outcome is a step room of P writable
+  for `lead1` while P is archived; no order leaves a half state. Also two concurrent changes of
+  `projectMembers` → afterwards the memberships match the data.
+
+### Upgrade and repair
+
+- C48. Large project and large upgrade → priority check R1.
+- C49. Upgrade with a step that ends before it starts → the upgrade runs through; `failed` is 1;
+  `failedItems` names project, step and the error ID of the schedule rule; after the step is
+  corrected, `repairAccess` for the project ends with `done: true`. A refused order during the
+  upgrade → priority check R3; an error after a piece has written → unit tests, skip.
+- C50. Upgrade from 0.4.0: a stock from `projects` 0.4.0 on a kernel of the 0.11 line (a step moved
+  in 0.4.0, a leftover step room, a project from 0.3 without step rooms, attached documents in
+  `dms`, a document moved by `fileItem`, a project with status `done`), upgraded once with an abort
+  in the hook and a restart → afterwards the stock passes C8 to C12 and C30; the old manager does
+  not write the moved step; the moved document is counted in `legacyFiled` and makes
+  `removeProject` answer `projects.rooms_not_empty`; the planner assignments lost are in the
+  kernel's report. Runs only if the harness can bring a stock from a 0.11 kernel; otherwise skip.
+- C51. `repairAccess` after C50 on each project → `created: 0, ended: 0`; with `count: true` the
+  same numbers and no new version. `tadmin` deletes S1's group `lead` and tries to create a second
+  group with the name of P's group `members` → the kernel refuses the second group (group names
+  are unique per tenant); `repairAccess` creates `lead` with its assignments again,
+  `duplicateGroups: 0`; `lead1` writes S1 again. `owner` gets `projects.not_permitted`. Numbers
+  are added over all calls until `done`; a full second run also gives `moved: 0`.
+- C52. Who may repair: `padmin` repairs every project, also one without a project room; an account
+  with `projects:admin` only at P's project room repairs P, not Q, and cannot count across the
+  tenant; a masked copy does not count.
+- C53. Decoy: `tadmin` deletes S1's `lead` and creates a group of the same name in another room →
+  `decoyGroups: 1`, no group `lead` created, the call does not fail at the kernel; after the decoy
+  is removed, `repairAccess` creates `lead`.
+- C54. Across the tenant (no `project`) → nothing written; `withoutParticipants` names the
+  project from C7 (before its repair), `orphanRooms` the leftover step room from C50,
+  `strandedItems` the document from C37.
+- C55. Duplicate groups, sections over 120 steps with a cursor from another project, a step with a
+  broken schedule rule, an attachment without its own placement → unit tests, skip.
+- C56. A step without read room, the module's account as a superset of what it assigns → unit
+  tests, skip.
+
+### Package and user interface
+
+- C57. `typecat check` against the kernel with `tasks` and `dms` → no errors; no
+  `profile.user_moves`, `placement.no_carrier_right`, `placement.into_block`. The warning
+  `operation.grants_without_human` is expected (see [building.md](building.md)). The 0.4.0
+  package is refused by the kernel with `module.conditions_unsupported`. No right in
+  `i3cm/module.ts` carries `when`.
+- C58. Pages per level, zoom as a personal setting, type icons and colours from the kernel's
+  colour roles → not in 0.5.0 (planned, see [ui.md](ui.md#planned-changes)); skip.
+
+## Kernel answers already known
+
+The testers can confirm these on the way.
+
+- A link on an end with at most one target does not replace the old target. The old one must be
+  unlinked in the same order, or the order fails with `cardinality.violated`. No unlink hook runs
+  for a replacement, because there is none. This holds for `projectManager`, `stepLead` and
+  `stepProject` (C16 to C19, C28).
+- Deleting an object ends its references silently. Only the delete hooks run, no unlink hooks
+  (C37, C38, C41).
+- `assignment.alone` concerns only an object that carries another type beside `base:Assignment`.
+  A plain assignment may share an order with other operations (C1, C5).
