@@ -957,6 +957,29 @@ impl Host for Handle<'_> {
         let mut created = Map::new();
         let list = if ops.is_object() { &ops["ops"] } else { ops };
         let all = list.as_array().unwrap();
+        // as the kernel: an expected version that is not the object's refuses the whole order;
+        // an object with a version gets a new one once the order went through
+        let expect: Vec<(String, Value)> = ops["expectVersions"]
+            .as_object()
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        for (id, want) in &expect {
+            let current = self
+                .fake
+                .state
+                .borrow()
+                .objects
+                .get(id)
+                .and_then(|o| o.version);
+            if let Some(c) = current
+                && want.as_u64() != Some(c)
+            {
+                return Err(kernel_error(
+                    "version.changed",
+                    json!({ "id": id, "expected": want.to_string(), "current": c.to_string() }),
+                ));
+            }
+        }
         // as the kernel: an assignment only alone in its order, with its holder link
         if all
             .iter()
@@ -983,6 +1006,13 @@ impl Host for Handle<'_> {
             self.apply(op, &mut created)?;
             if let Some(p) = self.after_hook(op, &created) {
                 self.run_hook("settleAccess", p)?;
+            }
+        }
+        for (id, _) in &expect {
+            if let Some(o) = self.fake.state.borrow_mut().objects.get_mut(id)
+                && let Some(v) = o.version.as_mut()
+            {
+                *v += 1;
             }
         }
         Ok(Value::Object(created))
@@ -3445,7 +3475,8 @@ fn remove_step_works_in_sections_and_the_step_goes_last() {
     // caller's entries out, and expect the step as each call read it
     assert!(first["cursor"].as_str().unwrap().ends_with(":continue"));
     let (_, ops) = f.orders().last().unwrap().clone();
-    assert_eq!(ops["expectVersions"], json!({ "s0": 3 }), "{ops}");
+    // the stand-in gave the step a new version after the first order
+    assert_eq!(ops["expectVersions"], json!({ "s0": 4 }), "{ops}");
 }
 
 #[test]
@@ -5249,7 +5280,21 @@ fn placements_that_end_with_a_step_room_count_against_the_budget() {
     let out = until_done(&f, "removeProject", json!({ "id": "p" }), 0);
     assert_eq!(out.last().unwrap()["done"], json!(true));
     assert!(!f.exists("p") && !f.exists("room-p") && !f.exists("s1"));
-    assert_eq!(f.placed("b149"), vec!["room-dms"]);
+    for d in ["a149", "a000", "b149", "b000", "c059", "c000"] {
+        assert_eq!(f.placed(d), vec!["room-dms"], "{d}");
+    }
+    // the project's read room was emptied of the shared items before it went
+    let removes_in = |room: &str| {
+        f.orders()
+            .iter()
+            .flat_map(|o| {
+                let list = if o.1.is_object() { &o.1["ops"] } else { &o.1 };
+                list.as_array().cloned().unwrap_or_default()
+            })
+            .filter(|op| op["op"] == "remove" && op["room"] == room)
+            .count()
+    };
+    assert!(removes_in("att-p") > 0 && removes_in("room-s1") > 0);
 }
 
 #[test]
@@ -5419,7 +5464,8 @@ fn version_changed_carries_the_objects_as_the_kernel_does() {
     assert_eq!(o["id"], json!("s0"));
     assert_eq!(o["expected"], params["expected"]);
     assert_eq!(o["current"], params["current"]);
-    assert_eq!(o["version"], json!(9));
+    // the first call's order gave the step a new version
+    assert_eq!(o["version"], json!(10));
     assert_eq!(o["object"]["id"], json!("s0"));
     // a version that differs: numbers in `objects`, strings beside it
     let f = step_with_many_dependencies();
@@ -5445,7 +5491,8 @@ fn version_changed_carries_the_objects_as_the_kernel_does() {
 
 #[test]
 fn every_order_of_a_removal_expects_the_step_or_project_as_the_call_read_it() {
-    // each call writes one order of its own (hooks write further orders)
+    // the stand-in gives the object a new version after each order that expects it, so an order
+    // that expected a version read in an earlier call would be refused
     let f = step_with_many_dependencies();
     f.state.borrow_mut().objects.get_mut("s0").unwrap().version = Some(7);
     for i in 0..BUDGET + 5 {
@@ -5456,12 +5503,17 @@ fn every_order_of_a_removal_expects_the_step_or_project_as_the_call_read_it() {
     }
     let out = until_done(&f, "removeStep", json!({ "id": "s0" }), 0);
     assert!(out.len() >= 3);
-    let guarded = f
+    let seen: Vec<Value> = f
         .orders()
         .iter()
-        .filter(|o| o.1["expectVersions"]["s0"] == json!(7))
-        .count();
-    assert_eq!(guarded, out.len());
+        .map(|o| o.1["expectVersions"]["s0"].clone())
+        .filter(|v| !v.is_null())
+        .collect();
+    let want: Vec<Value> = (0..out.len() as u64).map(|i| json!(7 + i)).collect();
+    assert_eq!(
+        seen, want,
+        "one order per call, each at the version the call read"
+    );
     let f = Fake::new();
     f.admin();
     let list: Vec<(String, &str, &str, &str)> = (0..60)
@@ -5474,17 +5526,129 @@ fn every_order_of_a_removal_expects_the_step_or_project_as_the_call_read_it() {
     f.project(&list);
     f.state.borrow_mut().objects.get_mut("p").unwrap().version = Some(8);
     let out = until_done(&f, "removeProject", json!({ "id": "p" }), 0);
-    assert!(out.len() >= 3);
-    let guarded = f
+    let checking = out
+        .iter()
+        .filter(|a| a["cursor"].as_str().is_some_and(|c| c.contains(":check:")))
+        .count();
+    assert!(
+        checking > 0,
+        "the checks take calls of their own, which write nothing"
+    );
+    let seen: Vec<Value> = f
         .orders()
         .iter()
-        .filter(|o| o.1["expectVersions"]["p"] == json!(8))
-        .count();
-    // the calls of the checks write nothing
-    let writing = out
-        .iter()
-        .filter(|a| !a["cursor"].as_str().is_some_and(|c| c.contains(":check:")))
-        .count();
-    assert!(writing < out.len());
-    assert_eq!(guarded, writing);
+        .map(|o| o.1["expectVersions"]["p"].clone())
+        .filter(|v| !v.is_null())
+        .collect();
+    let want: Vec<Value> = (0..(out.len() - checking) as u64)
+        .map(|i| json!(8 + i))
+        .collect();
+    assert_eq!(
+        seen, want,
+        "one order per writing call, each at the version the call read"
+    );
+}
+
+#[test]
+fn a_project_room_of_more_than_one_listing_shrinks_before_it_goes() {
+    let f = Fake::new();
+    f.admin();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    shared_in(&f, "b", "att-p", 12);
+    f.state.borrow_mut().objects_cap = Some(5);
+    let out = until_done(&f, "removeProject", json!({ "id": "p" }), 0);
+    assert_eq!(out.last().unwrap()["done"], json!(true));
+    assert!(!f.exists("p") && !f.exists("att-p"));
+    for i in 0..12 {
+        assert_eq!(f.placed(&format!("b{i:03}")), vec!["room-dms"]);
+    }
+}
+
+#[test]
+fn a_call_that_deleted_dependencies_leaves_reading_a_large_room_to_the_next_call() {
+    let f = Fake::new();
+    f.admin();
+    f.project(&[
+        ("a0", "2026-12-01", "2026-12-02", "planned"),
+        ("a1", "2026-12-03", "2026-12-04", "planned"),
+    ]);
+    f.dependency("d01", "a0", "a1", 0);
+    // more items than the reads left once the dependency is deleted
+    shared_in(&f, "x", "room-a0", 200);
+    // the checks read the room first, over calls of their own
+    let mut params = json!({ "id": "p" });
+    let first = loop {
+        let out = dispatch(&f.caller(), "removeProject", &params).unwrap();
+        if out["archived"] == true {
+            break out;
+        }
+        params["cursor"] = out["cursor"].clone();
+    };
+    let before = f.reads();
+    let out = dispatch(
+        &f.caller(),
+        "removeProject",
+        &json!({ "id": "p", "cursor": first["cursor"] }),
+    )
+    .unwrap();
+    assert!(
+        f.reads() - before <= READ_BUDGET + 10,
+        "{}",
+        f.reads() - before
+    );
+    assert_eq!(out["removedSteps"], json!(0));
+    assert!(
+        !f.exists("d01") && f.exists("a0"),
+        "the dependency went, the step waits"
+    );
+    let rest = until_done(
+        &f,
+        "removeProject",
+        json!({ "id": "p", "cursor": out["cursor"] }),
+        0,
+    );
+    assert_eq!(rest.last().unwrap()["done"], json!(true));
+    assert!(!f.exists("a0") && !f.exists("p"));
+    assert_eq!(f.placed("x199"), vec!["room-dms"]);
+}
+
+#[test]
+fn the_mark_of_a_project_reads_more_than_100_attachments_in_full_and_ignores_their_order() {
+    let setup = || {
+        let f = Fake::new();
+        f.admin();
+        f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+        shared_in(&f, "x", "room-dms", 150);
+        for i in 0..150 {
+            f.link("projects:Project.attachments", "p", &format!("x{i:03}"));
+        }
+        let first = dispatch(&f.caller(), "removeProject", &json!({ "id": "p" })).unwrap();
+        assert_eq!(first["archived"], json!(true));
+        (f, first)
+    };
+    let (f, first) = setup();
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("p")
+        .unwrap()
+        .refs
+        .get_mut("attachments")
+        .unwrap()
+        .reverse();
+    dispatch(
+        &f.caller(),
+        "removeProject",
+        &json!({ "id": "p", "cursor": first["cursor"] }),
+    )
+    .unwrap();
+    let (f, first) = setup();
+    f.unlink("p", "attachments", "x149");
+    let e = dispatch(
+        &f.caller(),
+        "removeProject",
+        &json!({ "id": "p", "cursor": first["cursor"] }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "version.changed");
 }
