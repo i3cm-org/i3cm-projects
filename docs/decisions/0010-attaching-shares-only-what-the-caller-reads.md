@@ -70,7 +70,9 @@ placement anywhere stays, and `repairAccess` counts the item as stranded.
 
 **Update of 2026-12-20.** The placement rules `attachedDocument` and `attachedTask` are dropped
 ([0015](0015-attachments-placed-only-by-the-module.md)): the kernel has no placement rule over the
-polymorphic end `concerns`. A link at `concerns` places nothing any more; the two updates of
-2026-12-16 no longer apply. Attaching goes only through `attachments` (or `fileItem`), always with
-the check of point 2. `settleAttachments` places the item as the module's own placement and on
+polymorphic end `concerns`. A link at `concerns` places nothing any more. Both earlier updates
+no longer apply: the update of 2026-12-16 (the placement rules over `concerns`) and its second
+update of the same day (the own placement beside the rule's). Attaching goes only through
+`attachments` (or `fileItem`), always with the check of point 2. The upgrade from 0.4.0 links the
+items whose `concerns` named a project or step at its `attachments` once, as the module's account. `settleAttachments` places the item as the module's own placement and on
 unlink ends only that one.

@@ -71,7 +71,8 @@ full set of rules is in [hooks.md](hooks.md#schedule-rules).
 
 `openSteps` and `doneSteps` also drive hooks ([hooks.md](hooks.md#project-status)).
 `settleProject` asks `withOpenSteps` and `withDoneSteps` for one project at a time (one object
-each, by ID), so that settling a project's status does not read all its steps.
+each, by ID), so that settling a project's status does not read all its steps. A step's `status`
+is required, so `withOpenSteps` needs no case for a step without one.
 
 ## Attached tasks and documents
 

@@ -62,16 +62,25 @@ full by that first call against the live objects before it writes, and left out 
 `cursor`. A `removeProject` call with `cursor` on a project taken out of the archive meanwhile is
 refused, since reopening stops the removal.
 
-**Update of 2026-12-20.** Point 5 changes: the checks before a removal run in sections of their
-own, before anything is written, instead of over the whole project in every call, which took
-longer than an order may as projects grew. Each call also has a read budget (150 reads) besides the
-write budget. The `cursor` carries the phase: `check:…` while the checks run, `move:…` while
-`removeStep` moves what lay only in its rooms, `continue` while deleting. `removeProject` archives
-the project once the checks have passed, as its first write; nothing is checked again while
-deleting, and the kernel refuses what has become impossible meanwhile. `expectVersions` is checked
-by the first call only; calls with `cursor` leave it out, in `removeStep` too. The budgets are the
-module's own: the kernel counts no writes, but gives an order (and a lifecycle section) 10 s, at
-most 1 000 000 filter events, a call depth of 16, and an upgrade at most 10 000 sections. The
-upgrade and the repair leave out a project or step out of the module's reach before writing and
-go on ([0015](0015-attachments-placed-only-by-the-module.md), update of
+**Update of 2026-12-20.** Points 4, 5 and 7 change.
+
+- Point 5: the checks before a removal run in sections of their own, before anything is written,
+  instead of over the whole project in every call, which took longer than an order may as projects
+  grew. Each call also has a read budget: it starts no further unit once 150 reads are spent. The
+  `cursor` carries the phase: `check:…` while the checks run, `move:…` while `removeStep` moves
+  what lay only in its rooms, `continue` while deleting. The cursor is no proof that the checks
+  ran: each room is read again just before it is deleted, and the call refuses
+  (`projects.rooms_not_empty`) when something lies only there. A `check:` cursor of `removeProject`
+  that names neither the project nor one of its steps is refused.
+- Point 4: `removeProject` archives the project once the checks have passed, as its first write,
+  no longer in its first call. Before its last call it ends the memberships of `members` a page per
+  call, so that the last order stays small.
+- Point 7: `expectVersions` is checked by the first call, and by `removeProject` once more in the
+  call that archives, if the caller sends it there too. The other calls with `cursor` leave it
+  out, in `removeStep` too.
+
+The budgets are the module's own: the kernel counts no writes, but gives an order (and a lifecycle
+section) 10 s, at most 1 000 000 filter events, a call depth of 16, and an upgrade at most 10 000
+sections. The upgrade, the repair and the removals leave out (or refuse) a project or step out of
+the module's reach before writing ([0015](0015-attachments-placed-only-by-the-module.md), update of
 [0008](0008-rights-through-room-assignments.md)).

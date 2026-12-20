@@ -133,7 +133,9 @@ Items linked only at `concerns` are not shared for reading; to share one, link i
   becomes `active`. A project that is `cancelled`, `on_hold` or `archived` is left alone.
 - The hook asks the named filters `withOpenSteps` and `withDoneSteps` for the one project (two
   queries of one object each) instead of reading the project's steps, so its cost does not grow
-  with the number of steps.
+  with the number of steps. IDs are compared without regard to case. A step's `status` is required,
+  so the filters need no case for a step without one. Only for a project whose ID is no UUID does
+  the hook read the steps; a step without a status then counts as open, as it always did.
 - `planned`, `on_hold`, `cancelled` and `archived` are only set by hand. See
   [decision 0006](../decisions/0006-project-status-follows-steps-only-to-done.md).
 
@@ -199,25 +201,20 @@ module's account, so write on the project is not enough. It is allowed for:
 At `stepLead` the members of the project's group `members` may also appoint. Where the project has
 `leadMayHandOver` set to `true`, the step's current lead (a member of the step's group `lead`, also
 through groups) may also change that step's `stepLead`, to hand the step over; once it has left the
-group, it no longer may. The kernel does not replace the single target of `stepLead` on a link:
-the old lead is unlinked in the same order, and the kernel counts the cardinality only at the end
-of the order. A hand-over works in one order in either sequence:
+group, it no longer may. The kernel does not replace the single target of `stepLead` on a link, so
+the old lead must be unlinked in the same order. A hand-over by the lead works in one order, in one
+sequence only:
 
-- **link the new lead, then unlink oneself:** the kernel counts the cardinality of `stepLead` only
+- **link the new lead, then unlink oneself.** The kernel counts the cardinality of `stepLead` only
   at the end of the order, so both may be named in between; the lead is still in `lead` for both
-  operations;
-- **unlink oneself, then link the new lead:** the unlink ends the lead's membership at once (hooks
-  run right after each operation), so the link that follows is allowed by a second rule: the
-  project has `leadMayHandOver` set, the step's group `lead` holds no membership any more, the
-  step names no lead but the new one, and the caller may write the step. The kernel takes the
-  caller's rights from the start of the order, so the lead who just stepped down still writes the
-  step within that order.
+  operations.
 
-In a later order the former lead no longer writes the step. While `lead` is empty, the second rule
-lets anyone who writes the step name its lead; besides the manager, the members and the
-administrators of projects (allowed anyway) that is only an identity with write on the step by
-other means, such as a tenant administrator. A
-missing value counts as `false`; `createProject` takes it as a parameter. It applies only to a step
+The other sequence is refused: unlinking oneself first ends the lead's membership in `lead` at once
+(hooks run right after each operation), so the link that follows is no longer the lead's and fails
+with `projects.not_permitted`. The manager, the members and the administrators of projects may
+change `stepLead` in either sequence.
+
+For `leadMayHandOver`, a missing value counts as `false`; `createProject` takes it as a parameter. It applies only to a step
 that has its group `lead`: when a step is first linked to its project, the lead it names is checked
 as before.
 While the project has
@@ -272,9 +269,12 @@ group names, so a section run twice, or a run that starts over, ends in the same
 One broken project does not stop the upgrade. A project, step or dependency whose room, read room
 or own placement lies outside `projects` is out of the module account's reach: it can move and
 remove only there, and the order would be refused with `rights.denied`. The hook checks this
-before writing anything of the project or step, leaves it out with `projects.out_of_reach` in
-`failedItems` (`step` set for a step) and goes on; the tenant administrator hangs the room back
-below `projects`, then an administrator of projects runs `repairAccess` for it. A project whose reconciliation fails with an error of
+before writing anything of the project or step. It leaves it out with `projects.out_of_reach` in
+`failedItems` (`step` set for a step), together with the step's attachments, and goes on. The
+tenant administrator hangs the room back below `projects`; then an administrator of projects runs
+`repairAccess` for the project.
+
+A project whose reconciliation fails with an error of
 the module or of a read, before the failing piece of work has written anything, is left out,
 listed in `failedItems` (at most 50, each `{project, step, errorId}`) and counted in `failed`, and
 the hook goes on with the next project. A step that breaks a schedule rule is left out the same way
@@ -295,7 +295,12 @@ apart. They stay, and such a project can only be archived, not removed.
 `orphanRooms` counts rooms that belong to no project or step (step rooms of steps deleted in 0.4.0,
 rooms of deleted projects), `strandedItems` items only the module's account still reads. After the
 hook, the kernel applies the placement rules to the stock, which puts each step into its step room.
-Items linked only at `concerns` are not placed in a read room.
+
+In 0.4.0 the members of a project read the documents and tasks whose `concerns` named the project
+or one of its steps (conditions of the profiles). So that they keep reading them, the hook links
+each such item at `attachments` of that project or step and places it in its read room, a
+placement of the module's own; `created` counts these links. After the upgrade a link at
+`concerns` alone shares nothing ([decision 0015](../decisions/0015-attachments-placed-only-by-the-module.md)).
 
 While the module syncs, the whole tenant answers `503 tenant.syncing`, not only the module's
 routes. A section has the kernel's limits (10 s, see

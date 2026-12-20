@@ -118,9 +118,10 @@ heal by itself: an administrator repairs a project with `repairAccess`, and the 
 `upgradeAccess` reconciles every project when a new version comes into a tenant, the upgrade from
 0.4.0 included. Both create what is missing and end what is too much, in sections within a write
 budget ([developer/operations.md](developer/operations.md#repairaccess),
-[developer/hooks.md](developer/hooks.md#deletes-and-the-upgrade)). A project or step with a room
-outside `projects`, out of the module account's reach, is left out before anything of it is
-written and reported, and the run goes on.
+[developer/hooks.md](developer/hooks.md#deletes-and-the-upgrade)). A project or step can have a
+room outside `projects`, out of the module account's reach. It is left out and reported before
+anything of it is written, and the run goes on. The upgrade from 0.4.0 also links the items whose
+`concerns` named a project or step at its `attachments`, so that members keep reading them.
 
 ## Removing in sections
 
@@ -130,8 +131,11 @@ fits into a budget of writes and reads and answers `done: false` until the work 
 state between two calls is a valid one. The removals first check, in sections and writing nothing,
 that no frozen item is attached through `concerns` (and, for a project, that nothing of its own
 lies only in its rooms). Then `removeProject` archives the project, so that nobody taking part
-writes while it is taken down, and deletes its steps a few at a time and the project last
-([developer/operations.md](developer/operations.md#sections-and-the-write-budget)). **Built.**
+writes while it is taken down, and deletes its steps a few at a time, then the memberships of
+`members`, and the project last
+([developer/operations.md](developer/operations.md#sections-and-the-write-budget)). Before a room is
+deleted it is read again, so nothing is deleted that no check has seen, whatever the cursor says.
+**Built.**
 
 The module's account `projects:system` creates, moves and deletes the rooms, groups, memberships
 and assignments and places and removes items. It reads every type in the root room, so that it

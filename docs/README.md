@@ -4,7 +4,7 @@
 > access hooks, the removals in sections, the repair of drifted access (`repairAccess`) and the
 > upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it creates, changes, moves,
 > archives, reopens and removes projects and steps, keeping their groups and assignments. It is
-> unit-tested but has not run on a kernel yet, the upgrade from 0.4.0 included. For production use
+> unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
 

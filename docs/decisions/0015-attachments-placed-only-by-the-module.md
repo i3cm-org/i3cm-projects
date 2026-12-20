@@ -19,15 +19,18 @@ the other, and the repair counted the rule's placements apart.
 1. The module declares no placement rule for attached items. The placement rules it keeps are
    `stepInRoom` and `archiveProject`, both over ends of its own types.
 2. An item comes into the read room of a project or step only by a placement of the module's own
-   (origin `own`): `settleAttachments` places it when it is linked at `attachments`, after the
+   (origin `own`). `settleAttachments` places it when it is linked at `attachments`, after the
    checks of [0010](0010-attaching-shares-only-what-the-caller-reads.md) (point 2: the caller reads
-   every readable part); `fileItem` files an item into the project or step room, and a frozen item
-   at `attachments`.
+   every readable part). `fileItem` files an item into the project or step room; a frozen item it
+   links at `attachments` instead.
 3. Unlinking at `attachments` ends only that placement, once `attachments` of that project or step
    no longer names the item. Other placements of the item stay.
 4. A link at `concerns` alone places nothing in a read room. It still says what an item is about,
    `fileItem` still makes it, and the removals still check frozen items linked through it, but it
    shares nothing for reading.
+5. The upgrade from 0.4.0 links every document and task whose `concerns` names a project or step
+   at `attachments` of that project or step, once, and places it in its read room. In 0.4.0 the
+   members read these items through conditions of the profiles; so they keep reading them.
 
 ## Alternatives considered
 
@@ -44,8 +47,11 @@ the other, and the repair counted the rule's placements apart.
 Sharing for reading always goes through the project's or step's side, which needs write there, and
 always checks that the caller reads what it shares. A person who writes only their own document
 and reads the project can no longer share it by linking `concerns`; they ask someone who writes
-the project or step, or call `fileItem` with write on the target. Items linked only at `concerns`
-before this change keep the placements they have; the repair no longer counts a link at
-`concerns` as keeping an item in a read room. Subtype or part items (a mail with a document part,
-for example) that were shared through `concerns` are no longer shared for reading unless they are
-linked at `attachments`.
+the project or step, or call `fileItem` with write on the target. The repair no longer counts a
+link at `concerns` as keeping an item in a read room.
+
+Without point 5, members would lose read on the items 0.4.0 shared through `concerns`, because
+nothing places them any more. The upgrade keeps that reading by linking them at `attachments`
+once, as the module's account. A link at `concerns` made after the upgrade shares nothing; to share
+such an item, link it at `attachments` or file it with `fileItem`. This holds for subtype or part
+items (a mail with a document part, for example) as well.

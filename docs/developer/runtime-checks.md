@@ -47,8 +47,8 @@ These four feed open questions about the kernel. Run them first.
 
 The budgets are the module's own; the kernel counts no writes. Its limits are 10 s per order and
 per lifecycle section, 1 000 000 filter events, a call depth of 16, and 10 000 sections per
-lifecycle hook and run. The module stops each call or section before a budget of 50 writes (the
-removals also before 150 reads). It estimates the cost of its
+lifecycle hook and run. The module stops each call or section before a budget of 50 writes, and the
+removals start no further unit once 150 reads are spent. It estimates the cost of its
 writes with fixed weights: deleting a step counts 10 plus 3 for its lead, a dependency 1, a moved
 placement or room 1, the last call of `removeProject` 16 plus 3 per member or manager. The repair
 and the upgrade count each operation 1, each read 0.1 and each piece of work looked at 0.2. These
@@ -77,9 +77,10 @@ Expected:
 - Archive and `reopenProject` each make one assignment change in the module and take less than
   2 s, including the move of the room subtree. `addStep` and the member change take less than 2 s,
   and `addStep` takes as long on the 500th step as on the 10th.
-- `removeProject` takes several calls; no call takes more than 5 s; every call stays within the
-  10 s by far; nothing is written while the answers carry a `check:` cursor; every state between
-  two calls is readable and valid (an archived project with fewer steps).
+- `removeProject` takes several calls. No call takes more than 5 s, and every call stays within
+  the 10 s by far. Nothing is written while the answers carry a `check:` cursor. Every state
+  between two calls is readable and valid (an archived project with fewer steps). The last call
+  writes a small order, however many members the project has.
 - The upgrade runs in sections, none longer than 10 s; the large project spreads over several
   sections; the number of sections stays well below 10 000.
 - During the upgrade the whole tenant is unavailable: every route answers `503 tenant.syncing`,
@@ -106,7 +107,7 @@ Steps:
 4. `owner` unlinks D from `attachments`.
 
 Expected: after step 3, D2 lies in `dms` and the project room, no longer in the read room. After
-step 4, D lies only in `dms`; `lead1` no longer reads it. Each unlink ends exactly one placement.
+step 4, D lies only in `dms`; `second` no longer reads it. Each unlink ends exactly one placement.
 
 ### R3. Upgrade with one project whose order is refused
 
@@ -199,9 +200,10 @@ Each case is: action → expected. "Plain order" means not through an operation.
 - C19. Hand-over by the lead: (a) P without `leadMayHandOver`: `lead1` hands S1 to `lead2` →
   `projects.not_permitted` with `art: "appoint"`, `lead1` stays in `lead`. (b) `owner` sets
   `P.leadMayHandOver = true`; `lead1` cannot set it (`rights.denied`). `lead1` hands S1 to `lead2`
-  in one plain order, once with the unlink of himself first and the link of `lead2` second, once
-  (on a fresh fixture) the other way round → both work; `lead2` is in `lead`, `lead1` is not,
-  reads neither step room nor plan, and cannot take S1 back. (c) With the flag set, `lead1` hands over S2 → refused.
+  in one plain order: first the link of `lead2`, then the unlink of himself → works; `lead2` is in
+  `lead`, `lead1` is not, reads neither step room nor plan, and cannot take S1 back. On a fresh
+  fixture `lead1` tries the other sequence (the unlink of himself first) → `projects.not_permitted`,
+  nothing written. (c) With the flag set, `lead1` hands over S2 → refused.
   (d) `createProject` with `leadMayHandOver: true` sets it; a non-boolean value gives
   `projects.bad_params`.
 - C20. A group G with `outsider` linked at `projectMembers` → `outsider` reads P; removed from G,
@@ -266,11 +268,13 @@ Each case is: action → expected. "Plain order" means not through an operation.
   in the project room; nobody taking part reads it; `repairAccess` counts it in `strandedItems`.
 - C38. `owner` calls `removeStep` S1 → S1 → S2 is gone, S2 is unchanged. A step with 120
   dependencies (60 on each side) → several calls until `done`; the step disappears only in the
-  last; each earlier answer has `done: false` and a `cursor` (`check:…`, `move:…`, then
-  `continue`); the `removedDependencies` add
+  last; each earlier answer has `done: false` and a cursor (here `continue`); the
+  `removedDependencies` add
   up to 120. A first call with an outdated version in `expectVersions` → `version.changed`,
   nothing written. A follow-up call with `cursor` and the same `expectVersions` works.
-  `cursor: "x"` → `projects.bad_params`.
+  `cursor: "x"` → `projects.bad_params`. A first call with `cursor: "continue"` on a step whose
+  step room holds a document lying only there → `projects.rooms_not_empty` naming it, nothing
+  written. `removeProject` with `cursor: "check:<Q's ID>:0:"` → `projects.bad_params`.
 - C39. D3 attached to P through `concerns`, a frozen document attached to S1. `removeProject` P,
   `removeStep` S1 → both `projects.has_frozen_items` with the list; nothing written. A frozen
   item attached only through `attachments` does not hinder.
@@ -292,6 +296,13 @@ Each case is: action → expected. "Plain order" means not through an operation.
   Reopened: after the second call `owner` calls `reopenProject` with `status: previousStatus` → the
   next call with `cursor` gives `projects.removal_interrupted` and changes nothing; the project is
   open with fewer steps. A call without `cursor` starts over and archives again.
+- C43b. `removeProject` on a project with 60 steps; after the first `continue` call `mem` puts a
+  document of his own into the room of a remaining step, lying only there → the next call that
+  reaches that step answers `projects.rooms_not_empty` naming it (with `room`) and writes nothing;
+  the document is still there. On an archived project with such a document, a first call with
+  `cursor: "continue"` gives the same and deletes nothing. A project with 120 members: the last
+  call's order holds only a few operations (the memberships of `members` ended in the calls
+  before).
 
 ### Archive
 
@@ -323,15 +334,17 @@ Each case is: action → expected. "Plain order" means not through an operation.
 - C49b. `tadmin` hangs P's project room, or S1's step room, below a room outside `projects`; then
   the upgrade runs, and `padmin` calls `repairAccess` for P → neither fails with `rights.denied`;
   `failedItems` names P (or P and S1) with `projects.out_of_reach`, nothing of it is written, the
-  other projects are reconciled. After `tadmin` hangs the room back, `repairAccess` for P ends with
-  `done: true`.
+  other projects are reconciled; a document at S1's `attachments` is not placed. `owner` calls
+  `removeStep` S1 and `removeProject` P → `projects.out_of_reach` (409), nothing written, P not
+  archived. After `tadmin` hangs the room back, `repairAccess` for P ends with `done: true`.
 - C50. Upgrade from 0.4.0: a stock from `projects` 0.4.0 on a kernel of the 0.11 line (a step moved
   in 0.4.0, a leftover step room, a project from 0.3 without step rooms, attached documents in
   `dms`, a document moved by `fileItem`, a project with status `done`), upgraded once with an abort
   in the hook and a restart → afterwards the stock passes C8 to C12 and C30; the old manager does
   not write the moved step; the moved document is counted in `legacyFiled` and makes
   `removeProject` answer `projects.rooms_not_empty`; the planner assignments lost are in the
-  kernel's report. Runs only if the harness can bring a stock from a 0.11 kernel; otherwise skip.
+  kernel's report. A document whose `concerns` named P in 0.4.0, which `mem` read, is linked at
+  `P.attachments` after the upgrade, lies in P's read room, and `mem` still reads it. Runs only if the harness can bring a stock from a 0.11 kernel; otherwise skip.
 - C51. `repairAccess` after C50 on each project → `created: 0, ended: 0`; with `count: true` the
   same numbers and no new version. `tadmin` deletes S1's group `lead` and tries to create a second
   group with the name of P's group `members` → the kernel refuses the second group (group names
@@ -366,6 +379,11 @@ Each case is: action → expected. "Plain order" means not through an operation.
 
 The testers can confirm these on the way.
 
+- Open: does `query` in module code see what the open order wrote so far? `settleProject` asks
+  the named filters right after a step's `status` changed in the same order. Test: in one order,
+  set S1 (the last open step) to `done` → P becomes `done` in that order; set it back to `active`
+  in a later order → P becomes `active`. If the query sees only committed data, P lags one order
+  behind; report it.
 - A link on an end with at most one target does not replace the old target. The old one must be
   unlinked in the same order, or the order fails with `cardinality.violated`. No unlink hook runs
   for a replacement, because there is none. This holds for `projectManager`, `stepLead` and

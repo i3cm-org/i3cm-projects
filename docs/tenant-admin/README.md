@@ -4,7 +4,7 @@
 > access hooks, the removals in sections, the repair of drifted access (`repairAccess`) and the
 > upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it creates, changes, moves,
 > archives, reopens and removes projects and steps, keeping their groups and assignments. It is
-> unit-tested but has not run on a kernel yet, the upgrade from 0.4.0 included. For production use
+> unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
 
@@ -62,8 +62,9 @@ room, so they see who takes part. Who is removed from `projectMembers`, `project
 Writing the project is not enough to change who takes part, because such a link grants rights.
 Members and the manager are named by a member of the project's group `manager` or by a holder of
 `admin` at the project; a step's lead also by a member of the project and, where the project has
-`leadMayHandOver` set, by the step's current lead, who so hands the step over with one link of the
-new lead and loses its say once it has left. `admin` counts only as an
+`leadMayHandOver` set, by the step's current lead. The lead hands the step over in one order: first
+the link of the new lead, then the unlink of itself (the other way round is refused). It loses its
+say once it has left. `admin` counts only as an
 assignment without a mask at the project's room or a room above it. While a project has no
 manager, anyone who writes it may name one; so when the last manager leaves, an administrator
 should name a new one
@@ -122,6 +123,8 @@ shares nothing: it does not place the item in a read room
 ([decision 0015](../decisions/0015-attachments-placed-only-by-the-module.md)). An item of another
 type, such as a mail, that `fileItem` only links (answer `reason: "subtype"` or `"part"`) is not
 shared either; link it at `attachments` to share it. See [decision 0010](../decisions/0010-attaching-shares-only-what-the-caller-reads.md).
+The upgrade from 0.4.0 linked the items whose `concerns` named a project or step at its
+`attachments` once, so that members kept reading what they read in 0.4.0.
 
 ## Archived projects
 
@@ -190,6 +193,9 @@ written: the module's account moves and removes only below `projects`. Hang the 
 - A project with frozen items attached through `concerns` cannot be removed, only archived; a step
   with such items cannot be removed, only cancelled. Removing a project first checks over several
   calls, writing nothing, then archives it and deletes over further calls; if it stops between two
-  of these, the project stays archived with the steps that are left.
+  of these, the project stays archived with the steps that are left. Something put into one of
+  its rooms meanwhile, lying only there, stops the removal (`projects.rooms_not_empty`) instead of
+  being deleted. A room you hung outside `projects` stops it as well (`projects.out_of_reach`);
+  hang it back first.
 - While the module is upgraded, the whole tenant answers `503 tenant.syncing`; plan upgrades
   outside working hours.

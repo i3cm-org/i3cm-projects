@@ -13,12 +13,12 @@ and `ui/`.
 - Checkouts of the base and of the required modules `tasks` and `dms`.
 - To run the module: a kernel of the 0.12 line, 0.12.4 or later (`minKernel` in the manifest).
   Version 0.5.0 is not released ([operator/README.md](../operator/README.md#requirements)).
-  Kernel 0.12.9 fixes two things the module meets: local names of an order (`ref` of `create`)
-  that the kernel keeps for the whole order instead of one `order` call, which the module works
-  around (see [Local names](#local-names-in-orders)); and a unique name (such as a group name) that
-  cannot be used again after the object that held it was deleted in an earlier order, which a
-  `repairAccess` after a removal can meet when it recreates a group. `minKernel` stays at 0.12.4
-  until 0.12.9 is released.
+  Kernel 0.12.9 is to fix two things the module meets. First, the kernel keeps the local names of
+  an order (`ref` of `create`) for the whole order instead of one `order` call; the module works
+  around this (see [Local names](#local-names-in-orders)). Second, a unique name (such as a group
+  name) cannot be used again after the object that held it was deleted in an earlier order. A
+  `repairAccess` or an upgrade that recreates a group after a removal meets this. `minKernel`
+  stays at 0.12.4 until 0.12.9 is released.
 
 ## Crates
 
@@ -53,7 +53,7 @@ cargo clippy -p projects-logic --all-targets -- -D warnings
 They run against an in-memory stand-in for the kernel (`ops/logic/src/tests.rs`). It models what
 the module relies on: references with both ends and parts deleted with their whole; placements in
 several rooms with their origin (`own`, `rule`, `whole`), as `get` reports them in `placements`;
-rooms with their parents and `room-children` in pages; the hooks `settleAccess` and `guardDelete`
+rooms with their parents and `room-children` in pages, child rooms up to a cap with `roomsMore`; the hooks `settleAccess` and `guardDelete`
 running inside each order; an assignment accepted only alone in its order; group names unique in
 the tenant; IDs as UUIDs; `query` by attribute, by page and by the module's named filters
 `withOpenSteps` and `withDoneSteps`; local names of orders refused when used a second time (more
