@@ -34,9 +34,11 @@ end of every order:
 | Rule | Type | Does |
 |---|---|---|
 | `stepInRoom` | `projects:Step` | places the step in its step room (`room`) as well; its fallback `projects` applies only when taking back the rule's placement would leave the step in no room |
-| `attachedDocument` | `dms:Document` | places a document whose `concerns` names a project or step in its read room, while the link lasts; otherwise in `projects/attached` |
-| `attachedTask` | `tasks:Task` | the same for a task |
 | `archiveProject` | `projects:Project` | hangs the project room below `projects/archive` while the status is `archived`, otherwise below `projects` |
+
+There is no placement rule for attached items: the kernel has none over the polymorphic end
+`concerns`. Items come into a read room only through the module's own placement
+([below](#attachments), [decision 0015](../decisions/0015-attachments-placed-only-by-the-module.md)).
 
 ## Schedule rules
 
@@ -96,18 +98,12 @@ the room tree triggers no hook; the room is checked again at the next change of 
 
 ### `settleAttachments`
 
-`settleAttachments` (phase `after`, as the module's account) keeps a placement of its own (origin
-`own` in the kernel's `placements`) in the read room of the project or step for every item linked
-at `attachments`. It places the item there even when the item lies there already through the
-placement rule of `concerns` (origin `rule`): the kernel keeps an ordinary placement and a rule's
-placement in the same room side by side, and takes each back on its own. On unlink it ends only its
-own placement, and only once that project's or step's `attachments` no longer names the item. So
-the item stays in the read room as long as either link lasts:
-
-- `concerns` unlinked while `attachments` still names the item: the kernel takes back the rule's
-  placement, the hook's own placement keeps the item in the read room;
-- `attachments` unlinked while `concerns` still names the project or step: the hook ends its own
-  placement, the rule's stays.
+`settleAttachments` (phase `after`, as the module's account) places every item linked at
+`attachments` in the read room of the project or step, a placement of the module's own (origin
+`own` in the kernel's `placements`). On unlink it ends that placement, and only once that project's
+or step's `attachments` no longer names the item; other placements of the item, such as the one
+`fileItem` made in the project or step room, stay. A link at `concerns` alone places nothing in a
+read room.
 
 An own placement that is the item's last placement anywhere stays on unlink; the item is then
 stranded in the read room and `repairAccess` counts it. The hook refuses items without a document
@@ -125,12 +121,8 @@ trusting that every link passed the checks above. When a project or step is buil
 checks the items already linked at its `attachments` the same way, as the identity of the order,
 before anything places them.
 
-**Not tried on a kernel yet:** that the kernel's `remove` ends only the ordinary placement where a
-rule's placement of the same object lies in the same room, and takes back only the rule's when
-`concerns` is unlinked. The rule above rests on it.
-
-Items attached before this rule, which lie in the read room only through `concerns`, get their own
-placement from `repairAccess` or from the upgrade.
+Items linked only at `concerns` are not shared for reading; to share one, link it at
+`attachments` (or file it with `fileItem`, which does so for a frozen item).
 
 ## Project status
 
@@ -139,6 +131,9 @@ placement from `repairAccess` or from the upgrade.
   a project, `settleProject` settles the project's status: it becomes `done` when every step is
   done or cancelled and at least one is done; a `done` project for which this no longer holds
   becomes `active`. A project that is `cancelled`, `on_hold` or `archived` is left alone.
+- The hook asks the named filters `withOpenSteps` and `withDoneSteps` for the one project (two
+  queries of one object each) instead of reading the project's steps, so its cost does not grow
+  with the number of steps.
 - `planned`, `on_hold`, `cancelled` and `archived` are only set by hand. See
   [decision 0006](../decisions/0006-project-status-follows-steps-only-to-done.md).
 
@@ -204,8 +199,24 @@ module's account, so write on the project is not enough. It is allowed for:
 At `stepLead` the members of the project's group `members` may also appoint. Where the project has
 `leadMayHandOver` set to `true`, the step's current lead (a member of the step's group `lead`, also
 through groups) may also change that step's `stepLead`, to hand the step over; once it has left the
-group, it no longer may. A hand-over is one link of the new lead at `stepLead`: the kernel replaces
-the single lead, and the hook ends the former lead's membership in `lead` in the same order. A
+group, it no longer may. The kernel does not replace the single target of `stepLead` on a link:
+the old lead is unlinked in the same order, and the kernel counts the cardinality only at the end
+of the order. A hand-over works in one order in either sequence:
+
+- **link the new lead, then unlink oneself:** the kernel counts the cardinality of `stepLead` only
+  at the end of the order, so both may be named in between; the lead is still in `lead` for both
+  operations;
+- **unlink oneself, then link the new lead:** the unlink ends the lead's membership at once (hooks
+  run right after each operation), so the link that follows is allowed by a second rule: the
+  project has `leadMayHandOver` set, the step's group `lead` holds no membership any more, the
+  step names no lead but the new one, and the caller may write the step. The kernel takes the
+  caller's rights from the start of the order, so the lead who just stepped down still writes the
+  step within that order.
+
+In a later order the former lead no longer writes the step. While `lead` is empty, the second rule
+lets anyone who writes the step name its lead; besides the manager, the members and the
+administrators of projects (allowed anyway) that is only an identity with write on the step by
+other means, such as a tenant administrator. A
 missing value counts as `false`; `createProject` takes it as a parameter. It applies only to a step
 that has its group `lead`: when a step is first linked to its project, the lead it names is checked
 as before.
@@ -218,8 +229,8 @@ the order. It also means that a project left without a manager can be claimed by
 it: when the last manager leaves, an administrator should name a new one.
 
 Otherwise the order is refused with `projects.not_permitted` (404), `params.art: "appoint"` and
-`params.end` naming the end. The check runs in the identity of the order, before the link has
-changed a group.
+`params.end` naming the end. The check runs in the identity of the order, right after the
+operation, and sees the groups as the earlier operations of the order left them.
 
 `projects:admin` counts only as an assignment without a mask at the project's room or a room above
 it. A masked copy, such as an agent's read-only copy of a person's assignments, does not count.
@@ -258,7 +269,12 @@ the counting of the module rooms stands (`scan`), the counts so far (`totals`) a
 (`failedItems`, `duplicateGroupIds`, `keptGroupIds`). Each piece of work finds what exists by the room ends and the
 group names, so a section run twice, or a run that starts over, ends in the same state.
 
-One broken project does not stop the upgrade. A project whose reconciliation fails with an error of
+One broken project does not stop the upgrade. A project, step or dependency whose room, read room
+or own placement lies outside `projects` is out of the module account's reach: it can move and
+remove only there, and the order would be refused with `rights.denied`. The hook checks this
+before writing anything of the project or step, leaves it out with `projects.out_of_reach` in
+`failedItems` (`step` set for a step) and goes on; the tenant administrator hangs the room back
+below `projects`, then an administrator of projects runs `repairAccess` for it. A project whose reconciliation fails with an error of
 the module or of a read, before the failing piece of work has written anything, is left out,
 listed in `failedItems` (at most 50, each `{project, step, errorId}`) and counted in `failed`, and
 the hook goes on with the next project. A step that breaks a schedule rule is left out the same way
@@ -278,5 +294,10 @@ those `fileItem` moved there in 0.4.0, and those created there. The module canno
 apart. They stay, and such a project can only be archived, not removed.
 `orphanRooms` counts rooms that belong to no project or step (step rooms of steps deleted in 0.4.0,
 rooms of deleted projects), `strandedItems` items only the module's account still reads. After the
-hook, the kernel applies the placement rules to the stock, which puts each step into its step room
-and each item attached through `concerns` into its read room.
+hook, the kernel applies the placement rules to the stock, which puts each step into its step room.
+Items linked only at `concerns` are not placed in a read room.
+
+While the module syncs, the whole tenant answers `503 tenant.syncing`, not only the module's
+routes. A section has the kernel's limits (10 s, see
+[operations.md](operations.md#sections-and-the-write-budget)); the budget of the hook is the
+module's own.

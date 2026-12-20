@@ -2,7 +2,7 @@
 
 Operations are called with `POST /v1/modules/projects/ops/<name>` and a JSON body with the
 parameters. Each call runs in one order: all or nothing. `removeStep`, `removeProject` and
-`repairAccess` do their work in sections over several calls, within a write budget per call (see
+`repairAccess` do their work in sections over several calls, within a budget per call (see
 [Sections and the write budget](#sections-and-the-write-budget)). The checks that hold for every write (the
 schedule rules, the room rules) run as hooks and are described in [hooks.md](hooks.md); this page
 covers what the operations add.
@@ -58,8 +58,9 @@ The removals in sections check `expectVersions` in their first call only, the ca
 call compares every entry with the object's `_version` before it writes anything, and refuses a
 mismatch with `version.changed` (409, `params.id`, `expected`, `current`), as the kernel would; this
 holds also where the first call writes none of these objects (it only moves items, or finds the
-project archived already). It also hands the entries of the objects it writes to the kernel. Their
-writes change these versions (deleting a dependency changes the step's, archiving changes the
+project archived already, or only checks, as it does for a large project). When the first call
+writes these objects itself, it also hands their entries to the kernel. The removal's writes
+change these versions (deleting a dependency changes the step's, archiving changes the
 project's), so the later calls, which pass the `cursor` of the answer, leave `expectVersions` out;
 the caller may repeat the same parameters with the `cursor`. A change by someone else between two
 calls is not detected, except that `removeProject` refuses to go on with a project taken out of
@@ -106,7 +107,10 @@ old project.
 
 `removeStep`, `removeProject`, `repairAccess` and the upgrade hook `upgradeAccess` split their
 work into pieces and stop before a call would go past a budget of 50 writes (a starting value until
-it is measured on a kernel). A call answers `done: false` when work is left; the caller calls again
+it is measured on a kernel); the removals also stop before going past 150 reads. The budgets are
+the module's own: the kernel counts no writes, but gives each order, and each section of a
+lifecycle hook, at most 10 s, 1 000 000 filter events and a call depth of 16, and an upgrade at
+most 10 000 sections. The module's budgets keep each call well within the 10 s. A call answers `done: false` when work is left; the caller calls again
 with the same parameters and the `cursor` of the answer until `done` is `true`. Every call makes
 progress: in the removals the first piece of work of a call is always done, however large; in
 `repairAccess` and `upgradeAccess` the first write of a call always goes through, and a piece cut
@@ -127,26 +131,55 @@ project's own part (rooms, groups, the memberships of `members` and `manager`, a
 item at its `attachments`; each step's own part; each item at the step's `attachments`; a page of
 20 memberships of `participants`; a page of 20 objects or child rooms when counting.
 
+The removals read in units as well: each unit of checking or moving looks at one page of 40
+objects (of a reference end, or of a room), each unit of deleting at one step. A unit starts only
+while reads are left, and the first unit of a call always runs.
+
 What still grows with the data, and may meet the kernel's time limit for one order:
 
 - the piece that cannot be split: the last call of `removeProject` ends the project's groups with
   all their memberships, the last call of `removeStep` the group `lead` with its memberships, and
   the own part of a project in `repairAccess` reads all memberships of `members` and `manager` in
   every call that works on it (its writes are cut by the budget);
-- the checks every call of a removal makes first (frozen items and own content of the project and
-  all its steps), and the schedule check;
-- the list of a project's steps or attachments, which `repairAccess` reads once per call (one read
-  for up to 500 IDs).
+- the list of a project's steps or attachments, which `repairAccess` and the removals read once
+  per call (one read for up to 500 IDs).
+
+Adding a step does not grow with the project: `settleProject` asks the named filters
+`withOpenSteps` and `withDoneSteps` for the one project instead of reading its steps, the lead
+group of a new step joins `participants` without reading that group's memberships (they are read
+from the member's side), and the cycle check of a new dependency searches from both ends at once,
+so that appending to a long chain looks at the new step only.
+
+### The removals' cursor
+
+The `cursor` of `removeStep` and `removeProject` carries the phase. Pass it as it comes:
+
+| `cursor` | Phase |
+|---|---|
+| none | the first call: the checks begin |
+| `check:<holder>:<stage>:<position>` | the checks go on at a holder (the step, or the project and then each step by ID) and a place in it; nothing has been written |
+| `move:<room>:<position>` | `removeStep` only: what lies only in the step room (`0`) or its read room (`1`) is moved out |
+| `continue` | deleting |
+
+A cursor of another form is refused with `projects.bad_params`; so is a `move:` cursor in
+`removeProject`. The checks write nothing: if one finds something, the call that finds it refuses
+with what it found so far, and `params.complete` tells whether all holders were checked (`false`:
+there may be more). Only once every holder passed does the removal write: `removeStep` starts
+moving, `removeProject` archives the project. The deleting phase does not check again; what has
+become impossible meanwhile (a lock, a new frozen item) the kernel refuses, and the call fails
+without writing. `expectVersions` is checked by the first call only; calls with a `cursor` leave
+it out, in both removals.
 
 ## `removeStep`
 
 Refuses with `projects.has_frozen_items` while a frozen item is attached to the step through its
 `concerns` (at the step's `documents` or `relatedTasks`); `params.items` lists up to 50 as `{id,
-holder}`, `params.total` their number. Set the step to `cancelled` instead. A frozen item attached
-through the step's `attachments` does not hinder: that link lies on the step's side and ends with
-it. The check runs at every call, before anything is written.
+holder}`, `params.total` their number, `params.complete` whether every page was checked. Set the
+step to `cancelled` instead. A frozen item attached through the step's `attachments` does not
+hinder: that link lies on the step's side and ends with it. The check runs in sections
+(`cursor` `check:…`), before anything is written.
 
-Then, as the module's account, in sections:
+Then, as the module's account, in sections (`cursor` `move:…`, then `continue`):
 
 1. What lies only in the step room is placed in the project room; rooms below the step room move
    there as well.
@@ -162,24 +195,25 @@ Then, as the module's account, in sections:
 
 The answer counts this call: `moved` the items and rooms of steps 1 and 2, `removedDependencies`
 the dependencies deleted. `deletedRoom` names the step room in the last call and is `null` before.
-While `done` is `false`, `cursor` is `"continue"`: pass it in the next call, which then leaves
-`expectVersions` out. Any other value of `cursor` is refused with `projects.bad_params`.
+While `done` is `false`, pass `cursor` in the next call, which then leaves `expectVersions` out
+([the removals' cursor](#the-removals-cursor)). A small step is removed in one call.
 
 ## `removeProject`
 
 Only a member of the project's group `manager` (also through groups) or a holder of
 `projects:admin` at the project removes a project, also while it is archived; whoever only writes the project
-does not. Every call first checks, before it writes anything:
+does not. The first calls check, in sections (`cursor` `check:…`) and before anything is written:
 
 - No frozen item is attached through `concerns` to the project or one of its steps; otherwise
   `projects.has_frozen_items` with the list, as for `removeStep`. Archive the project instead.
   Frozen items at `attachments` do not hinder.
 - Nothing that is not part of the plan lies only in the project's rooms (project room, read room,
   step rooms and their read rooms); groups, memberships and assignments do not count. Otherwise
-  `projects.rooms_not_empty`; `params.items` names up to 50 of them, `params.total` their number.
-  Move them to rooms of their own first, or keep the project.
+  `projects.rooms_not_empty`; `params.items` names up to 50 of them, `params.total` their number,
+  `params.complete` whether every holder was checked. Move them to rooms of their own first, or
+  keep the project.
 
-The first call then sets the project's status to `archived` as the module's account, unless it is
+The call in which the checks pass then sets the project's status to `archived` as the module's account, unless it is
 archived already, and answers `done: false, archived: true, cursor: "continue"` with
 `previousStatus`, the status the project had: from here on nobody taking part writes in the project
 while it is taken down, and a caller who stops can give the project back its status with
@@ -190,9 +224,10 @@ last call deletes the group `participants` (while it exists, `guardDelete` refus
 project), the project, its read room and its project room; the other groups, memberships and
 assignments end with the rooms they lie in. `removedSteps` and `deletedRooms` count this call.
 
-If a check fails between two calls (a new frozen attachment), the project stays archived with the
-steps that are left; the removed ones do not come back. Reopen it with `reopenProject`, or remove
-the cause and call again.
+The checks are not made again while deleting. Something added meanwhile that the kernel refuses to
+delete with the rooms (such as a lock held by another caller) fails that call without writing;
+the project stays archived with the steps that are left, and the removed ones do not come back.
+Reopen it with `reopenProject`, or remove the cause and call again with the `cursor`.
 
 If someone takes the project out of the archive between two calls (`reopenProject`), the next call
 with `cursor` is refused with `projects.removal_interrupted` (409) and changes nothing: reopening
@@ -216,6 +251,8 @@ missing and ending what is too much:
 - the project room directly below `projects` (below `projects/archive` while archived) and the read
   room directly below `projects/attached`, created if missing, hung back if elsewhere; the project
   lying of its own in its project room only;
+- every room of the project and its steps, and every room it or its steps and dependencies lie in of
+  their own, within the module room `projects` (see below);
 - the groups `members`, `manager` and `participants` in the project room, with exactly the
   memberships the project names (`projectMembers`, `projectManager`; `participants` holds
   `members`, `manager` and the `lead` of each step), and exactly the module's assignments on them
@@ -241,6 +278,13 @@ A step that breaks a schedule rule (it ends before it starts, or a dependency's 
 is left out: setting its rooms right would set off the schedule check, which would refuse the
 whole order. It is counted in `failed` and listed in `failedItems` (at most 50, each `{project,
 step, errorId}`); correct its dates and run `repairAccess` again.
+
+A project or step whose project room, step room, read room or own placement (or one of a step's
+dependencies) lies outside the module room `projects` is out of reach: the module's account moves
+and removes only there, and the kernel would refuse with `rights.denied`. It is left out before
+anything of it is written, with `projects.out_of_reach` in `failedItems` (`step` is `null` for the
+project's own part, which leaves out the whole project). The tenant administrator hangs the room
+back below `projects` (or ends the placement there), then run `repairAccess` again.
 
 The counts, for this call: `created` objects created (rooms, groups, memberships, assignments),
 `ended` memberships and assignments ended, `moved` placements and rooms set right; `decoyGroups`
@@ -292,8 +336,13 @@ whether this call made the link, `placed` whether it placed the item, with the `
   would then read its other parts too.
 - `part`: the item is a part of another object; it is linked but not placed.
 - `frozen`: the item is frozen and can no longer change its `concerns`. It is linked at the
-  target's `attachments` instead and shared for reading only; for this, read on the item is
-  enough. An item linked through `concerns` before it was frozen is left as it is.
+  target's `attachments` instead and shared for reading only (placed in the target's read room);
+  for this, read on the item is enough. This holds also for an item linked through `concerns`
+  before it was frozen: that link places nothing, so it is linked at `attachments` as well.
+
+A `subtype` or `part` item is not shared for reading by its `concerns` link: no placement rule
+places items in read rooms ([decision 0015](../decisions/0015-attachments-placed-only-by-the-module.md)).
+To share one, link it at the target's `attachments`.
 
 The caller needs write on the target and, except for a frozen item, write on the item's document or
 task part: filing makes the item writable for the project's people.
@@ -304,26 +353,20 @@ every type in the root room, so it sees every part of the item.
 
 ## Attaching
 
-Besides `fileItem`, items can be attached to a project or step for reading only:
+Besides `fileItem`, items are attached to a project or step for reading only through
+`attachments` of the project or step, with write on the project or step and read on the item, for
+frozen and other items alike. The hook `settleAttachments` places the item in the read room, a
+placement of the module's own, and on unlink ends only that placement
+([hooks.md](hooks.md#settleattachments)). A link at the item's own `concerns` alone places nothing
+in a read room ([decision 0015](../decisions/0015-attachments-placed-only-by-the-module.md)).
 
-- Through the item's own `concerns`, with write on the item. The placement rules
-  `attachedDocument` and `attachedTask` place such an item in the read room of the project or step
-  while the link lasts (**built**).
-- Through `attachments` of the project or step, with write on the project or step and read on the
-  item, for frozen and other items alike (**built**). The hook `settleAttachments` gives the item a
-  placement of the module's own in the read room, also when the item lies there already through
-  `concerns`, and on unlink ends only that own placement; the two placements stand side by side and
-  end each on its own, so the item stays in the read room while either link lasts
-  ([hooks.md](hooks.md#settleattachments)). That each link takes back only its own placement
-  rests on the kernel's `remove` ending only the ordinary placement where a rule's placement lies
-  in the same room; this has not been tried on a kernel yet. A step can be given attachments only
-  once it has its read room, that is once it is linked to its project; an earlier operation of the
-  same order is enough, since the hooks run after each operation (`projects.no_read_room`
-  otherwise). Only
-  items with a document or task part can be attached (`projects.wrong_type`), and only by a caller
-  who reads every part of the item of the five readable types (document, rendition, image, task, deadline) (`projects.not_permitted`): whoever shares
-  passes on only the reading they have
-  ([decision 0010](../decisions/0010-attaching-shares-only-what-the-caller-reads.md)).
+A step can be given attachments only once it has its read room, that is once it is linked to its
+project; an earlier operation of the same order is enough, since the hooks run after each
+operation (`projects.no_read_room` otherwise). Only items with a document or task part can be
+attached (`projects.wrong_type`), and only by a caller who reads every part of the item of the five
+readable types (document, rendition, image, task, deadline) (`projects.not_permitted`): whoever
+shares passes on only the reading they have
+([decision 0010](../decisions/0010-attaching-shares-only-what-the-caller-reads.md)).
 
 ## Errors
 
@@ -336,12 +379,13 @@ Every error carries a `hint` in English with the next step.
 | `projects.unknown_operation` | 400 | no such operation |
 | `projects.not_permitted` | 404 | the caller may not do this; also for a project that is archived in `moveStep`, a change of a dependency without write on its project, moving a step between projects without write on both, attaching an item the caller cannot read in full, a new project that does not name the caller or one of its groups as manager (the manager rule), `reopenProject` or `removeProject` by someone outside the project's group `manager` without `projects:admin` at the project, and a link or unlink at `projectMembers`, `projectManager` or `stepLead` by someone who may not appoint there (`params.art` is `appoint`, `params.end` names the end) |
 | `projects.dependency_exists` | 409 | the two steps are already linked |
-| `projects.rooms_not_empty` | 409 | something that is not part of the plan lies only in the project's rooms; `params.items` (at most 50), `params.total` |
+| `projects.rooms_not_empty` | 409 | something that is not part of the plan lies only in the project's rooms; `params.items` (at most 50), `params.total`, `params.complete` |
 | `projects.no_read_room` | 409 | an item is linked at `attachments` of a step or project that has no read room yet. A new step: link it to its project first (an earlier operation of the same order is enough). A project, or a step from before read rooms: an administrator runs `repairAccess` for the project |
+| `projects.out_of_reach` | 409 | `repairAccess` or the upgrade: a room or own placement of the project or step lies outside the module room `projects`; listed in `failedItems`, the run goes on. The tenant administrator hangs the room back, then run `repairAccess` |
 | `projects.removal_interrupted` | 409 | `removeProject` was called with `cursor`, but the project is no longer archived (someone reopened it); start again without `cursor` |
 | `version.changed` | 409 | the first call of `removeStep` or `removeProject` found an object of `expectVersions` changed; `params.id`, `expected`, `current` |
 | `projects.upgrade_failed` | 400 | the upgrade hook stopped at a project: `params.project`, `params.step`, `params.position`, the original `params.errorId` and the whole error in `params.cause` |
-| `projects.has_frozen_items` | 409 | `removeStep` or `removeProject`: frozen items are attached through `concerns` to the step, or to the project or one of its steps; `params.items` (at most 50, each `{id, holder}`), `params.total` |
+| `projects.has_frozen_items` | 409 | `removeStep` or `removeProject`: frozen items are attached through `concerns` to the step, or to the project or one of its steps; `params.items` (at most 50, each `{id, holder}`), `params.total`, `params.complete` (whether every holder was checked) |
 | `projects.group_missing` | 409 | a new step, or a step moved there, cannot join its project's group `participants`, because the group is missing; `params.project`, `params.group` (its name). An administrator runs `repairAccess` for the project; if that reports a decoy group of the same name, the tenant administrator removes or renames the decoy first, which `repairAccess` cannot do |
 | `projects.use_operation` | 409 | a plain delete of a project or step; `params.operation` names `projects:removeProject` or `projects:removeStep` |
 | `projects.schedule_violated` | 422 | a schedule rule is broken; `params` name the `step`, the `rule` (`order`, `milestone`, `progress`, `project`, `dependency`) and, for a dependency, `dependency` and `earliestStart` |
@@ -363,9 +407,9 @@ kernel's `operation.human_only`.
   at most 1000 steps. Beyond that the order is refused.
 - `createProject` links at most 10 members.
 - Lists in the parameters of an error name at most 50 entries, with the `total`.
-- Operations and hooks run under the kernel's limits for module code (time per order, depth of a
-  chain of hooks and calls). The operations in sections bound what one call writes and, for
-  `repairAccess` and `upgradeAccess`, what it reads; what still grows with the data is listed in
+- Operations and hooks run under the kernel's limits for module code (10 s per order and per
+  section of a lifecycle hook, 1 000 000 filter events, a call depth of 16, at most 10 000
+  sections of an upgrade). The operations in sections bound what one call writes and reads; what still grows with the data is listed in
   [Sections and the write budget](#sections-and-the-write-budget). Very large projects may hit the
   time limit there, and the order is then refused as a whole. The budget and its weights are
   estimates until measured on a kernel.

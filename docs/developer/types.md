@@ -66,8 +66,12 @@ full set of rules is in [hooks.md](hooks.md#schedule-rules).
 | `doneSteps` | `projects:Step` | `status = 'done'` |
 | `closedSteps` | `projects:Step` | `status in ('done', 'cancelled')`; offered for views, the module does not use it |
 | `archivedProjects` | `projects:Project` | `status = 'archived'`; offered for views |
+| `withOpenSteps` | `projects:Project` | `steps.status in ('planned', 'active')`: projects with an open step |
+| `withDoneSteps` | `projects:Project` | `steps.status = 'done'`: projects with a done step |
 
 `openSteps` and `doneSteps` also drive hooks ([hooks.md](hooks.md#project-status)).
+`settleProject` asks `withOpenSteps` and `withDoneSteps` for one project at a time (one object
+each, by ID), so that settling a project's status does not read all its steps.
 
 ## Attached tasks and documents
 
@@ -77,9 +81,9 @@ own reference `concerns`, which may point to a project or a step. The views show
 frozen, is attached from the project's or step's side through `attachments` instead.
 
 - Items linked at `attachments` get a placement of the module's own in the read room of the
-  project or step from the hook `settleAttachments`, beside a placement the rule below may have
-  made there; each link takes back only its own (**built**).
-- Items linked through `concerns` are placed in the read room by the placement rules
-  `attachedDocument` and `attachedTask` while the link lasts (**built**).
+  project or step from the hook `settleAttachments`; unlinking takes back only that placement
+  (**built**).
+- A link at `concerns` alone places nothing in a read room: the kernel has no placement rule over
+  this polymorphic end ([decision 0015](../decisions/0015-attachments-placed-only-by-the-module.md)).
 - [operations.md](operations.md#fileitem) explains `fileItem`, which attaches an item and also
   places it in the project or step room, where the project's people work on it.

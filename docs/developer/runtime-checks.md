@@ -45,7 +45,10 @@ These four feed open questions about the kernel. Run them first.
 
 ### R1. Write budget, weights and the kernel's section cap
 
-The module stops each call or section before a budget of 50 writes. It estimates the cost of its
+The budgets are the module's own; the kernel counts no writes. Its limits are 10 s per order and
+per lifecycle section, 1 000 000 filter events, a call depth of 16, and 10 000 sections per
+lifecycle hook and run. The module stops each call or section before a budget of 50 writes (the
+removals also before 150 reads). It estimates the cost of its
 writes with fixed weights: deleting a step counts 10 plus 3 for its lead, a dependency 1, a moved
 placement or room 1, the last call of `removeProject` 16 plus 3 per member or manager. The repair
 and the upgrade count each operation 1, each read 0.1 and each piece of work looked at 0.2. These
@@ -57,7 +60,8 @@ Steps:
 1. Create a project with 500 steps, each with a lead, and 499 dependencies (a chain).
 2. Measure `archive` (set `status = archived`) and `reopenProject`, `addStep` and one change of
    `projectMembers`, each on this project.
-3. Call `removeProject` on it, then again with `cursor: "continue"` until `done: true`.
+3. Call `removeProject` on it, then again with the `cursor` of each answer (`check:…` while the
+   checks run, `continue` once it is archived) until `done: true`.
 4. Build a second tenant with 60 projects, one of them with 500 steps, and make the project
    access need work (for example delete the group `lead` of many steps by hand). Upgrade the module
    so that the lifecycle hook `upgradeAccess` runs (install a repack of the same build with a higher
@@ -71,35 +75,38 @@ time.
 Expected:
 
 - Archive and `reopenProject` each make one assignment change in the module and take less than
-  2 s, including the move of the room subtree. `addStep` and the member change take less than 2 s.
+  2 s, including the move of the room subtree. `addStep` and the member change take less than 2 s,
+  and `addStep` takes as long on the 500th step as on the 10th.
 - `removeProject` takes several calls; no call takes more than 5 s; every call stays within the
-  budget as the kernel counts it; every state between two calls is readable and valid (an
-  archived project with fewer steps).
+  10 s by far; nothing is written while the answers carry a `check:` cursor; every state between
+  two calls is readable and valid (an archived project with fewer steps).
 - The upgrade runs in sections, none longer than 10 s; the large project spreads over several
   sections; the number of sections stays well below 10 000.
-- During the upgrade, operations of `projects` answer `module.upgrade_pending`; `tasks` works.
+- During the upgrade the whole tenant is unavailable: every route answers `503 tenant.syncing`,
+  those of `tasks` too. A module held after a failed run answers `409 module.upgrade_pending`; the
+  next sync (operator `POST /v1/operator/modules/sync`) resumes from its mark.
 
 Report the measured numbers even when everything passes: they fix the budget and the weights.
 
-### R2. `remove` beside a rule's placement
+### R2. The module's own placement in a read room
 
-An item can lie in a read room twice: once placed by the placement rule of `concerns` (origin
-`rule`) and once by the hook `settleAttachments` (origin `own`), when it is also linked at the
-project's `attachments`. The module expects that the kernel's `remove` ends only the ordinary
-placement and leaves the rule's.
+An item comes into a read room only by a placement of the module's own (origin `own`), made by the
+hook `settleAttachments` when the item is linked at `attachments`, or by `fileItem`. A link at
+`concerns` places nothing in a read room. Unlinking at `attachments` ends only the module's
+placement in the read room; other placements of the item stay.
 
 Steps:
 
-1. `mem` creates document D in the room `dms` and sets its `concerns` to P. D now lies in P's read
-   room by the rule.
-2. `owner` links D at `P.attachments`. Check with `get` that D has two placements in the read
-   room, one `rule`, one `own`.
-3. `mem` unlinks `concerns`.
-4. Restore both links. `owner` unlinks D from `attachments`.
+1. `mem` creates document D in the room `dms` and sets its `concerns` to P. Check with `get` that
+   D lies only in `dms`.
+2. `owner` links D at `P.attachments`. Check with `get` that D has one placement in P's read room,
+   origin `own`; `mem` and `second` read D through it.
+3. `owner` calls `fileItem` with a second document D2 (write from `dms`) to P, then links D2 at
+   `P.attachments`, then unlinks it again.
+4. `owner` unlinks D from `attachments`.
 
-Expected: after step 3, D still lies in the read room (origin `own`), and `mem` and `second` still
-read it. After step 4, D still lies in the read room (origin `rule`). Each unlink ends exactly one
-placement.
+Expected: after step 3, D2 lies in `dms` and the project room, no longer in the read room. After
+step 4, D lies only in `dms`; `lead1` no longer reads it. Each unlink ends exactly one placement.
 
 ### R3. Upgrade with one project whose order is refused
 
@@ -192,8 +199,9 @@ Each case is: action → expected. "Plain order" means not through an operation.
 - C19. Hand-over by the lead: (a) P without `leadMayHandOver`: `lead1` hands S1 to `lead2` →
   `projects.not_permitted` with `art: "appoint"`, `lead1` stays in `lead`. (b) `owner` sets
   `P.leadMayHandOver = true`; `lead1` cannot set it (`rights.denied`). `lead1` hands S1 to `lead2`
-  (unlink and link in one order) → works; `lead2` is in `lead`, `lead1` is not, reads neither step
-  room nor plan, and cannot take S1 back. (c) With the flag set, `lead1` hands over S2 → refused.
+  in one plain order, once with the unlink of himself first and the link of `lead2` second, once
+  (on a fresh fixture) the other way round → both work; `lead2` is in `lead`, `lead1` is not,
+  reads neither step room nor plan, and cannot take S1 back. (c) With the flag set, `lead1` hands over S2 → refused.
   (d) `createProject` with `leadMayHandOver: true` sets it; a non-boolean value gives
   `projects.bad_params`.
 - C20. A group G with `outsider` linked at `projectMembers` → `outsider` reads P; removed from G,
@@ -225,11 +233,12 @@ Each case is: action → expected. "Plain order" means not through an operation.
 
 ### Attaching and placing
 
-- C30. `mem` sets `concerns` of his document D in `dms` to S1 → D also lies in S1's read room;
-  `lead1`, `owner` and `second` read D, `lead2` does not; nobody of P except `mem` writes D; the
-  kernel reports at least one movement. The same with a task with a deadline.
-- C31. `tadmin` tries `remove` on the rule's placement → `placement.owned`. Then `mem` unlinks
-  `concerns` → the placement is gone, `lead1` no longer reads D.
+- C30. `mem` sets `concerns` of his document D in `dms` to S1 → D lies only in `dms`, nobody of P
+  but `mem` reads it. `owner` links D at `S1.attachments` → D also lies in S1's read room; `lead1`,
+  `owner` and `second` read D, `lead2` does not; nobody of P except `mem` writes D. The same with a
+  task with a deadline.
+- C31. `tadmin` tries `remove` on the module's placement in the read room → refused. Then `owner`
+  unlinks D from `attachments` → the placement is gone, `lead1` no longer reads D.
 - C32. `outsider` sets `concerns` of his document to P → 404.
 - C33. `fileItem`: (a) `owner` with D (write from `dms`) to P → D lies in the project room, the
   read room and still in `dms`; every manager of P writes D; `placed: true`. (b) `lead1` with his
@@ -243,11 +252,11 @@ Each case is: action → expected. "Plain order" means not through an operation.
 - C35. Frozen items: mail M frozen and not linked; document D3 with `concerns` to P, then frozen.
   `fileItem` M to P → linked at `P.attachments`, M lies in the read room, `mem` reads the document
   part, `reason: "frozen"`; read on M is enough for `owner`. `fileItem` D3 →
-  `{linked: false, placed: false, reason: "frozen"}`, `P.attachments` stays without D3, D3 stays in
-  the read room. `mem` cannot set `attachments`. `owner` links at `attachments` an object of which
+  `{linked: true, placed: false, reason: "frozen"}`, D3 is linked at `P.attachments` and lies in
+  P's read room (its `concerns` alone places nothing). `mem` cannot set `attachments`. `owner` links at `attachments` an object of which
   she cannot read one of the five readable types → `projects.not_permitted`.
-- C36. Attachments on a step before and after `stepProject` is linked → unit tests, skip. Both
-  links on one item → priority check R2.
+- C36. Attachments on a step before and after `stepProject` is linked → unit tests, skip. The
+  module's own placement and `fileItem` on one item → priority check R2.
 
 ### Removal
 
@@ -257,7 +266,8 @@ Each case is: action → expected. "Plain order" means not through an operation.
   in the project room; nobody taking part reads it; `repairAccess` counts it in `strandedItems`.
 - C38. `owner` calls `removeStep` S1 → S1 → S2 is gone, S2 is unchanged. A step with 120
   dependencies (60 on each side) → several calls until `done`; the step disappears only in the
-  last; each earlier answer has `done: false, cursor: "continue"`; the `removedDependencies` add
+  last; each earlier answer has `done: false` and a `cursor` (`check:…`, `move:…`, then
+  `continue`); the `removedDependencies` add
   up to 120. A first call with an outdated version in `expectVersions` → `version.changed`,
   nothing written. A follow-up call with `cursor` and the same `expectVersions` works.
   `cursor: "x"` → `projects.bad_params`.
@@ -291,8 +301,8 @@ Each case is: action → expected. "Plain order" means not through an operation.
 - C45. On archived P: `owner` calls `addStep`, `addDependency`, `removeStep`, `fileItem`,
   `moveStep` of S1 to Q and of a step from Q to P; `lead1` changes S1 and creates a task in its step
   room; `owner` writes a document in the project room that also lies in `dms`, where she could write
-  it; `mem` sets `concerns` of his own document to P → all refused except `mem`'s `concerns` (placed
-  in the read room). `padmin` may call `addStep`. `removeProject` gives `projects.has_frozen_items`
+  it; `mem` sets `concerns` of his own document to P → all refused except `mem`'s `concerns` (which
+  places nothing). `padmin` may call `addStep`. `removeProject` gives `projects.has_frozen_items`
   (D3) for `padmin` and `owner`; on a second archived project without frozen items it works for
   both. `owner` calls `reopenProject` → room back below `projects`, block gone, rights as before;
   `mem` gets `projects.not_permitted`.
@@ -310,6 +320,11 @@ Each case is: action → expected. "Plain order" means not through an operation.
   `failedItems` names project, step and the error ID of the schedule rule; after the step is
   corrected, `repairAccess` for the project ends with `done: true`. A refused order during the
   upgrade → priority check R3; an error after a piece has written → unit tests, skip.
+- C49b. `tadmin` hangs P's project room, or S1's step room, below a room outside `projects`; then
+  the upgrade runs, and `padmin` calls `repairAccess` for P → neither fails with `rights.denied`;
+  `failedItems` names P (or P and S1) with `projects.out_of_reach`, nothing of it is written, the
+  other projects are reconciled. After `tadmin` hangs the room back, `repairAccess` for P ends with
+  `done: true`.
 - C50. Upgrade from 0.4.0: a stock from `projects` 0.4.0 on a kernel of the 0.11 line (a step moved
   in 0.4.0, a leftover step room, a project from 0.3 without step rooms, attached documents in
   `dms`, a document moved by `fileItem`, a project with status `done`), upgraded once with an abort
@@ -354,7 +369,8 @@ The testers can confirm these on the way.
 - A link on an end with at most one target does not replace the old target. The old one must be
   unlinked in the same order, or the order fails with `cardinality.violated`. No unlink hook runs
   for a replacement, because there is none. This holds for `projectManager`, `stepLead` and
-  `stepProject` (C16 to C19, C28).
+  `stepProject` (C16 to C19, C28). The cardinality is counted only at the end of the order, so the
+  new target may be linked before the old one is unlinked.
 - Deleting an object ends its references silently. Only the delete hooks run, no unlink hooks
   (C37, C38, C41).
 - `assignment.alone` concerns only an object that carries another type beside `base:Assignment`.

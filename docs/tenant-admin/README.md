@@ -114,9 +114,14 @@ never makes it writable. To make an item a working item of the project, use `fil
 the item and places it in the project or step room in addition to where it lies, and it needs write
 on the item. See [decision 0002](../decisions/0002-attached-items-writable-only-in-the-module-room.md).
 
-Mails and other frozen items are attached through `attachments` of the project or step: whoever
-writes the project or step and reads the item in full may share it for reading, with the readers
-named above. The same way is open to items that are not frozen. See [decision 0010](../decisions/0010-attaching-shares-only-what-the-caller-reads.md).
+Items are shared for reading only through `attachments` of the project or step: whoever writes
+the project or step and reads the item in full may share it, with the readers named above. This
+holds for mails and other frozen items and for every other item; `fileItem` takes this way for a
+frozen item. Linking an item's own `concerns` to a project or step says what it is about, but
+shares nothing: it does not place the item in a read room
+([decision 0015](../decisions/0015-attachments-placed-only-by-the-module.md)). An item of another
+type, such as a mail, that `fileItem` only links (answer `reason: "subtype"` or `"part"`) is not
+shared either; link it at `attachments` to share it. See [decision 0010](../decisions/0010-attaching-shares-only-what-the-caller-reads.md).
 
 ## Archived projects
 
@@ -153,7 +158,10 @@ assignments. Remove or rename the decoy, then repair again. A step cannot be add
 a project whose group `participants` is missing (`projects.group_missing`); repair the project
 first, after removing a decoy of that name if `repairAccess` reports one.
 A step whose dates break a schedule rule is left out and listed in `failedItems`; correct it and
-repair again. Details are in [developer/operations.md](../developer/operations.md#repairaccess).
+repair again. A project or step whose room hangs outside `projects` (or that lies of its own in a
+room outside it) is left out as well, with `projects.out_of_reach`, before anything of it is
+written: the module's account moves and removes only below `projects`. Hang the room back below
+`projects`, then repair again. Details are in [developer/operations.md](../developer/operations.md#repairaccess).
 
 ## Known limits
 
@@ -180,6 +188,8 @@ repair again. Details are in [developer/operations.md](../developer/operations.m
   are unique in a tenant; the order is then refused. `repairAccess` reports such groups as
   `decoyGroups`.
 - A project with frozen items attached through `concerns` cannot be removed, only archived; a step
-  with such items cannot be removed, only cancelled. Removing a project archives it first and then
-  works over several calls; if it stops between two calls, the project stays archived with the
-  steps that are left.
+  with such items cannot be removed, only cancelled. Removing a project first checks over several
+  calls, writing nothing, then archives it and deletes over further calls; if it stops between two
+  of these, the project stays archived with the steps that are left.
+- While the module is upgraded, the whole tenant answers `503 tenant.syncing`; plan upgrades
+  outside working hours.

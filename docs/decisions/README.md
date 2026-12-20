@@ -24,3 +24,4 @@ the kernel's [decisions](https://github.com/i3cm-org/i3cm-base/tree/main/docs/de
 | [0012](0012-group-names-carry-the-project-or-step-id.md) | Group names carry the ID of their project or step | accepted |
 | [0013](0013-granting-operations-only-on-a-persons-request.md) | Operations that grant through the module's account run only on a person's own request | accepted |
 | [0014](0014-long-work-runs-in-sections-within-a-write-budget.md) | Long work runs in sections within a write budget | accepted |
+| [0015](0015-attachments-placed-only-by-the-module.md) | Attached items are placed in read rooms only by the module itself | accepted |

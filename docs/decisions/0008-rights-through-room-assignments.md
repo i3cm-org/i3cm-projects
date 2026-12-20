@@ -105,3 +105,12 @@ back on its own ([0010](0010-attaching-shares-only-what-the-caller-reads.md)). R
 repairing work in sections within a write budget
 ([0014](0014-long-work-runs-in-sections-within-a-write-budget.md)). Locks are still not checked
 before a removal: module code cannot read them, so the kernel's `lock.held` refuses the order.
+
+**Update of 2026-12-20.** Point 4 is not built as written: the kernel offers no placement rule
+over the polymorphic end `concerns`, so the module drops the rules `attachedDocument` and
+`attachedTask` ([0015](0015-attachments-placed-only-by-the-module.md)). Items reach a read room only
+by the module's own placement, when linked at `attachments` of the project or step or filed with
+`fileItem`. The repair no longer tells the module's placements from a rule's, since there is none.
+The upgrade and the repair leave out, before writing anything of it, a project or step whose rooms
+or own placements lie outside `projects`, where the module's account cannot move or remove, and
+report it (`projects.out_of_reach`).

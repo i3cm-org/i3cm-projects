@@ -13,6 +13,12 @@ and `ui/`.
 - Checkouts of the base and of the required modules `tasks` and `dms`.
 - To run the module: a kernel of the 0.12 line, 0.12.4 or later (`minKernel` in the manifest).
   Version 0.5.0 is not released ([operator/README.md](../operator/README.md#requirements)).
+  Kernel 0.12.9 fixes two things the module meets: local names of an order (`ref` of `create`)
+  that the kernel keeps for the whole order instead of one `order` call, which the module works
+  around (see [Local names](#local-names-in-orders)); and a unique name (such as a group name) that
+  cannot be used again after the object that held it was deleted in an earlier order, which a
+  `repairAccess` after a removal can meet when it recreates a group. `minKernel` stays at 0.12.4
+  until 0.12.9 is released.
 
 ## Crates
 
@@ -23,6 +29,16 @@ and `ui/`.
 
 `ops/wit/` holds a copy of the kernel's WIT world `i3cm:module` 0.11.0 from kernel v0.12.6 (kernel v0.12.8 still loads it), and
 CI checks against the kernel v0.12.8.
+
+## Local names in orders
+
+Up to kernel 0.12.8 a local name in an order (the `ref` of a `create`) holds for the whole order of
+a request: for every `order` call of the operation and of every hook that runs inside it. A name
+used twice is refused with `order.duplicate_ref`. The module therefore makes each local name unique
+on its own: `projects:<kind>:<anchor>:<nonce>:<counter>`, with the kind of object, the ID it hangs
+on (the project, step or group), a random number drawn once per instance of the component and a
+counter of that instance. The kernel starts a new instance for each operation and each hook, so a
+hook that runs twice in one order draws a new number each time.
 
 ## Testing
 
@@ -36,13 +52,16 @@ cargo clippy -p projects-logic --all-targets -- -D warnings
 
 They run against an in-memory stand-in for the kernel (`ops/logic/src/tests.rs`). It models what
 the module relies on: references with both ends and parts deleted with their whole; placements in
-several rooms with their origin (`own`, `rule`, `whole`), as `get` reports them in `placements`,
-and the placement rule of `concerns` taking back only its own placement; rooms with their parents;
-the hooks `settleAccess` and `guardDelete` running inside each order; an assignment accepted only
-alone in its order; group names unique in the tenant; `query` by attribute and by page; and the
-caller's rights. Every order is logged, so a test counts the writes of one call against the write
-budget, and the lifecycle hook `upgradeAccess` is driven over its sections the way the kernel does
-(`more`, `state`, `section`). One test reads `i3cm/module.ts` and checks that every operation the
+several rooms with their origin (`own`, `rule`, `whole`), as `get` reports them in `placements`;
+rooms with their parents and `room-children` in pages; the hooks `settleAccess` and `guardDelete`
+running inside each order; an assignment accepted only alone in its order; group names unique in
+the tenant; IDs as UUIDs; `query` by attribute, by page and by the module's named filters
+`withOpenSteps` and `withDoneSteps`; local names of orders refused when used a second time (more
+strictly than the kernel: for the stand-in's whole life, not only for one order); and the caller's
+rights. Every order is logged and every read counted, so a test counts the writes and reads of one
+call against the budgets (a removal of a project with 600 steps, each call within them; the reads
+of adding a step to a project of 300 steps no more than to one of 10), and the lifecycle hook
+`upgradeAccess` is driven over its sections the way the kernel does (`more`, `state`, `section`). One test reads `i3cm/module.ts` and checks that every operation the
 manifest declares is known to the code.
 
 What only a real kernel can show (cascades, placements, locks, lifecycle sections, rights) is
@@ -60,7 +79,8 @@ I3CM_BASE=<base> node --import ./ui-tests/setup.mjs --test ui-tests/*.test.mjs
 profile carries a condition or a minus right; the profiles the module assigns name no room and
 carry `assign: "data"`, the others name a room; the module's account holds every right of each
 profile it assigns; only the module's account deletes projects and steps; no user profile places or
-removes; only the profile `archived` blocks; rights name only the module's rooms or the root; every
+removes; only the profile `archived` blocks; rights name only the module's rooms or the root, and
+`includes` name the module's profiles with their namespace (`projects:directory`); every
 hook-only operation has a hook, and no other operation is called by one; exactly the operations
 that grant through the module's account are `humanOnly` (`repairAccess` among them); placement
 rules have unique names and aim at the module's rooms or at room ends.
@@ -79,12 +99,16 @@ strings target/wasm32-wasip2/release/projects_ops.wasm | grep -c /home   # expec
 ## Checking the declarative part
 
 The kernel's type compiler checks types, views, profiles, texts, templates and the browser code and
-reports all issues with their positions as JSON.
+reports all issues with their positions as JSON. It reads `i3cm/module.ts` as data: every
+declaration there must be a plain literal, without constants, helper functions or spreads, so the
+manifest writes each profile and operation out in full.
 
-> **Not yet checked for 0.5.0.** The declarative part of 0.5.0 uses kernel 0.12 features: the block
-> in the profile `archived`, the rights `place`, `remove` and `grant`, profiles with
-> `assign: "data"`, placement rules, `humanOnly` operations and the `upgrade` hook. The type
-> compiler check runs in CI once the 0.12 packages of `tasks` and `dms` are published.
+> **Checked locally, not yet in CI.** The declarative part of 0.5.0 uses kernel 0.12 features: the
+> block in the profile `archived`, the rights `place`, `remove` and `grant`, profiles with
+> `assign: "data"`, placement rules, `humanOnly` operations and the `upgrade` hook. It passes the
+> type compiler of kernel v0.12.8 without errors. The check runs in CI once the 0.12 packages of
+> `tasks` and `dms` are published. The type compiler does not check the paths of named filters
+> (such as `steps.status`); the server's catalog check does.
 >
 > The type compiler warns with `operation.grants_without_human` for every operation of the module
 > that is not `humanOnly`, because the module's account holds `grant`. This includes the hook

@@ -35,3 +35,7 @@ write rights at the project room do not reach them ([0008](0008-rights-through-r
 `fileItem` places the item in the project or step room in addition to where it lies, instead of
 moving it. Attached items of a project are read by its members and manager, those of a step also
 by the step's lead ([0010](0010-attaching-shares-only-what-the-caller-reads.md)).
+
+**Update of 2026-12-20.** Attaching through `concerns` alone no longer shares an item for reading;
+items are shared only through `attachments` of the project or step, or by `fileItem`
+([0015](0015-attachments-placed-only-by-the-module.md)). Points 1 to 3 hold for those.

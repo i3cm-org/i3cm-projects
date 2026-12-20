@@ -67,3 +67,10 @@ the item. The kernel keeps both placements side by side and takes each back on i
 item stays readable while either link lasts; before, unlinking `concerns` could drop the item from
 the read room although `attachments` still named it. An own placement that is the item's last
 placement anywhere stays, and `repairAccess` counts the item as stranded.
+
+**Update of 2026-12-20.** The placement rules `attachedDocument` and `attachedTask` are dropped
+([0015](0015-attachments-placed-only-by-the-module.md)): the kernel has no placement rule over the
+polymorphic end `concerns`. A link at `concerns` places nothing any more; the two updates of
+2026-12-16 no longer apply. Attaching goes only through `attachments` (or `fileItem`), always with
+the check of point 2. `settleAttachments` places the item as the module's own placement and on
+unlink ends only that one.

@@ -47,7 +47,7 @@ flowchart TB
 4. Hooks of phase `after` and filter hooks settle derived values in the same order: the rooms,
    groups, memberships and assignments of the project, the progress of a done step, the status of
    the project and the placement of attached items. At the end of the order the kernel applies the
-   module's placement rules.
+   module's placement rules (`stepInRoom`, `archiveProject`).
 5. The order commits as one transaction; every changed object gets a new version.
 
 Because the rules sit in hooks on the end state, they hold for every way of writing: an operation,
@@ -118,16 +118,19 @@ heal by itself: an administrator repairs a project with `repairAccess`, and the 
 `upgradeAccess` reconciles every project when a new version comes into a tenant, the upgrade from
 0.4.0 included. Both create what is missing and end what is too much, in sections within a write
 budget ([developer/operations.md](developer/operations.md#repairaccess),
-[developer/hooks.md](developer/hooks.md#deletes-and-the-upgrade)).
+[developer/hooks.md](developer/hooks.md#deletes-and-the-upgrade)). A project or step with a room
+outside `projects`, out of the module account's reach, is left out before anything of it is
+written and reported, and the run goes on.
 
 ## Removing in sections
 
 Removing a step or a project can touch many objects, and module code has a fixed time per order.
 `removeStep`, `removeProject` and `repairAccess` therefore work in sections: each call does what
-fits into a write budget and answers `done: false` until the work is done, and every state between
-two calls is a valid one. `removeProject` first archives the project, so that nobody taking part
-writes while it is taken down, then deletes its steps a few at a time and the project last. Both
-removals first refuse while frozen items are attached through `concerns`
+fits into a budget of writes and reads and answers `done: false` until the work is done, and every
+state between two calls is a valid one. The removals first check, in sections and writing nothing,
+that no frozen item is attached through `concerns` (and, for a project, that nothing of its own
+lies only in its rooms). Then `removeProject` archives the project, so that nobody taking part
+writes while it is taken down, and deletes its steps a few at a time and the project last
 ([developer/operations.md](developer/operations.md#sections-and-the-write-budget)). **Built.**
 
 The module's account `projects:system` creates, moves and deletes the rooms, groups, memberships
@@ -151,16 +154,12 @@ this does not keep every agent from creating a project
   step's lead. **Built.** See
   [decision 0010](decisions/0010-attaching-shares-only-what-the-caller-reads.md).
 - **Tasks and documents** point to a project or step through their own reference `concerns`.
-  The placement rules `attachedDocument` and `attachedTask` place them in the read room of that
-  project or step while the link lasts. **Built.** Linking `concerns` needs write on the item and
-  read on the project or step, not write: whoever may write their own document or task and reads a
-  project or step can attach it, and the rule then places it, as the module's account, where every
-  holder of `attachedReader` there reads it. Only `fileItem` and `attachments` need write on the
-  project or step
-  ([decision 0010](decisions/0010-attaching-shares-only-what-the-caller-reads.md)). An item
-  attached both ways lies in the read room twice, once through the rule and once through the hook;
-  each link takes back only its own placement, so the item stays readable while either lasts.
-  **Built.**
+  That link says what an item is about, but places nothing in a read room: the kernel has no
+  placement rule over this polymorphic end, so sharing for reading goes only through
+  `attachments` (or `fileItem`), with the check above
+  ([decision 0015](decisions/0015-attachments-placed-only-by-the-module.md)). `fileItem` links
+  `concerns` and places the item in the project or step room, where the project's people work on
+  it.
 
 ## Archive
 
@@ -176,7 +175,8 @@ the block ends and the room hangs below `projects` again. **Built.**
 
 - Dates are calendar days; there are no working calendars, hours or resources.
 - The only kind of dependency is finish to start, with a lag in days.
-- Operations and hooks run under the kernel's limits for module code (time per order, depth of a
-  chain of hooks). The module adds its own limits for reading dependencies and steps and a write
-  budget per call for the operations in sections; see
+- Operations and hooks run under the kernel's limits for module code (10 s per order and per
+  lifecycle section, 1 000 000 filter events, a call depth of 16, 10 000 sections). The module adds
+  its own limits for reading dependencies and steps and a budget of writes and reads per call for
+  the operations in sections; see
   [developer/operations.md](developer/operations.md#limits).
