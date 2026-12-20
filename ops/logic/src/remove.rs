@@ -232,14 +232,93 @@ const PROJECT_OWN_ENDS: [&str; 5] = [
     "attachments",
 ];
 
-/// What a removal guards between its calls: the object's own attributes (of type `t`) and the
-/// targets of its reference ends `ends`, as the carrier reads them.
-fn own_data(view: &Value, t: &str, ends: &[&str]) -> Value {
-    let refs: Map<String, Value> = ends
-        .iter()
-        .map(|e| (e.to_string(), view["references"][*e].clone()))
-        .collect();
-    json!({ "attributes": attrs(view, t).cloned(), "references": refs })
+/// What a removal guards between its calls: the attributes of the object's part of type `t` (this
+/// module's part only; parts of other modules' types are not covered) and the targets of its
+/// reference ends `ends`, as the carrier reads them. The targets of each end are sorted, so the
+/// order the kernel lists them in does not count; an end the view lists only in part
+/// (`referencesTruncated`, more than 100 targets) is read in full.
+fn own_data(
+    sys: &dyn Host,
+    id: &str,
+    view: &Value,
+    t: &str,
+    ends: &[&str],
+) -> Result<Value, String> {
+    let truncated = |e: &str| {
+        view["referencesTruncated"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x == e))
+    };
+    let mut refs = Map::new();
+    for e in ends {
+        let mut targets: Vec<String> = if truncated(e) {
+            all_ends(sys, id, e)?
+        } else {
+            view["references"][*e]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        targets.sort_unstable();
+        refs.insert(e.to_string(), json!(targets));
+    }
+    Ok(json!({ "attributes": attrs(view, t).cloned(), "references": refs }))
+}
+
+/// `data` of `own_data` with the status `status`: the project as the order that archives it leaves
+/// it.
+fn with_status(data: &Value, status: &str) -> Value {
+    let mut out = data.clone();
+    if let Some(a) = out["attributes"].as_object_mut() {
+        a.insert("status".into(), json!(status));
+    }
+    out
+}
+
+/// `expect` with the version of `id` as `view` shows it (when it shows one), for the orders of a
+/// call: the kernel refuses the order when the object changed after this call read it.
+fn guard_version(
+    expect: Option<Map<String, Value>>,
+    id: &str,
+    view: &Value,
+) -> Option<Map<String, Value>> {
+    let Some(v) = view.get("_version").filter(|v| !v.is_null()) else {
+        return expect;
+    };
+    let mut m = expect.unwrap_or_default();
+    m.insert(id.to_string(), v.clone());
+    Some(m)
+}
+
+/// The refusal `version.changed` as the kernel gives it: `params.id`, `expected` and `current` as
+/// strings, and `params.objects` with `{id, expected, current, object}`, the object as the caller
+/// reads it (left out where the caller does not read it).
+fn version_changed(
+    host: &dyn Host,
+    id: &str,
+    expected: &Value,
+    current: &Value,
+    description: &str,
+    hint: &str,
+) -> String {
+    let as_text = |x: &Value| match x {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let object = host.get(id).unwrap_or(Value::Null);
+    error(
+        "version.changed",
+        description,
+        json!({
+            "id": id, "expected": as_text(expected), "current": as_text(current),
+            "objects": [{ "id": id, "expected": expected, "current": current, "object": object }],
+        }),
+        hint,
+    )
 }
 
 /// The mark of `data` in a cursor: 64 bits of FNV-1a over its JSON with the keys in order, as 16
@@ -291,29 +370,45 @@ fn mark(data: &Value) -> String {
     format!("{h:016x}")
 }
 
-/// The cursor of a removal of the object `view` shows (a step or a project) at `phase`
-/// (`continue`, `move:0:`, `check:…`), with the mark of the object as it is now.
+/// The cursor of a removal of `id` (a step or a project) at `phase` (`continue`, `move:0:`,
+/// `check:…`), with the mark of the object as the carrier `sys` reads it now.
 #[cfg(test)]
-pub(crate) fn cursor_of(view: &Value, phase: &str) -> String {
-    let data = if explicit_types(view).contains(STEP) {
-        own_data(view, STEP, &STEP_OWN_ENDS)
+pub(crate) fn cursor_of(sys: &dyn Host, id: &str, phase: &str) -> String {
+    let view = sys.get(id).unwrap();
+    let data = if explicit_types(&view).contains(STEP) {
+        own_data(sys, id, &view, STEP, &STEP_OWN_ENDS)
     } else {
-        own_data(view, PROJECT, &PROJECT_OWN_ENDS)
+        own_data(sys, id, &view, PROJECT, &PROJECT_OWN_ENDS)
     };
-    format!("{}:{phase}", mark(&data))
+    format!("{}:{phase}", mark(&data.unwrap()))
 }
 
 /// A call with a cursor refuses with `version.changed`, as `check_versions` does, when the object
 /// is no longer what the earlier calls saw: someone changed its attributes or its own references
-/// since the previous call. Nothing has been written then.
-fn check_mark(id: &str, expected: Option<&str>, current: &str, hint: &str) -> Result<(), String> {
+/// since the previous call. Nothing has been written then. `expected` and `current` are marks, not
+/// versions; `params.objects` carries the marks as well, and the object's `_version` as `version`.
+fn check_mark(
+    host: &dyn Host,
+    id: &str,
+    expected: Option<&str>,
+    current: &str,
+    view: &Value,
+    hint: &str,
+) -> Result<(), String> {
     match expected {
-        Some(want) if want != current => Err(error(
-            "version.changed",
-            "the object changed since the removal began",
-            json!({ "id": id, "expected": want, "current": current }),
-            hint,
-        )),
+        Some(want) if want != current => {
+            let e = version_changed(
+                host,
+                id,
+                &json!(want),
+                &json!(current),
+                "the object changed since the removal began",
+                hint,
+            );
+            let mut e: Value = serde_json::from_str(&e).map_err(|x| x.to_string())?;
+            e["params"]["objects"][0]["version"] = view["_version"].clone();
+            Err(e.to_string())
+        }
         _ => Ok(()),
     }
 }
@@ -605,37 +700,60 @@ fn need_reach(
     Ok(())
 }
 
+/// What one room holds just before it is deleted, as `clear_before_delete` found it.
+struct Clearing {
+    /// Placements here of objects that stay: deleting the room ends them, and they count as writes.
+    ended: usize,
+    /// The operations that end those of them that are own placements now, one at a time, as the
+    /// room's deletion would.
+    removes: Vec<Value>,
+    /// The room holds more than one listing (500 objects, or more child rooms than listed).
+    more: bool,
+    /// The reads ran out before the listing was looked at in full; nothing is decided.
+    cut: bool,
+}
+
 /// Just before `room` is deleted: what lies in it directly goes with it. Refuses with
 /// `projects.rooms_not_empty` when something that is not part of the plan or of access lies only
 /// in rooms that go now (`gone_rooms`) or are the project's own (`own`), or when a child room would
-/// stay behind. Objects and rooms in `gone` are deleted or moved out in the same order. So nothing is
+/// stay behind. Objects and rooms in `gone` are deleted or moved out in the same order; of those,
+/// the objects not in `deleted` keep their placement here until the room goes. So nothing is
 /// deleted that no check has seen, whatever the cursor said and whatever came into the room since
-/// the checks. Objects that also lie elsewhere only lose their placement here. A room that holds
-/// more than one listing is not deleted yet: the answer is then the operations that end the
-/// placements here of up to `max` such objects (as the room's deletion would), and the room
-/// shrinks call by call until one listing holds it; an empty answer means the room may go now.
-/// When nothing can be taken out of an oversize room, it is refused (`complete: false`).
+/// the checks. Objects that also lie elsewhere only lose their placement here, and each such
+/// placement is counted (`ended`), since the kernel ends it with the room. Once the call's reads
+/// reach `read_limit`, the listing is left unfinished (`cut`). When the room holds more than one
+/// listing and nothing can be taken out of it, it is refused (`complete: false`).
+#[allow(clippy::too_many_arguments)]
 fn clear_before_delete(
-    sys: &dyn Host,
+    sys: &Counted,
     room: &str,
     gone_rooms: &BTreeSet<String>,
     gone: &BTreeSet<String>,
+    deleted: &BTreeSet<String>,
     own: &mut dyn FnMut(&str) -> Result<bool, String>,
     hint: &str,
-    max: usize,
-) -> Result<Vec<Value>, String> {
+    read_limit: Option<usize>,
+) -> Result<Clearing, String> {
     let page = sys.room_children(room, CLEAR_PAGE, "")?;
     let more = page["next"].as_str().is_some_and(|n| !n.is_empty()) || page["roomsMore"] == true;
-    let (mut found, mut removes) = (vec![], vec![]);
+    let (mut found, mut removes, mut ended, mut cut) = (vec![], vec![], 0, false);
     for obj in page["objects"].as_array().into_iter().flatten() {
-        if removes.len() >= max.max(1) {
-            break;
-        }
         let Some(id) = obj["id"].as_str() else {
             continue;
         };
-        if gone.contains(id) || structural(obj) {
+        if deleted.contains(id) || structural(obj) {
             continue;
+        }
+        if gone.contains(id) {
+            // moved out in this order, by a placement elsewhere: its own placement here stays
+            // until the room goes
+            ended += 1;
+            removes.push(json!({ "op": "remove", "id": id, "room": room }));
+            continue;
+        }
+        if read_limit.is_some_and(|l| sys.reads.get() >= l) {
+            cut = true;
+            break;
         }
         let Some(v) = get_live(sys, id)? else {
             continue;
@@ -652,8 +770,11 @@ fn clear_before_delete(
         }
         if only_here {
             found.push(id.to_string());
-        } else if more && own_rooms(&v).iter().any(|r| r == room) {
-            removes.push(json!({ "op": "remove", "id": id, "room": room }));
+        } else {
+            ended += 1;
+            if own_rooms(&v).iter().any(|r| r == room) {
+                removes.push(json!({ "op": "remove", "id": id, "room": room }));
+            }
         }
     }
     found.extend(
@@ -661,17 +782,80 @@ fn clear_before_delete(
             .into_iter()
             .filter(|c| !gone_rooms.contains(c) && !gone.contains(c)),
     );
-    if found.is_empty() && (!more || !removes.is_empty()) {
-        return Ok(if more { removes } else { vec![] });
+    if found.is_empty() && (!more || cut || !removes.is_empty()) {
+        return Ok(Clearing {
+            ended,
+            removes,
+            more,
+            cut,
+        });
     }
     let total = found.len();
     found.truncate(MAX_LISTED);
     Err(error(
         "projects.rooms_not_empty",
         "something that is not part of the plan lies only in the rooms the removal would delete",
-        json!({ "items": found, "total": total, "complete": !more, "room": room }),
+        json!({ "items": found, "total": total, "complete": !more && !cut, "room": room }),
         hint,
     ))
+}
+
+/// What becomes of the rooms of a step (or of the project) in this call.
+enum Fate {
+    /// They are deleted with the step (or the project) now; the writes are taken.
+    Delete,
+    /// Too much lies in them that stays elsewhere: these operations end some of those placements
+    /// first, and the step (or the project) waits for a later call.
+    Shrink(Vec<Value>),
+    /// They wait for the next call, which starts with them.
+    Later,
+}
+
+/// Reads `rooms` again just before they would be deleted with `fixed` writes, and decides
+/// (`clear_before_delete`). Every placement the deletion would end counts as a write. When the
+/// deletion cannot fit into the write budget of a call, however fresh (or a room holds more than
+/// one listing), the call ends as many of those placements as it may still write (at least one)
+/// and deletes nothing more; a call that has done something already leaves that to the next one.
+/// So no order goes past the budget by what lies in the rooms, and every call makes progress. Only
+/// placements that are not the objects' own (by a rule, through a whole) cannot be ended first;
+/// their count may still go past the budget once.
+#[allow(clippy::too_many_arguments)]
+fn settle_rooms(
+    sys: &Counted,
+    spend: &mut Spend,
+    rooms: &[String],
+    gone_rooms: &BTreeSet<String>,
+    gone: &BTreeSet<String>,
+    deleted: &BTreeSet<String>,
+    own: &mut dyn FnMut(&str) -> Result<bool, String>,
+    hint: &str,
+    fixed: usize,
+) -> Result<Fate, String> {
+    // a call that has done something reads no further than its budget; the first unit reads all
+    let read_limit = spend.progressed().then_some(READ_BUDGET);
+    let (mut ended, mut removes, mut more) = (0, vec![], false);
+    for r in rooms {
+        let c = clear_before_delete(sys, r, gone_rooms, gone, deleted, own, hint, read_limit)?;
+        if c.cut {
+            return Ok(Fate::Later);
+        }
+        ended += c.ended;
+        more |= c.more;
+        removes.extend(c.removes);
+    }
+    if (more || fixed + ended > BUDGET) && !removes.is_empty() {
+        if spend.progressed() {
+            return Ok(Fate::Later);
+        }
+        removes.truncate(left(spend));
+        spend.take(removes.len());
+        return Ok(Fate::Shrink(removes));
+    }
+    Ok(if spend.take(fixed + ended) {
+        Fate::Delete
+    } else {
+        Fate::Later
+    })
 }
 
 /// The writes a call may still spend, at least one.
@@ -733,7 +917,11 @@ fn run_checks(
 /// or find the project archived): later calls leave the entries out, and the mark in the cursor
 /// guards the step or the project between the calls (`check_mark`). A mismatch is refused as the
 /// kernel refuses it, with `version.changed`.
-fn check_versions(sys: &dyn Host, expect: &Option<Map<String, Value>>) -> Result<(), String> {
+fn check_versions(
+    host: &dyn Host,
+    sys: &dyn Host,
+    expect: &Option<Map<String, Value>>,
+) -> Result<(), String> {
     let Some(m) = expect else {
         return Ok(());
     };
@@ -749,10 +937,16 @@ fn check_versions(sys: &dyn Host, expect: &Option<Map<String, Value>>) -> Result
             other => other.to_string(),
         };
         if as_text(current) != as_text(want) {
-            return Err(error(
-                "version.changed",
+            // the entries of `params.objects` carry numbers, as the kernel's do
+            let want = as_text(want)
+                .parse::<u64>()
+                .map_or_else(|_| want.clone(), |n| json!(n));
+            return Err(version_changed(
+                host,
+                id,
+                &want,
+                current,
                 "the object changed since it was read",
-                json!({ "id": id, "expected": as_text(want), "current": as_text(current) }),
                 "read the object again and decide anew",
             ));
         }
@@ -803,14 +997,20 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 /// step's group `lead` with its membership in `participants`, the step, its read room and its step
 /// room, with the assignments in the rooms. Just before the rooms are deleted, the last call reads
 /// them again and refuses with `projects.rooms_not_empty` if something lies only there (it came
-/// after the move, or the cursor skipped it): nothing is deleted that was not moved. Every call
+/// after the move, or the cursor skipped it): nothing is deleted that was not moved. What lies
+/// there and elsewhere as well loses its placement with the rooms; when that would go past the
+/// budget, those placements are ended first, over calls of their own (`settle_rooms`). Every call
 /// first refuses with `projects.out_of_reach` while a room of the step hangs outside `projects`.
 /// Every state between two calls is a valid step with less in its rooms and fewer dependencies.
-/// `expectVersions` is checked by the first call only (without `cursor`), and each entry goes with
-/// the order of the first call that writes its object there; calls with `cursor` leave it out.
-/// Instead, the cursor carries a mark of the step's own attributes and references (all but its
-/// dependencies), and a call with `cursor` refuses with `version.changed` before it writes when the
-/// step changed since the previous call (its name, dates, status, lead, …). Returns `{done, cursor, deletedRoom, moved, removedDependencies}`, the counts of this call.
+///
+/// `expectVersions` is checked by the first call only (without `cursor`), and each entry goes
+/// with the order of the first call that writes its object there; calls with `cursor` leave it
+/// out. Instead, the cursor carries a mark of the step's own attributes and references (all but
+/// its dependencies), and a call with `cursor` refuses with `version.changed` before it writes
+/// when the step changed since the previous call (its name, dates, status, lead, …). Every order
+/// also expects the step's `_version` as the call read it.
+///
+/// Returns `{done, cursor, deletedRoom, moved, removedDependencies}`, the counts of this call.
 pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the step"))?;
     let (phase, expected_mark) = Phase::decode(params)?;
@@ -828,11 +1028,13 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let step_sys = sys.get(id)?;
     // the step as the earlier calls saw it; this call's own writes leave the mark as it is, so
     // it goes on into the cursor this call answers
-    let step_mark = mark(&own_data(&step_sys, STEP, &STEP_OWN_ENDS));
+    let step_mark = mark(&own_data(&sys, id, &step_sys, STEP, &STEP_OWN_ENDS)?);
     check_mark(
+        host,
         id,
         expected_mark.as_deref(),
         &step_mark,
+        &step_sys,
         "the step changed since its removal began: read it again, decide anew, and call removeStep again without cursor",
     )?;
     let step_rooms: Vec<String> = one_ref(&step_sys, "room")
@@ -853,11 +1055,14 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         checked.extend(outgoing.iter().map(String::as_str));
         checked.extend(incoming.iter().map(String::as_str));
         let expect = expected(&without_gone(&sys, params)?, &checked)?;
-        check_versions(&sys, &expect)?;
+        check_versions(host, &sys, &expect)?;
         expect
     } else {
         None
     };
+    // every order of this call also expects the step as this call read it, so that a change
+    // between the checks above and the order is refused by the kernel
+    let expect = guard_version(expect, id, &step_sys);
     let answer = |cursor: Option<Phase>, moved: usize, removed: usize, room: Option<String>| {
         json!({
             "done": cursor.is_none(),
@@ -1003,7 +1208,10 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         if let Some(stop) = stop {
             if !ops.is_empty() {
-                sys.order(&Value::Array(ops))?;
+                sys.order(&with_versions(
+                    Value::Array(ops),
+                    only_written(&expect, &[id.to_string()]),
+                ))?;
             }
             return Ok(answer(Some(stop), moved, 0, None));
         }
@@ -1027,31 +1235,34 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             removed += 1;
         }
     }
-    // a step room too full to be read at once is emptied of what lies elsewhere as well first
-    let mut clearing = vec![];
+    // the rooms read again: what lies there and elsewhere as well loses its placement here with
+    // the rooms, which counts; too much of it is taken out first, over calls of its own
+    let mut last = false;
     if complete {
-        for r in &step_rooms {
-            clearing.extend(clear_before_delete(
-                &sys,
-                r,
-                &own,
-                &gone,
-                &mut |_| Ok(false),
-                "something came into the step's rooms after it was moved out: call removeStep again without cursor",
-                left(&spend),
-            )?);
+        let leads = all_ends(&sys, id, "stepLead")?.len();
+        let deleted: BTreeSet<String> = std::iter::once(id.to_string())
+            .chain(outgoing.iter().cloned())
+            .chain(incoming.iter().cloned())
+            .collect();
+        match settle_rooms(
+            &sys,
+            &mut spend,
+            &step_rooms,
+            &own,
+            &gone,
+            &deleted,
+            &mut |_| Ok(false),
+            "something came into the step's rooms after it was moved out: call removeStep again without cursor",
+            STEP_COST + PER_MEMBER * leads,
+        )? {
+            Fate::Delete => last = true,
+            Fate::Shrink(removes) => {
+                moved += removes.len();
+                ops.extend(removes);
+            }
+            Fate::Later => {}
         }
     }
-    if !clearing.is_empty() {
-        spend.take(clearing.len());
-        moved += clearing.len();
-        ops.extend(clearing);
-        complete = false;
-    }
-    let last = complete && {
-        let leads = all_ends(&sys, id, "stepLead")?.len();
-        spend.take(STEP_COST + PER_MEMBER * leads)
-    };
     if last {
         let mut tail = vec![];
         // the group first: while it exists, the hook guardDelete refuses deleting the step
@@ -1064,7 +1275,6 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             gone.insert(lead);
         }
         tail.push(json!({ "op": "delete", "id": id }));
-        written.push(id.to_string());
         ops.extend(tail);
         ops.extend(
             step_rooms
@@ -1073,6 +1283,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         );
     }
     if !ops.is_empty() {
+        written.push(id.to_string());
         sys.order(&with_versions(
             Value::Array(ops),
             only_written(&expect, &written),
@@ -1121,7 +1332,10 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// project's own attributes and references (all but `steps`), taken after the archiving where the
 /// call archives; a call with `cursor` refuses with `version.changed` before it writes when the
 /// project changed since the previous call. The archive keeps those taking part from writing, but
-/// not an administrator of projects, and the checks before it may take several calls.
+/// not an administrator of projects, and the checks before it may take several calls. Every order
+/// also expects the project's `_version` as the call read it. While the checks run, the project's
+/// status may still change through the hook `settleProject` (a step done meanwhile): the next call
+/// then refuses, and the caller starts again.
 pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id =
         param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the project"))?;
@@ -1160,11 +1374,14 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         ));
     }
     // the project as the earlier calls saw it, archived by the call that archived it
-    let project_data = own_data(&project, PROJECT, &PROJECT_OWN_ENDS);
+    let project_data = own_data(&sys, id, &project, PROJECT, &PROJECT_OWN_ENDS)?;
+    let project_mark = mark(&project_data);
     check_mark(
+        host,
         id,
         expected_mark.as_deref(),
-        &mark(&project_data),
+        &project_mark,
+        &project,
         "the project changed since its removal began: read it again, decide anew, and call removeProject again without cursor",
     )?;
     let project_rooms: Vec<String> = one_ref(&project, "room")
@@ -1174,11 +1391,13 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     let mut known = BTreeSet::new();
     need_reach(&sys, &mut known, id, None, &project_rooms)?;
     if phase == Phase::Start {
-        check_versions(&sys, &expect)?;
+        check_versions(host, &sys, &expect)?;
     }
+    // every order of this call also expects the project as this call read it, so that a change
+    // between the checks above and the order is refused by the kernel
+    let guard = guard_version(None, id, &project);
     let mut steps = all_ends(&sys, id, "steps")?;
     steps.sort_unstable();
-    let project_mark = mark(&project_data);
     let answer = |cursor: Option<Phase>, removed: usize, rooms: Vec<String>| {
         json!({
             "done": cursor.is_none(),
@@ -1225,17 +1444,16 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         if !archived(&project) {
             // the versions the caller read, checked again where the first write happens
             if phase != Phase::Start {
-                check_versions(&sys, &expect)?;
+                check_versions(host, &sys, &expect)?;
             }
             sys.order(&with_versions(
                 json!([{ "op": "update", "id": id, "types": { PROJECT: { "status": "archived" } } }]),
-                expect,
+                guard_version(expect, id, &project),
             ))?;
             // the mark of the project as this order leaves it: archived, nothing else changed
-            let mut archived_data = project_data.clone();
-            archived_data["attributes"]["status"] = json!("archived");
+            let archived_mark = mark(&with_status(&project_data, "archived"));
             let mut out = answer(Some(Phase::Delete), 0, vec![]);
-            out["cursor"] = json!(Phase::Delete.encode(&mark(&archived_data)));
+            out["cursor"] = json!(Phase::Delete.encode(&archived_mark));
             out["archived"] = json!(true);
             out["previousStatus"] = json!(attr_str(&project, PROJECT, "status"));
             return Ok(out);
@@ -1277,33 +1495,33 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         if !complete {
             break;
         }
-        // the rooms read again before anything of the step goes; one too full to be read at once
-        // is emptied of what lies elsewhere as well first
+        // the rooms read again before anything of the step goes; what lies there and elsewhere
+        // as well loses its placement with them, and too much of it is taken out first
         let gone_rooms: BTreeSet<String> = rooms.iter().cloned().collect();
         let mut seen = gone.clone();
         seen.extend(deps_gone.iter().cloned());
-        let mut clearing = vec![];
-        for r in &rooms {
-            clearing.extend(clear_before_delete(
-                &sys,
-                r,
-                &gone_rooms,
-                &seen,
-                &mut |x| checker.is_own_room(x),
-                hint,
-                left(&spend),
-            )?);
-        }
-        if !clearing.is_empty() {
-            spend.take(clearing.len());
-            ops.extend(clearing);
-            complete = false;
-            break;
-        }
         let leads = all_ends(&sys, step, "stepLead")?.len();
-        if !spend.take(STEP_COST + PER_MEMBER * leads) {
-            complete = false;
-            break;
+        match settle_rooms(
+            &sys,
+            &mut spend,
+            &rooms,
+            &gone_rooms,
+            &seen,
+            &seen,
+            &mut |x| checker.is_own_room(x),
+            hint,
+            STEP_COST + PER_MEMBER * leads,
+        )? {
+            Fate::Delete => {}
+            Fate::Shrink(removes) => {
+                ops.extend(removes);
+                complete = false;
+                break;
+            }
+            Fate::Later => {
+                complete = false;
+                break;
+            }
         }
         // the group first: while it exists, the hook guardDelete refuses deleting the step
         if let Some(lead) = find_group(&sys, step, LEAD)? {
@@ -1346,28 +1564,26 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         .collect();
     if last {
         let gone = BTreeSet::from([id.to_string()]);
-        let mut clearing = vec![];
-        for r in &project_rooms {
-            clearing.extend(clear_before_delete(
-                &sys,
-                r,
-                &gone_rooms,
-                &gone,
-                &mut |x| checker.is_own_room(x),
-                hint,
-                left(&spend),
-            )?);
-        }
-        if !clearing.is_empty() {
-            spend.take(clearing.len());
-            ops.extend(clearing);
-            last = false;
+        let managers = all_ends(&sys, id, "projectManager")?.len();
+        match settle_rooms(
+            &sys,
+            &mut spend,
+            &project_rooms,
+            &gone_rooms,
+            &gone,
+            &gone,
+            &mut |x| checker.is_own_room(x),
+            hint,
+            PROJECT_COST + PER_MEMBER * managers,
+        )? {
+            Fate::Delete => {}
+            Fate::Shrink(removes) => {
+                ops.extend(removes);
+                last = false;
+            }
+            Fate::Later => last = false,
         }
     }
-    let last = last && {
-        let managers = all_ends(&sys, id, "projectManager")?.len();
-        spend.take(PROJECT_COST + PER_MEMBER * managers)
-    };
     if last {
         // the group first: while it exists, the hook guardDelete refuses deleting the project; the
         // other groups, memberships and assignments end with the rooms they lie in
@@ -1384,7 +1600,7 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         }
     }
     if !ops.is_empty() {
-        sys.order(&Value::Array(ops))?;
+        sys.order(&with_versions(Value::Array(ops), guard))?;
     }
     Ok(answer(
         (!last).then_some(Phase::Delete),

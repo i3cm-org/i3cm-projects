@@ -924,7 +924,9 @@ impl Host for Handle<'_> {
             "placements": placements,
             "types": o.types.iter().filter(|(t, _)| shown(t)).map(|(t, i)| json!({ "type": t, "implied": i })).collect::<Vec<_>>(),
             "parts": o.attrs.iter().map(|(t, a)| json!({ "type": t, "attributes": a })).collect::<Vec<_>>(),
-            "references": o.refs,
+            // as the kernel: at most 100 targets per end, the ends with more named apart
+            "references": o.refs.iter().map(|(e, t)| (e.clone(), json!(t.iter().take(100).collect::<Vec<_>>()))).collect::<Map<String, Value>>(),
+            "referencesTruncated": o.refs.iter().filter(|(_, t)| t.len() > 100).map(|(e, _)| e.clone()).collect::<Vec<_>>(),
             "frozen": o.frozen,
             "_version": o.version,
         }))
@@ -1124,8 +1126,7 @@ impl Host for Handle<'_> {
 /// the carrier, outside the counted reads of a call.
 fn cursor(f: &Fake, id: &str, phase: &str) -> String {
     let caller = f.caller();
-    let view = caller.system().unwrap().get(id).unwrap();
-    remove::cursor_of(&view, phase)
+    remove::cursor_of(caller.system().unwrap().as_ref(), id, phase)
 }
 
 fn error_id(e: &str) -> String {
@@ -3414,6 +3415,7 @@ fn remove_step_works_in_sections_and_the_step_goes_last() {
         );
         f.dependency(&format!("d{i:02}"), "s0", &format!("t{i:02}"), 0);
     }
+    f.state.borrow_mut().objects.get_mut("s0").unwrap().version = Some(3);
     let params = json!({ "id": "s0", "expectVersions": { "s0": 3, "d01": 1 } });
     let first = dispatch(&f.caller(), "removeStep", &params).unwrap();
     assert_eq!(first["done"], json!(false));
@@ -3423,8 +3425,8 @@ fn remove_step_works_in_sections_and_the_step_goes_last() {
     let (_, ops) = f.orders()[0].clone();
     assert_eq!(
         ops["expectVersions"],
-        json!({ "d01": 1 }),
-        "only what this call writes"
+        json!({ "s0": 3, "d01": 1 }),
+        "what this call writes, and the step as this call read it"
     );
     let mut params = params;
     params["cursor"] = first["cursor"].clone();
@@ -3439,10 +3441,11 @@ fn remove_step_works_in_sections_and_the_step_goes_last() {
     );
     assert!(!f.exists("s0") && !f.exists("room-s0") && !f.exists("att-s0"));
     assert!((1..=60).all(|i| !f.exists(&format!("d{i:02}")) && f.exists(&format!("t{i:02}"))));
-    // deleting a dependency changes the step's version: the calls with the cursor leave it out
+    // deleting a dependency changes the step's version: the calls with the cursor leave the
+    // caller's entries out, and expect the step as each call read it
     assert!(first["cursor"].as_str().unwrap().ends_with(":continue"));
     let (_, ops) = f.orders().last().unwrap().clone();
-    assert!(ops["expectVersions"].is_null(), "{ops}");
+    assert_eq!(ops["expectVersions"], json!({ "s0": 3 }), "{ops}");
 }
 
 #[test]
@@ -5073,9 +5076,7 @@ fn a_resumed_remove_step_is_not_stopped_by_its_own_writes() {
             obj(DOCUMENT, "room-s0", json!({ "title": "Only here" })),
         );
     }
-    // the last call ends the placements of the moved items in the step room with the room, which
-    // the stand-in counts and the removal's estimate does not; the budget is not what this checks
-    let out = until_done(&f, "removeStep", json!({ "id": "s0" }), BUDGET + 10);
+    let out = until_done(&f, "removeStep", json!({ "id": "s0" }), 0);
     assert!(out.len() >= 3, "several calls: {}", out.len());
     let phases: Vec<&str> = out
         .iter()
@@ -5197,4 +5198,293 @@ fn a_resumed_remove_project_is_not_stopped_by_its_own_writes() {
     let after: BTreeSet<&str> = marks[archived_at..].iter().copied().collect();
     assert_eq!(after.len(), 1, "{marks:?}");
     assert!(!f.exists("p"));
+}
+
+/// A person account `id`.
+fn person(f: &Fake, id: &str) {
+    f.put(id, obj("base:PersonAccount", "room-root", json!({})));
+}
+
+/// `n` documents lying in `room-dms` and placed in `room` as well.
+fn shared_in(f: &Fake, prefix: &str, room: &str, n: usize) {
+    if !f.exists("room-dms") {
+        f.put("room-dms", room_obj("room-root"));
+    }
+    for i in 0..n {
+        let d = format!("{prefix}{i:03}");
+        f.put(&d, obj(DOCUMENT, "room-dms", json!({ "title": d })));
+        f.place(&d, room);
+    }
+}
+
+#[test]
+fn placements_that_end_with_a_step_room_count_against_the_budget() {
+    // 200 items in the step room and 200 in its read room that also lie elsewhere: deleting the
+    // rooms would end 400 placements in one order
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    shared_in(&f, "a", "room-s1", 200);
+    shared_in(&f, "b", "att-s1", 200);
+    let out = until_done(&f, "removeStep", json!({ "id": "s1" }), 0);
+    assert!(
+        out.len() > 8,
+        "the placements are ended over calls: {}",
+        out.len()
+    );
+    assert!(!f.exists("s1") && !f.exists("room-s1") && !f.exists("att-s1"));
+    for i in 0..200 {
+        assert_eq!(f.placed(&format!("a{i:03}")), vec!["room-dms"]);
+        assert_eq!(f.placed(&format!("b{i:03}")), vec!["room-dms"]);
+    }
+    // the same in removeProject, in a step's rooms and in the project's own rooms
+    let f = Fake::new();
+    f.admin();
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "planned"),
+        ("s2", "2026-12-06", "2026-12-08", "planned"),
+    ]);
+    shared_in(&f, "a", "room-s1", 150);
+    shared_in(&f, "b", "att-p", 150);
+    shared_in(&f, "c", "room-p", 60);
+    let out = until_done(&f, "removeProject", json!({ "id": "p" }), 0);
+    assert_eq!(out.last().unwrap()["done"], json!(true));
+    assert!(!f.exists("p") && !f.exists("room-p") && !f.exists("s1"));
+    assert_eq!(f.placed("b149"), vec!["room-dms"]);
+}
+
+#[test]
+fn a_few_placements_end_with_the_rooms_in_the_same_call() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    shared_in(&f, "a", "room-s1", 10);
+    let out = dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap();
+    assert_eq!(out["done"], json!(true));
+    assert_eq!(f.orders().len(), 1);
+    assert_eq!(f.placed("a009"), vec!["room-dms"]);
+}
+
+#[test]
+fn the_mark_reads_ends_of_more_than_100_targets_in_full_and_ignores_their_order() {
+    let setup = || {
+        let f = step_with_many_dependencies();
+        shared_in(&f, "x", "room-dms", 150);
+        for i in 0..150 {
+            f.link("projects:Step.attachments", "s0", &format!("x{i:03}"));
+        }
+        let first = dispatch(&f.caller(), "removeStep", &json!({ "id": "s0" })).unwrap();
+        assert_eq!(first["done"], json!(false));
+        (f, first)
+    };
+    // listed the other way round: the same step
+    let (f, first) = setup();
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("s0")
+        .unwrap()
+        .refs
+        .get_mut("attachments")
+        .unwrap()
+        .reverse();
+    dispatch(
+        &f.caller(),
+        "removeStep",
+        &json!({ "id": "s0", "cursor": first["cursor"] }),
+    )
+    .unwrap();
+    // a change beyond the first 100 targets the view lists
+    let (f, first) = setup();
+    f.unlink("s0", "attachments", "x149");
+    let e = dispatch(
+        &f.caller(),
+        "removeStep",
+        &json!({ "id": "s0", "cursor": first["cursor"] }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "version.changed");
+}
+
+#[test]
+fn a_resumed_removal_refuses_changed_references_of_the_step_or_project() {
+    for what in ["stepProject", "attachments"] {
+        let f = step_with_many_dependencies();
+        f.project_named("q", "active");
+        shared_in(&f, "x", "room-dms", 1);
+        let first = dispatch(&f.caller(), "removeStep", &json!({ "id": "s0" })).unwrap();
+        if what == "stepProject" {
+            f.unlink("s0", "stepProject", "p");
+            f.link("projects:Step.stepProject", "s0", "q");
+        } else {
+            f.link("projects:Step.attachments", "s0", "x000");
+        }
+        let e = dispatch(
+            &f.caller(),
+            "removeStep",
+            &json!({ "id": "s0", "cursor": first["cursor"] }),
+        )
+        .unwrap_err();
+        assert_eq!(error_id(&e), "version.changed", "{what}");
+    }
+    for what in ["projectManager", "projectMembers", "attachments"] {
+        let f = Fake::new();
+        f.admin();
+        f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+        person(&f, "bo");
+        shared_in(&f, "x", "room-dms", 1);
+        let first = dispatch(&f.caller(), "removeProject", &json!({ "id": "p" })).unwrap();
+        assert_eq!(first["archived"], json!(true));
+        let n = f.orders().len();
+        match what {
+            "projectManager" => f.link("projects:Project.projectManager", "p", "bo"),
+            "projectMembers" => f.link("projects:Project.projectMembers", "p", "bo"),
+            _ => f.link("projects:Project.attachments", "p", "x000"),
+        }
+        let e = dispatch(
+            &f.caller(),
+            "removeProject",
+            &json!({ "id": "p", "cursor": first["cursor"] }),
+        )
+        .unwrap_err();
+        assert_eq!(error_id(&e), "version.changed", "{what}");
+        assert_eq!(f.orders().len(), n, "{what}: nothing written");
+        assert!(f.exists("s1"), "{what}");
+    }
+}
+
+#[test]
+fn a_remove_project_cursor_without_its_mark_or_with_another_one_is_refused() {
+    let f = Fake::new();
+    f.admin();
+    f.project_named("p", "archived");
+    f.step("s1", "p", "2026-12-01", "2026-12-05", "planned");
+    for c in ["continue", "check:p:0:", "xyz:continue"] {
+        let e = dispatch(
+            &f.caller(),
+            "removeProject",
+            &json!({ "id": "p", "cursor": c }),
+        )
+        .unwrap_err();
+        assert_eq!(error_id(&e), "projects.bad_params", "{c}");
+    }
+    let e = dispatch(
+        &f.caller(),
+        "removeProject",
+        &json!({ "id": "p", "cursor": "0123456789abcdef:continue" }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "version.changed");
+    assert!(f.orders().is_empty() && f.exists("s1"));
+}
+
+#[test]
+fn a_remove_step_changed_between_two_calls_of_its_checks_is_refused() {
+    let f = Fake::new();
+    f.project(&[("s0", "2026-12-01", "2026-12-02", "planned")]);
+    for i in 0..300 {
+        let d = format!("c{i:03}");
+        f.put(&d, obj(DOCUMENT, "room-dms", json!({ "title": d })));
+        f.concern(&d, "s0");
+    }
+    let first = dispatch(&f.caller(), "removeStep", &json!({ "id": "s0" })).unwrap();
+    assert!(
+        first["cursor"].as_str().unwrap().contains(":check:"),
+        "{first}"
+    );
+    f.set("s0", STEP, "name", json!("Renamed"));
+    let e = dispatch(
+        &f.caller(),
+        "removeStep",
+        &json!({ "id": "s0", "cursor": first["cursor"] }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "version.changed");
+    assert!(f.orders().is_empty());
+}
+
+#[test]
+fn version_changed_carries_the_objects_as_the_kernel_does() {
+    // a mark that differs
+    let f = step_with_many_dependencies();
+    f.state.borrow_mut().objects.get_mut("s0").unwrap().version = Some(9);
+    let first = dispatch(&f.caller(), "removeStep", &json!({ "id": "s0" })).unwrap();
+    f.set("s0", STEP, "name", json!("Renamed"));
+    let e = dispatch(
+        &f.caller(),
+        "removeStep",
+        &json!({ "id": "s0", "cursor": first["cursor"] }),
+    )
+    .unwrap_err();
+    let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+    let o = &params["objects"][0];
+    assert_eq!(o["id"], json!("s0"));
+    assert_eq!(o["expected"], params["expected"]);
+    assert_eq!(o["current"], params["current"]);
+    assert_eq!(o["version"], json!(9));
+    assert_eq!(o["object"]["id"], json!("s0"));
+    // a version that differs: numbers in `objects`, strings beside it
+    let f = step_with_many_dependencies();
+    f.state.borrow_mut().objects.get_mut("s0").unwrap().version = Some(5);
+    let e = dispatch(
+        &f.caller(),
+        "removeStep",
+        &json!({ "id": "s0", "expectVersions": { "s0": 4 } }),
+    )
+    .unwrap_err();
+    let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+    assert_eq!(
+        (params["expected"].clone(), params["current"].clone()),
+        (json!("4"), json!("5"))
+    );
+    let o = &params["objects"][0];
+    assert_eq!(
+        (o["expected"].clone(), o["current"].clone()),
+        (json!(4), json!(5))
+    );
+    assert_eq!(o["object"]["id"], json!("s0"));
+}
+
+#[test]
+fn every_order_of_a_removal_expects_the_step_or_project_as_the_call_read_it() {
+    // each call writes one order of its own (hooks write further orders)
+    let f = step_with_many_dependencies();
+    f.state.borrow_mut().objects.get_mut("s0").unwrap().version = Some(7);
+    for i in 0..BUDGET + 5 {
+        f.put(
+            &format!("note{i}"),
+            obj(DOCUMENT, "room-s0", json!({ "title": "Only here" })),
+        );
+    }
+    let out = until_done(&f, "removeStep", json!({ "id": "s0" }), 0);
+    assert!(out.len() >= 3);
+    let guarded = f
+        .orders()
+        .iter()
+        .filter(|o| o.1["expectVersions"]["s0"] == json!(7))
+        .count();
+    assert_eq!(guarded, out.len());
+    let f = Fake::new();
+    f.admin();
+    let list: Vec<(String, &str, &str, &str)> = (0..60)
+        .map(|i| (format!("s{i:02}"), "2026-12-01", "2026-12-02", "planned"))
+        .collect();
+    let list: Vec<(&str, &str, &str, &str)> = list
+        .iter()
+        .map(|(a, b, c, d)| (a.as_str(), *b, *c, *d))
+        .collect();
+    f.project(&list);
+    f.state.borrow_mut().objects.get_mut("p").unwrap().version = Some(8);
+    let out = until_done(&f, "removeProject", json!({ "id": "p" }), 0);
+    assert!(out.len() >= 3);
+    let guarded = f
+        .orders()
+        .iter()
+        .filter(|o| o.1["expectVersions"]["p"] == json!(8))
+        .count();
+    // the calls of the checks write nothing
+    let writing = out
+        .iter()
+        .filter(|a| !a["cursor"].as_str().is_some_and(|c| c.contains(":check:")))
+        .count();
+    assert!(writing < out.len());
+    assert_eq!(guarded, writing);
 }
