@@ -267,17 +267,19 @@ Each case is: action → expected. "Plain order" means not through an operation.
   in the project room; nobody taking part reads it; `repairAccess` counts it in `strandedItems`.
 - C38. `owner` calls `removeStep` S1 → S1 → S2 is gone, S2 is unchanged. A step with 120
   dependencies (60 on each side) → several calls until `done`; the step disappears only in the
-  last; each earlier answer has `done: false` and a cursor (here `continue`); the
+  last; each earlier answer has `done: false` and a cursor (here `<mark>:continue`, the same mark
+  in each); the
   `removedDependencies` add
   up to 120. A first call with an outdated version in `expectVersions` → `version.changed`,
   nothing written. A follow-up call with `cursor` and the same `expectVersions` works.
-  `cursor: "x"` → `projects.bad_params`. A first call with `cursor: "continue"` on a step whose
+  `cursor: "x"` and `cursor: "continue"` (no mark) → `projects.bad_params`. A first call with
+  `cursor: "<mark>:continue"` (the mark from an earlier answer for the same step) on a step whose
   step room holds a document lying only there → `projects.rooms_not_empty` naming it, nothing
-  written. `removeProject` with `cursor: "check:<Q's ID>:0:"` → `projects.bad_params`.
+  written. `removeProject` with `cursor: "<P's mark>:check:<Q's ID>:0:"` → `projects.bad_params`.
 - C38c. The kernel's refusal for frozen items, not yet run: `removeStep` S1 with
-  `cursor: "continue"` while a frozen document is linked to S1 through `concerns` → refused
+  `cursor: "<mark>:continue"` (the mark from an earlier answer for S1) while a frozen document is linked to S1 through `concerns` → refused
   (`object.frozen`), nothing written (the dependencies of S1 still exist). The same for
-  `removeProject` with `cursor: "continue"` on an archived project with a frozen document linked
+  `removeProject` with `cursor: "<mark>:continue"` on an archived project with a frozen document linked
   to one of its steps through `concerns` → refused, nothing written.
 - C38d. A step room holding 600 documents filed there that also lie in their own rooms:
   `removeStep` takes several calls; the documents lose only their placement in the step room;
@@ -293,7 +295,7 @@ Each case is: action → expected. "Plain order" means not through an operation.
 - C41. A project without frozen attachments, (a) with a document lying only in the project room,
   (b) with one lying only in the read room, (c) with neither → (a), (b) `projects.rooms_not_empty`,
   the project is not archived; (c) the first call answers `{done: false, archived: true,
-  cursor: "continue", previousStatus: "active"}` and deletes nothing; after the last call project,
+  cursor: "<mark>:continue", previousStatus: "active"}` and deletes nothing; after the last call project,
   steps, all rooms, groups and assignments are gone; attached documents of other rooms remain
   without a placement in the module.
 - C42. `owner`, `padmin` and `tadmin` delete P and S1 by plain order → `owner` and `padmin`
@@ -309,9 +311,26 @@ Each case is: action → expected. "Plain order" means not through an operation.
   document into the room of a remaining step, lying only there → the next call that
   reaches that step answers `projects.rooms_not_empty` naming it (with `room`) and writes nothing;
   the document is still there. On an archived project with such a document, a first call with
-  `cursor: "continue"` gives the same and deletes nothing. A project with 120 members: the last
+  `cursor: "<mark>:continue"` (the mark from an earlier answer for the archived project) gives the
+  same and deletes nothing. A project with 120 members: the last
   call's order holds only a few operations (the memberships of `members` ended in the calls
   before).
+- C59. A step changed between two calls of its removal. A step S with 120 dependencies;
+  `owner` calls `removeStep` S → `done: false`, `<mark>:continue`. Then (a) `owner` renames S,
+  (b) moves its finish date, (c) sets its status to `active`, (d) names another lead. The next call
+  with the cursor → `version.changed` (409, `params.id` S, `expected` and `current` two different
+  marks) and writes nothing: S, its rooms, its group `lead` and the remaining dependencies are
+  still there. A call without `cursor` starts again and runs to `done`. Without a change between
+  the calls, every answer of the removal carries the same mark, also across the move and the
+  deletion of dependencies (the removal's own writes do not refuse it). A cursor with a mark of the
+  caller's own making (`0123456789abcdef:continue`) → `version.changed`, nothing written.
+- C60. A project changed between two calls of its removal. A project P with 60 steps; `owner`
+  calls `removeProject` P until it answers `archived: true`; then `padmin` renames P (writing
+  in the archived project as an administrator of projects) → the next call with the cursor gives
+  `version.changed` and writes nothing: P is archived with all its remaining steps, rooms and
+  memberships. A call without `cursor` starts again and runs to `done`. The same with a project of
+  400 steps whose checks take several calls: `owner` sets P to `on_hold` after the first call →
+  the next call gives `version.changed` and P is not archived.
 
 ### Archive
 

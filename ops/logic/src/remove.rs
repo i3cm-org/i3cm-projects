@@ -158,7 +158,9 @@ enum Phase {
 }
 
 impl Phase {
-    fn decode(params: &Value) -> Result<Phase, String> {
+    /// The phase and the mark (`mark`) the cursor carries: `<mark>:<phase>`, with `<phase>`
+    /// `check:<holder>:<stage>:<at>`, `move:<room>:<at>` or `continue`. No cursor is `Start`.
+    fn decode(params: &Value) -> Result<(Phase, Option<String>), String> {
         let bad = || {
             bad_params(
                 "cursor",
@@ -166,12 +168,17 @@ impl Phase {
             )
         };
         let c = match &params["cursor"] {
-            Value::Null => return Ok(Phase::Start),
+            Value::Null => return Ok((Phase::Start, None)),
             Value::String(c) => c.as_str(),
             _ => return Err(bad()),
         };
+        let (mark, c) = c
+            .split_once(':')
+            .filter(|(m, _)| m.len() == 16 && m.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(bad)?;
+        let mark = Some(mark.to_ascii_lowercase());
         if c == GO_ON {
-            return Ok(Phase::Delete);
+            return Ok((Phase::Delete, mark));
         }
         if let Some(rest) = c.strip_prefix("check:") {
             let mut it = rest.splitn(3, ':');
@@ -181,23 +188,133 @@ impl Phase {
             if stage >= STAGES {
                 return Err(bad());
             }
-            return Ok(Phase::Check(holder.to_string(), stage, at.to_string()));
+            return Ok((
+                Phase::Check(holder.to_string(), stage, at.to_string()),
+                mark,
+            ));
         }
         if let Some(rest) = c.strip_prefix("move:") {
             let (room, at) = rest.split_once(':').ok_or_else(bad)?;
             let room: usize = room.parse().ok().filter(|r| *r < 2).ok_or_else(bad)?;
-            return Ok(Phase::Move(room, at.to_string()));
+            return Ok((Phase::Move(room, at.to_string()), mark));
         }
         Err(bad())
     }
 
-    fn encode(&self) -> Option<String> {
-        match self {
-            Phase::Start => None,
-            Phase::Check(h, s, at) => Some(format!("check:{h}:{s}:{at}")),
-            Phase::Move(r, at) => Some(format!("move:{r}:{at}")),
-            Phase::Delete => Some(GO_ON.to_string()),
+    /// The cursor of this phase with the mark of the object being removed.
+    fn encode(&self, mark: &str) -> Option<String> {
+        let phase = match self {
+            Phase::Start => return None,
+            Phase::Check(h, s, at) => format!("check:{h}:{s}:{at}"),
+            Phase::Move(r, at) => format!("move:{r}:{at}"),
+            Phase::Delete => GO_ON.to_string(),
+        };
+        Some(format!("{mark}:{phase}"))
+    }
+}
+
+/// The reference ends of a step that belong to what a caller decides on when removing it: all but
+/// the dependencies (`predecessorLinks`, `successorLinks`), which the removal itself deletes, and
+/// the ends of other modules.
+const STEP_OWN_ENDS: [&str; 5] = [
+    "stepProject",
+    "stepLead",
+    "room",
+    "attachedRoom",
+    "attachments",
+];
+/// The same for a project: all but `steps`, which the removal itself deletes.
+const PROJECT_OWN_ENDS: [&str; 5] = [
+    "projectManager",
+    "projectMembers",
+    "room",
+    "attachedRoom",
+    "attachments",
+];
+
+/// What a removal guards between its calls: the object's own attributes (of type `t`) and the
+/// targets of its reference ends `ends`, as the carrier reads them.
+fn own_data(view: &Value, t: &str, ends: &[&str]) -> Value {
+    let refs: Map<String, Value> = ends
+        .iter()
+        .map(|e| (e.to_string(), view["references"][*e].clone()))
+        .collect();
+    json!({ "attributes": attrs(view, t).cloned(), "references": refs })
+}
+
+/// The mark of `data` in a cursor: 64 bits of FNV-1a over its JSON with the keys in order, as 16
+/// hex digits.
+///
+/// A removal cannot carry the object's `_version` from one call to the next: its own orders give
+/// the object new versions (deleting a dependency ends a link at the step's datum end
+/// `predecessorLinks`), and the version an order writes is its transaction number, which the
+/// kernel takes just before the commit, after the operation has answered. So each call compares
+/// the mark of what the caller decided on instead, which the removal itself does not change.
+///
+/// The cursor comes from the caller, and so does the mark. This is a guard against changes made
+/// between two calls, not a check of rights: a forged mark either differs, and the call refuses, or
+/// equals the mark of the live object, which the caller could have read anyway (it reads the
+/// object, and removing it needs more than that).
+fn mark(data: &Value) -> String {
+    fn canonical(v: &Value, out: &mut String) {
+        match v {
+            Value::Object(m) => {
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort();
+                out.push('{');
+                for k in keys {
+                    out.push_str(&Value::String(k.clone()).to_string());
+                    out.push(':');
+                    canonical(&m[k], out);
+                    out.push(',');
+                }
+                out.push('}');
+            }
+            Value::Array(a) => {
+                out.push('[');
+                for x in a {
+                    canonical(x, out);
+                    out.push(',');
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
         }
+    }
+    let mut text = String::new();
+    canonical(data, &mut text);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// The cursor of a removal of the object `view` shows (a step or a project) at `phase`
+/// (`continue`, `move:0:`, `check:…`), with the mark of the object as it is now.
+#[cfg(test)]
+pub(crate) fn cursor_of(view: &Value, phase: &str) -> String {
+    let data = if explicit_types(view).contains(STEP) {
+        own_data(view, STEP, &STEP_OWN_ENDS)
+    } else {
+        own_data(view, PROJECT, &PROJECT_OWN_ENDS)
+    };
+    format!("{}:{phase}", mark(&data))
+}
+
+/// A call with a cursor refuses with `version.changed`, as `check_versions` does, when the object
+/// is no longer what the earlier calls saw: someone changed its attributes or its own references
+/// since the previous call. Nothing has been written then.
+fn check_mark(id: &str, expected: Option<&str>, current: &str, hint: &str) -> Result<(), String> {
+    match expected {
+        Some(want) if want != current => Err(error(
+            "version.changed",
+            "the object changed since the removal began",
+            json!({ "id": id, "expected": want, "current": current }),
+            hint,
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -613,7 +730,8 @@ fn run_checks(
 
 /// The first call of a removal checks every entry of `expectVersions` against the live objects
 /// before it writes anything, also those it does not write itself (it may only check or move items,
-/// or find the project archived): later calls leave the entries out. A mismatch is refused as the
+/// or find the project archived): later calls leave the entries out, and the mark in the cursor
+/// guards the step or the project between the calls (`check_mark`). A mismatch is refused as the
 /// kernel refuses it, with `version.changed`.
 fn check_versions(sys: &dyn Host, expect: &Option<Map<String, Value>>) -> Result<(), String> {
     let Some(m) = expect else {
@@ -690,10 +808,12 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 /// Every state between two calls is a valid step with less in its rooms and fewer dependencies.
 /// `expectVersions` is checked by the first call only (without `cursor`), and each entry goes with
 /// the order of the first call that writes its object there; calls with `cursor` leave it out.
-/// Returns `{done, cursor, deletedRoom, moved, removedDependencies}`, the counts of this call.
+/// Instead, the cursor carries a mark of the step's own attributes and references (all but its
+/// dependencies), and a call with `cursor` refuses with `version.changed` before it writes when the
+/// step changed since the previous call (its name, dates, status, lead, …). Returns `{done, cursor, deletedRoom, moved, removedDependencies}`, the counts of this call.
 pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the step"))?;
-    let phase = Phase::decode(params)?;
+    let (phase, expected_mark) = Phase::decode(params)?;
     let step = get_kind(host, id, STEP, "id")?;
     let project_id = one_ref(&step, "stepProject").ok_or("step has no project")?;
     require(
@@ -706,6 +826,15 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys = Counted::new(boxed.as_ref());
     let mut spend = Spend::new(&sys);
     let step_sys = sys.get(id)?;
+    // the step as the earlier calls saw it; this call's own writes leave the mark as it is, so
+    // it goes on into the cursor this call answers
+    let step_mark = mark(&own_data(&step_sys, STEP, &STEP_OWN_ENDS));
+    check_mark(
+        id,
+        expected_mark.as_deref(),
+        &step_mark,
+        "the step changed since its removal began: read it again, decide anew, and call removeStep again without cursor",
+    )?;
     let step_rooms: Vec<String> = one_ref(&step_sys, "room")
         .into_iter()
         .chain(one_ref(&step_sys, "attachedRoom"))
@@ -732,7 +861,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let answer = |cursor: Option<Phase>, moved: usize, removed: usize, room: Option<String>| {
         json!({
             "done": cursor.is_none(),
-            "cursor": cursor.and_then(|c| c.encode()),
+            "cursor": cursor.and_then(|c| c.encode(&step_mark)),
             "deletedRoom": room,
             "moved": moved,
             "removedDependencies": removed,
@@ -988,11 +1117,15 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// Returns `{done, cursor, removedSteps, deletedRooms}` for this call, with `archived: true` and
 /// `previousStatus` from the call that archived. `expectVersions` is checked by the first call
 /// (without `cursor`) and again by the call that archives, if the caller sends it there too; it
-/// goes with the archiving order. The other calls leave it out.
+/// goes with the archiving order. The other calls leave it out. Every cursor carries a mark of the
+/// project's own attributes and references (all but `steps`), taken after the archiving where the
+/// call archives; a call with `cursor` refuses with `version.changed` before it writes when the
+/// project changed since the previous call. The archive keeps those taking part from writing, but
+/// not an administrator of projects, and the checks before it may take several calls.
 pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id =
         param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the project"))?;
-    let phase = Phase::decode(params)?;
+    let (phase, expected_mark) = Phase::decode(params)?;
     get_kind(host, id, PROJECT, "id")?;
     let boxed = host.system()?;
     // asked as the carrier: in an archived project the block stops the manager's `write`
@@ -1026,6 +1159,14 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
             "call removeProject again without cursor to start the removal anew",
         ));
     }
+    // the project as the earlier calls saw it, archived by the call that archived it
+    let project_data = own_data(&project, PROJECT, &PROJECT_OWN_ENDS);
+    check_mark(
+        id,
+        expected_mark.as_deref(),
+        &mark(&project_data),
+        "the project changed since its removal began: read it again, decide anew, and call removeProject again without cursor",
+    )?;
     let project_rooms: Vec<String> = one_ref(&project, "room")
         .into_iter()
         .chain(one_ref(&project, "attachedRoom"))
@@ -1037,10 +1178,11 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     }
     let mut steps = all_ends(&sys, id, "steps")?;
     steps.sort_unstable();
+    let project_mark = mark(&project_data);
     let answer = |cursor: Option<Phase>, removed: usize, rooms: Vec<String>| {
         json!({
             "done": cursor.is_none(),
-            "cursor": cursor.and_then(|c| c.encode()),
+            "cursor": cursor.and_then(|c| c.encode(&project_mark)),
             "removedSteps": removed,
             "deletedRooms": rooms,
         })
@@ -1089,7 +1231,11 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
                 json!([{ "op": "update", "id": id, "types": { PROJECT: { "status": "archived" } } }]),
                 expect,
             ))?;
+            // the mark of the project as this order leaves it: archived, nothing else changed
+            let mut archived_data = project_data.clone();
+            archived_data["attributes"]["status"] = json!("archived");
             let mut out = answer(Some(Phase::Delete), 0, vec![]);
+            out["cursor"] = json!(Phase::Delete.encode(&mark(&archived_data)));
             out["archived"] = json!(true);
             out["previousStatus"] = json!(attr_str(&project, PROJECT, "status"));
             return Ok(out);
