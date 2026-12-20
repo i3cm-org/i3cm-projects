@@ -341,21 +341,31 @@ Each case is: action → expected. "Plain order" means not through an operation.
   `version.changed` and writes nothing: P is archived with all its remaining steps, rooms and
   memberships. A call without `cursor` starts again and runs to `done`. The same with a project of
   400 steps whose checks take several calls: `owner` sets P to `on_hold` after the first call →
-  the next call gives `version.changed` and P is not archived. A project reopened with
-  `reopenProject` and archived again between two calls, with nothing else changed, keeps its mark:
-  the next call with the `<mark>:continue` cursor goes on.
+  the next call gives `version.changed` and P is not archived.
+- C60b. A reopen ends a removal for good. A project R with 60 steps; `owner` calls `removeProject`
+  R until it answers `archived: true` (R now carries a value in `removal`), and once more. Then
+  (a) `owner` calls `reopenProject` R (`removal` is cleared) and archives R again by setting its
+  status; (b) on a second such project, `padmin` sets the status to `active` by a plain order
+  (`removal` is cleared by the hook) and then back to `archived`. The next call with the
+  `<mark>:continue` cursor of the earlier answer → `version.changed`, nothing written: R keeps its
+  remaining steps. A call without `cursor` begins a new removal (a new value in `removal`, a new
+  mark) and runs to `done`. Without the second archive, the old cursor gives
+  `projects.removal_interrupted`. On a project archived before `removeProject` began, the first
+  deleting call writes `removal` and the same holds.
 - C61. Placements that end with deleted rooms. A step whose step room and read room hold 300
   documents each that also lie in their own rooms: `removeStep` takes several calls; each
   answer's `moved` is at most 50; afterwards the documents lie only in their own rooms. The same
   for a project whose read room holds 300 such documents: after each call at most 50 fewer
   documents lie in the read room, and the project goes once the rest fits.
-- C62. What the version guard relies on. (a) `get` in module code returns `_version` for a step
-  and a project (the guard is skipped without it). (b) The kernel accepts an `expectVersions`
-  entry for an object the order does not touch: a `removeStep` call that only moves items (a step
-  room with more than 50 items lying only there) goes through, its order expecting the step.
-  (c) A `removeProject` call that deletes steps goes through although the hooks of the deleted
-  steps write the project in the same order (`settleProject`), its order expecting the project at
-  the version read before.
+- C62. What the version guard relies on (answered by the kernel team from the v0.12.8 code; to
+  be seen once on a kernel). (a) `get` in module code returns `_version` for a step and a
+  project. (b) An `expectVersions` entry for an object the order does not write is accepted but
+  not checked; the removals send none (the move orders of `removeStep` expect nothing). (c) The
+  last `removeProject` call, which deletes the last steps and the project, goes through although
+  the hooks of the deleted steps write the project in the same order (`settleProject`): its order
+  expects the project at the version read before, and the kernel compares when it first locks the
+  project. (d) A change to the step between a call's checks and the order that deletes it (or to
+  the project before the order that archives or deletes it) → `version.changed`, nothing written.
 
 ### Archive
 

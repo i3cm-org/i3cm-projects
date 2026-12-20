@@ -923,7 +923,8 @@ pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     }
     let expect = expected(params, &[id])?;
     sys.order(&with_versions(
-        json!([{ "op": "update", "id": id, "types": { PROJECT: { "status": status } } }]),
+        // reopening ends a removal under way: `removal` goes, so its cursor is refused
+        json!([{ "op": "update", "id": id, "types": { PROJECT: { "status": status, "removal": null } } }]),
         expect,
     ))?;
     Ok(json!({ "project": id, "status": status, "reopened": true }))

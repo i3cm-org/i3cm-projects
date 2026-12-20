@@ -480,6 +480,20 @@ fn settle_archive_block(sys: &dyn Host, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A project taken out of the archive in any way (also by a plain order) ends a removal under way:
+/// its `removal` goes, so that no cursor of that removal goes on, also once the project is
+/// archived again.
+fn end_removal(sys: &dyn Host, id: &str) -> Result<(), String> {
+    let Some(p) = get_live(sys, id)? else {
+        return Ok(());
+    };
+    if archived(&p) || attr(&p, PROJECT, "removal").is_none() {
+        return Ok(());
+    }
+    sys.order(&json!([{ "op": "update", "id": id, "types": { PROJECT: { "removal": null } } }]))?;
+    Ok(())
+}
+
 /// The membership of `other` in the group `role` of `owner` after a link (`true`) or an unlink at
 /// the end that feeds the group. Nothing while the group does not exist (yet).
 fn settle_member(
@@ -525,7 +539,8 @@ fn settle_member(
 /// Hook `settleAccess` (phase `after`, as the carrier), by trigger:
 /// - a project created: it must be created directly in `projects`; then its rooms, groups and
 ///   assignments (`build_project`);
-/// - a project updated: the block `archived` follows its status;
+/// - a project updated: the block `archived` follows its status, and a project out of the archive
+///   loses its `removal`;
 /// - a link or unlink at `projectMembers`, `projectManager` or `stepLead`: one membership in
 ///   `members`, `manager` or the step's `lead`;
 /// - a step linked to a project: on its first project the step's rooms, group and assignments
@@ -553,7 +568,10 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             check_attached_before(host, sys.as_ref(), id)?;
             build_project(sys.as_ref(), id)?;
         }
-        (Some(PROJECT), "update", _, _) => settle_archive_block(sys.as_ref(), id)?,
+        (Some(PROJECT), "update", _, _) => {
+            settle_archive_block(sys.as_ref(), id)?;
+            end_removal(sys.as_ref(), id)?;
+        }
         (Some(PROJECT), "link" | "unlink", "projectMembers" | "projectManager", Some(other)) => {
             let role = if end == "projectMembers" {
                 MEMBERS

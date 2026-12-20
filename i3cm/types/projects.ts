@@ -34,6 +34,12 @@ export class Project {
    * project and reads the item may attach it; it is placed in the project's read room.
    */
   attachments?: Ref<AnyObject, "attachedToProjects">[];
+  /**
+   * The removal under way, set by the module only: `removeProject` writes a fresh value when its
+   * checks pass, and taking the project out of the archive clears it, so that a reopen ends that
+   * removal for good. Missing on projects that no removal has begun.
+   */
+  removal?: string;
 }
 
 /**

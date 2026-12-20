@@ -266,15 +266,24 @@ fn own_data(
         targets.sort_unstable();
         refs.insert(e.to_string(), json!(targets));
     }
-    Ok(json!({ "attributes": attrs(view, t).cloned(), "references": refs }))
+    // an attribute set to null counts as missing
+    let attributes: Option<Map<String, Value>> = attrs(view, t).map(|a| {
+        a.iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    });
+    Ok(json!({ "attributes": attributes, "references": refs }))
 }
 
-/// `data` of `own_data` with the status `status`: the project as the order that archives it leaves
-/// it.
-fn with_status(data: &Value, status: &str) -> Value {
+/// `data` of `own_data` with the attributes `values` set: the project as the order that begins
+/// the removal leaves it.
+fn with_attrs(data: &Value, values: &[(&str, &str)]) -> Value {
     let mut out = data.clone();
     if let Some(a) = out["attributes"].as_object_mut() {
-        a.insert("status".into(), json!(status));
+        for (k, v) in values {
+            a.insert(k.to_string(), json!(v));
+        }
     }
     out
 }
@@ -1007,8 +1016,9 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 /// with the order of the first call that writes its object there; calls with `cursor` leave it
 /// out. Instead, the cursor carries a mark of the step's own attributes and references (all but
 /// its dependencies), and a call with `cursor` refuses with `version.changed` before it writes
-/// when the step changed since the previous call (its name, dates, status, lead, …). Every order
-/// also expects the step's `_version` as the call read it.
+/// when the step changed since the previous call (its name, dates, status, lead, …). The order
+/// that deletes the step also expects its `_version` as the call read it (the kernel compares only
+/// where an order writes the object); each call sends one order.
 ///
 /// Returns `{done, cursor, deletedRoom, moved, removedDependencies}`, the counts of this call.
 pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
@@ -1060,8 +1070,9 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     } else {
         None
     };
-    // every order of this call also expects the step as this call read it, so that a change
-    // between the checks above and the order is refused by the kernel
+    // the order that deletes the step also expects it as this call read it: the kernel compares
+    // the version where the order writes the object (it does not check an object the order does
+    // not write). A change between two calls meets the mark of the next call
     let expect = guard_version(expect, id, &step_sys);
     let answer = |cursor: Option<Phase>, moved: usize, removed: usize, room: Option<String>| {
         json!({
@@ -1208,10 +1219,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         if let Some(stop) = stop {
             if !ops.is_empty() {
-                sys.order(&with_versions(
-                    Value::Array(ops),
-                    only_written(&expect, &[id.to_string()]),
-                ))?;
+                sys.order(&Value::Array(ops))?;
             }
             return Ok(answer(Some(stop), moved, 0, None));
         }
@@ -1275,6 +1283,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             gone.insert(lead);
         }
         tail.push(json!({ "op": "delete", "id": id }));
+        written.push(id.to_string());
         ops.extend(tail);
         ops.extend(
             step_rooms
@@ -1283,7 +1292,6 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         );
     }
     if !ops.is_empty() {
-        written.push(id.to_string());
         sys.order(&with_versions(
             Value::Array(ops),
             only_written(&expect, &written),
@@ -1315,8 +1323,9 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
 ///    neither the project nor one of its steps is refused (`projects.bad_params`); one naming a
 ///    step deleted since starts the checks again.
 /// 2. Once they pass, the project is archived as the carrier, unless it is archived already, so
-///    that nobody taking part writes while it is taken down; that call answers `archived: true`
-///    and `cursor: "continue"`.
+///    that nobody taking part writes while it is taken down, and `removal` is set; that call
+///    answers `archived: true` and `cursor: "<mark>:continue"` (a project archived already goes on
+///    deleting in the same call).
 /// 3. Deleting (`continue`, only while the project is archived): each call deletes as many steps
 ///    as the budget allows, each with its dependencies, its group `lead` and its two rooms; then
 ///    the memberships of the group `members`, a page per call; the last call deletes the group
@@ -1332,8 +1341,14 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// project's own attributes and references (all but `steps`), taken after the archiving where the
 /// call archives; a call with `cursor` refuses with `version.changed` before it writes when the
 /// project changed since the previous call. The archive keeps those taking part from writing, but
-/// not an administrator of projects, and the checks before it may take several calls. Every order
-/// also expects the project's `_version` as the call read it. While the checks run, the project's
+/// not an administrator of projects, and the checks before it may take several calls. The orders
+/// that write the project (the one that begins the removal, the last one) also expect its
+/// `_version` as the call read it; each call sends one order.
+///
+/// The call in which the checks pass writes a fresh value into the project's `removal`, which the
+/// mark covers; taking the project out of the archive clears it (`reopenProject`, the hook
+/// `settleAccess`). So a reopen ends the removal for good: no cursor from before goes on, also once
+/// the project is archived again. While the checks run, the project's
 /// status may still change through the hook `settleProject` (a step done meanwhile): the next call
 /// then refuses, and the caller starts again.
 pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
@@ -1393,8 +1408,9 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     if phase == Phase::Start {
         check_versions(host, &sys, &expect)?;
     }
-    // every order of this call also expects the project as this call read it, so that a change
-    // between the checks above and the order is refused by the kernel
+    // the orders that write the project (the one that starts the deletion, the last one) also
+    // expect it as this call read it: the kernel compares the version where the order writes the
+    // object. Each call sends at most one order, so no order expects a version its own call wrote
     let guard = guard_version(None, id, &project);
     let mut steps = all_ends(&sys, id, "steps")?;
     steps.sort_unstable();
@@ -1421,6 +1437,8 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         content_total: 0,
         known: BTreeSet::new(),
     };
+    // the token and the mark of a removal that begins in this call on a project archived already
+    let mut begin: Option<(String, String)> = None;
     if let Phase::Start | Phase::Check(..) = phase {
         let start = match &phase {
             Phase::Check(h, s, at) if h == id || steps.contains(h) => (h.clone(), *s, at.clone()),
@@ -1441,27 +1459,38 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         )? {
             return Ok(answer(Some(Phase::Check(at.0, at.1, at.2)), 0, vec![]));
         }
+        // the checks passed: this removal begins. A fresh `removal` on the project marks it, so
+        // that no cursor of an earlier removal, interrupted by a reopen, goes on with this one
+        let token = local("removal", id);
+        let begun = with_attrs(
+            &project_data,
+            &[("status", "archived"), ("removal", token.as_str())],
+        );
         if !archived(&project) {
             // the versions the caller read, checked again where the first write happens
             if phase != Phase::Start {
                 check_versions(host, &sys, &expect)?;
             }
             sys.order(&with_versions(
-                json!([{ "op": "update", "id": id, "types": { PROJECT: { "status": "archived" } } }]),
+                json!([{ "op": "update", "id": id, "types": { PROJECT: { "status": "archived", "removal": token } } }]),
                 guard_version(expect, id, &project),
             ))?;
-            // the mark of the project as this order leaves it: archived, nothing else changed
-            let archived_mark = mark(&with_status(&project_data, "archived"));
             let mut out = answer(Some(Phase::Delete), 0, vec![]);
-            out["cursor"] = json!(Phase::Delete.encode(&archived_mark));
+            out["cursor"] = json!(Phase::Delete.encode(&mark(&begun)));
             out["archived"] = json!(true);
             out["previousStatus"] = json!(attr_str(&project, PROJECT, "status"));
             return Ok(out);
         }
+        // archived already: the mark goes with the first order of the deletion below
+        begin = Some((token, mark(&begun)));
     }
     let hint = "move these items to rooms of their own first, or archive the project instead of removing it";
     // (3) deleting, step by step while the budget lasts
     let (mut ops, mut deleted_rooms, mut deps_gone) = (vec![], vec![], BTreeSet::new());
+    if let Some((token, _)) = &begin {
+        spend.take(1);
+        ops.push(json!({ "op": "update", "id": id, "types": { PROJECT: { "removal": token } } }));
+    }
     let mut removed = 0;
     let mut complete = true;
     for step in &steps {
@@ -1600,11 +1629,17 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         }
     }
     if !ops.is_empty() {
-        sys.order(&with_versions(Value::Array(ops), guard))?;
+        let writes_project = last || begin.is_some();
+        sys.order(&with_versions(
+            Value::Array(ops),
+            if writes_project { guard } else { None },
+        ))?;
     }
-    Ok(answer(
-        (!last).then_some(Phase::Delete),
-        removed,
-        deleted_rooms,
-    ))
+    let mut out = answer((!last).then_some(Phase::Delete), removed, deleted_rooms);
+    if let Some((_, begun_mark)) = &begin
+        && !last
+    {
+        out["cursor"] = json!(Phase::Delete.encode(begun_mark));
+    }
+    Ok(out)
 }
