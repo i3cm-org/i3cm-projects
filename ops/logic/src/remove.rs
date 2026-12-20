@@ -9,7 +9,7 @@
 //! the project; the first unit of a call always runs, so that every call makes progress.
 
 use super::*;
-use access::{LEAD, PARTICIPANTS, find_group};
+use access::{LEAD, MEMBERS, PARTICIPANTS, find_group};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
@@ -19,6 +19,11 @@ use std::collections::BTreeMap;
 pub const READ_BUDGET: usize = 150;
 /// Objects one unit of checking or moving looks at.
 const PAGE_SMALL: u32 = 40;
+/// Reads after which a unit that checks the objects of a room stops within its page; the next unit
+/// goes on at the object after the last one it checked.
+const UNIT_READS: usize = 2 * PAGE_SMALL as usize;
+/// Objects read at once from a room just before it is deleted.
+const CLEAR_PAGE: u32 = 500;
 
 /// What deleting one step costs in the write budget beyond its dependencies and `PER_MEMBER` for
 /// each lead: the step, its group `lead` with its membership in `participants` and its
@@ -215,6 +220,8 @@ struct Checker<'a> {
     frozen_total: usize,
     content: Vec<String>,
     content_total: usize,
+    /// Rooms found within `projects`.
+    known: BTreeSet<String>,
 }
 
 impl<'a> Checker<'a> {
@@ -292,8 +299,24 @@ impl<'a> Checker<'a> {
                 (stage + 1, String::new())
             }));
         }
-        if self.project.is_none() {
+        let Some((project, ..)) = &self.project else {
             return Ok(None);
+        };
+        if stage == FROZEN_STAGES && at.is_empty() {
+            // the rooms the removal will delete must lie within `projects`; refused before the
+            // project is archived
+            let project = project.clone();
+            let rooms: Vec<String> = self
+                .view(holder)?
+                .map(|v| {
+                    one_ref(&v, "room")
+                        .into_iter()
+                        .chain(one_ref(&v, "attachedRoom"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let step = (holder != project).then_some(holder);
+            need_reach(self.sys, &mut self.known, &project, step, &rooms)?;
         }
         let end = if stage < 4 { "room" } else { "attachedRoom" };
         let Some(room) = self.view(holder)?.and_then(|v| one_ref(&v, end)) else {
@@ -301,9 +324,19 @@ impl<'a> Checker<'a> {
         };
         let next_room = || (stage < 4).then(|| (4, String::new()));
         if stage.is_multiple_of(2) {
-            // the objects lying in the room, page by page; plan and access are known by their types
-            let page = self.sys.room_children(&room, PAGE_SMALL, at)?;
-            for obj in page["objects"].as_array().into_iter().flatten() {
+            // the objects lying in the room, page by page; plan and access are known by their types.
+            // `at` is `<skip>,<page cursor>`: a unit that has read enough stops within its page
+            let (skip, cursor) = match at.split_once(',') {
+                Some((n, c)) => (n.parse::<usize>().unwrap_or(0), c),
+                None => (0, at),
+            };
+            let start = self.sys.reads.get();
+            let page = self.sys.room_children(&room, PAGE_SMALL, cursor)?;
+            let objects = page["objects"].as_array().cloned().unwrap_or_default();
+            for (i, obj) in objects.iter().enumerate().skip(skip) {
+                if i > skip && self.sys.reads.get() - start >= UNIT_READS {
+                    return Ok(Some((stage, format!("{i},{cursor}"))));
+                }
                 let Some(id) = obj["id"].as_str() else {
                     continue;
                 };
@@ -329,12 +362,14 @@ impl<'a> Checker<'a> {
             }
             return Ok(Some(
                 match page["next"].as_str().filter(|n| !n.is_empty()) {
-                    Some(n) => (stage, n.to_string()),
+                    Some(n) => (stage, format!("0,{n}")),
                     None => (stage + 1, String::new()),
                 },
             ));
         }
-        // the child rooms, which the kernel lists with the first page, a part at a time
+        // the child rooms, which the kernel lists with the first page (at most 500), a part at a
+        // time. Beyond those (`roomsMore`) a room is checked just before it is deleted, once the
+        // rooms of its steps are gone (`clear_before_delete`)
         let start: usize = at.parse().unwrap_or(0);
         let children: Vec<String> = room_ids(&self.sys.room_children(&room, 1, "")?, "rooms");
         let end = (start + PAGE_SMALL as usize).min(children.len());
@@ -405,6 +440,117 @@ pub(crate) fn room_ids(v: &Value, k: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Whether `room` is the module room `projects` (`top`) or lies below it, where the module's
+/// account deletes; rooms found within are remembered in `known`.
+fn within(
+    sys: &dyn Host,
+    top: &str,
+    room: &str,
+    known: &mut BTreeSet<String>,
+) -> Result<bool, String> {
+    let (mut cur, mut path) = (room.to_string(), vec![]);
+    for _ in 0..32 {
+        if cur == top || known.contains(&cur) {
+            known.extend(path);
+            return Ok(true);
+        }
+        path.push(cur.clone());
+        match get_live(sys, &cur)?.and_then(|v| one_ref(&v, "parent")) {
+            Some(p) => cur = p,
+            None => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+/// Refuses with `projects.out_of_reach` when one of `rooms` lies outside `projects`: the module's
+/// account could not delete it, so the removal stops before it writes.
+fn need_reach(
+    sys: &dyn Host,
+    known: &mut BTreeSet<String>,
+    project: &str,
+    step: Option<&str>,
+    rooms: &[String],
+) -> Result<(), String> {
+    let top = need_module_room(sys, ROOM_PROJECTS)?;
+    for r in rooms {
+        if !within(sys, &top, r, known)? {
+            return Err(error(
+                "projects.out_of_reach",
+                "a room of the project lies outside the module room projects, where the module's account cannot delete it",
+                json!({ "project": project, "step": step, "id": step.unwrap_or(project), "room": r }),
+                "ask the tenant administrator to hang the room back below projects, then remove again",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Just before `room` is deleted: what lies in it directly goes with it. Refuses with
+/// `projects.rooms_not_empty` when something that is not part of the plan or of access lies only in
+/// rooms that go now (`gone_rooms`) or are the project's own (`own`), when a child room would stay
+/// behind, or when the room holds more than one page (then `complete` is `false`). Objects and
+/// rooms in `gone` are deleted or moved out in the same order. So nothing is deleted that no check has seen, whatever the cursor
+/// said and whatever came into the room since the checks.
+fn clear_before_delete(
+    sys: &dyn Host,
+    room: &str,
+    gone_rooms: &BTreeSet<String>,
+    gone: &BTreeSet<String>,
+    own: &mut dyn FnMut(&str) -> Result<bool, String>,
+    hint: &str,
+) -> Result<(), String> {
+    let page = sys.room_children(room, CLEAR_PAGE, "")?;
+    let more = page["next"].as_str().is_some_and(|n| !n.is_empty()) || page["roomsMore"] == true;
+    let mut found = vec![];
+    for obj in page["objects"].as_array().into_iter().flatten() {
+        let Some(id) = obj["id"].as_str() else {
+            continue;
+        };
+        if gone.contains(id) || structural(obj) {
+            continue;
+        }
+        let Some(v) = get_live(sys, id)? else {
+            continue;
+        };
+        if is_plan_or_access(&v) {
+            continue;
+        }
+        let mut only_here = true;
+        for r in rooms_of(&v) {
+            if !gone_rooms.contains(&r) && !own(&r)? {
+                only_here = false;
+                break;
+            }
+        }
+        if only_here {
+            found.push(id.to_string());
+        }
+    }
+    found.extend(
+        room_ids(&page, "rooms")
+            .into_iter()
+            .filter(|c| !gone_rooms.contains(c) && !gone.contains(c)),
+    );
+    if found.is_empty() && !more {
+        return Ok(());
+    }
+    let total = found.len();
+    found.truncate(MAX_LISTED);
+    Err(error(
+        "projects.rooms_not_empty",
+        "something that is not part of the plan lies only in the rooms the removal would delete",
+        json!({ "items": found, "total": total, "complete": !more, "room": room }),
+        hint,
+    ))
+}
+
+/// The memberships of a group `lead` (in `participants`): they lie in the project room and are
+/// deleted with the group.
+fn lead_memberships(sys: &dyn Host, lead: &str) -> Result<Vec<String>, String> {
+    sys.ends(lead, "groupMemberships", 0, 10)
 }
 
 /// Runs the checks from `holder`, `stage`, `at` on over `holders` (in this order; a holder that is
@@ -521,12 +667,15 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 /// goes into the project room, what lies only in the step's read room into the module room
 /// `projects/attached` (read by the carrier only), and rooms below them are hung there as well;
 /// (3) deleting (`continue`): the step's dependencies, on both sides, and in the last call the
-/// step's group `lead`, the step, its read room and its step room, with the memberships and
-/// assignments in the rooms. Every state between two calls is a valid step with less in its rooms
-/// and fewer dependencies. `expectVersions` is checked by the first call only (without `cursor`),
-/// and each entry goes with the order of the first call that writes its object there; later calls
-/// leave it out. Returns `{done, cursor, deletedRoom, moved, removedDependencies}`, the counts of
-/// this call.
+/// step's group `lead` with its membership in `participants`, the step, its read room and its step
+/// room, with the assignments in the rooms. Just before the rooms are deleted, the last call reads
+/// them again and refuses with `projects.rooms_not_empty` if something lies only there (it came
+/// after the move, or the cursor skipped it): nothing is deleted that was not moved. Every call
+/// first refuses with `projects.out_of_reach` while a room of the step hangs outside `projects`.
+/// Every state between two calls is a valid step with less in its rooms and fewer dependencies.
+/// `expectVersions` is checked by the first call only (without `cursor`), and each entry goes with
+/// the order of the first call that writes its object there; calls with `cursor` leave it out.
+/// Returns `{done, cursor, deletedRoom, moved, removedDependencies}`, the counts of this call.
 pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the step"))?;
     let phase = Phase::decode(params)?;
@@ -541,6 +690,18 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let boxed = host.system()?;
     let sys = Counted::new(boxed.as_ref());
     let mut spend = Spend::new(&sys);
+    let step_sys = sys.get(id)?;
+    let step_rooms: Vec<String> = one_ref(&step_sys, "room")
+        .into_iter()
+        .chain(one_ref(&step_sys, "attachedRoom"))
+        .collect();
+    need_reach(
+        &sys,
+        &mut BTreeSet::new(),
+        &project_id,
+        Some(id),
+        &step_rooms,
+    )?;
     let outgoing = all_ends(&sys, id, "successorLinks")?;
     let incoming = all_ends(&sys, id, "predecessorLinks")?;
     let expect = if phase == Phase::Start {
@@ -562,7 +723,9 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "removedDependencies": removed,
         })
     };
-    // (1) the check
+    // (1) the check. A cursor of a later phase is taken as it comes: what the check guards against
+    // the kernel refuses as well (it deletes no step a frozen item points to), and the last call
+    // reads the rooms again before it deletes them
     let mut phase = phase;
     if let Phase::Start | Phase::Check(..) = phase {
         let start = match &phase {
@@ -584,6 +747,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             frozen_total: 0,
             content: vec![],
             content_total: 0,
+            known: BTreeSet::new(),
         };
         let holders = [id.to_string()];
         if let Some(at) = run_checks(
@@ -597,7 +761,6 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         phase = Phase::Move(0, String::new());
     }
-    let step_sys = sys.get(id)?;
     let project = sys.get(&project_id)?;
     let project_room = one_ref(&project, "room").ok_or("project has no project room")?;
     // what lies only in the step's read room goes where only the carrier reads it: in the
@@ -607,10 +770,10 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         (one_ref(&step_sys, "room"), Some(project_room)),
         (one_ref(&step_sys, "attachedRoom"), attached_root),
     ];
-    let own: BTreeSet<String> = rooms.iter().filter_map(|(r, _)| r.clone()).collect();
-    let gone: BTreeSet<&str> = std::iter::once(id)
-        .chain(outgoing.iter().map(String::as_str))
-        .chain(incoming.iter().map(String::as_str))
+    let own: BTreeSet<String> = step_rooms.iter().cloned().collect();
+    let mut gone: BTreeSet<String> = std::iter::once(id.to_string())
+        .chain(outgoing.iter().cloned())
+        .chain(incoming.iter().cloned())
         .collect();
     let (mut ops, mut written) = (vec![], vec![]);
     let mut moved = 0;
@@ -630,7 +793,8 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             let page = sys.room_children(&room, PAGE_SMALL, &at)?;
             let mut full = false;
             if at.is_empty() {
-                // child rooms come with the first page; one moved is no child any more
+                // child rooms come with the first page (at most 500); one moved is no child any
+                // more, so a page read again lists the next ones
                 for child in room_ids(&page, "rooms")
                     .into_iter()
                     .filter(|c| !own.contains(c))
@@ -640,7 +804,11 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
                         break;
                     }
                     ops.push(json!({ "op": "move", "id": child, "room": to }));
+                    gone.insert(child);
                     moved += 1;
+                }
+                if !full && page["roomsMore"] == true {
+                    full = true;
                 }
             }
             for obj in page["objects"].as_array().into_iter().flatten() {
@@ -665,6 +833,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     break;
                 }
                 ops.push(json!({ "op": "place", "id": oid, "room": to }));
+                gone.insert(oid.to_string());
                 moved += 1;
             }
             spend.units += 1;
@@ -708,13 +877,34 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         spend.take(STEP_COST + PER_MEMBER * leads)
     };
     if last {
+        let mut tail = vec![];
         // the group first: while it exists, the hook guardDelete refuses deleting the step
         if let Some(lead) = find_group(&sys, id, LEAD)? {
-            ops.push(json!({ "op": "delete", "id": lead }));
+            for m in lead_memberships(&sys, &lead)? {
+                tail.push(json!({ "op": "delete", "id": m }));
+                gone.insert(m);
+            }
+            tail.push(json!({ "op": "delete", "id": lead }));
+            gone.insert(lead);
         }
-        ops.push(json!({ "op": "delete", "id": id }));
+        tail.push(json!({ "op": "delete", "id": id }));
+        for r in &step_rooms {
+            clear_before_delete(
+                &sys,
+                r,
+                &own,
+                &gone,
+                &mut |_| Ok(false),
+                "something came into the step's rooms after it was moved out: call removeStep again without cursor",
+            )?;
+        }
         written.push(id.to_string());
-        ops.extend(own.iter().map(|r| json!({ "op": "delete", "id": r })));
+        ops.extend(tail);
+        ops.extend(
+            step_rooms
+                .iter()
+                .map(|r| json!({ "op": "delete", "id": r })),
+        );
     }
     if !ops.is_empty() {
         sys.order(&with_versions(
@@ -738,19 +928,30 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// `removeProject`: `id`, optional `expectVersions` (the project) and `cursor`. The caller belongs
 /// to the project's group `manager` or holds `projects:admin`, also while the project is archived.
 /// Works as the carrier, in sections within the budget; while `done` is `false`, call again with
-/// `cursor`. The phases: (1) the checks (`cursor` `check:…`), reading only, over the project and
-/// then its steps by ID: no frozen item attached through `concerns` to the project or one of its
-/// steps (`projects.has_frozen_items`), and nothing that is not part of the plan lying only in the
-/// project's rooms (project room, read room, step rooms and their read rooms, and rooms below them
-/// that are none of these; `projects.rooms_not_empty`); (2) once they pass, the project is archived
-/// as the carrier, unless it is archived already, so that nobody taking part writes while it is
-/// taken down; that call answers `archived: true` and `cursor: "continue"`; (3) deleting
-/// (`continue`): each call deletes as many steps as the budget allows, each with its dependencies,
-/// its group `lead` and its two rooms; the last deletes the group `participants`, the project, its
-/// read room and its project room. Returns `{done, cursor, removedSteps, deletedRooms}` for this
-/// call, with `archived: true` and `previousStatus` from the call that archived. `expectVersions`
-/// is checked by the first call (without `cursor`), and goes with the archiving order when that
-/// call archives; calls with `cursor` leave it out.
+/// `cursor`. The phases:
+///
+/// 1. The checks (`cursor` `check:…`), reading only, over the project and then its steps by ID: no
+///    frozen item attached through `concerns` to the project or one of its steps
+///    (`projects.has_frozen_items`), and nothing that is not part of the plan lying only in the
+///    project's rooms (project room, read room, step rooms and their read rooms, and rooms below
+///    them that are none of these; `projects.rooms_not_empty`). A cursor naming a holder that is
+///    neither the project nor one of its steps is refused (`projects.bad_params`); one naming a
+///    step deleted since starts the checks again.
+/// 2. Once they pass, the project is archived as the carrier, unless it is archived already, so
+///    that nobody taking part writes while it is taken down; that call answers `archived: true`
+///    and `cursor: "continue"`.
+/// 3. Deleting (`continue`, only while the project is archived): each call deletes as many steps
+///    as the budget allows, each with its dependencies, its group `lead` and its two rooms; then
+///    the memberships of the group `members`, a page per call; the last call deletes the group
+///    `participants`, the project, its read room and its project room. Before a room is deleted it
+///    is read again (`projects.rooms_not_empty` if something lies only in the project's rooms),
+///    and every call refuses with `projects.out_of_reach` before it writes while a room it would
+///    delete hangs outside `projects`.
+///
+/// Returns `{done, cursor, removedSteps, deletedRooms}` for this call, with `archived: true` and
+/// `previousStatus` from the call that archived. `expectVersions` is checked by the first call
+/// (without `cursor`) and again by the call that archives, if the caller sends it there too; it
+/// goes with the archiving order. The other calls leave it out.
 pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id =
         param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the project"))?;
@@ -766,18 +967,21 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
             "ask the project's manager or an administrator to remove the project",
         ));
     }
-    if let Phase::Move(..) = phase {
-        return Err(bad_params(
+    let bad_cursor = || {
+        bad_params(
             "cursor",
             "pass the cursor the previous call answered, or leave it out to start",
-        ));
+        )
+    };
+    if let Phase::Move(..) = phase {
+        return Err(bad_cursor());
     }
     let expect = expected(params, &[id])?;
     let sys = Counted::new(boxed.as_ref());
     let mut spend = Spend::new(&sys);
     let project = sys.get(id)?;
     if phase == Phase::Delete && !archived(&project) {
-        // someone reopened the project between two calls: that stops the removal
+        // someone reopened the project between two calls, or the checks have not run: that stops
         return Err(error(
             "projects.removal_interrupted",
             "the project was taken out of the archive while it was being removed",
@@ -785,8 +989,15 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
             "call removeProject again without cursor to start the removal anew",
         ));
     }
-    let expect = if phase == Phase::Start { expect } else { None };
-    check_versions(&sys, &expect)?;
+    let project_rooms: Vec<String> = one_ref(&project, "room")
+        .into_iter()
+        .chain(one_ref(&project, "attachedRoom"))
+        .collect();
+    let mut known = BTreeSet::new();
+    need_reach(&sys, &mut known, id, None, &project_rooms)?;
+    if phase == Phase::Start {
+        check_versions(&sys, &expect)?;
+    }
     let mut steps = all_ends(&sys, id, "steps")?;
     steps.sort_unstable();
     let answer = |cursor: Option<Phase>, removed: usize, rooms: Vec<String>| {
@@ -797,28 +1008,28 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
             "deletedRooms": rooms,
         })
     };
+    let mut checker = Checker {
+        sys: &sys,
+        project: Some((
+            id.to_string(),
+            project_rooms.clone(),
+            steps.iter().cloned().collect(),
+        )),
+        views: BTreeMap::new(),
+        own_room: BTreeMap::new(),
+        frozen: vec![],
+        frozen_total: 0,
+        content: vec![],
+        content_total: 0,
+        known: BTreeSet::new(),
+    };
     if let Phase::Start | Phase::Check(..) = phase {
         let start = match &phase {
-            Phase::Check(h, s, at) => (h.clone(), *s, at.clone()),
+            Phase::Check(h, s, at) if h == id || steps.contains(h) => (h.clone(), *s, at.clone()),
+            // another object than the project or one of its steps: not a cursor of this removal
+            Phase::Check(h, ..) if get_live(&sys, h)?.is_some() => return Err(bad_cursor()),
+            // a step deleted since: the checks start again
             _ => (id.to_string(), 0, String::new()),
-        };
-        let project_rooms: Vec<String> = one_ref(&project, "room")
-            .into_iter()
-            .chain(one_ref(&project, "attachedRoom"))
-            .collect();
-        let mut checker = Checker {
-            sys: &sys,
-            project: Some((
-                id.to_string(),
-                project_rooms,
-                steps.iter().cloned().collect(),
-            )),
-            views: BTreeMap::new(),
-            own_room: BTreeMap::new(),
-            frozen: vec![],
-            frozen_total: 0,
-            content: vec![],
-            content_total: 0,
         };
         let holders: Vec<String> = std::iter::once(id.to_string())
             .chain(steps.iter().cloned())
@@ -833,6 +1044,10 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
             return Ok(answer(Some(Phase::Check(at.0, at.1, at.2)), 0, vec![]));
         }
         if !archived(&project) {
+            // the versions the caller read, checked again where the first write happens
+            if phase != Phase::Start {
+                check_versions(&sys, &expect)?;
+            }
             sys.order(&with_versions(
                 json!([{ "op": "update", "id": id, "types": { PROJECT: { "status": "archived" } } }]),
                 expect,
@@ -843,6 +1058,7 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
             return Ok(out);
         }
     }
+    let hint = "move these items to rooms of their own first, or archive the project instead of removing it";
     // (3) deleting, step by step while the budget lasts
     let (mut ops, mut deleted_rooms, mut deps_gone) = (vec![], vec![], BTreeSet::new());
     let mut removed = 0;
@@ -855,8 +1071,15 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         let Some(v) = get_live(&sys, step)? else {
             continue;
         };
+        let rooms: Vec<String> = one_ref(&v, "attachedRoom")
+            .into_iter()
+            .chain(one_ref(&v, "room"))
+            .collect();
+        need_reach(&sys, &mut known, id, Some(step), &rooms)?;
         let mut deps = all_ends(&sys, step, "successorLinks")?;
         deps.extend(all_ends(&sys, step, "predecessorLinks")?);
+        let mut step_ops = vec![];
+        let mut gone: BTreeSet<String> = BTreeSet::from([step.clone()]);
         for d in deps {
             if deps_gone.contains(&d) {
                 continue;
@@ -875,23 +1098,50 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         }
         // the group first: while it exists, the hook guardDelete refuses deleting the step
         if let Some(lead) = find_group(&sys, step, LEAD)? {
-            ops.push(json!({ "op": "delete", "id": lead }));
+            for m in lead_memberships(&sys, &lead)? {
+                step_ops.push(json!({ "op": "delete", "id": m }));
+                gone.insert(m);
+            }
+            step_ops.push(json!({ "op": "delete", "id": lead }));
+            gone.insert(lead);
         }
-        ops.push(json!({ "op": "delete", "id": step }));
-        for r in one_ref(&v, "attachedRoom")
-            .into_iter()
-            .chain(one_ref(&v, "room"))
-        {
-            ops.push(json!({ "op": "delete", "id": r }));
-            deleted_rooms.push(r);
+        step_ops.push(json!({ "op": "delete", "id": step }));
+        gone.extend(deps_gone.iter().cloned());
+        let gone_rooms: BTreeSet<String> = rooms.iter().cloned().collect();
+        for r in &rooms {
+            clear_before_delete(
+                &sys,
+                r,
+                &gone_rooms,
+                &gone,
+                &mut |x| checker.is_own_room(x),
+                hint,
+            )?;
+            step_ops.push(json!({ "op": "delete", "id": r }));
+            deleted_rooms.push(r.clone());
         }
+        ops.extend(step_ops);
         removed += 1;
         spend.units += 1;
     }
-    let last = complete && spend.room() && {
-        let members = all_ends(&sys, id, "projectMembers")?.len()
-            + all_ends(&sys, id, "projectManager")?.len();
-        spend.take(PROJECT_COST + PER_MEMBER * members)
+    // (4) once no step is left: the memberships of `members`, a page per call, so that the last
+    // order stays small however many take part
+    let mut last = complete && spend.room();
+    if last && let Some(members) = find_group(&sys, id, MEMBERS)? {
+        let page = sys.ends(&members, "memberships", 0, PAGE_SMALL)?;
+        if !page.is_empty() {
+            last = false;
+            for m in page {
+                if !spend.take(1) {
+                    break;
+                }
+                ops.push(json!({ "op": "delete", "id": m }));
+            }
+        }
+    }
+    let last = last && {
+        let managers = all_ends(&sys, id, "projectManager")?.len();
+        spend.take(PROJECT_COST + PER_MEMBER * managers)
     };
     if last {
         // the group first: while it exists, the hook guardDelete refuses deleting the project; the
@@ -900,10 +1150,25 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
             ops.push(json!({ "op": "delete", "id": g }));
         }
         ops.push(json!({ "op": "delete", "id": id }));
+        // the rooms of the steps deleted in this order are child rooms that go as well
+        let gone_rooms: BTreeSet<String> = project_rooms
+            .iter()
+            .chain(&deleted_rooms)
+            .cloned()
+            .collect();
+        let gone = BTreeSet::from([id.to_string()]);
         for r in one_ref(&project, "attachedRoom")
             .into_iter()
             .chain(one_ref(&project, "room"))
         {
+            clear_before_delete(
+                &sys,
+                &r,
+                &gone_rooms,
+                &gone,
+                &mut |x| checker.is_own_room(x),
+                hint,
+            )?;
             ops.push(json!({ "op": "delete", "id": r }));
             deleted_rooms.push(r);
         }

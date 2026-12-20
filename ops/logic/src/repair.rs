@@ -535,6 +535,20 @@ fn placement_writes(own: &[String], room: &str) -> usize {
 /// The read check of the one who attached is not made again; every link at `attachments` passed it
 /// when it was made, because `settleAttachments` refuses a link while the holder has no read room
 /// and building a project or step checks what was linked before.
+/// 0.4.0 gave the readers of a project or step read on the items linked to it through `concerns`.
+/// The upgrade links such an item at `attachments` of the project or step as well, so that the
+/// read room shares it as before; the caller here is the module's account, which reads every part.
+fn attach_concerned(rec: &mut Rec, holder: &str, item: &str) -> Result<(), String> {
+    let reference = if rec.view(holder)?.is_some_and(|v| carries(&v, STEP)) {
+        "projects:Step.attachments"
+    } else {
+        "projects:Project.attachments"
+    };
+    rec.write(json!([{ "op": "link", "reference": reference, "from": holder, "to": item }]))?;
+    rec.n.created += 1;
+    Ok(())
+}
+
 fn ensure_placed(rec: &mut Rec, item: &str, room: &str) -> Result<(), String> {
     let Some(v) = rec.view(item)? else {
         return Ok(());
@@ -775,14 +789,16 @@ fn project_ctx(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
 /// A step's core unit: its own placement and those of its dependencies, its rooms, the group `lead`
 /// with its assignments and memberships, `lead` in `participants`. A step that breaks a schedule
 /// rule is left out: writing its rooms would set off the schedule check, which would refuse the
-/// whole order; it is reported in `failed`.
-fn sync_step(rec: &mut Rec, ctx: &Ctx, project: &str, id: &str) -> Result<(), String> {
+/// whole order; it is reported in `failed`. So is a step with a room or own placement outside
+/// `projects`, or with a dependency placed there. Returns `false` for a step left out: its
+/// attachments are then left out as well.
+fn sync_step(rec: &mut Rec, ctx: &Ctx, project: &str, id: &str) -> Result<bool, String> {
     let Some(s) = rec.view(id)? else {
-        return Ok(());
+        return Ok(true);
     };
     if let Err(e) = check_step(rec.sys, id) {
         rec.fail(project, Some(id), &e);
-        return Ok(());
+        return Ok(false);
     }
     let own = own_rooms(&s);
     // the step's rooms and own placements and those of its dependencies must lie within reach;
@@ -809,7 +825,7 @@ fn sync_step(rec: &mut Rec, ctx: &Ctx, project: &str, id: &str) -> Result<(), St
                 Some(id),
                 &out_of_reach(project, Some(id), holder, r),
             );
-            return Ok(());
+            return Ok(false);
         }
     }
     let need = placement_writes(&own, &ctx.room)
@@ -845,7 +861,7 @@ fn sync_step(rec: &mut Rec, ctx: &Ctx, project: &str, id: &str) -> Result<(), St
         }
     }
     rec.n.steps += 1;
-    Ok(())
+    Ok(true)
 }
 
 /// Whether `member` (a group) has a membership in `group`, read from the member's side, which holds
@@ -999,18 +1015,27 @@ fn reconcile_project(
     let mut pos = pos;
     let mut ctx: Option<Ctx> = None;
     let mut steps: Option<Vec<String>> = None;
-    // the attachments of the project or step in progress, read once per call
-    let mut listed: Option<(String, Vec<String>)> = None;
-    let mut attached = |rec: &mut Rec, holder: &str| -> Result<Vec<String>, String> {
-        if let Some((h, items)) = &listed
+    // the attachments of the project or step in progress, read once per call: the items and those
+    // of them linked at `attachments`; with `legacy` also the items linked through `concerns`
+    type Listed = (Vec<String>, BTreeSet<String>);
+    let mut listed: Option<(String, Listed)> = None;
+    let mut attached = |rec: &mut Rec, holder: &str| -> Result<Listed, String> {
+        if let Some((h, l)) = &listed
             && h == holder
         {
-            return Ok(items.clone());
+            return Ok(l.clone());
         }
-        let mut items = rec.ends(holder, "attachments")?;
-        items.sort_unstable();
-        listed = Some((holder.to_string(), items.clone()));
-        Ok(items)
+        let linked: BTreeSet<String> = rec.ends(holder, "attachments")?.into_iter().collect();
+        let mut items: Vec<String> = linked.iter().cloned().collect();
+        if legacy {
+            for end in ["documents", "relatedTasks"] {
+                items.extend(rec.ends(holder, end)?);
+            }
+            items.sort_unstable();
+            items.dedup();
+        }
+        listed = Some((holder.to_string(), (items.clone(), linked.clone())));
+        Ok((items, linked))
     };
     loop {
         rec.at = pos.encode().unwrap_or_else(|| "core".into());
@@ -1049,12 +1074,17 @@ fn reconcile_project(
                 Pos::Attach(None)
             }
             Pos::Attach(after) => {
-                let items = attached(rec, id)?;
+                let (items, linked) = attached(rec, id)?;
                 match next_after(&items, after.as_deref()) {
                     None => Pos::Steps(None),
                     Some(item) => {
                         let read = ctx.as_ref().map(|c| c.read.clone()).unwrap_or_default();
-                        if !rec.unit(|rec| ensure_placed(rec, &item, &read))? {
+                        if !rec.unit(|rec| {
+                            if !linked.contains(&item) {
+                                attach_concerned(rec, id, &item)?;
+                            }
+                            ensure_placed(rec, &item, &read)
+                        })? {
                             return Ok(Some(pos));
                         }
                         Pos::Attach(Some(item))
@@ -1072,22 +1102,37 @@ fn reconcile_project(
                     Some(step) => {
                         let c = ctx.as_ref().expect("context of the project");
                         rec.at_step = Some(step.clone());
-                        if !rec.unit(|rec| sync_step(rec, c, id, &step))? {
+                        let mut kept = true;
+                        if !rec.unit(|rec| {
+                            kept = sync_step(rec, c, id, &step)?;
+                            Ok(())
+                        })? {
                             return Ok(Some(pos));
                         }
-                        Pos::StepAttach(step, None)
+                        if kept {
+                            Pos::StepAttach(step, None)
+                        } else {
+                            // left out and reported: nothing of it is written, its attachments
+                            // neither
+                            Pos::Steps(Some(step))
+                        }
                     }
                 }
             }
             Pos::StepAttach(step, after) => {
                 let read = rec.view(step)?.and_then(|v| one_ref(&v, "attachedRoom"));
-                let items = match &read {
+                let (items, linked) = match &read {
                     Some(_) => attached(rec, step)?,
-                    None => vec![],
+                    None => (vec![], BTreeSet::new()),
                 };
                 match (next_after(&items, after.as_deref()), read) {
                     (Some(item), Some(read)) => {
-                        if !rec.unit(|rec| ensure_placed(rec, &item, &read))? {
+                        if !rec.unit(|rec| {
+                            if !linked.contains(&item) {
+                                attach_concerned(rec, step, &item)?;
+                            }
+                            ensure_placed(rec, &item, &read)
+                        })? {
                             return Ok(Some(pos));
                         }
                         Pos::StepAttach(step.clone(), Some(item))

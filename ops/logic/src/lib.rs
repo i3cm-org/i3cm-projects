@@ -1552,7 +1552,12 @@ fn in_filter(sys: &dyn Host, filter: &str, id: &str) -> Result<Option<bool>, Str
         PROJECT,
         &json!({ "where": format!("@projects:{filter}"), "after": before, "limit": 1 }),
     )?;
-    Ok(Some(found["items"][0]["id"].as_str() == Some(id)))
+    // the kernel writes UUIDs in lower case; an ID passed in upper case is the same object
+    Ok(Some(
+        found["items"][0]["id"]
+            .as_str()
+            .is_some_and(|f| f.eq_ignore_ascii_case(id)),
+    ))
 }
 
 /// The UUID just below `id` in the order the kernel pages by, `None` for an ID that is no UUID
@@ -1562,7 +1567,11 @@ fn uuid_before(id: &str) -> Option<String> {
     if b.len() != 36 || [8, 13, 18, 23].iter().any(|i| b[*i] != b'-') {
         return None;
     }
-    let hex: String = id.chars().filter(|c| *c != '-').collect();
+    let hex: String = id
+        .chars()
+        .filter(|c| *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
     if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
@@ -1588,7 +1597,8 @@ fn steps_by_reading(sys: &dyn Host, project_id: &str) -> Result<(bool, bool), St
             .and_then(|s| attr_str(s, STEP, "status"))
         {
             Some("done") => any_done = true,
-            Some("cancelled") | None => {}
+            Some("cancelled") => {}
+            // planned, active, and a step without a status, as the status rule always counted it
             _ => return Ok((true, any_done)),
         }
     }

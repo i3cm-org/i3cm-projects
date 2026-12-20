@@ -560,7 +560,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             } else {
                 MANAGER
             };
-            check_appoint(host, sys.as_ref(), id, None, end, None)?;
+            check_appoint(host, sys.as_ref(), id, None, end)?;
             settle_member(sys.as_ref(), id, role, other, on == "link")?;
         }
         (Some(STEP), "link" | "unlink", "stepLead", Some(other)) => {
@@ -568,8 +568,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             if let Some(project) =
                 get_live(sys.as_ref(), id)?.and_then(|s| one_ref(&s, "stepProject"))
             {
-                let to = (on == "link").then_some(other);
-                check_appoint(host, sys.as_ref(), &project, Some(id), end, to)?;
+                check_appoint(host, sys.as_ref(), &project, Some(id), end)?;
             }
             settle_member(sys.as_ref(), id, LEAD, other, on == "link")?;
         }
@@ -580,7 +579,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             if one_ref(&s, "room").is_none() {
                 if !all_ends(sys.as_ref(), id, "stepLead")?.is_empty() {
                     // the step has no group `lead` yet, so no current lead may hand over here
-                    check_appoint(host, sys.as_ref(), project, Some(id), "stepLead", None)?;
+                    check_appoint(host, sys.as_ref(), project, Some(id), "stepLead")?;
                 }
                 check_attached_before(host, sys.as_ref(), id)?;
                 build_step(sys.as_ref(), id)?;
@@ -614,22 +613,16 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// the order's identity, right after each operation, so the check sees the groups as the earlier
 /// operations of the order left them.
 ///
-/// A handover by the current lead works in either order within one order. Linking the next lead
-/// first, the lead is still in `lead` when it links and when it unlinks itself. Unlinking itself
-/// first ends its membership in `lead` at once; the link that follows (`handover_to`, the carrier
-/// linked) is still the lead's when the project has `leadMayHandOver` set, `lead` holds no
-/// membership any more, the step names no other lead, and the caller may write the step. The
-/// kernel takes the caller's rights from the start of the order, so the lead that just stepped
-/// down still writes the step; in a later order it no longer does, and while `lead` is empty only
-/// the manager, members, administrators of projects (allowed above anyway) and an identity with
-/// write on every step of the room by other means write the step.
+/// A handover by the current lead takes one order: the lead links the next one first and then
+/// unlinks itself (the kernel counts the cardinality of `stepLead` on the end state of the order).
+/// While it links, the lead still belongs to `lead`. Unlinking itself first ends that membership
+/// at once, so a link that follows in the same order is refused.
 fn check_appoint(
     host: &dyn Host,
     sys: &dyn Host,
     project: &str,
     step_id: Option<&str>,
     end: &str,
-    handover_to: Option<&str>,
 ) -> Result<(), String> {
     let step = step_id.is_some();
     let me = host.me();
@@ -657,18 +650,9 @@ fn check_appoint(
             attr(&p, PROJECT, "leadMayHandOver").and_then(Value::as_bool) == Some(true)
         })
         && let Some(lead) = find_group(sys, s, LEAD)?
+        && carriers_of(sys, &me)?.contains(&lead)
     {
-        if carriers_of(sys, &me)?.contains(&lead) {
-            return Ok(());
-        }
-        // the lead unlinked itself earlier in this order and now names the next one
-        if let Some(to) = handover_to
-            && memberships(sys, &lead)?.is_empty()
-            && all_ends(sys, s, "stepLead")? == [to.to_string()]
-            && host.may(s, "write")?
-        {
-            return Ok(());
-        }
+        return Ok(());
     }
     Err(error(
         "projects.not_permitted",
