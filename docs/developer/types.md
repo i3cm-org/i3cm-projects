@@ -21,6 +21,7 @@ gets the status `archived` instead of being frozen.
 | `projectMembers` | references to carriers, end `projectMemberships` | who takes part |
 | `leadMayHandOver` | boolean, optional | `true`: a step's current lead may change the step's `stepLead` itself and so hand the step over ([hooks.md](hooks.md#who-may-appoint)); missing means `false` |
 | `attachments` | references to any object, end `attachedToProjects` | items shared with the project for reading, frozen ones (a mail) included; see [operations.md](operations.md#attaching) |
+| `removal` | text, optional | set by the module only: a fresh value when a removal by `removeProject` begins, cleared when the project leaves the archive, so that a reopen ends that removal; see [operations.md](operations.md#versions). Missing on projects that no removal has begun, also those from before 0.5.0 |
 
 ## `projects:Step`
 

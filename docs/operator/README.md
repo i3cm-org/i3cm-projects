@@ -70,6 +70,9 @@ first and then the placement rules for the stock. The hook is **built** and unit
   places it in its read room (the module's own placement); `created` counts these links. After the
   upgrade a new link at `concerns` shares nothing: link the item at `attachments`, or use
   `fileItem`.
+- The type `projects:Project` gains the optional attribute `removal`, which the module sets while
+  a removal is under way. The sync adds it; existing projects have none, and nothing needs to be
+  migrated.
 - The hook works in sections within a budget of its own, as the kernel provides for lifecycle hooks
   (`more` and `state`). The kernel gives each section at most 10 s and a run at most 10 000
   sections. **While the module syncs, the whole tenant is unavailable:** every route of the tenant

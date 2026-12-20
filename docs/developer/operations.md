@@ -79,12 +79,21 @@ dependencies, the project's steps). The order in which the kernel lists the targ
 count, and an end of more than 100 targets is read in full. Every call with a `cursor` compares
 the mark with the object before it writes, and refuses a mismatch with `version.changed` (409):
 someone renamed the step, moved its dates, changed its status, progress or lead, or renamed the
-project or changed its manager or members. A project reopened and archived again with nothing else
-changed has the same mark; a `continue` cursor then goes on. Read the object again, decide anew,
-and start again without `cursor`. The removal's own writes leave the mark as it is (the call that
-archives answers the mark of the archived project). The mark guards against changes between
-calls; it is no check of rights. A mark of the caller's own making makes the call refuse, or
-matches the object as the caller could read it anyway.
+project or changed its manager or members, or reopened it. Read the object again, decide anew,
+and start again without `cursor`. The removal's own writes leave the mark as it is (the call in
+which the checks pass answers the mark of the project as it leaves it). The mark guards against
+changes between calls; it is no check of rights. A mark of the caller's own making makes the call
+refuse, or matches the object as the caller could read it anyway.
+
+Reopening ends a removal for good, also when the project is archived again with nothing else
+changed. The call of `removeProject` in which the checks pass writes a fresh value into the
+project's attribute `removal` (with the archiving, or into a project archived already), and the
+mark covers it. Taking the project out of the archive in any way (`reopenProject`, or a plain
+order that changes its status) clears `removal`. A cursor of the removal before the reopen then no
+longer matches, whether or not the project is archived again (by hand or otherwise), and is
+refused with `version.changed` (with `projects.removal_interrupted` while the project is not
+archived and the cursor is `continue`). Starting again without `cursor` begins a new removal with
+a new value. Projects of earlier versions have no `removal` until a removal begins.
 
 The refusal has the kernel's shape. `params.id`, `expected` and `current` are always strings.
 `params.objects` holds one entry for the object. Where a version of `expectVersions` differs, the
@@ -94,17 +103,24 @@ them. Where the mark differs, it is `{id, expected, current, version, object}`: 
 the object's `_version`. `object` is the object as the caller reads it, `null` where the caller
 does not read it.
 
-Within a call, every order of the removal also expects the step or the project at the `_version`
-the call read at its start, so a change between the call's checks and its order is refused by the
-kernel with `version.changed` as well, and nothing is written. After the kernel's refusal, call
-again with the same cursor: the next call compares the mark, which tells whether the change
-matters to the removal.
+Within a call, the orders that write the step or the project expect it at the `_version` the call
+read at its start: in `removeStep` the order that deletes the step, in `removeProject` the order in
+which the checks pass (it archives the project or writes `removal`) and the order that deletes the
+project. The kernel compares an expected version only where the order writes the object, against
+its last committed version, so a change between the call's checks and such an order is refused
+with `version.changed`, and nothing is written; after that refusal, call again with the same
+cursor, and the call compares the mark. The other orders carry no expected version of the step or
+project: a change before them is met by the mark of the next call, and neither is deleted except
+in an order that expects it. Each call sends at most one order of its own, so no order expects a
+version that an earlier order of the same call wrote. Hooks that write the project in the same
+order (`settleProject` for a deleted step) do not interfere: the kernel checks when it first locks
+the object.
 
 Changes to other objects are not in the mark: an item placed into a room is met by reading the
 rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked through
 `concerns` by the kernel's refusal to delete. A `continue` cursor of `removeProject` on a project
 taken out of the archive meanwhile is refused with `projects.removal_interrupted` before the mark
-is compared; a `check:` cursor after a reopen meets a changed mark (`version.changed`). While the
+is compared; any cursor after a reopen meets a changed mark (`version.changed`). While the
 checks of `removeProject` run over several calls, the project's status may still change by itself
 (the hook `settleProject` sets it when its steps are all done); the next call then refuses with
 `version.changed`, and the caller starts again. `repairAccess` takes no `expectVersions`.
@@ -300,7 +316,8 @@ progress, lead, …; [Versions](#versions)). A small step is removed in one call
 
 Only a member of the project's group `manager` (also through groups) or a holder of
 `projects:admin` at the project removes a project, also while it is archived; whoever only writes
-the project does not. The first calls check, in sections (`cursor` `check:…`) and before anything is written:
+the project does not. The first calls check, in sections (`cursor` `check:…`) and before
+anything is written:
 
 - No frozen item is attached through `concerns` to the project or one of its steps; otherwise
   `projects.has_frozen_items` with the list, as for `removeStep`. Archive the project instead.
@@ -312,10 +329,11 @@ the project does not. The first calls check, in sections (`cursor` `check:…`) 
   keep the project.
 
 The call in which the checks pass then sets the project's status to `archived` as the module's
-account, unless it is archived already, and answers `done: false, archived: true,
-cursor: "<mark>:continue"` with `previousStatus`, the status the project had: from here on nobody
-taking part writes in the project
-while it is taken down, and a caller who stops can give the project back its status with
+account, unless it is archived already, and writes a fresh value into `removal`
+([Versions](#versions)). It answers `done: false, archived: true, cursor: "<mark>:continue"` with
+`previousStatus`, the status the project had; a project archived already is not archived again,
+and the same call goes on deleting. From here on nobody taking part writes in the project while
+it is taken down, and a caller who stops can give the project back its status with
 `reopenProject` and `status: previousStatus`. Each further call deletes as many steps as the budget
 allows, by the ID of the steps, each with its dependencies, its group `lead` with its membership in
 `participants` (while the group exists, `guardDelete` refuses deleting the step), the step, its
@@ -336,7 +354,8 @@ stays archived with the steps that are left, and the removed ones do not come ba
 
 If someone takes the project out of the archive between two calls (`reopenProject`), the next call
 with a `continue` cursor is refused with `projects.removal_interrupted` (409) and changes nothing:
-reopening stops the removal (a `check:` cursor meets the changed mark, `version.changed`). To
+reopening stops the removal for good: once the project is archived again, by hand or otherwise,
+the old cursor meets the changed mark (`version.changed`), since reopening cleared `removal`. To
 remove the project after all, start again without `cursor`. A project changed in another way
 between two calls (an administrator of projects writes in an archived project as well, and the
 checks before archiving may take several calls) refuses the next call with `version.changed` and
@@ -427,8 +446,10 @@ up.
 
 Takes an archived project out of the archive. The caller belongs to the project's group `manager`
 (also through groups) or holds `projects:admin` at the project; this is read as the module's
-account, because the block of the archive also stops the manager's own write. As the module's account it sets the
-status to `status` (default `active`). In the same order `settleAccess` ends the block `archived`,
+account, because the block of the archive also stops the manager's own write. As the module's
+account it sets the status to `status` (default `active`) and clears `removal`, which ends a
+removal under way ([Versions](#versions)). In the same order `settleAccess` ends the block
+`archived` (and clears `removal` as well when the project leaves the archive by a plain order),
 and the placement rule `archiveProject` hangs the project room below `projects` again. A project
 that is not archived stays as it is: the answer has `reopened: false` and its current status.
 `expectVersions` may name the project.
@@ -498,7 +519,7 @@ Every error carries a `hint` in English with the next step.
 | `projects.no_read_room` | 409 | an item is linked at `attachments` of a step or project that has no read room yet. A new step: link it to its project first (an earlier operation of the same order is enough). A project, or a step from before read rooms: an administrator runs `repairAccess` for the project |
 | `projects.out_of_reach` | 409 | a room or own placement of the project or step lies outside the module room `projects`. In `repairAccess` and the upgrade it appears as `errorId` in `failedItems`, and the run goes on; `removeStep` and `removeProject` answer with it before their first write (`params.project`, `step`, `id`, `room`). The tenant administrator hangs the room back, then an administrator of projects runs `repairAccess` or removes again |
 | `projects.removal_interrupted` | 409 | `removeProject` was called with `cursor: "<mark>:continue"`, but the project is not archived: someone reopened it, or it was never archived by this removal; start again without `cursor` |
-| `version.changed` | 409 | in `removeStep` or `removeProject`: the first call (or the call that archives) found an object of `expectVersions` changed (`expected`, `current` versions), or a call with `cursor` found the step or project changed since the previous call (`expected`, `current` marks); `params.id`, `params.objects`; nothing written. Read the object again and start again without `cursor`. The kernel gives the same when the object changes between a call's checks and its order; after that refusal, call again with the same cursor |
+| `version.changed` | 409 | in `removeStep` or `removeProject`: the first call (or the call that archives) found an object of `expectVersions` changed (`expected`, `current` versions), or a call with `cursor` found the step or project changed since the previous call, also reopened (`expected`, `current` marks); `params.id`, `params.objects`; nothing written. Read the object again and start again without `cursor`. The kernel gives the same when the step or project changes between a call's checks and the order that writes it; after that refusal, call again with the same cursor |
 | `projects.upgrade_failed` | 400 | the upgrade hook stopped at a project: `params.project`, `params.step`, `params.position`, the original `params.errorId` and the whole error in `params.cause` |
 | `projects.has_frozen_items` | 409 | `removeStep` or `removeProject`: frozen items are attached through `concerns` to the step, or to the project or one of its steps; `params.items` (at most 50, each `{id, holder}`), `params.total`, `params.complete` (whether every holder was checked; with `false`, `total` counts only what was found so far) |
 | `projects.group_missing` | 409 | a new step, or a step moved there, cannot join its project's group `participants`, because the group is missing; `params.project`, `params.group` (its name). An administrator runs `repairAccess` for the project; if that reports a decoy group of the same name, the tenant administrator removes or renames the decoy first, which `repairAccess` cannot do |

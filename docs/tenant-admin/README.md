@@ -182,9 +182,11 @@ item (`object.frozen`), or the project was reopened (`projects.removal_interrupt
 
 ### Recognising one
 
-The module keeps no record of a removal. A partly removed project shows:
+The module keeps no record of what a removal deleted. A partly removed project shows:
 
-- status `archived`, with its project room below `projects/archive`;
+- status `archived`, with its project room below `projects/archive`, and a value in the
+  project's attribute `removal`, which the module writes when a removal begins (also on a project
+  that was archived before); an archived project without it has no removal under way;
 - fewer steps than it had. Which steps are missing shows only against your own records of the
   plan, or as missing dependencies of the steps that are left. The steps that are gone are those
   with the lowest IDs. Each went completely: its dependencies (also those to steps that are left),
@@ -236,7 +238,10 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -X
   -d '{"project": "<project id>", "status": "<previousStatus>"}'
 ```
 
-Reopening lifts the archive's write block, but it does not give back memberships that the
+Reopening lifts the archive's write block and ends the removal for good: its cursors are refused
+from then on, also if the project is archived again, and only a new `removeProject` without
+`cursor` removes it. The project's attribute `removal`, which the module keeps while a removal is
+under way, is cleared; do not set it by hand. Reopening does not give back memberships that the
 removal ended. After reopening a partly removed project, always run `repairAccess` for it; it
 writes nothing where nothing is missing. Only a holder of `projects:admin` (without a mask) at
 `projects` or above, or at the project's room or above, runs it:

@@ -86,11 +86,21 @@ refused, since reopening stops the removal.
   the object before it writes and refuses a mismatch with `version.changed`. The object's
   `_version` cannot serve: the removal's own writes change it, and the version an order gives an
   object is its transaction number, which the kernel takes when the order commits, after the call
-  has answered. Within a call, the orders expect the object's `_version` as the call read it.
+  has answered. Within a call, the orders that write the step or project (the one that begins
+  the deletion, the one that deletes it) expect its `_version` as the call read it; the kernel
+  compares only where an order writes the object, and each call sends at most one order.
   The archive alone does not cover the project: an administrator of projects still writes in it,
   and the checks before it may take several calls. The mark comes back from the caller, so it is a
   guard against changes between calls, not a check of rights: a forged mark makes the call refuse,
   or equals the mark of the object the caller reads anyway.
+- Point 7, a reopen: reopening ends a removal for good. The call of `removeProject` in which the
+  checks pass writes a fresh value into the project's attribute `removal`, which the mark covers;
+  taking the project out of the archive in any way clears it (`reopenProject`, and the hook
+  `settleAccess` for a plain order). A cursor from before the reopen is refused, also once the
+  project is archived again with nothing else changed; the caller starts again without cursor.
+  The alternatives were a counter of reopens or the time of the last status change: a counter
+  needs the same new attribute, and the kernel offers module code no time of a change that a
+  plain archive would not also renew.
 - Point 6, further: each placement that ends with a deleted room, of an item that also lies
   elsewhere, counts as a write. When they cannot fit into one call with the rest of the deletion,
   the removal ends them first, over calls of their own, and deletes the rooms once the rest fits.
