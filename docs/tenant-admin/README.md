@@ -22,7 +22,7 @@ kernel yet; do not activate 0.5.0 in a tenant used for production.
 ## Activating
 
 ```sh
-curl -X POST -H "Authorization: Bearer $TOKEN" $SERVER/v1/modules/projects/activate
+curl -X POST -H "Authorization: Bearer $TOKEN" "$SERVER/v1/modules/projects/activate"
 ```
 
 Activation needs `tasks` and `dms` active (they are, in every tenant). It creates the rooms
@@ -146,11 +146,11 @@ above for one project) finds and repairs such drift with the operation `repairAc
   first 50 in `items`), groups that carry the name of a module group but lie elsewhere
   (`decoyGroups`), then rooms that belong to no project (`orphanRooms`) and items lying directly in
   `projects/attached` (`strandedItems`).
-- `{"project": "<id>", "count": true}`: counts what a repair of that project would create, end
+- `{"project": "<project id>", "count": true}`: counts what a repair of that project would create, end
   and move, and writes nothing; in sections as well.
-- `{"project": "<id>"}`: repairs the project in full, in sections; while the answer has `done:
-  false`, call again with its `cursor` (when that is `null`, call again without one). It recreates missing rooms, groups, memberships and
-  assignments, ends memberships and module assignments that nothing calls for, and sets rooms and
+- `{"project": "<project id>"}`: repairs the project in full, in sections; while the answer has
+  `done: false`, call again with its `cursor` (when that is `null`, call again without one). It
+  recreates missing rooms, groups, memberships and assignments, ends memberships and module assignments that nothing calls for, and sets rooms and
   placements right, also for the project's steps. After a complete repair, a second one answers
   `created: 0, ended: 0, moved: 0`.
 
@@ -207,7 +207,8 @@ left points to ended memberships of `members`, though it also counts other drift
 ### Finishing or undoing it
 
 Only a member of the project's group `manager` or a holder of `projects:admin` at the project
-calls `removeProject` and `reopenProject`, also while the project is archived.
+calls `removeProject` and `reopenProject`, also while the project is archived (the tenant
+administrator needs one of these too).
 
 To finish the removal, call `removeProject` again with the `cursor` of the last answer:
 

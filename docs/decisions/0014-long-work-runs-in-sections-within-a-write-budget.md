@@ -94,6 +94,8 @@ refused, since reopening stops the removal.
 - Point 6, further: each placement that ends with a deleted room, of an item that also lies
   elsewhere, counts as a write. When they cannot fit into one call with the rest of the deletion,
   the removal ends them first, over calls of their own, and deletes the rooms once the rest fits.
+  Placements made by a rule or through a whole cannot be ended first; that one order may then go
+  past the write budget.
 
 The budgets are the module's own: the kernel counts no writes, but gives an order (and a lifecycle
 section) 10 s, at most 1 000 000 filter events, a call depth of 16, and an upgrade at most 10 000
