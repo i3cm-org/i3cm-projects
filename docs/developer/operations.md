@@ -67,9 +67,24 @@ again before it archives and hands them to the kernel with the archiving order. 
 repeats the same parameters with each `cursor` is therefore protected up to the first write. The
 other calls with a `cursor` leave `expectVersions` out; in `removeStep` every call with a `cursor`
 does. The removal's own writes change these versions (deleting a dependency changes the step's,
-archiving changes the project's). After the first write, a change by someone else between two
-calls is not detected, except that `removeProject` refuses to go on with a project taken out of
-the archive meanwhile. `repairAccess` takes no `expectVersions`.
+archiving changes the project's, deleting a step changes the project's as well), and the version an
+order gives an object is its transaction number, taken just before the commit, so no call can hand
+the next one a version to compare.
+
+Instead, each `cursor` carries a mark of the step or the project as the call left it: its own
+attributes and the targets of its own references, all but those the removal itself deletes (the
+step's dependencies, the project's steps). Every call with a `cursor` compares the mark with the
+object before it writes, and refuses a mismatch with `version.changed` (409, `params.id`,
+`expected` and `current` the two marks, not versions): someone renamed the step, moved its dates,
+changed its status, progress or lead, or renamed the project, changed its manager or members, or
+reopened it. Read the object again, decide anew, and start again without `cursor`. The removal's
+own writes leave the mark as it is (the call that archives answers the mark of the archived
+project). The mark guards against changes between calls; it is no check of rights. A mark of the
+caller's own making makes the call refuse, or matches the object as the caller could read it
+anyway. Changes to other objects (an item placed into a room, a frozen item attached) are met by
+reading the rooms again ([the removals' cursor](#the-removals-cursor)). A project taken out of the
+archive meanwhile is refused with `projects.removal_interrupted` first. `repairAccess` takes no
+`expectVersions`.
 
 ## Overview
 
@@ -161,16 +176,18 @@ so that appending to a long chain looks at the new step only.
 
 ### The removals' cursor
 
-The `cursor` of `removeStep` and `removeProject` carries the phase. Pass it as it comes:
+The `cursor` of `removeStep` and `removeProject` carries the mark of the step or project (16
+hexadecimal digits, see [Versions](#versions)) and the phase,
+`<mark>:<phase>`. Pass it as it comes:
 
-| `cursor` | Phase |
+| `<phase>` | Phase |
 |---|---|
-| none | the first call: the checks begin |
+| none (no `cursor`) | the first call: the checks begin |
 | `check:<holder>:<stage>:<position>` | the checks go on at a holder (the step, or the project and then each step by ID), a stage and a place in it; nothing has been written. In the stages over a room's objects the position is `<skip>,<page>`: the page of the room and how many of its objects are checked already |
 | `move:<room>:<position>` | `removeStep` only: what lies only in the step room (`0`) or its read room (`1`) is moved out |
 | `continue` | deleting; in `removeProject` first the steps, then the memberships of `members`, then the rest |
 
-A cursor of another form is refused with `projects.bad_params`; so is a `move:` cursor in
+A cursor of another form, also one without the mark, is refused with `projects.bad_params`; so is a `move:` cursor in
 `removeProject`, and a `check:` cursor of `removeProject` that names an object other than the
 project or one of its steps. A `check:` cursor naming a step that no longer exists starts the
 checks again. `continue` in `removeProject` is taken only while the project is archived
@@ -238,7 +255,9 @@ Then, as the module's account, in sections (`cursor` `move:…`, then `continue`
 The answer counts this call: `moved` the items and rooms of steps 1 and 2, `removedDependencies`
 the dependencies deleted. `deletedRoom` names the step room in the last call and is `null` before.
 While `done` is `false`, pass `cursor` in the next call, which leaves `expectVersions` out
-([the removals' cursor](#the-removals-cursor)). A small step is removed in one call.
+([the removals' cursor](#the-removals-cursor)). A call with `cursor` refuses with `version.changed`
+and writes nothing when the step itself changed since the previous call (its name, dates, status,
+progress, lead, …; [`expectVersions`](#versions)). A small step is removed in one call.
 
 ## `removeProject`
 
@@ -256,7 +275,7 @@ does not. The first calls check, in sections (`cursor` `check:…`) and before a
   keep the project.
 
 The call in which the checks pass then sets the project's status to `archived` as the module's account, unless it is
-archived already, and answers `done: false, archived: true, cursor: "continue"` with
+archived already, and answers `done: false, archived: true, cursor: "<mark>:continue"` with
 `previousStatus`, the status the project had: from here on nobody taking part writes in the project
 while it is taken down, and a caller who stops can give the project back its status with
 `reopenProject` and `status: previousStatus`. Each further call deletes as many steps as the budget
@@ -279,7 +298,10 @@ stays archived with the steps that are left, and the removed ones do not come ba
 
 If someone takes the project out of the archive between two calls (`reopenProject`), the next call
 with `cursor` is refused with `projects.removal_interrupted` (409) and changes nothing: reopening
-stops the removal. To remove the project after all, start again without `cursor`.
+stops the removal. To remove the project after all, start again without `cursor`. A project
+changed in another way between two calls (an administrator of projects writes in an archived
+project as well, and the checks before archiving may take several calls) refuses the next call with
+`version.changed` and changes nothing ([`expectVersions`](#versions)).
 
 Module code cannot read locks, so there is no pre-check for them: a lock held by another caller
 refuses the order with the kernel's `lock.held`, in `removeStep` as well.

@@ -78,6 +78,17 @@ refused, since reopening stops the removal.
 - Point 7: `expectVersions` is checked by the first call, and by `removeProject` once more in the
   call that archives, if the caller sends it there too. The other calls with `cursor` leave it
   out, in `removeStep` too.
+- Point 7, further: between two calls, the cursor guards the step or the project being removed.
+  It carries a mark (`<mark>:<phase>`) of the object's own attributes and own references, all but
+  those the removal deletes itself (the step's dependencies, the project's steps); the call that
+  archives answers the mark of the archived project. Every call with `cursor` compares it with
+  the object before it writes and refuses a mismatch with `version.changed`. The object's
+  `_version` cannot serve: the removal's own writes change it, and the version an order writes is
+  its transaction number, which the kernel takes only at the commit, after the call has answered.
+  The archive alone does not cover the project: an administrator of projects still writes in it,
+  and the checks before it may take several calls. The mark comes back from the caller, so it is a
+  guard against changes between calls, not a check of rights: a forged mark makes the call refuse,
+  or equals the mark of the object the caller reads anyway.
 
 The budgets are the module's own: the kernel counts no writes, but gives an order (and a lifecycle
 section) 10 s, at most 1 000 000 filter events, a call depth of 16, and an upgrade at most 10 000

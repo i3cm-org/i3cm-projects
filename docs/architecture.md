@@ -136,6 +136,8 @@ writes while it is taken down, and deletes its steps a few at a time, then the m
 `members`, and the project last
 ([developer/operations.md](developer/operations.md#sections-and-the-write-budget)). Before a room is
 deleted it is read again, so nothing is deleted that no check has seen, whatever the cursor says.
+The cursor also carries a mark of the step or project being removed: a call refuses with
+`version.changed` when someone changed that object since the previous call.
 **Built.**
 
 The module's account `projects:system` creates, moves and deletes the rooms, groups, memberships

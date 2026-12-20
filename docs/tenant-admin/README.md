@@ -166,6 +166,68 @@ room outside it) is left out as well, with `projects.out_of_reach`, before anyth
 written: the module's account moves and removes only below `projects`. Hang the room back below
 `projects`, then repair again. Details are in [developer/operations.md](../developer/operations.md#repairaccess).
 
+## Partly removed projects
+
+`removeProject` works over several calls
+([developer/operations.md](../developer/operations.md#removeproject)). The first calls only check
+and write nothing. The call in which the checks pass archives the project. The calls after it
+delete the steps a few at a time, in the order of their IDs. Once no step is left, they end the
+memberships of the group `members`, 40 per call. The last call deletes the project with its
+groups and rooms. A call that is refused writes nothing, so the project stays as the last answered
+call left it. A removal stops halfway when the caller stops calling, or when a call is refused:
+something lies only in one of the project's rooms (`projects.rooms_not_empty`), a room hangs
+outside `projects` (`projects.out_of_reach`), the kernel refuses a lock or a frozen item, the project
+was reopened (`projects.removal_interrupted`) or changed (`version.changed`) since the previous
+call.
+
+### Recognising one
+
+A partly removed project shows:
+
+- status `archived`, with its project room below `projects/archive`;
+- fewer steps than it had. The steps that are gone are those with the lowest IDs. Each went
+  completely: its dependencies (also those to steps that are left), its group `lead`, its step
+  room and its read room. Items that also lay elsewhere lost only their placement in those rooms.
+  The steps that are left are complete, except that the next one in the order may already have
+  lost some of its dependencies, and items in its rooms that also lie elsewhere some of their
+  placements there;
+- once no step is left: the group `members` with fewer memberships than the project names at
+  `projectMembers`, or none. The members it no longer holds no longer read the project. The
+  project, its rooms, and the groups `members`, `manager` and `participants` are still there, and
+  so is the manager's membership.
+
+An archived project that was never removed has all its steps and all its memberships. To see what
+the module would restore, count without writing:
+`{"project": "<id>", "count": true}` to `repairAccess`. A `created` above 0 for a project with
+no steps left points to ended memberships of `members`.
+
+### Finishing or undoing it
+
+To finish the removal, call `removeProject` again with the `cursor` of the last answer. If that
+call is refused with `version.changed` or `projects.removal_interrupted`, or the cursor is lost,
+start again without `cursor`: the checks run again over what is left (writing nothing). A project
+that is still archived is then deleted further without being archived again; a reopened one is
+archived again first. The steps already deleted do not come back.
+
+To keep the project instead, reopen it with `reopenProject` (`status`: the `previousStatus` of the
+answer that archived it, `active` if unknown). Reopening ends the block of the archive, but it
+does not give back memberships that the removal ended. If the removal had begun ending the
+memberships of `members` (no step left, `members` holds fewer than `projectMembers` names), run
+`repairAccess` for the project as a holder of `admin` (at `projects` or above, or at the project's
+room or above):
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -X POST \
+  $SERVER/v1/modules/projects/ops/repairAccess \
+  -d '{"project": "<project id>"}'
+```
+
+While the answer has `done: false`, call again with its `cursor` (when that is `null`, call again
+without one). The repair adds a membership in `members` for everyone at `projectMembers`
+(`created` counts them). Members read the project again once it has run. A second run answers
+`created: 0, ended: 0, moved: 0`. The deleted steps stay deleted; add them again with `addStep`
+if they are needed.
+
 ## Known limits
 
 - Items that lie only in a deleted step's read room end up directly in `projects/attached`, where
@@ -193,7 +255,8 @@ written: the module's account moves and removes only below `projects`. Hang the 
 - A project with frozen items attached through `concerns` cannot be removed, only archived; a step
   with such items cannot be removed, only cancelled. Removing a project first checks over several
   calls, writing nothing, then archives it and deletes over further calls; if it stops between two
-  of these, the project stays archived with the steps that are left. Something put into one of
+  of these, the project stays archived with the steps that are left
+  ([Partly removed projects](#partly-removed-projects)). Something put into one of
   its rooms meanwhile, lying only there, stops the removal (`projects.rooms_not_empty`) instead of
   being deleted. A room you hung outside `projects` stops it as well (`projects.out_of_reach`);
   hang it back first.
