@@ -67,7 +67,8 @@ refused, since reopening stops the removal.
 - Point 5: the checks before a removal run in sections of their own, before anything is written,
   instead of over the whole project in every call, which took longer than an order may as projects
   grew. Each call also has a read budget: it starts no further unit once 150 reads are spent. The
-  `cursor` carries the phase: `check:…` while the checks run, `move:…` while `removeStep` moves
+  `cursor` carries the phase (after the mark, see point 7): `check:…` while the checks run,
+  `move:…` while `removeStep` moves
   what lay only in its rooms, `continue` while deleting. The cursor is no proof that the checks
   ran: each room is read again just before it is deleted, and the call refuses
   (`projects.rooms_not_empty`) when something lies only there. A `check:` cursor of `removeProject`
@@ -83,12 +84,16 @@ refused, since reopening stops the removal.
   those the removal deletes itself (the step's dependencies, the project's steps); the call that
   archives answers the mark of the archived project. Every call with `cursor` compares it with
   the object before it writes and refuses a mismatch with `version.changed`. The object's
-  `_version` cannot serve: the removal's own writes change it, and the version an order writes is
-  its transaction number, which the kernel takes only at the commit, after the call has answered.
+  `_version` cannot serve: the removal's own writes change it, and the version an order gives an
+  object is its transaction number, which the kernel takes when the order commits, after the call
+  has answered. Within a call, the orders expect the object's `_version` as the call read it.
   The archive alone does not cover the project: an administrator of projects still writes in it,
   and the checks before it may take several calls. The mark comes back from the caller, so it is a
   guard against changes between calls, not a check of rights: a forged mark makes the call refuse,
   or equals the mark of the object the caller reads anyway.
+- Point 6, further: each placement that ends with a deleted room, of an item that also lies
+  elsewhere, counts as a write. When they cannot fit into one call with the rest of the deletion,
+  the removal ends them first, over calls of their own, and deletes the rooms once the rest fits.
 
 The budgets are the module's own: the kernel counts no writes, but gives an order (and a lifecycle
 section) 10 s, at most 1 000 000 filter events, a call depth of 16, and an upgrade at most 10 000

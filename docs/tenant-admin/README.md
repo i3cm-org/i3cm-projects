@@ -172,53 +172,77 @@ written: the module's account moves and removes only below `projects`. Hang the 
 ([developer/operations.md](../developer/operations.md#removeproject)). The first calls only check
 and write nothing. The call in which the checks pass archives the project. The calls after it
 delete the steps a few at a time, in the order of their IDs. Once no step is left, they end the
-memberships of the group `members`, 40 per call. The last call deletes the project with its
+memberships of the group `members`, up to 40 per call. The last call deletes the project with its
 groups and rooms. A call that is refused writes nothing, so the project stays as the last answered
 call left it. A removal stops halfway when the caller stops calling, or when a call is refused:
 something lies only in one of the project's rooms (`projects.rooms_not_empty`), a room hangs
-outside `projects` (`projects.out_of_reach`), the kernel refuses a lock or a frozen item, the project
-was reopened (`projects.removal_interrupted`) or changed (`version.changed`) since the previous
-call.
+outside `projects` (`projects.out_of_reach`), the kernel refuses a lock (`lock.held`) or a frozen
+item (`object.frozen`), or the project was reopened (`projects.removal_interrupted`) or changed
+(`version.changed`) since the previous call.
 
 ### Recognising one
 
-A partly removed project shows:
+The module keeps no record of a removal. A partly removed project shows:
 
 - status `archived`, with its project room below `projects/archive`;
-- fewer steps than it had. The steps that are gone are those with the lowest IDs. Each went
-  completely: its dependencies (also those to steps that are left), its group `lead`, its step
-  room and its read room. Items that also lay elsewhere lost only their placement in those rooms.
-  The steps that are left are complete, except that the next one in the order may already have
-  lost some of its dependencies, and items in its rooms that also lie elsewhere some of their
-  placements there;
+- fewer steps than it had. Which steps are missing shows only against your own records of the
+  plan, or as missing dependencies of the steps that are left. The steps that are gone are those
+  with the lowest IDs. Each went completely: its dependencies (also those to steps that are left),
+  its group `lead`, its step room and its read room. Items that also lay elsewhere lost only their
+  placement in those rooms. The steps that are left are complete, except that the next one in the
+  order may already have lost some of its dependencies, and, where so many items lie in its rooms
+  and elsewhere as well that they cannot all lose their placement with the rooms in one call, some
+  of those placements;
 - once no step is left: the group `members` with fewer memberships than the project names at
   `projectMembers`, or none. The members it no longer holds no longer read the project. The
   project, its rooms, and the groups `members`, `manager` and `participants` are still there, and
-  so is the manager's membership.
+  so is the manager's membership. Items in the project's own rooms that also lie elsewhere may
+  have lost their placement there in the same way as in the steps' rooms.
 
-An archived project that was never removed has all its steps and all its memberships. To see what
-the module would restore, count without writing:
-`{"project": "<id>", "count": true}` to `repairAccess`. A `created` above 0 for a project with
-no steps left points to ended memberships of `members`.
+To see what the module would restore, count without writing: `{"project": "<project id>",
+"count": true}` to `repairAccess`. It counts in sections as well: while `done` is `false`, call
+again with its `cursor` and add up the counts. A `created` above 0 for a project with no steps
+left points to ended memberships of `members`, though it also counts other drift.
 
 ### Finishing or undoing it
 
-To finish the removal, call `removeProject` again with the `cursor` of the last answer. If that
-call is refused with `version.changed` or `projects.removal_interrupted`, or the cursor is lost,
-start again without `cursor`: the checks run again over what is left (writing nothing). A project
-that is still archived is then deleted further without being archived again; a reopened one is
-archived again first. The steps already deleted do not come back.
+Only a member of the project's group `manager` or a holder of `projects:admin` at the project
+calls `removeProject` and `reopenProject`, also while the project is archived.
 
-To keep the project instead, reopen it with `reopenProject` (`status`: the `previousStatus` of the
-answer that archived it, `active` if unknown). Reopening ends the block of the archive, but it
-does not give back memberships that the removal ended. If the removal had begun ending the
-memberships of `members` (no step left, `members` holds fewer than `projectMembers` names), run
-`repairAccess` for the project as a holder of `admin` (at `projects` or above, or at the project's
-room or above):
+To finish the removal, call `removeProject` again with the `cursor` of the last answer:
 
 ```sh
 curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -X POST \
-  $SERVER/v1/modules/projects/ops/repairAccess \
+  "$SERVER/v1/modules/projects/ops/removeProject" \
+  -d '{"id": "<project id>", "cursor": "<cursor of the last answer>"}'
+```
+
+When a call was refused, remove the cause and call again with the same cursor: move the item that
+lies only in one of the rooms (`params.items`, `params.room`) to a room of its own, hang a room
+back below `projects`, or wait until the lock is released. A frozen item linked to the project or
+a step through `concerns` cannot be unlinked: keep the project archived, or reopen it. If the call
+is refused with `version.changed` or `projects.removal_interrupted`, or the cursor is lost, start
+again without `cursor`: the checks run again over what is left (writing nothing). A project that
+is still archived is then deleted further without being archived again; a reopened one is
+archived again first. The steps already deleted do not come back.
+
+To keep the project instead, reopen it with the status it had before (the `previousStatus` of the
+answer that archived it, `active` if unknown):
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -X POST \
+  "$SERVER/v1/modules/projects/ops/reopenProject" \
+  -d '{"project": "<project id>", "status": "<previousStatus>"}'
+```
+
+Reopening lifts the archive's write block, but it does not give back memberships that the
+removal ended. After reopening a partly removed project, always run `repairAccess` for it; it
+writes nothing where nothing is missing. Only a holder of `projects:admin` (without a mask) at
+`projects` or above, or at the project's room or above, runs it:
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -X POST \
+  "$SERVER/v1/modules/projects/ops/repairAccess" \
   -d '{"project": "<project id>"}'
 ```
 
