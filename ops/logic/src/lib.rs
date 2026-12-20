@@ -19,14 +19,18 @@
 use chrono::{Duration, NaiveDate};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 mod access;
+mod remove;
 mod repair;
 #[cfg(test)]
 mod tests;
 
-use access::{ACCESS_TYPES, LEAD, PARTICIPANTS, find_group, own_rooms};
+use access::{ACCESS_TYPES, LEAD, PARTICIPANTS, own_rooms};
 pub use access::{guard_delete, settle_access};
+pub use remove::{READ_BUDGET, remove_project, remove_step};
 pub use repair::{BUDGET, repair_access, upgrade_access};
 
 pub const CARRIER: &str = "projects:system";
@@ -59,6 +63,24 @@ pub const MAX_DEPENDENCIES: usize = 500;
 /// Most steps the cycle search visits before it gives up with `projects.too_many_steps`.
 pub const MAX_STEPS: usize = 1000;
 const PAGE: u32 = 500;
+
+/// A local name for an object that an `order` creates (`"ref"`), unique in the whole order. The
+/// kernel keeps local names for the whole order, across every `order` call of the operation, of
+/// each hook that runs in it and of a caller that called the operation, so a fixed name such as
+/// `"r"` clashes as soon as two calls create something (`order.duplicate_ref`). The name carries
+/// the module, what is created (`kind`) and the object it is created for (`anchor`), a number drawn
+/// once per instance of the component (each call of an operation or hook runs in an instance of
+/// its own, also when the same hook runs twice in one order) and a count within the instance.
+pub(crate) fn local(kind: &str, anchor: &str) -> String {
+    static NONCE: OnceLock<u64> = OnceLock::new();
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let nonce = *NONCE.get_or_init(|| {
+        use std::hash::BuildHasher;
+        std::hash::RandomState::new().hash_one(0u8)
+    });
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    format!("projects:{kind}:{anchor}:{nonce:016x}:{n}")
+}
 
 /// What the operations need from the kernel. Every call is checked against the rights of the
 /// handle's identity.
@@ -95,6 +117,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.has_frozen_items"
         | "projects.group_missing"
         | "projects.no_read_room"
+        | "projects.out_of_reach"
         | "projects.removal_interrupted"
         | "version.changed" => 409,
         "projects.schedule_violated"
@@ -245,30 +268,6 @@ fn module_room(sys: &dyn Host, name: &str) -> Result<Option<String>, String> {
 
 fn need_module_room(sys: &dyn Host, name: &str) -> Result<String, String> {
     module_room(sys, name)?.ok_or_else(|| format!("module room {name} is missing"))
-}
-
-/// Everything that lies directly in a room as the handle sees it: the objects (page by page) and
-/// the child rooms.
-fn room_listing(sys: &dyn Host, room: &str) -> Result<(Vec<String>, Vec<String>), String> {
-    let ids = |v: &Value, k: &str| -> Vec<String> {
-        v[k].as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x["id"].as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let first = sys.room_children(room, PAGE, "")?;
-    let rooms = ids(&first, "rooms");
-    let mut objects = ids(&first, "objects");
-    let mut next = first["next"].as_str().map(String::from);
-    while let Some(cursor) = next.filter(|c| !c.is_empty()) {
-        let page = sys.room_children(room, PAGE, &cursor)?;
-        objects.extend(ids(&page, "objects"));
-        next = page["next"].as_str().map(String::from);
-    }
-    Ok((objects, rooms))
 }
 
 /// All IDs at a reference end, page by page.
@@ -630,15 +629,16 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
             ));
         }
     }
+    let p = local("project", "new");
     let mut ops = vec![
-        json!({ "op": "create", "ref": "p", "room": ROOM_PROJECTS, "types": { PROJECT: attrs } }),
-        json!({ "op": "link", "reference": "projects:Project.projectManager", "from": "p", "to": manager }),
+        json!({ "op": "create", "ref": p, "room": ROOM_PROJECTS, "types": { PROJECT: attrs } }),
+        json!({ "op": "link", "reference": "projects:Project.projectManager", "from": p, "to": manager }),
     ];
     for m in members {
-        ops.push(json!({ "op": "link", "reference": "projects:Project.projectMembers", "from": "p", "to": m }));
+        ops.push(json!({ "op": "link", "reference": "projects:Project.projectMembers", "from": p, "to": m }));
     }
     let out = host.order(&Value::Array(ops))?;
-    let project = out["p"]
+    let project = out[p.as_str()]
         .as_str()
         .ok_or("order returned no project")?
         .to_string();
@@ -681,17 +681,18 @@ pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // the project room as the carrier sees it: a manager does not read the room object itself
     let sys = host.system()?;
     let here = one_ref(&sys.get(project_id)?, "room").ok_or("project has no project room")?;
+    let s = local("step", project_id);
     let mut ops = vec![
-        json!({ "op": "create", "ref": "s", "room": here, "types": { STEP: values } }),
-        json!({ "op": "link", "reference": "projects:Step.stepProject", "from": "s", "to": project_id }),
+        json!({ "op": "create", "ref": s, "room": here, "types": { STEP: values } }),
+        json!({ "op": "link", "reference": "projects:Step.stepProject", "from": s, "to": project_id }),
     ];
     if let Some(lead) = param_str(params, "stepLead") {
         ops.push(
-            json!({ "op": "link", "reference": "projects:Step.stepLead", "from": "s", "to": lead }),
+            json!({ "op": "link", "reference": "projects:Step.stepLead", "from": s, "to": lead }),
         );
     }
     let out = host.order(&with_versions(Value::Array(ops), expect))?;
-    let step = out["s"]
+    let step = out[s.as_str()]
         .as_str()
         .ok_or("order returned no step")?
         .to_string();
@@ -744,42 +745,67 @@ pub fn add_dependency(host: &dyn Host, params: &Value) -> Result<Value, String> 
     check_pair(&pred, &succ_sys, lag, succ_id, "new")?;
     // in the project room, where the plan lies, whatever other rooms the successor lies in
     let here = one_ref(&sys.get(&project_id)?, "room").ok_or("project has no project room")?;
+    let d = local("dependency", succ_id);
     let ops = json!([
-        { "op": "create", "ref": "d", "room": here, "types": { DEPENDENCY: { "kind": kind, "lag": lag } } },
-        { "op": "link", "reference": "projects:Dependency.successor", "from": "d", "to": succ_id },
-        { "op": "link", "reference": "projects:Dependency.predecessor", "from": "d", "to": pred_id },
+        { "op": "create", "ref": d, "room": here, "types": { DEPENDENCY: { "kind": kind, "lag": lag } } },
+        { "op": "link", "reference": "projects:Dependency.successor", "from": d, "to": succ_id },
+        { "op": "link", "reference": "projects:Dependency.predecessor", "from": d, "to": pred_id },
     ]);
     let out = host.order(&with_versions(ops, expect))?;
-    Ok(json!({ "dependency": out["d"] }))
+    Ok(json!({ "dependency": out[d.as_str()] }))
 }
 
-/// Whether `target` is reached from `from` going back over predecessors (breadth first, each step
-/// once, at most `MAX_STEPS`).
+/// Whether `target` is reached from `from` going back over predecessors: whether `from` depends on
+/// `target`, so that a dependency of `target` on `from` would close a cycle. Searched from both
+/// sides in turn, back from `from` over predecessors and forward from `target` over successors,
+/// until the two meet or one side has nothing left: the cost follows the smaller side, so that
+/// appending a step to a long chain looks at the new step only. Each step is visited once per side,
+/// at most `MAX_STEPS` in all.
 fn reaches(sys: &dyn Host, from: &str, target: &str) -> Result<bool, String> {
-    let mut seen = BTreeSet::from([from.to_string()]);
-    let mut queue = VecDeque::from([from.to_string()]);
-    while let Some(step) = queue.pop_front() {
-        if step == target {
-            return Ok(true);
-        }
-        for dep_id in all_ends(sys, &step, "predecessorLinks")? {
-            let Some(pred) = one_ref(&sys.get(&dep_id)?, "predecessor") else {
-                continue;
+    if from == target {
+        return Ok(true);
+    }
+    // (end to follow, end at the dependency that leads on, seen, queue)
+    let side = |start: &str, end: &'static str, next: &'static str| {
+        (
+            end,
+            next,
+            BTreeSet::from([start.to_string()]),
+            VecDeque::from([start.to_string()]),
+        )
+    };
+    let mut sides = [
+        side(from, "predecessorLinks", "predecessor"),
+        side(target, "successorLinks", "successor"),
+    ];
+    loop {
+        for i in 0..2 {
+            let (end, next) = (sides[i].0, sides[i].1);
+            let Some(step) = sides[i].3.pop_front() else {
+                // one side is exhausted without meeting the other: no path
+                return Ok(false);
             };
-            if seen.insert(pred.clone()) {
-                if seen.len() > MAX_STEPS {
-                    return Err(error(
-                        "projects.too_many_steps",
-                        "the project has more steps than the cycle check visits",
-                        json!({ "max": MAX_STEPS }),
-                        "split the project",
-                    ));
+            for dep_id in all_ends(sys, &step, end)? {
+                let Some(other) = one_ref(&sys.get(&dep_id)?, next) else {
+                    continue;
+                };
+                if sides[1 - i].2.contains(&other) {
+                    return Ok(true);
                 }
-                queue.push_back(pred);
+                if sides[i].2.insert(other.clone()) {
+                    if sides[0].2.len() + sides[1].2.len() > MAX_STEPS {
+                        return Err(error(
+                            "projects.too_many_steps",
+                            "the project has more steps than the cycle check visits",
+                            json!({ "max": MAX_STEPS }),
+                            "split the project",
+                        ));
+                    }
+                    sides[i].3.push_back(other);
+                }
             }
         }
     }
-    Ok(false)
 }
 
 fn archived(project: &Value) -> bool {
@@ -860,277 +886,6 @@ pub fn move_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({ "step": step_id, "project": new_id, "room": room }))
 }
 
-/// What deleting one step costs in the write budget beyond its dependencies and `PER_MEMBER` for
-/// each lead: the step, its group `lead` with its membership in `participants` and its
-/// assignments, its two rooms and the placements that end with them. The kernel ends these with
-/// what is deleted, and they count as writes all the same.
-const STEP_COST: usize = 10;
-/// What the last order of `removeProject` costs beyond `PER_MEMBER` for each member and manager:
-/// the group `participants`, the groups `members` and `manager` with their memberships in it and
-/// their assignments, the project and its two rooms.
-const PROJECT_COST: usize = 16;
-/// What one carrier named at `projectMembers`, `projectManager` or `stepLead` adds to the deletion
-/// that ends its group: its membership there, and room for what else ends with it.
-const PER_MEMBER: usize = 3;
-
-/// The `cursor` the operations in sections answer while they are not done: a call with it goes on
-/// where the earlier ones stopped and leaves `expectVersions` to the first call, whose writes
-/// changed the versions named there.
-const GO_ON: &str = "continue";
-
-/// The first call of a removal checks every entry of `expectVersions` against the live objects
-/// before it writes anything, also those it does not write itself (it may only move items, or find
-/// the project archived): later calls leave the entries out. A mismatch is refused as the kernel
-/// refuses it, with `version.changed`.
-fn check_versions(sys: &dyn Host, expect: &Option<Map<String, Value>>) -> Result<(), String> {
-    let Some(m) = expect else {
-        return Ok(());
-    };
-    for (id, want) in m {
-        let Some(v) = get_live(sys, id)? else {
-            continue;
-        };
-        let Some(current) = v.get("_version").filter(|c| !c.is_null()) else {
-            continue;
-        };
-        let as_text = |x: &Value| match x {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        if as_text(current) != as_text(want) {
-            return Err(error(
-                "version.changed",
-                "the object changed since it was read",
-                json!({ "id": id, "expected": as_text(want), "current": as_text(current) }),
-                "read the object again and decide anew",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Whether this call goes on with a removal (`cursor` given); any other value of `cursor` is
-/// refused.
-fn going_on(params: &Value) -> Result<bool, String> {
-    match &params["cursor"] {
-        Value::Null => Ok(false),
-        Value::String(c) if c == GO_ON => Ok(true),
-        _ => Err(bad_params(
-            "cursor",
-            "pass the cursor the previous call answered, or leave it out to start",
-        )),
-    }
-}
-
-/// Writes counted against `BUDGET` in one call. The first unit of a call is always taken, however
-/// large, so that every call makes progress.
-#[derive(Default)]
-struct Spend {
-    spent: usize,
-}
-
-impl Spend {
-    fn take(&mut self, n: usize) -> bool {
-        if self.spent > 0 && self.spent + n > BUDGET {
-            return false;
-        }
-        self.spent += n;
-        true
-    }
-}
-
-/// The expected versions of the objects one call writes; the other entries wait for the call that
-/// writes their object.
-fn only_written(
-    expect: &Option<Map<String, Value>>,
-    written: &[String],
-) -> Option<Map<String, Value>> {
-    let m: Map<String, Value> = expect
-        .as_ref()?
-        .iter()
-        .filter(|(k, _)| written.contains(k))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    (!m.is_empty()).then_some(m)
-}
-
-/// `params` without the expected versions of objects that no longer exist: an operation in
-/// sections is called again with the same parameters after it deleted some of them.
-fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
-    let mut p = params.clone();
-    if let Some(m) = p.get_mut("expectVersions").and_then(Value::as_object_mut) {
-        let mut gone = vec![];
-        for k in m.keys() {
-            if get_live(sys, k)?.is_none() {
-                gone.push(k.clone());
-            }
-        }
-        for k in gone {
-            m.remove(&k);
-        }
-    }
-    Ok(p)
-}
-
-/// The pre-check before removing: no frozen item at `documents` or `relatedTasks` of any of
-/// `holders` (the step, or the project and its steps). Items attached through `attachments` do not
-/// count; that reference lies on the side of the project or step.
-fn check_frozen(sys: &dyn Host, holders: &[String], hint: &str) -> Result<(), String> {
-    let (mut items, mut total) = (vec![], 0usize);
-    for holder in holders {
-        for end in ["documents", "relatedTasks"] {
-            for item in all_ends(sys, holder, end)? {
-                if get_live(sys, &item)?.is_some_and(|v| v["frozen"] == true) {
-                    total += 1;
-                    if items.len() < MAX_LISTED {
-                        items.push(json!({ "id": item, "holder": holder }));
-                    }
-                }
-            }
-        }
-    }
-    if total == 0 {
-        return Ok(());
-    }
-    Err(error(
-        "projects.has_frozen_items",
-        "frozen items are attached, and they cannot be unlinked",
-        json!({ "items": items, "total": total }),
-        hint,
-    ))
-}
-
-/// `removeStep`: `id`, optional `expectVersions` (the step and its dependencies) and `cursor`. The
-/// caller needs write on the project. `expectVersions` is checked by the first call only (without
-/// `cursor`): deleting a dependency changes the step's version, so later calls, which pass the
-/// `cursor` of the answer, leave it out. Refuses with `projects.has_frozen_items` while a frozen item is attached
-/// to the step through `concerns`. Works in sections within the write budget, as the carrier; each
-/// call does what fits, in this order: (1) what lies only in the step room goes into the project
-/// room, what lies only in the step's read room into the module room `projects/attached` (read by
-/// the carrier only), and rooms below them are hung there as well; (2) the step's dependencies are
-/// deleted, on both sides; (3) in the last call the step's group `lead`, the step, its read room and
-/// its step room are deleted, and the memberships and assignments in the rooms end with them. Every
-/// state between two calls is a valid step with less in its rooms and fewer dependencies. Returns
-/// `{done, deletedRoom, moved, removedDependencies}`, the counts of this call; `done: false` asks
-/// the caller to call again.
-pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let id = param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the step"))?;
-    let step = get_kind(host, id, STEP, "id")?;
-    let project_id = one_ref(&step, "stepProject").ok_or("step has no project")?;
-    require(
-        host,
-        &project_id,
-        "write",
-        "ask the project's manager to remove the step",
-    )?;
-    let sys = host.system()?;
-    let outgoing = all_ends(sys.as_ref(), id, "successorLinks")?;
-    let incoming = all_ends(sys.as_ref(), id, "predecessorLinks")?;
-    let mut checked: Vec<&str> = vec![id];
-    checked.extend(outgoing.iter().map(String::as_str));
-    checked.extend(incoming.iter().map(String::as_str));
-    let expect = expected(&without_gone(sys.as_ref(), params)?, &checked)?;
-    let expect = if going_on(params)? { None } else { expect };
-    check_versions(sys.as_ref(), &expect)?;
-    check_frozen(
-        sys.as_ref(),
-        &[id.to_string()],
-        "set the step to cancelled instead of removing it",
-    )?;
-    let step_sys = sys.get(id)?;
-    let project = sys.get(&project_id)?;
-    let project_room = one_ref(&project, "room").ok_or("project has no project room")?;
-    // what lies only in the step's read room goes where only the carrier reads it: in the
-    // project's read room it would become a project attachment that nothing links any more
-    let attached_root = module_room(sys.as_ref(), ROOM_ATTACHED)?;
-    let own_rooms: Vec<(String, Option<String>)> = [
-        (one_ref(&step_sys, "room"), Some(project_room)),
-        (one_ref(&step_sys, "attachedRoom"), attached_root),
-    ]
-    .into_iter()
-    .filter_map(|(r, to)| r.map(|r| (r, to)))
-    .collect();
-    let gone: BTreeSet<&str> = checked.iter().copied().collect();
-    let own: BTreeSet<&str> = own_rooms.iter().map(|(r, _)| r.as_str()).collect();
-    let mut spend = Spend::default();
-    let (mut ops, mut written) = (vec![], vec![]);
-    let mut complete = true;
-    let mut moved = 0;
-    let mut seen = BTreeSet::new();
-    'rooms: for (room, to) in &own_rooms {
-        let Some(to) = to else { continue };
-        let (objects, rooms) = room_listing(sys.as_ref(), room)?;
-        for obj in objects {
-            if gone.contains(obj.as_str()) || !seen.insert(obj.clone()) {
-                continue;
-            }
-            let view = sys.get(&obj)?;
-            // the group `lead`, its memberships and the assignments end with the step's rooms
-            if is_access(&view) || rooms_of(&view).iter().any(|r| !own.contains(r.as_str())) {
-                continue;
-            }
-            if !spend.take(1) {
-                complete = false;
-                break 'rooms;
-            }
-            ops.push(json!({ "op": "place", "id": obj, "room": to }));
-            moved += 1;
-        }
-        for child in rooms.iter().filter(|c| !own.contains(c.as_str())) {
-            if !spend.take(1) {
-                complete = false;
-                break 'rooms;
-            }
-            ops.push(json!({ "op": "move", "id": child, "room": to }));
-            moved += 1;
-        }
-    }
-    let mut removed = 0;
-    if complete {
-        for d in outgoing.iter().chain(&incoming) {
-            if written.contains(d) {
-                continue;
-            }
-            if !spend.take(1) {
-                complete = false;
-                break;
-            }
-            ops.push(json!({ "op": "delete", "id": d }));
-            written.push(d.clone());
-            removed += 1;
-        }
-    }
-    let leads = all_ends(sys.as_ref(), id, "stepLead")?.len();
-    let last = complete && spend.take(STEP_COST + PER_MEMBER * leads);
-    if last {
-        // the group first: while it exists, the hook guardDelete refuses deleting the step
-        if let Some(lead) = find_group(sys.as_ref(), id, LEAD)? {
-            ops.push(json!({ "op": "delete", "id": lead }));
-        }
-        ops.push(json!({ "op": "delete", "id": id }));
-        written.push(id.to_string());
-        ops.extend(
-            own_rooms
-                .iter()
-                .map(|(r, _)| json!({ "op": "delete", "id": r })),
-        );
-    }
-    if !ops.is_empty() {
-        sys.order(&with_versions(
-            Value::Array(ops),
-            only_written(&expect, &written),
-        ))?;
-    }
-    // the project's status follows from the filter hooks of the deleted step
-    Ok(json!({
-        "done": last,
-        "cursor": if last { None } else { Some(GO_ON) },
-        "deletedRoom": if last { one_ref(&step_sys, "room") } else { None },
-        "moved": moved,
-        "removedDependencies": removed,
-    }))
-}
-
 /// The statuses `reopenProject` sets.
 const REOPEN_STATUSES: [&str; 5] = ["active", "planned", "on_hold", "done", "cancelled"];
 
@@ -1177,205 +932,6 @@ pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
 /// Most entries a list in the parameters of an error names.
 const MAX_LISTED: usize = 50;
 
-/// `removeProject`: `id`, optional `expectVersions` (the project) and `cursor`. The caller belongs to the
-/// project's group `manager` or holds `projects:admin`, also while the project is archived. Every
-/// call first checks: no frozen item attached through `concerns` to the project or one of its steps
-/// (`projects.has_frozen_items`), and nothing that is not part of the plan lying only in the
-/// project's rooms (project room, read room, step rooms and their read rooms;
-/// `projects.rooms_not_empty`). The first call then archives the project as the carrier, unless it
-/// is archived already, so that nobody taking part writes while it is taken down, and answers
-/// `done: false`. Each further call deletes as many steps as the write budget allows, each with its
-/// dependencies, its group `lead` and its two rooms; the last deletes the group `participants`, the
-/// project, its read room and its project room. Returns `{done, cursor, removedSteps, deletedRooms}`
-/// for this call, with `archived: true` and `previousStatus` from the call that archived. While
-/// `done` is `false`, call again with `cursor`. `expectVersions` is checked by the call that
-/// archives (archiving changes the version); a call with `cursor` leaves it out, and so does every
-/// call for a project archived before the removal began (nobody taking part changes it).
-pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let id =
-        param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the project"))?;
-    get_kind(host, id, PROJECT, "id")?;
-    let sys = host.system()?;
-    // asked as the carrier: in an archived project the block stops the manager's `write`
-    if !access::manager_or_admin(sys.as_ref(), &host.me(), id)? {
-        return Err(error(
-            "projects.not_permitted",
-            "only the project's manager or an administrator of projects removes it",
-            json!({ "id": id, "art": "remove" }),
-            "ask the project's manager or an administrator to remove the project",
-        ));
-    }
-    let expect = expected(params, &[id])?;
-    let resumed = going_on(params)?;
-    let project = sys.get(id)?;
-    if resumed && !archived(&project) {
-        // someone reopened the project between two calls: that stops the removal
-        return Err(error(
-            "projects.removal_interrupted",
-            "the project was taken out of the archive while it was being removed",
-            json!({ "id": id, "status": attr_str(&project, PROJECT, "status") }),
-            "call removeProject again without cursor to start the removal anew",
-        ));
-    }
-    let expect = if resumed { None } else { expect };
-    check_versions(sys.as_ref(), &expect)?;
-    let steps = all_ends(sys.as_ref(), id, "steps")?;
-    let holders: Vec<String> = std::iter::once(id.to_string())
-        .chain(steps.iter().cloned())
-        .collect();
-    check_frozen(
-        sys.as_ref(),
-        &holders,
-        "archive the project instead of removing it",
-    )?;
-    // children before parents: the step read rooms, the step rooms, then the project's two rooms
-    let mut step_views = vec![];
-    let (mut step_reads, mut step_rooms) = (vec![], vec![]);
-    for step in &steps {
-        let v = sys.get(step)?;
-        step_reads.extend(one_ref(&v, "attachedRoom"));
-        step_rooms.extend(one_ref(&v, "room"));
-        step_views.push((step.clone(), v));
-    }
-    let rooms: Vec<String> = step_reads
-        .into_iter()
-        .chain(step_rooms)
-        .chain(one_ref(&project, "attachedRoom"))
-        .chain(one_ref(&project, "room"))
-        .collect();
-    check_own_content(sys.as_ref(), &rooms)?;
-    if !archived(&project) {
-        sys.order(&with_versions(
-            json!([{ "op": "update", "id": id, "types": { PROJECT: { "status": "archived" } } }]),
-            expect,
-        ))?;
-        return Ok(json!({
-            "done": false,
-            "cursor": GO_ON,
-            "archived": true,
-            "previousStatus": attr_str(&project, PROJECT, "status"),
-            "removedSteps": 0,
-            "deletedRooms": [],
-        }));
-    }
-    let mut spend = Spend::default();
-    let (mut ops, mut deleted_rooms, mut deps_gone) = (vec![], vec![], BTreeSet::new());
-    let mut removed = 0;
-    let mut complete = true;
-    for (step, v) in &step_views {
-        let mut deps = all_ends(sys.as_ref(), step, "successorLinks")?;
-        deps.extend(all_ends(sys.as_ref(), step, "predecessorLinks")?);
-        for d in deps {
-            if deps_gone.contains(&d) {
-                continue;
-            }
-            if !spend.take(1) {
-                complete = false;
-                break;
-            }
-            ops.push(json!({ "op": "delete", "id": d }));
-            deps_gone.insert(d);
-        }
-        let leads = all_ends(sys.as_ref(), step, "stepLead")?.len();
-        if !complete || !spend.take(STEP_COST + PER_MEMBER * leads) {
-            complete = false;
-            break;
-        }
-        // the group first: while it exists, the hook guardDelete refuses deleting the step
-        if let Some(lead) = find_group(sys.as_ref(), step, LEAD)? {
-            ops.push(json!({ "op": "delete", "id": lead }));
-        }
-        ops.push(json!({ "op": "delete", "id": step }));
-        for r in one_ref(v, "attachedRoom")
-            .into_iter()
-            .chain(one_ref(v, "room"))
-        {
-            ops.push(json!({ "op": "delete", "id": r }));
-            deleted_rooms.push(r);
-        }
-        removed += 1;
-    }
-    let members = all_ends(sys.as_ref(), id, "projectMembers")?.len()
-        + all_ends(sys.as_ref(), id, "projectManager")?.len();
-    let last = complete && spend.take(PROJECT_COST + PER_MEMBER * members);
-    if last {
-        // the group first: while it exists, the hook guardDelete refuses deleting the project; the
-        // other groups, memberships and assignments end with the rooms they lie in
-        if let Some(g) = find_group(sys.as_ref(), id, PARTICIPANTS)? {
-            ops.push(json!({ "op": "delete", "id": g }));
-        }
-        ops.push(json!({ "op": "delete", "id": id }));
-        for r in one_ref(&project, "attachedRoom")
-            .into_iter()
-            .chain(one_ref(&project, "room"))
-        {
-            ops.push(json!({ "op": "delete", "id": r }));
-            deleted_rooms.push(r);
-        }
-    }
-    if !ops.is_empty() {
-        sys.order(&Value::Array(ops))?;
-    }
-    Ok(json!({
-        "done": last,
-        "cursor": if last { None } else { Some(GO_ON) },
-        "removedSteps": removed,
-        "deletedRooms": deleted_rooms,
-    }))
-}
-
-/// The pre-check on own content: nothing that is not part of the plan or of its access (groups,
-/// memberships, assignments) may lie only in `rooms`, the project's rooms; a room below one of
-/// them that is none of them counts as content too.
-fn check_own_content(sys: &dyn Host, rooms: &[String]) -> Result<(), String> {
-    let structure: BTreeSet<&str> = rooms.iter().map(String::as_str).collect();
-    let (mut items, mut total) = (vec![], 0usize);
-    for room in rooms {
-        let (objects, children) = room_listing(sys, room)?;
-        let mut own: Vec<String> = children
-            .into_iter()
-            .filter(|c| !structure.contains(c.as_str()))
-            .collect();
-        for obj in objects {
-            let view = sys.get(&obj)?;
-            if !is_plan_or_access(&view)
-                && rooms_of(&view)
-                    .iter()
-                    .all(|r| structure.contains(r.as_str()))
-            {
-                own.push(obj);
-            }
-        }
-        for obj in own {
-            if !items.contains(&obj) {
-                total += 1;
-                if items.len() < MAX_LISTED {
-                    items.push(obj);
-                }
-            }
-        }
-    }
-    if total == 0 {
-        return Ok(());
-    }
-    Err(error(
-        "projects.rooms_not_empty",
-        "something that is not part of the plan lies only in the project's rooms",
-        json!({ "items": items, "total": total }),
-        "move these items to rooms of their own first, or archive the project instead of removing it",
-    ))
-}
-
-/// Whether the object is part of the plan (project, step, dependency) or of access.
-fn is_plan_or_access(view: &Value) -> bool {
-    let types = explicit_types(view);
-    is_access(view)
-        || !types.is_empty()
-            && types
-                .iter()
-                .all(|t| [PROJECT, STEP, DEPENDENCY].contains(&t.as_str()))
-}
-
 /// The reference at `attachments` of a project or a step.
 fn attachments_reference(target: &Value) -> &'static str {
     if carries(target, STEP) {
@@ -1407,7 +963,7 @@ fn linked_to(host: &dyn Host, id: &str, end: &str, target: &str) -> Result<bool,
 /// (`reason: "subtype"`) or that is a part of another object (`"part"`) is linked but not placed;
 /// `"already"` means it lies in the room. A frozen item can no longer be linked through its own
 /// `concerns`: it is linked at the target's `attachments` instead, which needs only read on it, and
-/// shared for reading (`"frozen"`); one already linked through `concerns` is left as it is.
+/// shared for reading (`"frozen"`), also when it was linked through `concerns` before.
 /// `linked` tells whether this call made the link. Returns `{linked, placed, room}` or
 /// `{linked, placed: false, reason}`.
 pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
@@ -1444,11 +1000,8 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "only who may change the project or step files items to it",
     )?;
     if item["frozen"] == true {
-        // linked through its own `concerns` before it was frozen: shared already
-        if linked_to(host, item_id, "concerns", target_id)? {
-            expected(params, &[])?;
-            return Ok(json!({ "linked": false, "placed": false, "reason": "frozen" }));
-        }
+        // also where it was linked through its own `concerns` before it was frozen: that link
+        // places nothing, the link at `attachments` shares it for reading
         let already = linked_to(host, item_id, attached_end(&target), target_id)?;
         let checked: Vec<&str> = if already { vec![] } else { vec![target_id] };
         let expect = expected(params, &checked)?;
@@ -1527,15 +1080,14 @@ fn get_live(sys: &dyn Host, id: &str) -> Result<Option<Value>, String> {
 }
 
 /// An item was linked at or unlinked from `attachments` of a project or step (phase `after`): as
-/// the carrier, the hook keeps a placement of its own (origin `own`) in the read room of the
-/// project or step, also where the item lies there already through the placement rule of
-/// `concerns` (origin `rule`); the two stand side by side and each ends on its own. On unlink it
-/// ends only its own placement, and only once `attachments` of that project or step no longer names
-/// the item; the rule's placement stays as long as `concerns` does, and the hook's own placement
-/// keeps the item in the read room when `concerns` goes first. An own placement that is the item's
-/// last placement anywhere stays (a stranded item). Only items with a document or task part can be
-/// attached (`projects.wrong_type`), and only by an identity that reads every document and task
-/// part of the item (`projects.not_permitted`).
+/// the carrier, the hook places the item in the read room of the project or step, a placement of
+/// the module's own (origin `own`). On unlink it ends that placement, and only once `attachments`
+/// of that project or step no longer names the item; other placements of the item, such as the
+/// one `fileItem` made in the project or step room, stay. A link at `concerns` alone places
+/// nothing in a read room. An own placement that is the item's last placement anywhere stays (a
+/// stranded item). Only items with a document or task part can be attached
+/// (`projects.wrong_type`), and only by an identity that reads every document and task part of the
+/// item (`projects.not_permitted`).
 pub fn settle_attachments(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let item_id = param_str(params, "other")
@@ -1955,7 +1507,9 @@ pub fn settle_project_hook(host: &dyn Host, params: &Value) -> Result<Value, Str
 
 /// Recompute a project's status from its steps; writes only on a change. A project that is
 /// cancelled, on hold or archived stays. It becomes `done` when every step is done or cancelled and
-/// at least one is done; a `done` project for which that no longer holds becomes `active`.
+/// at least one is done; a `done` project for which that no longer holds becomes `active`. Asks the
+/// named filters `withOpenSteps` and `withDoneSteps` for this one project (two queries of one
+/// object each), so that the cost does not grow with the number of steps.
 pub fn settle(sys: &dyn Host, project_id: &str) -> Result<(), String> {
     let Some(project) = get_live(sys, project_id)? else {
         return Ok(());
@@ -1966,16 +1520,15 @@ pub fn settle(sys: &dyn Host, project_id: &str) -> Result<(), String> {
     if ["cancelled", "on_hold", "archived"].contains(&current.as_str()) {
         return Ok(());
     }
-    let mut all_closed = true;
-    let mut any_done = false;
-    for step in all_ends(sys, project_id, "steps")? {
-        match attr_str(&sys.get(&step)?, STEP, "status") {
-            Some("done") => any_done = true,
-            Some("cancelled") => {}
-            _ => all_closed = false,
-        }
-    }
-    let next = if all_closed && any_done {
+    let (any_open, any_done) = match in_filter(sys, "withOpenSteps", project_id)? {
+        Some(true) => (true, false),
+        Some(false) => (
+            false,
+            in_filter(sys, "withDoneSteps", project_id)?.unwrap_or(false),
+        ),
+        None => steps_by_reading(sys, project_id)?,
+    };
+    let next = if !any_open && any_done {
         "done"
     } else if current == "done" {
         "active"
@@ -1986,4 +1539,58 @@ pub fn settle(sys: &dyn Host, project_id: &str) -> Result<(), String> {
         sys.order(&json!([{ "op": "update", "id": project_id, "types": { PROJECT: { "status": next } } }]))?;
     }
     Ok(())
+}
+
+/// Whether the project `id` is among the projects of the module's named filter `filter`: the
+/// query pages by ID, so asking for one object after the ID just below the project's answers the
+/// project itself exactly when it matches. `None` for an ID that is no UUID.
+fn in_filter(sys: &dyn Host, filter: &str, id: &str) -> Result<Option<bool>, String> {
+    let Some(before) = uuid_before(id) else {
+        return Ok(None);
+    };
+    let found = sys.query(
+        PROJECT,
+        &json!({ "where": format!("@projects:{filter}"), "after": before, "limit": 1 }),
+    )?;
+    Ok(Some(found["items"][0]["id"].as_str() == Some(id)))
+}
+
+/// The UUID just below `id` in the order the kernel pages by, `None` for an ID that is no UUID
+/// (or the smallest one).
+fn uuid_before(id: &str) -> Option<String> {
+    let b = id.as_bytes();
+    if b.len() != 36 || [8, 13, 18, 23].iter().any(|i| b[*i] != b'-') {
+        return None;
+    }
+    let hex: String = id.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let n = u128::from_str_radix(&hex, 16).ok()?.checked_sub(1)?;
+    let h = format!("{n:032x}");
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    ))
+}
+
+/// Whether the project has an open step and a done one, by reading its steps; only for an ID the
+/// filters cannot be asked for. Stops at the first open step.
+fn steps_by_reading(sys: &dyn Host, project_id: &str) -> Result<(bool, bool), String> {
+    let mut any_done = false;
+    for step in all_ends(sys, project_id, "steps")? {
+        match get_live(sys, &step)?
+            .as_ref()
+            .and_then(|s| attr_str(s, STEP, "status"))
+        {
+            Some("done") => any_done = true,
+            Some("cancelled") | None => {}
+            _ => return Ok((true, any_done)),
+        }
+    }
+    Ok((false, any_done))
 }

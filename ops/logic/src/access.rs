@@ -88,10 +88,11 @@ fn ensure_group(
     if let Some(g) = find_group(sys, owner, role)? {
         return Ok((g, false));
     }
+    let g = local("group", owner);
     let out = sys.order(&json!([
-        { "op": "create", "ref": "g", "room": room, "types": { GROUP: { "name": group_name(owner, role) } } },
+        { "op": "create", "ref": g, "room": room, "types": { GROUP: { "name": group_name(owner, role) } } },
     ]))?;
-    let g = out["g"]
+    let g = out[g.as_str()]
         .as_str()
         .ok_or("order returned no group")?
         .to_string();
@@ -110,7 +111,8 @@ pub(crate) fn memberships(sys: &dyn Host, group: &str) -> Result<Vec<(String, St
 }
 
 /// Operations that make `member` a member of `group`, the membership lying in `room`.
-pub(crate) fn membership_ops(local: &str, group: &str, member: &str, room: &str) -> Vec<Value> {
+pub(crate) fn membership_ops(group: &str, member: &str, room: &str) -> Vec<Value> {
+    let local = local("membership", group);
     vec![
         json!({ "op": "create", "ref": local, "room": room, "types": { MEMBERSHIP: {} } }),
         json!({ "op": "link", "reference": "base:GroupMembership.group", "from": local, "to": group }),
@@ -118,22 +120,56 @@ pub(crate) fn membership_ops(local: &str, group: &str, member: &str, room: &str)
     ]
 }
 
+/// The memberships of `member` in `group`. Read from the side that holds few: the group's side for
+/// `members`, `manager` and a step's `lead` (a person may belong to many groups), the member's side
+/// for `participants` (it holds one membership per step, its members belong to few groups).
+fn memberships_of(
+    sys: &dyn Host,
+    group: &str,
+    member: &str,
+    by_member: bool,
+) -> Result<Vec<String>, String> {
+    if !by_member {
+        return Ok(memberships(sys, group)?
+            .into_iter()
+            .filter(|(_, m)| m == member)
+            .map(|(id, _)| id)
+            .collect());
+    }
+    let mut out = vec![];
+    for m in all_ends(sys, member, "groupMemberships")? {
+        if get_live(sys, &m)?
+            .and_then(|v| one_ref(&v, "group"))
+            .as_deref()
+            == Some(group)
+        {
+            out.push(m);
+        }
+    }
+    Ok(out)
+}
+
 /// Make `member` a member of `group` unless it is one; the membership lies in the group's room.
-/// Returns whether it wrote.
-fn ensure_member(sys: &dyn Host, group: &str, member: &str, room: &str) -> Result<bool, String> {
-    if memberships(sys, group)?.iter().any(|(_, m)| m == member) {
+/// `by_member` as for `memberships_of`. Returns whether it wrote.
+fn ensure_member(
+    sys: &dyn Host,
+    group: &str,
+    member: &str,
+    room: &str,
+    by_member: bool,
+) -> Result<bool, String> {
+    if !memberships_of(sys, group, member, by_member)?.is_empty() {
         return Ok(false);
     }
-    sys.order(&Value::Array(membership_ops("m", group, member, room)))?;
+    sys.order(&Value::Array(membership_ops(group, member, room)))?;
     Ok(true)
 }
 
 /// End every membership of `member` in `group`; none is no error. Returns how many it ended.
-fn end_member(sys: &dyn Host, group: &str, member: &str) -> Result<usize, String> {
-    let ops: Vec<Value> = memberships(sys, group)?
+fn end_member(sys: &dyn Host, group: &str, member: &str, by_member: bool) -> Result<usize, String> {
+    let ops: Vec<Value> = memberships_of(sys, group, member, by_member)?
         .into_iter()
-        .filter(|(_, m)| m == member)
-        .map(|(id, _)| json!({ "op": "delete", "id": id }))
+        .map(|id| json!({ "op": "delete", "id": id }))
         .collect();
     let n = ops.len();
     if n > 0 {
@@ -159,7 +195,8 @@ pub(crate) fn assignments(
     Ok(out)
 }
 
-pub(crate) fn assignment_ops(local: &str, profile: &str, room: &str, holder: &str) -> Vec<Value> {
+pub(crate) fn assignment_ops(profile: &str, room: &str, holder: &str) -> Vec<Value> {
+    let local = local("assignment", holder);
     vec![
         json!({ "op": "create", "ref": local, "room": room, "types": { ASSIGNMENT: { "profile": profile } } }),
         json!({ "op": "link", "reference": "base:Assignment.holder", "from": local, "to": holder }),
@@ -180,7 +217,7 @@ fn missing_assignments(
                 .iter()
                 .any(|(_, p, r)| p == profile && r == room);
         if !has {
-            orders.push(Value::Array(assignment_ops("a", profile, room, holder)));
+            orders.push(Value::Array(assignment_ops(profile, room, holder)));
         }
     }
     Ok(orders)
@@ -195,12 +232,13 @@ fn new_room(
     reference: &str,
     holder: &str,
 ) -> Result<String, String> {
+    let r = local("room", holder);
     let out = sys.order(&json!([
-        { "op": "create", "ref": "r", "room": parent, "types": { "base:Room": { "name": name } } },
-        { "op": "link", "reference": "base:Room.parent", "from": "r", "to": parent },
-        { "op": "link", "reference": reference, "from": holder, "to": "r" },
+        { "op": "create", "ref": r, "room": parent, "types": { "base:Room": { "name": name } } },
+        { "op": "link", "reference": "base:Room.parent", "from": r, "to": parent },
+        { "op": "link", "reference": reference, "from": holder, "to": r },
     ]))?;
-    out["r"]
+    out[r.as_str()]
         .as_str()
         .map(String::from)
         .ok_or_else(|| "order returned no room".to_string())
@@ -254,9 +292,9 @@ pub(crate) fn build_project(sys: &dyn Host, id: &str) -> Result<usize, String> {
     created += [m_new, g_new, p_new].iter().filter(|x| **x).count();
     for g in [&members, &manager] {
         if p_new {
-            sys.order(&Value::Array(membership_ops("m", &participants, g, &room)))?;
+            sys.order(&Value::Array(membership_ops(&participants, g, &room)))?;
             created += 1;
-        } else if ensure_member(sys, &participants, g, &room)? {
+        } else if ensure_member(sys, &participants, g, &room, true)? {
             created += 1;
         }
     }
@@ -297,7 +335,7 @@ pub(crate) fn build_project(sys: &dyn Host, id: &str) -> Result<usize, String> {
     }
     for (end, group) in [("projectMembers", &members), ("projectManager", &manager)] {
         for who in all_ends(sys, id, end)? {
-            if ensure_member(sys, group, &who, &room)? {
+            if ensure_member(sys, group, &who, &room, false)? {
                 created += 1;
             }
         }
@@ -374,11 +412,23 @@ pub(crate) fn build_step(sys: &dyn Host, id: &str) -> Result<usize, String> {
     for o in &ops {
         sys.order(o)?;
     }
-    if ensure_member(sys, &participants, &lead, &project_room)? {
+    // the lead group is new, or a member of few groups: read from its side, not from the side of
+    // `participants`, which holds one membership per step
+    let joined = if fresh {
+        sys.order(&Value::Array(membership_ops(
+            &participants,
+            &lead,
+            &project_room,
+        )))?;
+        true
+    } else {
+        ensure_member(sys, &participants, &lead, &project_room, true)?
+    };
+    if joined {
         created += 1;
     }
     for who in all_ends(sys, id, "stepLead")? {
-        if ensure_member(sys, &lead, &who, &room)? {
+        if ensure_member(sys, &lead, &who, &room, false)? {
             created += 1;
         }
     }
@@ -415,7 +465,6 @@ fn settle_archive_block(sys: &dyn Host, id: &str) -> Result<(), String> {
         .collect();
     if archived(&p) && blocks.is_empty() {
         sys.order(&Value::Array(assignment_ops(
-            "a",
             PROFILE_ARCHIVED,
             &room,
             &participants,
@@ -443,12 +492,13 @@ fn settle_member(
     let Some(group) = find_group(sys, owner, role)? else {
         return Ok(());
     };
+    let by_member = role == PARTICIPANTS;
     if linked {
         // hooks run right after each operation: an unlink later in the same order ends it again
         let room = get_live(sys, &group)?
             .and_then(|g| room_of(&g))
             .ok_or("group has no room")?;
-        ensure_member(sys, &group, other, &room)?;
+        ensure_member(sys, &group, other, &room, by_member)?;
         // a link may replace the target of a single end (`projectManager`, `stepLead`) without an
         // unlink of its own: whoever the end no longer names leaves the group
         // `projectMembers` takes many targets, so a link there never replaces one
@@ -467,7 +517,7 @@ fn settle_member(
             sys.order(&Value::Array(gone))?;
         }
     } else {
-        end_member(sys, &group, other)?;
+        end_member(sys, &group, other, by_member)?;
     }
     Ok(())
 }
@@ -510,7 +560,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             } else {
                 MANAGER
             };
-            check_appoint(host, sys.as_ref(), id, None, end)?;
+            check_appoint(host, sys.as_ref(), id, None, end, None)?;
             settle_member(sys.as_ref(), id, role, other, on == "link")?;
         }
         (Some(STEP), "link" | "unlink", "stepLead", Some(other)) => {
@@ -518,7 +568,8 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             if let Some(project) =
                 get_live(sys.as_ref(), id)?.and_then(|s| one_ref(&s, "stepProject"))
             {
-                check_appoint(host, sys.as_ref(), &project, Some(id), end)?;
+                let to = (on == "link").then_some(other);
+                check_appoint(host, sys.as_ref(), &project, Some(id), end, to)?;
             }
             settle_member(sys.as_ref(), id, LEAD, other, on == "link")?;
         }
@@ -529,7 +580,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             if one_ref(&s, "room").is_none() {
                 if !all_ends(sys.as_ref(), id, "stepLead")?.is_empty() {
                     // the step has no group `lead` yet, so no current lead may hand over here
-                    check_appoint(host, sys.as_ref(), project, Some(id), "stepLead")?;
+                    check_appoint(host, sys.as_ref(), project, Some(id), "stepLead", None)?;
                 }
                 check_attached_before(host, sys.as_ref(), id)?;
                 build_step(sys.as_ref(), id)?;
@@ -560,14 +611,25 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// while the project has `leadMayHandOver` set, the step's current lead (a member of its group
 /// `lead`, also through groups), and anyone while the project has no `manager` group or an empty
 /// one (a project being created; the manager rule at commit then checks its creator). Hooks run in
-/// the order's identity, before this link has changed a group, so the check sees the groups as
-/// they were.
+/// the order's identity, right after each operation, so the check sees the groups as the earlier
+/// operations of the order left them.
+///
+/// A handover by the current lead works in either order within one order. Linking the next lead
+/// first, the lead is still in `lead` when it links and when it unlinks itself. Unlinking itself
+/// first ends its membership in `lead` at once; the link that follows (`handover_to`, the carrier
+/// linked) is still the lead's when the project has `leadMayHandOver` set, `lead` holds no
+/// membership any more, the step names no other lead, and the caller may write the step. The
+/// kernel takes the caller's rights from the start of the order, so the lead that just stepped
+/// down still writes the step; in a later order it no longer does, and while `lead` is empty only
+/// the manager, members, administrators of projects (allowed above anyway) and an identity with
+/// write on every step of the room by other means write the step.
 fn check_appoint(
     host: &dyn Host,
     sys: &dyn Host,
     project: &str,
     step_id: Option<&str>,
     end: &str,
+    handover_to: Option<&str>,
 ) -> Result<(), String> {
     let step = step_id.is_some();
     let me = host.me();
@@ -595,9 +657,18 @@ fn check_appoint(
             attr(&p, PROJECT, "leadMayHandOver").and_then(Value::as_bool) == Some(true)
         })
         && let Some(lead) = find_group(sys, s, LEAD)?
-        && carriers_of(sys, &me)?.contains(&lead)
     {
-        return Ok(());
+        if carriers_of(sys, &me)?.contains(&lead) {
+            return Ok(());
+        }
+        // the lead unlinked itself earlier in this order and now names the next one
+        if let Some(to) = handover_to
+            && memberships(sys, &lead)?.is_empty()
+            && all_ends(sys, s, "stepLead")? == [to.to_string()]
+            && host.may(s, "write")?
+        {
+            return Ok(());
+        }
     }
     Err(error(
         "projects.not_permitted",

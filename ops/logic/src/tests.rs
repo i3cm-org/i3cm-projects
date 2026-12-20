@@ -1,9 +1,12 @@
 //! Tests against an in-memory host: references with both ends, deletion with parts, placements in
 //! several rooms with their origin (own, rule, whole), rooms with their parents, group names unique
-//! in the tenant, queries by attribute and by page, and a set of objects the caller may not write
-//! (the carrier may). Only the carrier places, removes and moves. Orders are logged, so that a test
-//! can count the writes of one call against the write budget, and lifecycle sections are driven the
-//! way the kernel drives them (`more` and `state`).
+//! in the tenant, queries by attribute, by page and by the module's named filters over steps, and a
+//! set of objects the caller may not write (the carrier may). Only the carrier places, removes and
+//! moves. Local names of orders are refused when used a second time: the kernel keeps them for the
+//! whole order, across the `order` calls of an operation and of the hooks inside it, and the
+//! stand-in is stricter still, keeping them for its whole life. Orders are logged and reads
+//! counted, so that a test can count the writes and reads of one call against the budget, and
+//! lifecycle sections are driven the way the kernel drives them (`more` and `state`).
 
 use super::*;
 use std::cell::RefCell;
@@ -143,6 +146,10 @@ struct State {
     /// Objects whose reading fails, and objects an operation on which refuses the order.
     broken_reads: BTreeSet<String>,
     broken_writes: BTreeSet<String>,
+    /// Every local name an order used (`ref` of `create`).
+    locals: BTreeSet<String>,
+    /// Reads so far: `get`, `ends`, `query`, `may` and `room_children`, each call one.
+    reads: usize,
 }
 
 impl State {
@@ -170,6 +177,44 @@ impl State {
 
     /// Every room an object lies in: its own placements, those of rules, then those through its
     /// wholes.
+    /// For each part, its wholes: one pass over the objects.
+    fn wholes(&self) -> BTreeMap<String, Vec<String>> {
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (wid, w) in &self.objects {
+            for e in &w.parts {
+                for part in w.refs.get(e).into_iter().flatten() {
+                    out.entry(part.clone()).or_default().push(wid.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// As `all_rooms`, with the wholes looked up in `wholes`.
+    fn rooms_with(
+        &self,
+        id: &str,
+        wholes: &BTreeMap<String, Vec<String>>,
+        depth: u8,
+    ) -> Vec<String> {
+        let Some(o) = self.objects.get(id) else {
+            return vec![];
+        };
+        let mut out = o.placements();
+        let mut more: Vec<String> = o.rule.clone();
+        if depth > 0 {
+            for w in wholes.get(id).into_iter().flatten() {
+                more.extend(self.rooms_with(w, wholes, depth - 1));
+            }
+        }
+        for r in more {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
     fn all_rooms(&self, id: &str, depth: u8) -> Vec<String> {
         let Some(o) = self.objects.get(id) else {
             return vec![];
@@ -498,8 +543,7 @@ impl Fake {
         );
     }
 
-    /// Links `item`'s `concerns` to `target`; the placement rule puts it into the target's read
-    /// room (origin `rule`).
+    /// Links `item`'s `concerns` to `target`; that places nothing.
     fn concern(&self, item: &str, target: &str) {
         let reference = if self.obj(item).has(TASK) {
             "tasks:Task.concerns"
@@ -507,27 +551,6 @@ impl Fake {
             "dms:Document.concerns"
         };
         self.link(reference, item, target);
-        let read = self.refs(target, "attachedRoom")[0].clone();
-        self.state
-            .borrow_mut()
-            .objects
-            .get_mut(item)
-            .unwrap()
-            .rule
-            .push(read);
-    }
-
-    /// Unlinks `concerns`; the kernel takes the rule's placement back.
-    fn unconcern(&self, item: &str, target: &str) {
-        self.unlink(item, "concerns", target);
-        let read = self.refs(target, "attachedRoom")[0].clone();
-        self.state
-            .borrow_mut()
-            .objects
-            .get_mut(item)
-            .unwrap()
-            .rule
-            .retain(|r| *r != read);
     }
 
     /// The object's own placements and those of rules, as (room, origin).
@@ -574,6 +597,26 @@ impl Fake {
     fn orders(&self) -> Vec<(bool, Value)> {
         self.state.borrow().log.clone()
     }
+
+    fn reads(&self) -> usize {
+        self.state.borrow().reads
+    }
+
+    /// Whether the project `id` has a step whose status is one of `statuses`.
+    fn has_step(&self, id: &str, statuses: &[&str]) -> bool {
+        let st = self.state.borrow();
+        st.objects.get(id).is_some_and(|p| {
+            p.refs.get("steps").into_iter().flatten().any(|s| {
+                st.objects.get(s).is_some_and(|o| {
+                    o.attrs
+                        .get(STEP)
+                        .and_then(|a| a.get("status"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|x| statuses.contains(&x))
+                })
+            })
+        })
+    }
 }
 
 fn obj(t: &str, room: &str, attrs: Value) -> Obj {
@@ -615,6 +658,11 @@ impl Handle<'_> {
         let s = |k: &str| op[k].as_str().map(String::from);
         match op["op"].as_str().unwrap() {
             "create" => {
+                // a local name holds for the whole order (here: for the stand-in's whole life)
+                let local = op["ref"].as_str().unwrap().to_string();
+                if !self.fake.state.borrow_mut().locals.insert(local.clone()) {
+                    return Err(kernel_error("order.duplicate_ref", json!({ "ref": local })));
+                }
                 // group names are unique in the tenant
                 if let Some(name) = op["types"]["base:Group"].get("name")
                     && self.fake.state.borrow().objects.values().any(|o| {
@@ -627,7 +675,8 @@ impl Handle<'_> {
                 let id = {
                     let mut st = self.fake.state.borrow_mut();
                     st.next += 1;
-                    format!("new{}", st.next)
+                    // IDs as the kernel gives them, UUIDs, which the named filters page by
+                    format!("00000000-0000-4000-8000-{:012x}", st.next)
                 };
                 let room = module_room(op["room"].as_str().unwrap());
                 let (t, a) = op["types"].as_object().unwrap().iter().next().unwrap();
@@ -826,8 +875,15 @@ impl Handle<'_> {
     }
 }
 
+impl Handle<'_> {
+    fn tick(&self) {
+        self.fake.state.borrow_mut().reads += 1;
+    }
+}
+
 impl Host for Handle<'_> {
     fn get(&self, id: &str) -> Result<Value, String> {
+        self.tick();
         let s = self.fake.state.borrow();
         if s.broken_reads.contains(id) {
             return Err(kernel_error("store.unavailable", json!({ "id": id })));
@@ -871,6 +927,7 @@ impl Host for Handle<'_> {
     }
 
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
+        self.tick();
         let s = self.fake.state.borrow();
         let o = s.objects.get(id).ok_or_else(|| not_found(id))?;
         Ok(o.refs
@@ -939,6 +996,23 @@ impl Host for Handle<'_> {
     }
 
     fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
+        self.tick();
+        // the module's named filters over steps, as the catalog declares them
+        let named: Option<&[&str]> = match filter["where"].as_str() {
+            None | Some("") => None,
+            Some("@projects:withOpenSteps") => Some(&["planned", "active"]),
+            Some("@projects:withDoneSteps") => Some(&["done"]),
+            Some(other) => panic!("the stand-in knows no filter {other}"),
+        };
+        let matching: BTreeSet<String> = match named {
+            Some(statuses) => {
+                let ids: Vec<String> = self.fake.state.borrow().objects.keys().cloned().collect();
+                ids.into_iter()
+                    .filter(|id| self.fake.has_step(id, statuses))
+                    .collect()
+            }
+            None => BTreeSet::new(),
+        };
         let s = self.fake.state.borrow();
         let Some(want) = filter["equals"].as_object() else {
             // by ID, from after `after`, at most `limit`
@@ -948,6 +1022,7 @@ impl Host for Handle<'_> {
                 .objects
                 .iter()
                 .filter(|(id, o)| o.has(t) && id.as_str() > after)
+                .filter(|(id, _)| named.is_none() || matching.contains(id.as_str()))
                 .map(|(id, _)| id)
                 .collect();
             let page: Vec<Value> = ids
@@ -980,6 +1055,7 @@ impl Host for Handle<'_> {
     }
 
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
+        self.tick();
         let s = self.fake.state.borrow();
         if !s.objects.contains_key(id) {
             return Ok(false);
@@ -996,21 +1072,37 @@ impl Host for Handle<'_> {
         Ok(!denied)
     }
 
-    fn room_children(&self, room: &str, _limit: u32, _cursor: &str) -> Result<Value, String> {
+    /// Objects in ID order with their types, at most `limit` per page (`next` the last ID of a
+    /// full page); child rooms with the first page.
+    fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String> {
+        self.tick();
         let s = self.fake.state.borrow();
-        let objects: Vec<Value> = s
+        let wholes = s.wholes();
+        let all: Vec<Value> = s
             .objects
             .iter()
-            .filter(|(id, o)| !o.is_room() && s.all_rooms(id, 4).iter().any(|r| r == room))
-            .map(|(id, _)| json!({ "id": id }))
+            .filter(|(id, o)| {
+                !o.is_room() && s.rooms_with(id, &wholes, 4).iter().any(|r| r == room)
+            })
+            .filter(|(id, _)| cursor.is_empty() || id.as_str() > cursor)
+            .map(|(id, o)| {
+                let types: Vec<&String> = o.types.iter().map(|(t, _)| t).collect();
+                json!({ "id": id, "types": types })
+            })
             .collect();
-        let rooms: Vec<Value> = s
-            .objects
-            .iter()
-            .filter(|(_, o)| o.is_room() && o.room == room)
-            .map(|(id, _)| json!({ "id": id }))
-            .collect();
-        Ok(json!({ "objects": objects, "rooms": rooms, "roomsMore": false, "next": null }))
+        let limit = limit.max(1) as usize;
+        let next = (all.len() > limit).then(|| all[limit - 1]["id"].clone());
+        let objects: Vec<Value> = all.into_iter().take(limit).collect();
+        let rooms: Vec<Value> = if cursor.is_empty() {
+            s.objects
+                .iter()
+                .filter(|(_, o)| o.is_room() && o.room == room)
+                .map(|(id, _)| json!({ "id": id }))
+                .collect()
+        } else {
+            vec![]
+        };
+        Ok(json!({ "objects": objects, "rooms": rooms, "roomsMore": false, "next": next }))
     }
 
     fn system(&self) -> Result<Box<dyn Host + '_>, String> {
@@ -1990,52 +2082,35 @@ fn settle_attachments_keeps_the_last_placement() {
 }
 
 #[test]
-fn settle_attachments_holds_its_own_placement_beside_the_rules() {
+fn a_concerns_link_places_nothing_and_unlinking_attachments_ends_only_the_hooks_placement() {
     let f = Fake::new();
     f.project(&[]);
     f.put(
         "doc",
         obj(DOCUMENT, "room-dms", json!({ "title": "Offer" })),
     );
-    // the rule of concerns placed it first; attachments adds a placement of its own beside it
+    // linked at concerns: no read room
     f.concern("doc", "p");
+    assert_eq!(f.placed("doc"), vec!["room-dms"]);
+    // filed into the project room (as fileItem does), then attached for reading
+    f.place("doc", "room-p");
     f.link("projects:Project.attachments", "p", "doc");
     settle_attachments(&f, PROJECT, "p", "link", "doc").unwrap();
     assert_eq!(
         f.origins("doc"),
         vec![
             ("room-dms".to_string(), "own"),
-            ("att-p".to_string(), "own"),
-            ("att-p".to_string(), "rule")
+            ("room-p".to_string(), "own"),
+            ("att-p".to_string(), "own")
         ]
     );
-    // concerns goes first: the rule's placement ends, the item stays in the read room
-    f.unconcern("doc", "p");
-    assert_eq!(f.placed("doc"), vec!["room-dms", "att-p"]);
-    // then attachments: the hook ends its own placement
+    // while attachments still names it, an unlink event takes nothing
+    settle_attachments(&f, PROJECT, "p", "unlink", "doc").unwrap();
+    assert_eq!(f.placed("doc"), vec!["room-dms", "room-p", "att-p"]);
+    // unlinked: only the read room's placement ends, the filed one stays
     f.unlink("p", "attachments", "doc");
     settle_attachments(&f, PROJECT, "p", "unlink", "doc").unwrap();
-    assert_eq!(f.placed("doc"), vec!["room-dms"]);
-    // the other way round: attachments goes first and takes back only its own placement
-    f.link("projects:Project.attachments", "p", "doc");
-    settle_attachments(&f, PROJECT, "p", "link", "doc").unwrap();
-    f.concern("doc", "p");
-    f.unlink("p", "attachments", "doc");
-    settle_attachments(&f, PROJECT, "p", "unlink", "doc").unwrap();
-    assert_eq!(
-        f.origins("doc"),
-        vec![
-            ("room-dms".to_string(), "own"),
-            ("att-p".to_string(), "rule")
-        ]
-    );
-    f.unconcern("doc", "p");
-    assert_eq!(f.placed("doc"), vec!["room-dms"]);
-    // while attachments still names it, an unlink elsewhere takes nothing
-    f.link("projects:Project.attachments", "p", "doc");
-    settle_attachments(&f, PROJECT, "p", "link", "doc").unwrap();
-    settle_attachments(&f, PROJECT, "p", "unlink", "doc").unwrap();
-    assert_eq!(f.placed("doc"), vec!["room-dms", "att-p"]);
+    assert_eq!(f.placed("doc"), vec!["room-dms", "room-p"]);
     assert!(f.orders().iter().all(|(carrier, _)| *carrier));
 }
 
@@ -2178,7 +2253,7 @@ fn file_item_decides_on_other_types_by_the_carriers_view() {
 }
 
 #[test]
-fn file_item_leaves_a_frozen_item_linked_through_concerns() {
+fn file_item_attaches_a_frozen_item_also_when_it_concerns_the_target() {
     let f = Fake::new();
     f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
     let mut doc = obj(DOCUMENT, "room-dms", json!({ "title": "Signed" }));
@@ -2193,10 +2268,10 @@ fn file_item_leaves_a_frozen_item_linked_through_concerns() {
     .unwrap();
     assert_eq!(
         out,
-        json!({ "linked": false, "placed": false, "reason": "frozen" })
+        json!({ "linked": true, "placed": false, "reason": "frozen" })
     );
-    assert!(f.refs("s1", "attachments").is_empty());
-    assert!(f.orders().is_empty());
+    // the concerns link places nothing; the link at attachments shares it for reading
+    assert_eq!(f.refs("s1", "attachments"), vec!["doc"]);
 }
 
 #[test]
@@ -3911,12 +3986,13 @@ fn upgrade_access_cut_short_and_run_again_ends_in_the_same_state() {
 #[test]
 fn every_operation_of_the_manifest_is_known() {
     let manifest = include_str!("../../../i3cm/module.ts");
-    let mut names = vec![];
-    for prefix in ["humanOp(\"", "hookOp(\"", " op(\""] {
-        for part in manifest.split(prefix).skip(1) {
-            names.push(part.split('"').next().unwrap().to_string());
-        }
-    }
+    let start = manifest.find("export const operations").unwrap();
+    let section = &manifest[start..start + manifest[start..].find("];").unwrap()];
+    let names: Vec<String> = section
+        .split("name: \"")
+        .skip(1)
+        .map(|part| part.split('"').next().unwrap().to_string())
+        .collect();
     assert!(names.len() >= 16, "{names:?}");
     for name in names {
         let f = Fake::new();
@@ -4043,16 +4119,56 @@ fn create_project_takes_lead_may_hand_over() {
 }
 
 #[test]
-fn repair_by_an_admin_of_all_projects_reaches_a_room_hung_outside() {
+fn repair_leaves_out_a_project_whose_room_hangs_outside_projects() {
     let f = Fake::new();
     let (p, _) = built(&f);
     f.admin();
     let room = f.refs(&p, "room")[0].clone();
     f.put("room-out", room_obj("room-root"));
     f.rehang(&room, "room-out");
+    let n = f.orders().len();
+    // an administrator of all projects may run it, but the module's account cannot move the room
     let out = repair(&f, json!({ "project": p })).unwrap();
-    assert!(out["moved"].as_u64().unwrap() >= 1, "{out}");
-    assert_eq!(f.refs(&room, "parent"), vec!["room-projects"]);
+    assert_eq!(out["done"], json!(true));
+    assert_eq!(out["failed"], json!(1));
+    assert_eq!(
+        out["failedItems"][0]["errorId"],
+        json!("projects.out_of_reach")
+    );
+    assert_eq!(f.orders().len(), n, "nothing written");
+    assert_eq!(f.refs(&room, "parent"), vec!["room-out"]);
+}
+
+#[test]
+fn an_upgrade_leaves_out_projects_and_steps_out_of_reach_and_goes_on() {
+    let f = Fake::new();
+    stock_040(&f);
+    // the step room of s1 and the room of a further project x hang outside projects
+    f.project_named("x", "active");
+    f.put("room-out", room_obj("room-root"));
+    f.rehang("room-s1", "room-out");
+    f.rehang("room-x", "room-out");
+    let out = upgrade_result(&f).unwrap();
+    assert_eq!(out["failed"], json!(2), "{out}");
+    let items = out["failedItems"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .all(|i| i["errorId"] == "projects.out_of_reach")
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i["project"] == "x" && i["step"].is_null())
+    );
+    assert!(items.iter().any(|i| i["step"] == "s1"));
+    assert_eq!(f.refs("room-s1", "parent"), vec!["room-out"]);
+    assert_eq!(f.refs("room-x", "parent"), vec!["room-out"]);
+    assert!(f.find("x", "members").is_none(), "nothing of x written");
+    // the others are reconciled
+    assert!(f.find("q", "participants").is_some());
+    assert!(f.find("s2", "lead").is_some());
+    assert!(f.find("s1", "lead").is_none(), "nothing of s1 written");
 }
 
 #[test]
@@ -4275,4 +4391,238 @@ fn attaching_to_a_project_without_a_read_room_names_repair() {
     let e = settle_attachments(&f, PROJECT, "p", "link", "doc").unwrap_err();
     assert_eq!(error_id(&e), "projects.no_read_room");
     assert!(hint(&e).contains("repairAccess"), "{e}");
+}
+
+// ---------- local names, cost per call ----------
+
+#[test]
+fn the_stand_in_refuses_a_local_name_used_twice() {
+    let f = Fake::new();
+    let create = json!([{ "op": "create", "ref": "x", "room": "room-projects", "types": { "base:Group": { "name": "one" } } }]);
+    f.caller().order(&create).unwrap();
+    let again = json!([{ "op": "create", "ref": "x", "room": "room-projects", "types": { "base:Group": { "name": "two" } } }]);
+    let e = f.caller().order(&again).unwrap_err();
+    assert_eq!(error_id(&e), "order.duplicate_ref");
+}
+
+#[test]
+fn local_names_are_the_modules_and_never_used_twice() {
+    let f = Fake::new();
+    // each builds rooms, groups, memberships and assignments in nested orders and hooks
+    built(&f);
+    built(&f);
+    let st = f.state.borrow();
+    assert!(st.locals.len() > 20, "{}", st.locals.len());
+    assert!(st.locals.iter().all(|l| l.starts_with("projects:")));
+}
+
+/// The reads of adding one step at the end of a chain, with the hooks the kernel then runs.
+fn add_step_reads(f: &Fake, p: &str, last: &mut Option<String>, n: usize) -> usize {
+    // one step after the other, two days each
+    let day = |k: usize| {
+        (chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap() + chrono::Duration::days(k as i64))
+            .to_string()
+    };
+    let (start, finish) = (day(2 * n), day(2 * n + 1));
+    let before = f.reads();
+    let step = dispatch(
+        &f.caller(),
+        "addStep",
+        &json!({ "project": p, "name": format!("S{n}"), "start": start, "finish": finish, "stepLead": "lee" }),
+    )
+    .unwrap()["step"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    dispatch(
+        &f.caller(),
+        "settleProject",
+        &json!({ "phase": "after", "on": "link", "type": STEP, "id": step, "end": "stepProject", "other": p }),
+    )
+    .unwrap();
+    check(
+        f,
+        &commit(
+            STEP,
+            &step,
+            &[("create", "", ""), ("link", "stepProject", p)],
+        ),
+    )
+    .unwrap();
+    if let Some(prev) = last.as_deref() {
+        let d = dispatch(
+            &f.caller(),
+            "addDependency",
+            &json!({ "predecessor": prev, "successor": step }),
+        )
+        .unwrap()["dependency"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        check(f, &commit(DEPENDENCY, &d, &[("create", "", "")])).unwrap();
+    }
+    *last = Some(step);
+    f.reads() - before
+}
+
+#[test]
+fn adding_a_step_costs_the_same_in_a_small_and_a_large_project() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let mut last = None;
+    let mut costs = vec![];
+    for n in 0..300 {
+        costs.push(add_step_reads(&f, &p, &mut last, n));
+    }
+    let (early, late) = (costs[10], costs[299]);
+    assert!(
+        late <= early,
+        "reads per step: {early} at 10 steps, {late} at 300"
+    );
+    assert_eq!(f.refs(&p, "steps").len(), 301);
+}
+
+/// Calls a removal along its cursor; each call within the budget of reads and writes.
+fn remove_in_calls(f: &Fake, op: &str, id: &str) -> usize {
+    let mut params = json!({ "id": id });
+    for calls in 1..10_000 {
+        let (reads, orders) = (f.reads(), f.orders().len());
+        let out = dispatch(&f.caller(), op, &params).unwrap();
+        let writes: usize = f.orders()[orders..]
+            .iter()
+            .map(|(_, o)| o.as_array().map_or(1, Vec::len))
+            .sum();
+        let read = f.reads() - reads;
+        assert!(read <= READ_BUDGET + 40, "call {calls}: {read} reads");
+        assert!(writes <= BUDGET, "call {calls}: {writes} writes");
+        if out["done"] == true {
+            return calls;
+        }
+        params["cursor"] = out["cursor"].clone();
+    }
+    panic!("the removal never ends");
+}
+
+#[test]
+fn removing_a_project_of_600_steps_stays_within_the_budget_in_every_call() {
+    let f = Fake::new();
+    f.admin();
+    let steps: Vec<String> = (0..600).map(|i| format!("s{i:03}")).collect();
+    let list: Vec<(&str, &str, &str, &str)> = steps
+        .iter()
+        .map(|s| (s.as_str(), "2026-12-01", "2026-12-02", "planned"))
+        .collect();
+    f.project(&list);
+    for i in 1..600 {
+        f.dependency(&format!("d{i:03}"), &steps[i - 1], &steps[i], 0);
+    }
+    let calls = remove_in_calls(&f, "removeProject", "p");
+    assert!(calls > 10, "{calls}");
+    assert!(!f.exists("p") && !f.exists("s599") && !f.exists("d599") && !f.exists("room-p"));
+}
+
+#[test]
+fn a_removal_refused_by_its_checks_writes_nothing_even_after_many_calls() {
+    let f = Fake::new();
+    f.admin();
+    let steps: Vec<String> = (0..400).map(|i| format!("s{i:03}")).collect();
+    let list: Vec<(&str, &str, &str, &str)> = steps
+        .iter()
+        .map(|s| (s.as_str(), "2026-12-01", "2026-12-02", "planned"))
+        .collect();
+    f.project(&list);
+    // content of its own in the room of the last step
+    f.put(
+        "note",
+        obj("other:Note", "room-s399", json!({ "text": "left behind" })),
+    );
+    let mut params = json!({ "id": "p" });
+    let e = loop {
+        match dispatch(&f.caller(), "removeProject", &params) {
+            Ok(out) => {
+                assert_eq!(out["done"], json!(false));
+                assert!(
+                    out["cursor"].as_str().unwrap().starts_with("check:"),
+                    "{out}"
+                );
+                params["cursor"] = out["cursor"].clone();
+            }
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(error_id(&e), "projects.rooms_not_empty");
+    assert!(f.orders().is_empty(), "nothing written");
+    assert_eq!(f.attr("p", PROJECT, "status"), json!("active"));
+}
+
+#[test]
+fn removing_a_step_with_many_dependencies_stays_within_the_budget() {
+    let f = Fake::new();
+    let steps: Vec<String> = (0..301).map(|i| format!("s{i:03}")).collect();
+    let list: Vec<(&str, &str, &str, &str)> = steps
+        .iter()
+        .map(|s| (s.as_str(), "2026-12-01", "2026-12-02", "planned"))
+        .collect();
+    f.project(&list);
+    for (i, step) in steps.iter().enumerate().skip(1) {
+        f.dependency(&format!("d{i:03}"), "s000", step, 0);
+    }
+    remove_in_calls(&f, "removeStep", "s000");
+    assert!(!f.exists("s000") && !f.exists("d300"));
+    assert!(f.exists("s300"));
+}
+
+#[test]
+fn a_lead_hands_over_unlinking_itself_first_or_last() {
+    for unlink_first in [true, false] {
+        let f = Fake::new();
+        let (p, s) = built(&f);
+        f.put("eve", obj("base:PersonAccount", "room-root", json!({})));
+        f.set(&p, PROJECT, "leadMayHandOver", json!(true));
+        let lead = f.find(&s, "lead").unwrap();
+        f.state.borrow_mut().caller_as = Some("lee".into());
+        let unlink = json!({ "op": "unlink", "id": s, "end": "stepLead", "target": "lee" });
+        let link =
+            json!({ "op": "link", "reference": "projects:Step.stepLead", "from": s, "to": "eve" });
+        let ops = if unlink_first {
+            json!([unlink, link])
+        } else {
+            json!([link, unlink])
+        };
+        f.caller().order(&ops).unwrap();
+        assert_eq!(f.members(&lead), vec!["eve"], "{unlink_first}");
+        assert_eq!(f.refs(&s, "stepLead"), vec!["eve"], "{unlink_first}");
+    }
+}
+
+#[test]
+fn an_empty_lead_group_does_not_open_the_step_to_who_cannot_write_it() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    f.put("bob", obj("base:PersonAccount", "room-root", json!({})));
+    f.set(&p, PROJECT, "leadMayHandOver", json!(true));
+    // the manager takes the lead away
+    f.caller()
+        .order(&json!([{ "op": "unlink", "id": s, "end": "stepLead", "target": "lee" }]))
+        .unwrap();
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    f.state.borrow_mut().read_only.insert(s.clone());
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "link", "reference": "projects:Step.stepLead", "from": s, "to": "bob" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    // without leadMayHandOver the lead that steps down first cannot name the next one
+    let g = Fake::new();
+    let (_, s) = built(&g);
+    g.put("eve", obj("base:PersonAccount", "room-root", json!({})));
+    g.state.borrow_mut().caller_as = Some("lee".into());
+    let e = g
+        .caller()
+        .order(&json!([
+            { "op": "unlink", "id": s, "end": "stepLead", "target": "lee" },
+            { "op": "link", "reference": "projects:Step.stepLead", "from": s, "to": "eve" }
+        ]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
 }

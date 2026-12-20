@@ -10,6 +10,11 @@
 //! step the same way (step room, read room, group `lead`, its assignments and memberships, `lead`
 //! in `participants`, the step and its dependencies lying of their own in the project room only).
 //!
+//! A project, step or dependency whose room or own placement lies outside the module room
+//! `projects` is out of the reach of the module's account, which can move and remove only there: it
+//! is left out before anything of it is written and reported in `failed` (`projects.out_of_reach`),
+//! and the run goes on. The tenant administrator hangs the room back, then a repair heals it.
+//!
 //! The work goes in small units, each with a position to go on from: the project's core, its
 //! attachments one by one, each step's core and its attachments one by one, the memberships of
 //! `participants` page by page, and the counting of what the rooms hold page by page. Every unit is
@@ -24,6 +29,7 @@ use access::{
     PROFILE_ATTACHED_READER, PROFILE_LEAD, PROFILE_MANAGER, PROFILE_MEMBER, PROFILE_PLAN_READER,
     assignment_ops, assignments, carriers_of, group_name, holds_at, membership_ops, memberships,
 };
+use remove::is_plan_or_access;
 use std::collections::BTreeMap;
 
 /// Most writes one call of `removeStep`, `removeProject`, `repairAccess` or one section of
@@ -160,6 +166,8 @@ struct Rec<'a> {
     /// Per call: which project a step belongs to, and whose room a room is.
     step_project: BTreeMap<String, Option<String>>,
     room_owner: BTreeMap<String, Option<(String, bool)>>,
+    /// Per call: whether a room lies below the module room `projects` (or is it).
+    reach: BTreeMap<String, bool>,
 }
 
 impl<'a> Rec<'a> {
@@ -185,6 +193,7 @@ impl<'a> Rec<'a> {
             at_step: None,
             step_project: BTreeMap::new(),
             room_owner: BTreeMap::new(),
+            reach: BTreeMap::new(),
         }
     }
 
@@ -335,6 +344,46 @@ impl<'a> Rec<'a> {
         Ok(p)
     }
 
+    /// Whether `room` is the module room `projects` or lies below it, where the module's account
+    /// moves and removes; a room counting mode made up does.
+    fn in_reach(&mut self, room: &str) -> Result<bool, String> {
+        if dry_id(room) {
+            return Ok(true);
+        }
+        let top = need_module_room(self.sys, ROOM_PROJECTS)?;
+        let (mut cur, mut path) = (room.to_string(), vec![]);
+        let mut found = false;
+        for _ in 0..64 {
+            if cur == top {
+                found = true;
+                break;
+            }
+            if let Some(b) = self.reach.get(&cur) {
+                found = *b;
+                break;
+            }
+            path.push(cur.clone());
+            match self.parent_of(&cur)? {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        for r in path {
+            self.reach.insert(r, found);
+        }
+        Ok(found)
+    }
+
+    /// The first of `rooms` out of reach, if any.
+    fn first_out_of_reach(&mut self, rooms: &[String]) -> Result<Option<String>, String> {
+        for r in rooms {
+            if !self.in_reach(r)? {
+                return Ok(Some(r.clone()));
+            }
+        }
+        Ok(None)
+    }
+
     /// The project whose room (`false`) or read room (`true`) a room is, through the project or one
     /// of its steps (cached per call).
     fn owner_of(&mut self, room: &str) -> Result<Option<(String, bool)>, String> {
@@ -357,6 +406,20 @@ impl<'a> Rec<'a> {
         self.room_owner.insert(room.to_string(), owner.clone());
         Ok(owner)
     }
+}
+
+/// A project, step or dependency of which a room or an own placement lies outside `projects`.
+fn out_of_reach(project: &str, step: Option<&str>, id: &str, room: &str) -> String {
+    error(
+        "projects.out_of_reach",
+        "a room of the project lies outside the module room projects, where the module's account cannot move or remove anything",
+        json!({ "project": project, "step": step, "id": id, "room": room }),
+        "ask the tenant administrator to hang the room back below projects (or to end the placement there), then run repairAccess for the project",
+    )
+}
+
+fn is_error(e: &str, id: &str) -> bool {
+    serde_json::from_str::<Value>(e).is_ok_and(|v| v["error_id"] == id)
 }
 
 /// The groups named after `role` of `owner`: those with a placement of their own in `room` (the
@@ -421,13 +484,14 @@ fn sync_room(
         .or_else(|| attr_str(view, STEP, "name"))
         .unwrap_or(holder)
         .to_string();
+    let r = local("room", holder);
     let out = rec.write(json!([
-        { "op": "create", "ref": "r", "room": parent, "types": { "base:Room": { "name": name } } },
-        { "op": "link", "reference": "base:Room.parent", "from": "r", "to": parent },
-        { "op": "link", "reference": reference, "from": holder, "to": "r" },
+        { "op": "create", "ref": r, "room": parent, "types": { "base:Room": { "name": name } } },
+        { "op": "link", "reference": "base:Room.parent", "from": r, "to": parent },
+        { "op": "link", "reference": reference, "from": holder, "to": r },
     ]))?;
     rec.n.created += 1;
-    out["r"]
+    out[r.as_str()]
         .as_str()
         .map(String::from)
         .ok_or_else(|| "order returned no room".to_string())
@@ -512,11 +576,12 @@ fn sync_group(
     if decoys > 0 {
         return Ok(None);
     }
+    let g = local("group", owner);
     let out = rec.write(json!([
-        { "op": "create", "ref": "g", "room": room, "types": { GROUP: { "name": group_name(owner, role) } } },
+        { "op": "create", "ref": g, "room": room, "types": { GROUP: { "name": group_name(owner, role) } } },
     ]))?;
     rec.n.created += 1;
-    Ok(out["g"].as_str().map(String::from))
+    Ok(out[g.as_str()].as_str().map(String::from))
 }
 
 /// The group's members are exactly `want`: missing memberships are created (in `room`), those of
@@ -545,7 +610,7 @@ fn add_members(
     let mut done = BTreeSet::new();
     for w in want {
         if done.insert(w.clone()) && !current.iter().any(|(_, m)| m == w) {
-            rec.write(Value::Array(membership_ops("m", group, w, room)))?;
+            rec.write(Value::Array(membership_ops(group, w, room)))?;
             rec.n.created += 1;
         }
     }
@@ -559,7 +624,7 @@ fn sync_assignments(rec: &mut Rec, holder: &str, want: &[(&str, &str)]) -> Resul
     let current = rec.assignments(holder)?;
     for (profile, room) in want {
         if !current.iter().any(|(_, p, r)| p == profile && r == room) {
-            rec.write(Value::Array(assignment_ops("a", profile, room, holder)))?;
+            rec.write(Value::Array(assignment_ops(profile, room, holder)))?;
             rec.n.created += 1;
         }
     }
@@ -602,9 +667,18 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
         },
     )?;
     let attached = need_module_room(rec.sys, ROOM_ATTACHED)?;
+    let own = own_rooms(&p);
+    // what lies outside `projects` cannot be moved or removed: left out before anything is written
+    let mine: Vec<String> = one_ref(&p, "room")
+        .into_iter()
+        .chain(one_ref(&p, "attachedRoom"))
+        .chain(own.iter().cloned())
+        .collect();
+    if let Some(r) = rec.first_out_of_reach(&mine)? {
+        return Err(out_of_reach(id, None, id, &r));
+    }
     // linking a room end runs the room check on the end state of the order, which also wants the
     // project in its room: rooms and placement land in the same call
-    let own = own_rooms(&p);
     let room_now = one_ref(&p, "room").unwrap_or_default();
     let need = room_writes(rec, &p, "room", &parent)?
         + room_writes(rec, &p, "attachedRoom", &attached)?
@@ -711,6 +785,33 @@ fn sync_step(rec: &mut Rec, ctx: &Ctx, project: &str, id: &str) -> Result<(), St
         return Ok(());
     }
     let own = own_rooms(&s);
+    // the step's rooms and own placements and those of its dependencies must lie within reach;
+    // otherwise the step is left out before anything of it is written
+    let mut deps = vec![];
+    for d in rec.ends(id, "predecessorLinks")? {
+        if let Some(v) = rec.view(&d)? {
+            deps.push((d, own_rooms(&v)));
+        }
+    }
+    let mut mine: Vec<(String, String)> = one_ref(&s, "room")
+        .into_iter()
+        .chain(one_ref(&s, "attachedRoom"))
+        .chain(own.iter().cloned())
+        .map(|r| (id.to_string(), r))
+        .collect();
+    for (d, rooms) in &deps {
+        mine.extend(rooms.iter().map(|r| (d.clone(), r.clone())));
+    }
+    for (holder, r) in &mine {
+        if !rec.in_reach(r)? {
+            rec.fail(
+                project,
+                Some(id),
+                &out_of_reach(project, Some(id), holder, r),
+            );
+            return Ok(());
+        }
+    }
     let need = placement_writes(&own, &ctx.room)
         + room_writes(rec, &s, "room", &ctx.room)?
         + room_writes(rec, &s, "attachedRoom", &ctx.read)?;
@@ -725,10 +826,8 @@ fn sync_step(rec: &mut Rec, ctx: &Ctx, project: &str, id: &str) -> Result<(), St
         "projects:Step.attachedRoom",
         &ctx.read,
     )?;
-    for d in rec.ends(id, "predecessorLinks")? {
-        if let Some(v) = rec.view(&d)? {
-            sync_own_placement(rec, &d, &own_rooms(&v), &ctx.room)?;
-        }
+    for (d, rooms) in &deps {
+        sync_own_placement(rec, d, rooms, &ctx.room)?;
     }
     if let Some(lead) = sync_group(rec, id, LEAD, &room)? {
         sync_assignments(
@@ -741,7 +840,7 @@ fn sync_step(rec: &mut Rec, ctx: &Ctx, project: &str, id: &str) -> Result<(), St
         if let Some(pg) = &ctx.participants
             && !in_group(rec, &lead, pg)?
         {
-            rec.write(Value::Array(membership_ops("m", pg, &lead, &ctx.room)))?;
+            rec.write(Value::Array(membership_ops(pg, &lead, &ctx.room)))?;
             rec.n.created += 1;
         }
     }
@@ -929,10 +1028,18 @@ fn reconcile_project(
         let next = match &pos {
             Pos::Core => {
                 let mut out = None;
-                if !rec.unit(|rec| {
+                let done = match rec.unit(|rec| {
                     out = sync_project(rec, id)?;
                     Ok(())
-                })? {
+                }) {
+                    // left out before anything of it was written, and reported
+                    Err(e) if is_error(&e, "projects.out_of_reach") => {
+                        rec.fail(id, None, &e);
+                        return Ok(None);
+                    }
+                    other => other?,
+                };
+                if !done {
                     return Ok(Some(pos));
                 }
                 let Some(c) = out else {
@@ -1068,8 +1175,8 @@ fn next_kind(project: &str, holder: &str, kind: char, legacy: bool) -> Option<ch
 /// One counting unit. `o`: up to a page of the child rooms of the project's two rooms from index
 /// `at`, counting those that belong to no project or step (left from deleted steps, or hung there
 /// by hand). `r`: a page of the objects in the holder's read room, counting those that lie only in
-/// the project's read rooms and that neither the project nor one of its steps links (`attachments`
-/// or `concerns`): only the readers of that room still see them. `w` (with `legacy`): a page of
+/// the project's read rooms and that neither the project nor one of its steps links at
+/// `attachments`: only the readers of that room still see them. `w` (with `legacy`): a page of
 /// the objects in the holder's working room, counting documents and tasks that lie only in the
 /// project's working rooms (filed into them in 0.4.0, or created there). Each object is counted in
 /// the first of its rooms only. Returns where the next unit goes on, `None` when this kind is done.
@@ -1127,7 +1234,7 @@ fn count_unit(
         }
         if kind == 'r' {
             let mut linked = false;
-            'ends: for end in ["concerns", "attachedToProjects", "attachedToSteps"] {
+            'ends: for end in ["attachedToProjects", "attachedToSteps"] {
                 for t in v["references"][end].as_array().into_iter().flatten() {
                     let Some(t) = t.as_str() else { continue };
                     if t == project || rec.project_of(t)?.as_deref() == Some(project) {
@@ -1324,13 +1431,15 @@ fn located(e: &str, rec: &Rec, project: &str) -> String {
 
 /// `repairAccess`: optional `project`, `cursor` and `count`. Only for a holder of `projects:admin`
 /// (without a mask) at the module room `projects` or a room above it, or at the project's room or
-/// a room above it (so a project room hung outside `projects` can still be repaired by an
-/// administrator of all projects).
+/// a room above it (so an administrator of all projects may also run it for a project whose room
+/// hangs outside `projects`).
 ///
 /// With `project`: the full reconciliation of that project in sections (see the module's
-/// description). Returns `{done, cursor, created, ended, moved, duplicateGroups, decoyGroups,
-/// strandedItems, orphanRooms, failed, failedItems, duplicateGroupIds}` for this call; while `done`
-/// is `false`, call again with `cursor`. `count: true` writes nothing and counts the same way, also
+/// description). A project or step with a room or own placement outside `projects` is left out
+/// before anything of it is written and listed in `failedItems` with `projects.out_of_reach`.
+/// Returns `{done, cursor, created, ended, moved, duplicateGroups, decoyGroups, strandedItems,
+/// orphanRooms, failed, failedItems, duplicateGroupIds}` for this call; while `done` is `false`,
+/// call again with `cursor`. `count: true` writes nothing and counts the same way, also
 /// in sections. After a complete run a second one gives `created: 0, ended: 0, moved: 0`.
 ///
 /// Without `project`: writes nothing and counts in sections along `cursor`: per project, the
@@ -1469,7 +1578,9 @@ fn next_project(sys: &dyn Host, after: Option<&str>) -> Result<Option<String>, S
 /// where it stands, `scan` where the counting of the module rooms stands); the kernel commits the
 /// section and calls again with `state`. A project whose reconciliation fails other than by a
 /// refused order is left out and listed in `failedItems` (at most 50, all counted in `failed`), and
-/// the run goes on; so is a step that breaks a schedule rule. A refused order aborts the kernel's
+/// the run goes on; so is a step that breaks a schedule rule, and a project or step with a room or own
+/// placement outside `projects` (`projects.out_of_reach`), before anything of it is written. A
+/// refused order aborts the kernel's
 /// whole section, so that error ends the hook. The last section answers `{projects, steps, created,
 /// ended, moved, legacyFiled, orphanRooms, strandedItems, duplicateGroups, decoyGroups, failed,
 /// failedItems, duplicateGroupIds}` over the whole run. Run again from the start, it ends in the
