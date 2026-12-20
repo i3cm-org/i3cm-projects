@@ -50,7 +50,7 @@ per lifecycle section, 1 000 000 filter events, a call depth of 16, and 10 000 s
 lifecycle hook and run. The module stops each call or section before a budget of 50 writes, and the
 removals start no further unit once 150 reads are spent. It estimates the cost of its
 writes with fixed weights: deleting a step counts 10 plus 3 for its lead, a dependency 1, a moved
-placement or room 1, the last call of `removeProject` 16 plus 3 per member or manager. The repair
+placement or room 1, the last call of `removeProject` 16 plus 3 per manager; each membership of `members` 1. The repair
 and the upgrade count each operation 1, each read 0.1 and each piece of work looked at 0.2. These
 are estimates. The kernel allows at most 10 000 sections per lifecycle hook and run
 (`module.too_many_sections`).
@@ -77,8 +77,7 @@ Expected:
 - Archive and `reopenProject` each make one assignment change in the module and take less than
   2 s, including the move of the room subtree. `addStep` and the member change take less than 2 s,
   and `addStep` takes as long on the 500th step as on the 10th.
-- `removeProject` takes several calls. No call takes more than 5 s, and every call stays within
-  the 10 s by far. Nothing is written while the answers carry a `check:` cursor. Every state
+- `removeProject` takes several calls. No call takes more than 5 s. Nothing is written while the answers carry a `check:` cursor. Every state
   between two calls is readable and valid (an archived project with fewer steps). The last call
   writes a small order, however many members the project has.
 - The upgrade runs in sections, none longer than 10 s; the large project spreads over several
@@ -275,6 +274,16 @@ Each case is: action → expected. "Plain order" means not through an operation.
   `cursor: "x"` → `projects.bad_params`. A first call with `cursor: "continue"` on a step whose
   step room holds a document lying only there → `projects.rooms_not_empty` naming it, nothing
   written. `removeProject` with `cursor: "check:<Q's ID>:0:"` → `projects.bad_params`.
+- C38c. The kernel's refusal for frozen items, not yet run: `removeStep` S1 with
+  `cursor: "continue"` while a frozen document is linked to S1 through `concerns` → refused
+  (`object.frozen`), nothing written (the dependencies of S1 still exist). The same for
+  `removeProject` with `cursor: "continue"` on an archived project with a frozen document linked
+  to one of its steps through `concerns` → refused, nothing written.
+- C38d. A step room holding 600 documents filed there that also lie in their own rooms:
+  `removeStep` takes several calls; the documents lose only their placement in the step room;
+  the step goes in the last call. Then `upgradeAccess` run again from 0.5.0 (or `repairAccess`)
+  for a project with a document linked only through `concerns` → it is not linked at
+  `attachments`.
 - C39. D3 attached to P through `concerns`, a frozen document attached to S1. `removeProject` P,
   `removeStep` S1 → both `projects.has_frozen_items` with the list; nothing written. A frozen
   item attached only through `attachments` does not hinder.
@@ -296,8 +305,8 @@ Each case is: action → expected. "Plain order" means not through an operation.
   Reopened: after the second call `owner` calls `reopenProject` with `status: previousStatus` → the
   next call with `cursor` gives `projects.removal_interrupted` and changes nothing; the project is
   open with fewer steps. A call without `cursor` starts over and archives again.
-- C43b. `removeProject` on a project with 60 steps; after the first `continue` call `mem` puts a
-  document of his own into the room of a remaining step, lying only there → the next call that
+- C43b. `removeProject` on a project with 60 steps; after the first `continue` call `tadmin` places a
+  document into the room of a remaining step, lying only there → the next call that
   reaches that step answers `projects.rooms_not_empty` naming it (with `room`) and writes nothing;
   the document is still there. On an archived project with such a document, a first call with
   `cursor: "continue"` gives the same and deletes nothing. A project with 120 members: the last

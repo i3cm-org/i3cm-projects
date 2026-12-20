@@ -120,8 +120,9 @@ heal by itself: an administrator repairs a project with `repairAccess`, and the 
 budget ([developer/operations.md](developer/operations.md#repairaccess),
 [developer/hooks.md](developer/hooks.md#deletes-and-the-upgrade)). A project or step can have a
 room outside `projects`, out of the module account's reach. It is left out and reported before
-anything of it is written, and the run goes on. The upgrade from 0.4.0 also links the items whose
-`concerns` named a project or step at its `attachments`, so that members keep reading them.
+anything of it is written, and the run goes on. The upgrade from a version before 0.5.0 also links
+the items whose `concerns` named a project or step at its `attachments`, once, so that members keep
+reading them.
 
 ## Removing in sections
 

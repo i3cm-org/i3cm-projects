@@ -73,6 +73,7 @@ placement anywhere stays, and `repairAccess` counts the item as stranded.
 polymorphic end `concerns`. A link at `concerns` places nothing any more. Both earlier updates
 no longer apply: the update of 2026-12-16 (the placement rules over `concerns`) and its second
 update of the same day (the own placement beside the rule's). Attaching goes only through
-`attachments` (or `fileItem`), always with the check of point 2. The upgrade from 0.4.0 links the
-items whose `concerns` named a project or step at its `attachments` once, as the module's account. `settleAttachments` places the item as the module's own placement and on
-unlink ends only that one.
+`attachments` (or `fileItem`), always with the check of point 2. The upgrade from a version before
+0.5.0 links the items whose `concerns` named a project or step at its `attachments` once, as the
+module's account; later upgrades and the repair do not. `settleAttachments` places the item as the
+module's own placement and on unlink ends only that one.

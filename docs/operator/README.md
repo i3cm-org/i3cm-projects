@@ -66,7 +66,7 @@ first and then the placement rules for the stock. The hook is **built** and unit
   tasks whose `concerns` names the project or one of its steps (conditions of the profiles). 0.5.0
   shares for reading only through `attachments`
   ([decision 0015](../decisions/0015-attachments-placed-only-by-the-module.md)). So that members
-  keep reading them, the hook links each such item at `attachments` of that project or step and
+  keep reading them, the upgrade from a version before 0.5.0 links each such item, once, at `attachments` of that project or step and
   places it in its read room (the module's own placement); `created` counts these links. After the
   upgrade a new link at `concerns` shares nothing: link the item at `attachments`, or use
   `fileItem`.

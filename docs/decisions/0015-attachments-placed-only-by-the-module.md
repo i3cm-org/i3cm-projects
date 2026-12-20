@@ -28,8 +28,9 @@ the other, and the repair counted the rule's placements apart.
 4. A link at `concerns` alone places nothing in a read room. It still says what an item is about,
    `fileItem` still makes it, and the removals still check frozen items linked through it, but it
    shares nothing for reading.
-5. The upgrade from 0.4.0 links every document and task whose `concerns` names a project or step
-   at `attachments` of that project or step, once, and places it in its read room. In 0.4.0 the
+5. The upgrade from a version before 0.5.0 links every document and task whose `concerns` names a
+   project or step at `attachments` of that project or step, once, and places it in its read room.
+   Later upgrades and the repair never do this. In 0.4.0 the
    members read these items through conditions of the profiles; so they keep reading them.
 
 ## Alternatives considered
@@ -51,7 +52,7 @@ the project or step, or call `fileItem` with write on the target. The repair no 
 link at `concerns` as keeping an item in a read room.
 
 Without point 5, members would lose read on the items 0.4.0 shared through `concerns`, because
-nothing places them any more. The upgrade keeps that reading by linking them at `attachments`
-once, as the module's account. A link at `concerns` made after the upgrade shares nothing; to share
+nothing places them any more. The upgrade from a version before 0.5.0 keeps that reading by
+linking them at `attachments` once, as the module's account. A link at `concerns` made after the upgrade shares nothing; to share
 such an item, link it at `attachments` or file it with `fileItem`. This holds for subtype or part
 items (a mail with a document part, for example) as well.

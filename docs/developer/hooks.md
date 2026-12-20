@@ -267,7 +267,7 @@ the counting of the module rooms stands (`scan`), the counts so far (`totals`) a
 group names, so a section run twice, or a run that starts over, ends in the same state.
 
 One broken project does not stop the upgrade. A project, step or dependency whose room, read room
-or own placement lies outside `projects` is out of the module account's reach: it can move and
+or own placement lies outside `projects` is out of the module account's reach: the account can move and
 remove only there, and the order would be refused with `rights.denied`. The hook checks this
 before writing anything of the project or step. It leaves it out with `projects.out_of_reach` in
 `failedItems` (`step` set for a step), together with the step's attachments, and goes on. The
@@ -297,10 +297,12 @@ rooms of deleted projects), `strandedItems` items only the module's account stil
 hook, the kernel applies the placement rules to the stock, which puts each step into its step room.
 
 In 0.4.0 the members of a project read the documents and tasks whose `concerns` named the project
-or one of its steps (conditions of the profiles). So that they keep reading them, the hook links
-each such item at `attachments` of that project or step and places it in its read room, a
+or one of its steps (conditions of the profiles). So that they keep reading them, the upgrade from a
+version before 0.5.0 (`from` of the lifecycle event) links each such item, once, at `attachments` of that project or step and places it in its read room, a
 placement of the module's own; `created` counts these links. After the upgrade a link at
 `concerns` alone shares nothing ([decision 0015](../decisions/0015-attachments-placed-only-by-the-module.md)).
+Later upgrades and `repairAccess` never link items this way. The hook reads the items of a project
+or step one at a time, so that a section reads a bounded amount however many there are.
 
 While the module syncs, the whole tenant answers `503 tenant.syncing`, not only the module's
 routes. A section has the kernel's limits (10 s, see

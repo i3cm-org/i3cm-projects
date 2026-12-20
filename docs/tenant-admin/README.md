@@ -123,7 +123,7 @@ shares nothing: it does not place the item in a read room
 ([decision 0015](../decisions/0015-attachments-placed-only-by-the-module.md)). An item of another
 type, such as a mail, that `fileItem` only links (answer `reason: "subtype"` or `"part"`) is not
 shared either; link it at `attachments` to share it. See [decision 0010](../decisions/0010-attaching-shares-only-what-the-caller-reads.md).
-The upgrade from 0.4.0 linked the items whose `concerns` named a project or step at its
+The upgrade from a version before 0.5.0 linked the items whose `concerns` named a project or step at its
 `attachments` once, so that members kept reading what they read in 0.4.0.
 
 ## Archived projects

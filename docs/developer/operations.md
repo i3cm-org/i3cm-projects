@@ -185,23 +185,30 @@ The cursor is no proof that the checks ran. Before a room is deleted, the call t
 reads the room again (one listing of up to 500 objects, and its child rooms). It refuses with
 `projects.rooms_not_empty` (`params.items`, `total`, `complete`, `room`) when something that is not
 part of the plan or of access lies only in rooms the removal deletes or in the project's own rooms,
-when a child room would stay behind, or when the room holds more than one listing
-(`complete: false`). What the same call moves out, or deletes with the room, counts as gone. So
-nothing is deleted that no check has seen, whatever the cursor says and whatever came into a room
-after the checks; the call writes nothing then. A new frozen item, or a `removeStep` cursor that
-skips the check for frozen items, meets the kernel itself: it refuses to delete a step or project
-that a frozen item points to (`object.frozen`), and the call fails without writing. Other things
-the kernel refuses meanwhile (a lock) fail the call without writing as well.
+or when a child room would stay behind. A room that holds more than one listing (500 objects) is
+not deleted yet. The calls first end its placements of what also lies elsewhere (as deleting the
+room would), as many as the write budget allows per call, until one listing holds the room. Only
+when nothing can be taken out does such a room refuse with `complete: false`.
 
-The kernel lists at most 500 child rooms of a room (`roomsMore` beyond). The checks look at those;
-a room with more is checked in full just before it is deleted, once the rooms of the project's
-steps are gone, and a room whose listing still has more is not deleted. `removeStep` moves the
-child rooms of its rooms 500 at a time.
+What the same call moves out, or deletes with the room, counts as gone. So nothing is deleted that
+no check has seen, whatever the cursor says and whatever came into a room after the checks. A call
+that refuses writes nothing. A new frozen item, or a `removeStep` cursor that skips the check for
+frozen items, meets the kernel itself: by its documentation it refuses to delete a step or project
+that a frozen item points to (`object.frozen`), and the call fails without writing. This has not
+yet run on a kernel (runtime check C38c). Other things the kernel refuses meanwhile (a lock) fail
+the call without writing as well.
+
+The kernel lists at most 500 child rooms of a room (`roomsMore` beyond) and offers no further page
+of them. The checks look at those. A room with more is checked in full just before it is deleted,
+once the rooms of the project's steps are gone, and a room whose listing still has more is not
+deleted. `removeStep` lists the child rooms of its rooms 500 at a time and moves as many as the
+budget allows per call. When none of those listed can be moved, it refuses with
+`projects.rooms_not_empty` (`complete: false`) instead of reading the same listing again.
 
 Both removals refuse with `projects.out_of_reach` (409) before their first write when a room they
 would delete hangs outside the module room `projects`, where the module's account cannot delete
-it: `removeProject` finds it during the checks, before it archives the project; `removeStep`
-checks at the start of every call.
+it. `removeProject` finds it during the checks, before it archives the project. `removeStep`
+checks it at the start of every call, before a call writes.
 
 ## `removeStep`
 
@@ -256,7 +263,9 @@ while it is taken down, and a caller who stops can give the project back its sta
 allows, by the ID of the steps, each with its dependencies, its group `lead` with its membership in
 `participants` (while the group exists, `guardDelete` refuses deleting the step), the step, its
 read room and its step room. Then the memberships of the group `members` are deleted, a page of 40
-per call. The last call deletes the group `participants` (while it exists, `guardDelete` refuses
+per call. From then on the members no longer reach the project: if it is reopened now, an
+administrator of projects (`projects:admin`) runs `repairAccess` for it to give them back their
+membership. The last call deletes the group `participants` (while it exists, `guardDelete` refuses
 deleting the project), the project, its read room and its project room; the other groups,
 memberships and assignments end with the rooms they lie in. `removedSteps` and `deletedRooms` count
 this call.
@@ -401,8 +410,9 @@ frozen and other items alike. The hook `settleAttachments` places the item in th
 placement of the module's own, and on unlink ends only that placement
 ([hooks.md](hooks.md#settleattachments)). A link at the item's own `concerns` alone places nothing
 in a read room ([decision 0015](../decisions/0015-attachments-placed-only-by-the-module.md)). The
-upgrade from 0.4.0 links the items whose `concerns` named a project or step at its `attachments`
-once, so that what members read in 0.4.0 stays shared ([upgradeAccess](hooks.md#upgradeaccess)).
+upgrade from a version before 0.5.0 links the items whose `concerns` named a project or step at
+its `attachments` once, so that what members read in 0.4.0 stays shared
+([the upgrade](hooks.md#deletes-and-the-upgrade)). Later upgrades and the repair never do this.
 
 A step can be given attachments only once it has its read room, that is once it is linked to its
 project; an earlier operation of the same order is enough, since the hooks run after each
@@ -423,10 +433,10 @@ Every error carries a `hint` in English with the next step.
 | `projects.unknown_operation` | 400 | no such operation |
 | `projects.not_permitted` | 404 | the caller may not do this; also for a project that is archived in `moveStep`, a change of a dependency without write on its project, moving a step between projects without write on both, attaching an item the caller cannot read in full, a new project that does not name the caller or one of its groups as manager (the manager rule), `reopenProject` or `removeProject` by someone outside the project's group `manager` without `projects:admin` at the project, and a link or unlink at `projectMembers`, `projectManager` or `stepLead` by someone who may not appoint there (`params.art` is `appoint`, `params.end` names the end) |
 | `projects.dependency_exists` | 409 | the two steps are already linked |
-| `projects.rooms_not_empty` | 409 | `removeStep` or `removeProject`: something that is not part of the plan lies only in the rooms the removal deletes or in the project's rooms, or a room to delete holds a child room or more than one listing; `params.items` (at most 50), `params.total`, `params.complete`, and `params.room` when found just before deleting a room. With `complete: false`, `total` counts only what was found so far |
+| `projects.rooms_not_empty` | 409 | `removeStep` or `removeProject`: something that is not part of the plan lies only in the rooms the removal deletes or in the project's rooms, or a room to delete holds a child room or more than one listing; `params.items` (at most 50), `params.total`, `params.complete`, and `params.room` when found just before deleting a room. With `complete: false`, `total` counts only what was found so far. For `removeStep`: call it again without `cursor`, which moves out what came into the step's rooms |
 | `projects.no_read_room` | 409 | an item is linked at `attachments` of a step or project that has no read room yet. A new step: link it to its project first (an earlier operation of the same order is enough). A project, or a step from before read rooms: an administrator runs `repairAccess` for the project |
 | `projects.out_of_reach` | 409 | a room or own placement of the project or step lies outside the module room `projects`. In `repairAccess` and the upgrade it appears as `errorId` in `failedItems`, and the run goes on; `removeStep` and `removeProject` answer with it before their first write (`params.project`, `step`, `id`, `room`). The tenant administrator hangs the room back, then an administrator of projects runs `repairAccess` or removes again |
-| `projects.removal_interrupted` | 409 | `removeProject` was called with `cursor`, but the project is no longer archived (someone reopened it); start again without `cursor` |
+| `projects.removal_interrupted` | 409 | `removeProject` was called with `cursor: "continue"`, but the project is not archived: someone reopened it, or it was never archived by this removal; start again without `cursor` |
 | `version.changed` | 409 | the first call of `removeStep` or `removeProject` found an object of `expectVersions` changed; `params.id`, `expected`, `current` |
 | `projects.upgrade_failed` | 400 | the upgrade hook stopped at a project: `params.project`, `params.step`, `params.position`, the original `params.errorId` and the whole error in `params.cause` |
 | `projects.has_frozen_items` | 409 | `removeStep` or `removeProject`: frozen items are attached through `concerns` to the step, or to the project or one of its steps; `params.items` (at most 50, each `{id, holder}`), `params.total`, `params.complete` (whether every holder was checked; with `false`, `total` counts only what was found so far) |
