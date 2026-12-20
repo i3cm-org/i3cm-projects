@@ -21,8 +21,8 @@ and `ui/`.
 | `projects-logic` | `ops/logic/` | operations and hooks in plain Rust behind a small host trait; all unit tests live here |
 | `projects-ops` | `ops/component/` | the WebAssembly component (`cdylib`) that implements the trait with the kernel's WIT world; builds only for `wasm32-wasip2` |
 
-`ops/wit/` holds a copy of the kernel's WIT world `i3cm:module` 0.11.0 from kernel v0.12.6, and
-CI checks against the kernel v0.12.6.
+`ops/wit/` holds a copy of the kernel's WIT world `i3cm:module` 0.11.0 from kernel v0.12.6 (kernel v0.12.8 still loads it), and
+CI checks against the kernel v0.12.8.
 
 ## Testing
 

@@ -22,7 +22,7 @@ jobs:
       # typecat needs the packages of the required modules tasks and dms; switch it on once
       # they are published (module-deps)
       typecat: false
-      kernel-ref: v0.12.6
+      kernel-ref: v0.12.8
       # the tests of the browser code run on Node against the frame of the checked-out base
       lint-command: I3CM_BASE="$PWD/.i3cm-kernel" node --import ./ui-tests/setup.mjs --test ui-tests/*.test.mjs
       # the component crate only builds for wasm32-wasip2; the logic crate holds the tests
