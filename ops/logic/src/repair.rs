@@ -1003,6 +1003,93 @@ fn next_after(ids: &[String], after: Option<&str>) -> Option<String> {
         .cloned()
 }
 
+/// Where the attachments of a holder stand after one unit.
+enum AttachStep {
+    /// The budget is spent: the same unit again in the next section.
+    Stop,
+    /// Go on at this place: `<end>.<offset>`.
+    Next(String),
+    /// Every item is seen.
+    Done,
+}
+
+/// The ends whose items go into a holder's read room: `attachments`, and with `relink` (the upgrade
+/// from a version before 0.5.0) also the items linked through `concerns`.
+const ATTACH_ENDS: [&str; 3] = ["attachments", "documents", "relatedTasks"];
+
+/// One item of a holder's attachments at `at` (`<end>.<offset>`, the start when `None`), read one
+/// at a time so that a section reads a bounded amount however many items there are: the item is
+/// placed in `read`, and an item linked only through `concerns` is linked at `attachments` first
+/// (`relink` only). Nothing without a read room.
+fn attach_unit(
+    rec: &mut Rec,
+    holder: &str,
+    read: Option<&str>,
+    at: Option<&str>,
+    relink: bool,
+) -> Result<AttachStep, String> {
+    let Some(read) = read else {
+        return Ok(AttachStep::Done);
+    };
+    let (mut k, mut n) = at
+        .and_then(|a| a.split_once('.'))
+        .and_then(|(k, n)| Some((k.parse::<usize>().ok()?, n.parse::<u32>().ok()?)))
+        .unwrap_or((0, 0));
+    let ends = if relink { ATTACH_ENDS.len() } else { 1 };
+    loop {
+        if k >= ends {
+            return Ok(AttachStep::Done);
+        }
+        let page = if dry_id(holder) {
+            vec![]
+        } else {
+            rec.read()?;
+            rec.sys.ends(holder, ATTACH_ENDS[k], n, 1)?
+        };
+        let Some(item) = page.into_iter().next() else {
+            (k, n) = (k + 1, 0);
+            continue;
+        };
+        if !rec.unit(|rec| {
+            if k > 0 && !attached_to(rec, &item, holder)? {
+                attach_concerned(rec, holder, &item)?;
+            }
+            ensure_placed(rec, &item, read)
+        })? {
+            return Ok(AttachStep::Stop);
+        }
+        return Ok(AttachStep::Next(format!("{k}.{}", n + 1)));
+    }
+}
+
+/// Whether `item` is linked at `attachments` of `holder`, read from the item's side.
+fn attached_to(rec: &mut Rec, item: &str, holder: &str) -> Result<bool, String> {
+    for end in ["attachedToProjects", "attachedToSteps"] {
+        if rec.ends(item, end)?.iter().any(|h| h == holder) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the version an upgrade comes from is older than 0.5.0; `false` when it is missing or
+/// cannot be read.
+fn from_before_050(from: Option<&str>) -> bool {
+    let Some(from) = from else {
+        return false;
+    };
+    let mut it = from.trim_start_matches('v').split('.');
+    let (Some(major), Some(minor)) = (
+        it.next().and_then(|x| x.parse::<u64>().ok()),
+        it.next()
+            .and_then(|x| x.split(['-', '+']).next())
+            .and_then(|x| x.parse::<u64>().ok()),
+    ) else {
+        return false;
+    };
+    (major, minor) < (0, 5)
+}
+
 /// One project in full, from `pos` on, unit by unit, until the budget stops it. Returns where it
 /// stands if not done. With `legacy` the counting also counts what 0.4.0 filed into the project's
 /// working rooms.
@@ -1011,32 +1098,11 @@ fn reconcile_project(
     id: &str,
     pos: Pos,
     legacy: bool,
+    relink: bool,
 ) -> Result<Option<Pos>, String> {
     let mut pos = pos;
     let mut ctx: Option<Ctx> = None;
     let mut steps: Option<Vec<String>> = None;
-    // the attachments of the project or step in progress, read once per call: the items and those
-    // of them linked at `attachments`; with `legacy` also the items linked through `concerns`
-    type Listed = (Vec<String>, BTreeSet<String>);
-    let mut listed: Option<(String, Listed)> = None;
-    let mut attached = |rec: &mut Rec, holder: &str| -> Result<Listed, String> {
-        if let Some((h, l)) = &listed
-            && h == holder
-        {
-            return Ok(l.clone());
-        }
-        let linked: BTreeSet<String> = rec.ends(holder, "attachments")?.into_iter().collect();
-        let mut items: Vec<String> = linked.iter().cloned().collect();
-        if legacy {
-            for end in ["documents", "relatedTasks"] {
-                items.extend(rec.ends(holder, end)?);
-            }
-            items.sort_unstable();
-            items.dedup();
-        }
-        listed = Some((holder.to_string(), (items.clone(), linked.clone())));
-        Ok((items, linked))
-    };
     loop {
         rec.at = pos.encode().unwrap_or_else(|| "core".into());
         rec.at_step = match &pos {
@@ -1073,22 +1139,12 @@ fn reconcile_project(
                 ctx = Some(c);
                 Pos::Attach(None)
             }
-            Pos::Attach(after) => {
-                let (items, linked) = attached(rec, id)?;
-                match next_after(&items, after.as_deref()) {
-                    None => Pos::Steps(None),
-                    Some(item) => {
-                        let read = ctx.as_ref().map(|c| c.read.clone()).unwrap_or_default();
-                        if !rec.unit(|rec| {
-                            if !linked.contains(&item) {
-                                attach_concerned(rec, id, &item)?;
-                            }
-                            ensure_placed(rec, &item, &read)
-                        })? {
-                            return Ok(Some(pos));
-                        }
-                        Pos::Attach(Some(item))
-                    }
+            Pos::Attach(at) => {
+                let read = ctx.as_ref().map(|c| c.read.clone()).unwrap_or_default();
+                match attach_unit(rec, id, Some(&read), at.as_deref(), relink)? {
+                    AttachStep::Stop => return Ok(Some(pos)),
+                    AttachStep::Next(at) => Pos::Attach(Some(at)),
+                    AttachStep::Done => Pos::Steps(None),
                 }
             }
             Pos::Steps(after) => {
@@ -1119,25 +1175,12 @@ fn reconcile_project(
                     }
                 }
             }
-            Pos::StepAttach(step, after) => {
+            Pos::StepAttach(step, at) => {
                 let read = rec.view(step)?.and_then(|v| one_ref(&v, "attachedRoom"));
-                let (items, linked) = match &read {
-                    Some(_) => attached(rec, step)?,
-                    None => (vec![], BTreeSet::new()),
-                };
-                match (next_after(&items, after.as_deref()), read) {
-                    (Some(item), Some(read)) => {
-                        if !rec.unit(|rec| {
-                            if !linked.contains(&item) {
-                                attach_concerned(rec, step, &item)?;
-                            }
-                            ensure_placed(rec, &item, &read)
-                        })? {
-                            return Ok(Some(pos));
-                        }
-                        Pos::StepAttach(step.clone(), Some(item))
-                    }
-                    _ => Pos::Steps(Some(step.clone())),
+                match attach_unit(rec, step, read.as_deref(), at.as_deref(), relink)? {
+                    AttachStep::Stop => return Ok(Some(pos)),
+                    AttachStep::Next(at) => Pos::StepAttach(step.clone(), Some(at)),
+                    AttachStep::Done => Pos::Steps(Some(step.clone())),
                 }
             }
             Pos::Clean(offset) => {
@@ -1533,7 +1576,7 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Err(bad_cursor());
     }
     let mut rec = Rec::new(sys.as_ref(), count);
-    let next = reconcile_project(&mut rec, project, pos, false)?;
+    let next = reconcile_project(&mut rec, project, pos, false, false)?;
     let mut out = answer(&rec, &REPAIR_KEYS);
     out.insert("done".into(), json!(next.is_none()));
     out.insert("cursor".into(), json!(next.and_then(|p| p.encode())));
@@ -1640,6 +1683,9 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
         boxed.as_ref()
     };
     let state = &params["state"];
+    // only the upgrade from a version before 0.5.0 links what `concerns` names at `attachments`:
+    // there read came from `concerns`; later the check of who shares an item holds
+    let relink = from_before_050(params["from"].as_str());
     let mut rec = Rec::new(sys, false);
     rec.n = Counts::from_json(&state["totals"]);
     rec.failed = state["failedItems"].as_array().cloned().unwrap_or_default();
@@ -1688,7 +1734,7 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
             }
         };
         let pos = Pos::decode(position.as_deref()).unwrap_or(Pos::Core);
-        match reconcile_project(&mut rec, &project, pos, true) {
+        match reconcile_project(&mut rec, &project, pos, true, relink) {
             Ok(Some(p)) => {
                 return Ok(more(&rec, &after, Some(&project), p.encode(), None));
             }

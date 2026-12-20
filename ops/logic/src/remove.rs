@@ -489,11 +489,15 @@ fn need_reach(
 }
 
 /// Just before `room` is deleted: what lies in it directly goes with it. Refuses with
-/// `projects.rooms_not_empty` when something that is not part of the plan or of access lies only in
-/// rooms that go now (`gone_rooms`) or are the project's own (`own`), when a child room would stay
-/// behind, or when the room holds more than one page (then `complete` is `false`). Objects and
-/// rooms in `gone` are deleted or moved out in the same order. So nothing is deleted that no check has seen, whatever the cursor
-/// said and whatever came into the room since the checks.
+/// `projects.rooms_not_empty` when something that is not part of the plan or of access lies only
+/// in rooms that go now (`gone_rooms`) or are the project's own (`own`), or when a child room would
+/// stay behind. Objects and rooms in `gone` are deleted or moved out in the same order. So nothing is
+/// deleted that no check has seen, whatever the cursor said and whatever came into the room since
+/// the checks. Objects that also lie elsewhere only lose their placement here. A room that holds
+/// more than one listing is not deleted yet: the answer is then the operations that end the
+/// placements here of up to `max` such objects (as the room's deletion would), and the room
+/// shrinks call by call until one listing holds it; an empty answer means the room may go now.
+/// When nothing can be taken out of an oversize room, it is refused (`complete: false`).
 fn clear_before_delete(
     sys: &dyn Host,
     room: &str,
@@ -501,11 +505,15 @@ fn clear_before_delete(
     gone: &BTreeSet<String>,
     own: &mut dyn FnMut(&str) -> Result<bool, String>,
     hint: &str,
-) -> Result<(), String> {
+    max: usize,
+) -> Result<Vec<Value>, String> {
     let page = sys.room_children(room, CLEAR_PAGE, "")?;
     let more = page["next"].as_str().is_some_and(|n| !n.is_empty()) || page["roomsMore"] == true;
-    let mut found = vec![];
+    let (mut found, mut removes) = (vec![], vec![]);
     for obj in page["objects"].as_array().into_iter().flatten() {
+        if removes.len() >= max.max(1) {
+            break;
+        }
         let Some(id) = obj["id"].as_str() else {
             continue;
         };
@@ -527,6 +535,8 @@ fn clear_before_delete(
         }
         if only_here {
             found.push(id.to_string());
+        } else if more && own_rooms(&v).iter().any(|r| r == room) {
+            removes.push(json!({ "op": "remove", "id": id, "room": room }));
         }
     }
     found.extend(
@@ -534,8 +544,8 @@ fn clear_before_delete(
             .into_iter()
             .filter(|c| !gone_rooms.contains(c) && !gone.contains(c)),
     );
-    if found.is_empty() && !more {
-        return Ok(());
+    if found.is_empty() && (!more || !removes.is_empty()) {
+        return Ok(if more { removes } else { vec![] });
     }
     let total = found.len();
     found.truncate(MAX_LISTED);
@@ -547,10 +557,15 @@ fn clear_before_delete(
     ))
 }
 
-/// The memberships of a group `lead` (in `participants`): they lie in the project room and are
-/// deleted with the group.
+/// The writes a call may still spend, at least one.
+fn left(spend: &Spend) -> usize {
+    BUDGET.saturating_sub(spend.spent).max(1)
+}
+
+/// The memberships of a group `lead` (in `participants` and wherever else it belongs): they are
+/// deleted with the group. Read page by page.
 fn lead_memberships(sys: &dyn Host, lead: &str) -> Result<Vec<String>, String> {
-    sys.ends(lead, "groupMemberships", 0, 10)
+    all_ends(sys, lead, "groupMemberships")
 }
 
 /// Runs the checks from `holder`, `stage`, `at` on over `holders` (in this order; a holder that is
@@ -795,6 +810,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             if at.is_empty() {
                 // child rooms come with the first page (at most 500); one moved is no child any
                 // more, so a page read again lists the next ones
+                let mut moved_here = 0;
                 for child in room_ids(&page, "rooms")
                     .into_iter()
                     .filter(|c| !own.contains(c))
@@ -806,8 +822,18 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     ops.push(json!({ "op": "move", "id": child, "room": to }));
                     gone.insert(child);
                     moved += 1;
+                    moved_here += 1;
                 }
                 if !full && page["roomsMore"] == true {
+                    if moved_here == 0 {
+                        // nothing listed can go, so a listing read again would show the same
+                        return Err(error(
+                            "projects.rooms_not_empty",
+                            "the step's room holds more child rooms than one listing shows, and none of those listed can be moved",
+                            json!({ "items": [], "total": 0, "complete": false, "room": room }),
+                            "move the child rooms out of the step's room first",
+                        ));
+                    }
                     full = true;
                 }
             }
@@ -872,6 +898,27 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             removed += 1;
         }
     }
+    // a step room too full to be read at once is emptied of what lies elsewhere as well first
+    let mut clearing = vec![];
+    if complete {
+        for r in &step_rooms {
+            clearing.extend(clear_before_delete(
+                &sys,
+                r,
+                &own,
+                &gone,
+                &mut |_| Ok(false),
+                "something came into the step's rooms after it was moved out: call removeStep again without cursor",
+                left(&spend),
+            )?);
+        }
+    }
+    if !clearing.is_empty() {
+        spend.take(clearing.len());
+        moved += clearing.len();
+        ops.extend(clearing);
+        complete = false;
+    }
     let last = complete && {
         let leads = all_ends(&sys, id, "stepLead")?.len();
         spend.take(STEP_COST + PER_MEMBER * leads)
@@ -888,16 +935,6 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             gone.insert(lead);
         }
         tail.push(json!({ "op": "delete", "id": id }));
-        for r in &step_rooms {
-            clear_before_delete(
-                &sys,
-                r,
-                &own,
-                &gone,
-                &mut |_| Ok(false),
-                "something came into the step's rooms after it was moved out: call removeStep again without cursor",
-            )?;
-        }
         written.push(id.to_string());
         ops.extend(tail);
         ops.extend(
@@ -1091,8 +1128,34 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
             ops.push(json!({ "op": "delete", "id": d }));
             deps_gone.insert(d);
         }
+        if !complete {
+            break;
+        }
+        // the rooms read again before anything of the step goes; one too full to be read at once
+        // is emptied of what lies elsewhere as well first
+        let gone_rooms: BTreeSet<String> = rooms.iter().cloned().collect();
+        let mut seen = gone.clone();
+        seen.extend(deps_gone.iter().cloned());
+        let mut clearing = vec![];
+        for r in &rooms {
+            clearing.extend(clear_before_delete(
+                &sys,
+                r,
+                &gone_rooms,
+                &seen,
+                &mut |x| checker.is_own_room(x),
+                hint,
+                left(&spend),
+            )?);
+        }
+        if !clearing.is_empty() {
+            spend.take(clearing.len());
+            ops.extend(clearing);
+            complete = false;
+            break;
+        }
         let leads = all_ends(&sys, step, "stepLead")?.len();
-        if !complete || !spend.take(STEP_COST + PER_MEMBER * leads) {
+        if !spend.take(STEP_COST + PER_MEMBER * leads) {
             complete = false;
             break;
         }
@@ -1106,17 +1169,7 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
             gone.insert(lead);
         }
         step_ops.push(json!({ "op": "delete", "id": step }));
-        gone.extend(deps_gone.iter().cloned());
-        let gone_rooms: BTreeSet<String> = rooms.iter().cloned().collect();
         for r in &rooms {
-            clear_before_delete(
-                &sys,
-                r,
-                &gone_rooms,
-                &gone,
-                &mut |x| checker.is_own_room(x),
-                hint,
-            )?;
             step_ops.push(json!({ "op": "delete", "id": r }));
             deleted_rooms.push(r.clone());
         }
@@ -1139,6 +1192,32 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
             }
         }
     }
+    // the rooms of the steps deleted in this order are child rooms that go as well
+    let gone_rooms: BTreeSet<String> = project_rooms
+        .iter()
+        .chain(&deleted_rooms)
+        .cloned()
+        .collect();
+    if last {
+        let gone = BTreeSet::from([id.to_string()]);
+        let mut clearing = vec![];
+        for r in &project_rooms {
+            clearing.extend(clear_before_delete(
+                &sys,
+                r,
+                &gone_rooms,
+                &gone,
+                &mut |x| checker.is_own_room(x),
+                hint,
+                left(&spend),
+            )?);
+        }
+        if !clearing.is_empty() {
+            spend.take(clearing.len());
+            ops.extend(clearing);
+            last = false;
+        }
+    }
     let last = last && {
         let managers = all_ends(&sys, id, "projectManager")?.len();
         spend.take(PROJECT_COST + PER_MEMBER * managers)
@@ -1150,25 +1229,10 @@ pub fn remove_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
             ops.push(json!({ "op": "delete", "id": g }));
         }
         ops.push(json!({ "op": "delete", "id": id }));
-        // the rooms of the steps deleted in this order are child rooms that go as well
-        let gone_rooms: BTreeSet<String> = project_rooms
-            .iter()
-            .chain(&deleted_rooms)
-            .cloned()
-            .collect();
-        let gone = BTreeSet::from([id.to_string()]);
         for r in one_ref(&project, "attachedRoom")
             .into_iter()
             .chain(one_ref(&project, "room"))
         {
-            clear_before_delete(
-                &sys,
-                &r,
-                &gone_rooms,
-                &gone,
-                &mut |x| checker.is_own_room(x),
-                hint,
-            )?;
             ops.push(json!({ "op": "delete", "id": r }));
             deleted_rooms.push(r);
         }

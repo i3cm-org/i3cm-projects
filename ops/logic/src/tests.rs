@@ -152,6 +152,8 @@ struct State {
     reads: usize,
     /// Most child rooms `room_children` lists (the kernel: 500), `roomsMore` beyond.
     rooms_cap: Option<usize>,
+    /// Most objects one page of `room_children` holds, whatever the limit asked (the kernel: 500).
+    objects_cap: Option<usize>,
 }
 
 impl State {
@@ -1092,7 +1094,7 @@ impl Host for Handle<'_> {
                 json!({ "id": id, "types": types })
             })
             .collect();
-        let limit = limit.max(1) as usize;
+        let limit = (limit.max(1) as usize).min(s.objects_cap.unwrap_or(usize::MAX));
         let next = (all.len() > limit).then(|| all[limit - 1]["id"].clone());
         let objects: Vec<Value> = all.into_iter().take(limit).collect();
         let mut rooms: Vec<Value> = if cursor.is_empty() {
@@ -4346,8 +4348,12 @@ fn a_repair_cursor_stays_in_its_project() {
 
 /// Runs the upgrade to its end, or to the error that ends it.
 fn upgrade_result(f: &Fake) -> Result<Value, String> {
-    let mut params =
-        json!({ "on": "upgrade", "module": "projects", "from": "0.4.0", "to": "0.5.0" });
+    upgrade_from(f, "0.4.0", "0.5.0")
+}
+
+/// Runs the upgrade from `from` to `to` to its end.
+fn upgrade_from(f: &Fake, from: &str, to: &str) -> Result<Value, String> {
+    let mut params = json!({ "on": "upgrade", "module": "projects", "from": from, "to": to });
     for section in 0..1000 {
         let out = dispatch(&f.caller(), "upgradeAccess", &params)?;
         if out["more"] != true {
@@ -4937,4 +4943,60 @@ fn the_upgrade_links_what_concerns_a_project_or_step_at_its_attachments() {
     let n = f.orders().len();
     repair(&f, json!({ "project": "q" })).unwrap();
     assert_eq!(f.orders().len(), n);
+}
+
+#[test]
+fn a_later_upgrade_does_not_turn_concerns_links_into_attachments() {
+    let f = Fake::new();
+    stock_040(&f);
+    upgrade_result(&f).unwrap();
+    f.put(
+        "minutes",
+        obj(DOCUMENT, "room-dms", json!({ "title": "Minutes" })),
+    );
+    f.concern("minutes", "q");
+    upgrade_from(&f, "0.5.0", "0.5.1").unwrap();
+    assert!(f.refs("q", "attachments").is_empty());
+    assert_eq!(f.placed("minutes"), vec!["room-dms"]);
+}
+
+#[test]
+fn a_step_room_with_more_than_one_listing_is_emptied_of_what_lies_elsewhere_then_deleted() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    for i in 0..12 {
+        let d = format!("filed{i:02}");
+        f.put(&d, obj(DOCUMENT, "room-dms", json!({ "title": d })));
+        f.place(&d, "room-s1");
+    }
+    f.state.borrow_mut().objects_cap = Some(5);
+    let answers = until_done(&f, "removeStep", json!({ "id": "s1" }), 0);
+    assert!(answers.len() > 1);
+    assert!(!f.exists("s1") && !f.exists("room-s1"));
+    for i in 0..12 {
+        assert_eq!(f.placed(&format!("filed{i:02}")), vec!["room-dms"]);
+    }
+    // one that lies only there among them is refused, and nothing of it is lost
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    for i in 0..12 {
+        let d = format!("filed{i:02}");
+        f.put(&d, obj(DOCUMENT, "room-dms", json!({ "title": d })));
+        f.place(&d, "room-s1");
+    }
+    f.put(
+        "zz-only",
+        obj(DOCUMENT, "room-s1", json!({ "title": "Only here" })),
+    );
+    f.state.borrow_mut().objects_cap = Some(5);
+    // skipping the move: the item that lies only there is found once the room has shrunk
+    let mut params = json!({ "id": "s1", "cursor": "continue" });
+    let e = loop {
+        match dispatch(&f.caller(), "removeStep", &params) {
+            Ok(out) => params["cursor"] = out["cursor"].clone(),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(error_id(&e), "projects.rooms_not_empty");
+    assert!(f.exists("zz-only") && f.exists("s1"));
 }
