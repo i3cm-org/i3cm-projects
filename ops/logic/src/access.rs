@@ -793,9 +793,12 @@ pub(crate) fn check_appoint(
 
 /// Hook `guardDelete` (phase `before`, delete of a project or step). A project is never deleted:
 /// it is archived instead, and the delete is refused for everyone, an administrator of projects and
-/// the module's own account included (`projects.not_deletable`). A step is refused while its group
-/// `lead` exists: `removeStep` deletes that group first; anyone else deleting past it would leave
-/// rooms, groups and assignments without their step.
+/// the module's own account included (`projects.not_deletable`). A step is deleted only by the
+/// module's account (in `removeStep`), and only once its group `lead` is gone: `removeStep` deletes
+/// that group first. Anyone else deleting a step directly, also one that has no group (a project of
+/// an earlier build, one that needs repair, a step between two calls of `removeStep`), would leave
+/// rooms, groups, assignments and dependencies without their step; the manager and administrators
+/// of projects hold `delete` on steps only for the operation's check.
 pub fn guard_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     match params["type"].as_str() {
@@ -812,7 +815,7 @@ pub fn guard_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         Some(STEP) => {
             let sys = host.system()?;
-            if find_group(sys.as_ref(), id, LEAD)?.is_some() {
+            if host.me() != sys.me() || find_group(sys.as_ref(), id, LEAD)?.is_some() {
                 return Err(error(
                     "projects.use_operation",
                     "steps are deleted through the module's operation",

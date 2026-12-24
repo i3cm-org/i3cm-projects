@@ -206,7 +206,8 @@ export const placements = [
  *   projects:manager, projects:member and projects:contributor into the catalog, by key, once.
  * - projectState (data source): progress() and state() of a project, computed from its steps and
  *   its state types; nothing stores them.
- * - repairAccess (projects:admin, proven by `create` on RoleKind in `projects/roles`): full reconciliation of a project's rooms, groups,
+ * - repairAccess (projects:admin, proven by `create` on RoleKind in `projects/roles`, or for one
+ *   project by projects:admin assigned at its room or above): full reconciliation of a project's rooms, groups,
  *   memberships, assignments and placements in sections, or counts what it would change; without a
  *   project it counts across the tenant. It creates assignments and memberships through `system`.
  * Hook handlers (hookOnly):
@@ -249,8 +250,11 @@ export const placements = [
  *   never directly, also not by its manager or an administrator, who hold `freeze` for the
  *   operation's check; a party, step, dependency, folder or entry only with its project; a role of
  *   the catalog never.
- * - guardDelete refuses deleting a project, for everyone, a step past removeStep, and a party that
- *   still names someone in a role with access (unlink `who` first, in the same order).
+ * - guardDelete refuses deleting a project, for everyone, a step by anyone but the module's account
+ *   (removeStep), and a party that still names someone in a role with access (unlink `who` first,
+ *   in the same order). guardFolder refuses deleting a folder by anyone but the module's account
+ *   (removeFolder). The manager and administrators hold `delete` on steps and folders only for the
+ *   check of these operations.
  * - upgradeAccess (lifecycle upgrade): full reconciliation of every project, in sections.
  */
 export const operations: OperationDef[] = [

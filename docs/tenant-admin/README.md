@@ -132,7 +132,8 @@ for a right of a profile, and an agent a person invited holds it only through a 
 person's assignment. With a copy of `admin` such an agent closes, reopens and resumes archived
 projects, removes steps and folders and repairs access (it stops where the repair would create an
 assignment or membership); an agent of a manager holds none of these, since the manager's profile
-comes from a group. `closeProject` (the manager or `admin`, who hold `freeze`) closes an archived project for good: it is
+comes from a group. A tenant administrator whose `base:admin` holds `freeze` on every type closes
+projects as well, deliberately. `closeProject` (the manager or `admin`, who hold `freeze`) closes an archived project for good: it is
 frozen with its parts and shows the state of that moment; work goes on in a copy. Nothing else
 freezes a project; while it needs repair it is not closed. Access to a closed project ends
 through its groups, which you keep: a membership or assignment you end there stays ended, since
@@ -198,7 +199,8 @@ included. Documents, mails and tasks in a project are deleted on their own.
 The module keeps groups and assignments in step with each change, but it does not notice changes
 made past it: a group deleted or moved by hand, a room hung elsewhere, a membership added directly.
 A holder of `projects:admin` (without a mask; the operation asks for its right to keep the catalog
-of roles) finds and repairs such drift with the operation `repairAccess`:
+of roles, or, for one project, for `projects:admin` assigned at the project's room or above)
+finds and repairs such drift with the operation `repairAccess`:
 
 - `{}`: counts only, across the tenant, in sections (pass the answer's `cursor` until `done`, and
   add up the counts): the projects without their group `participants` (`withoutParticipants`, the

@@ -603,8 +603,8 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   `rights.denied`. Nothing is frozen afterwards.
 - C108. Work still to do: P3 archived with `NeedsRepair` attached; `closeProject` by its manager →
   `object.no_freeze` (`params.type` `projects:NeedsRepair`); by `mem` → `projects.not_permitted`;
-  after detaching it → works. A 0.5.0
-  project with a deprecated `status`, archived → `projects.not_converted`. `repairAccess` on P2 →
+  after detaching it → works. A 0.5.0 project with a deprecated `status`, archived →
+  `projects.not_converted`. `repairAccess` on P2 →
   works and changes no link of P2 (report what it counts). After `tadmin` ended `ann`'s membership
   in P2's group `members` by hand, `repairAccess` on P2 → `created: 0`, and the membership stays
   ended.
@@ -620,7 +620,13 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   that is not archived → both work; `mem` calling them → `projects.not_permitted`; `owner` calling
   them on an archived project → `projects.not_permitted` (the block names `delete`), `padmin`, who
   takes no part, → works for `removeStep`, `projects.not_permitted` for `removeFolder` (not in an
-  archived project).
+  archived project). `owner` deletes a step of P5 and a folder of P5 by plain order (also after
+  `tadmin` deleted the step's group `lead` or unlinked the folder's room by hand) →
+  `projects.use_operation`. Fixed rooms: report `may` for `create@projects:RoleKind` in
+  `projects/roles` (through `repairAccess` without a project) for the `padmin` agent's copy of
+  `projects:admin` and for a person holding `projects:admin` only at P5's project room; the latter
+  repairs P5 (`repairAccess` with `project`) and gets `projects.not_permitted` without a project.
+  `tadmin` (`base:admin`) closes an archived project through `closeProject` → works (deliberate).
 
 ### Package and user interface
 

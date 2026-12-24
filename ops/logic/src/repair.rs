@@ -25,9 +25,9 @@
 
 use super::*;
 use access::{
-    GENERAL, GROUP, MANAGER, MEMBERS, MODULE_PROFILES, PROFILE_ARCHIVED, PROFILE_ATTACHED_READER,
-    PROFILE_LEAD, PROFILE_MANAGER, PROFILE_MEMBER, PROFILE_PLAN_READER, assignment_ops,
-    assignments, group_name, membership_ops, memberships,
+    GENERAL, GROUP, MANAGER, MEMBERS, MODULE_PROFILES, PROFILE_ADMIN, PROFILE_ARCHIVED,
+    PROFILE_ATTACHED_READER, PROFILE_LEAD, PROFILE_MANAGER, PROFILE_MEMBER, PROFILE_PLAN_READER,
+    assignment_ops, assignments, carriers_of, group_name, holds_at, membership_ops, memberships,
 };
 use remove::is_plan_or_access;
 use std::collections::BTreeMap;
@@ -1628,7 +1628,10 @@ fn located(e: &str, rec: &Rec, project: &str) -> String {
 /// projects:admin holds it, an agent a person invited only through a copy of that person's
 /// projects:admin. Keeping the tenant's roles is what the access of every project follows from;
 /// the right lies outside every project room, so the block of an archived project does not stop
-/// it, and it is asked the same way with or without a project. Without it `projects.not_permitted`.
+/// it, and it is asked the same way with or without a project. For one project it also passes a
+/// holder of projects:admin assigned, without a mask, at the project's room or a room above it (an
+/// administrator of that project only, whose fixed rooms may not reach `projects/roles`). Without
+/// either `projects.not_permitted`.
 /// The kernel refuses module code acting for an invited agent to create assignments, memberships
 /// or tokens (`grant.reserved`): such an agent counts and ends, but a call that would create one
 /// stops with that error.
@@ -1676,7 +1679,11 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // the caller must see the project
     get_kind(host, project, PROJECT, "project")?;
     if !admin {
-        return Err(not_admin(Some(project)));
+        let carriers = carriers_of(sys.as_ref(), &host.me())?;
+        let room = one_ref(&sys.get(project)?, "room");
+        if room.is_none() || !holds_at(sys.as_ref(), &carriers, PROFILE_ADMIN, room)? {
+            return Err(not_admin(Some(project)));
+        }
     }
     let pos = Pos::decode(cursor).ok_or_else(bad_cursor)?;
     if !check_cursor(sys.as_ref(), project, &pos)? {

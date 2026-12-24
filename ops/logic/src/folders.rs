@@ -447,8 +447,9 @@ pub(crate) fn settle_folder_change(
 }
 
 /// Hook `guardFolder` (phase `before`): a folder stays in its project and an entry at its folder
-/// (`projects.folder_moves`); a folder with its room is deleted through `removeFolder`
-/// (`projects.use_operation`); an entry is unlinked from its folder before it is deleted, so that
+/// (`projects.folder_moves`); a folder is deleted only through `removeFolder`, also one without
+/// its room (`projects.use_operation`; the manager and administrators of projects hold `delete` on
+/// folders only for the operation's check); an entry is unlinked from its folder before it is deleted, so that
 /// the change reaches the rooms (`projects.entry_linked`). The module's account passes the last two.
 pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
@@ -473,7 +474,7 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
         (FOLDER_ACCESS, "link") if one_ref(&v, "accessFolder").is_some() => {
             Err(moves("accessFolder"))
         }
-        (FOLDER, "delete") if !carrier && one_ref(&v, "room").is_some() => Err(error(
+        (FOLDER, "delete") if !carrier => Err(error(
             "projects.use_operation",
             "folders are deleted through the module's operation",
             json!({ "id": id, "operation": "projects:removeFolder" }),

@@ -50,16 +50,23 @@ operation asks for a right.
    `manager`, or `projects:admin` without a mask); it is that right, read past the block.
 5. **`removeStep` and `removeFolder`: `delete` on the step or the folder.** `projects:manager` and
    `projects:admin` now hold it (before, only `system` deleted steps, and the manager no folders).
-   The hooks `guardDelete` and `guardFolder` still refuse deleting a step with its group or a
-   folder with its room directly, so the operations stay the way. `removeStep` no longer asks for
-   `write` on the project. The block of an archived project stops both for everyone taking part;
-   an administrator who takes no part still removes a step there.
+   The hooks `guardDelete` and `guardFolder` now refuse every direct delete of a step or folder by
+   anyone but the module's account, also of a step without its group `lead` or a folder without its
+   room (a project of an earlier build, one that needs repair, a step between two calls of
+   `removeStep`): such a delete would leave dependencies, rooms and groups behind. The right counts
+   only as the operation's check. `removeStep` also keeps asking for `write` on the project, since
+   it moves the step's content into the project's room "General": a profile of a tenant holding
+   only `delete` on steps does not move content. The block of an archived project stops both
+   operations for everyone taking part; an administrator who takes no part still removes a step
+   there.
 6. **`repairAccess`: `create` on `projects:RoleKind` in `projects/roles`.** Of the profiles of
    people only `projects:admin` holds it. It is the right to keep the tenant's roles, from which
    the groups and assignments of every project follow; it lies outside every project room, so no
    block reaches it, and it is asked the same way with a project and without one (counting across
-   the tenant). The former check of the assignment `projects:admin` at or above the project room
-   is gone.
+   the tenant). For one project the operation also passes a holder of `projects:admin` assigned,
+   without a mask, at the project's room or a room above it, as before: an administrator of that
+   project only, whose profile's fixed rooms need not reach `projects/roles`. Both are rights of
+   the same profile.
 
 ## Alternatives considered
 
@@ -84,12 +91,20 @@ operation asks for a right.
   `repairAccess`, which act as `system` without `humanOnly`; the kernel refuses the grants such an
   operation would make for an invited agent itself.
 - The kernel's catalog check warns `profile.user_moves` for `projects:manager` and
-  `projects:admin`, profiles that no carrier holds and that freeze. That is meant: the right is the
-  check of `closeProject`, and `guardFreeze` refuses every direct freeze.
+  `projects:admin`, profiles that no carrier holds and that freeze; the CI run of the type compiler
+  of kernel v0.13.0-alpha.1 shows the two warnings beside the one main had before. That is meant:
+  the right is the check of `closeProject`, and `guardFreeze` refuses every direct freeze.
+- A tenant administrator who holds `freeze` on every type (`base:admin`) closes projects as well:
+  `may` answers for that right like for the module's profiles. That is deliberate; a direct freeze
+  stays refused by `guardFreeze` for them too.
 - Still open, as in 0020: an invited agent holding a copy of `projects:admin` can take `Archived`
   off directly, and `settleAccess` then ends the block; the kernel checks `grant.reserved` only when
   something is created, not when a block ends. Whether it should is a question to the kernel.
 - The unit tests model the rights the operations ask for after the profiles (manager through the
-  group, admin by assignment, masks, the block); the decision counts as confirmed once the runtime
+  group, admin by assignment at the project's room or above, also through a group, masks, the
+  block, `freeze` passing from the project to its parts); not modelled are the fixed rooms of a
+  profile through `profileRooms`, so whether a copy of `projects:admin` or an administrator of one
+  project holds `create` on RoleKind in `projects/roles` is runtime check C109. The decision counts
+  as confirmed once the runtime
   checks C100, C101, C105 to C108 and C109 ([runtime checks](../developer/runtime-checks.md)) have
   passed on a kernel.
