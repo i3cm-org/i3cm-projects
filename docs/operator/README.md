@@ -1,10 +1,7 @@
 # Operating the module
 
-> **Status:** 0.5.0 is in development and not released. It needs a kernel with transaction
-> hooks, which come with 0.13.0. Until that kernel is tagged, the manifest declares `minKernel`
-> 0.12.9, so that the module installs on development builds of the 0.13 line; it then moves to
-> 0.13.0. The released kernel 0.12.9 is not enough: without transaction hooks the plan
-> checks do not run. Before any use, check that `checkPlan` appears in the kernel log (runtime check C64). Its access hooks, the removal of steps in sections, the repair of drifted access
+> **Status:** 0.5.0 is in development and not released. It needs kernel 0.13.0
+> (0.13.0-alpha.1 or later), which brings transaction hooks. Before any use, check that `checkPlan` appears in the kernel log (runtime check C64). Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
 > steps, keeping their groups and assignments. Projects are archived, never deleted. It is
@@ -21,7 +18,7 @@ itself is described in the kernel's
 
 | Requirement | Value |
 |---|---|
-| Kernel | a kernel with transaction hooks (0.13.0; until it is tagged, a development build of the 0.13 line, `minKernel` 0.12.9) for 0.5.0; the 0.11 line for 0.4.0 |
+| Kernel | 0.13.0 (0.13.0-alpha.1 or later) for 0.5.0; the 0.11 line for 0.4.0 |
 | Required modules | `base`, `tasks`, `dms` (the kernel brings all three) |
 | Languages | German and English texts (`de`, `en`) |
 | Configuration | none |
@@ -34,9 +31,7 @@ the kernel 0.12 line, which refuses profiles with conditions, as 0.4.0 uses them
 > groups and assignments are built, and so are the placement rules, archiving and reopening,
 > removing in sections within a budget, repairing drifted groups and assignments
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`). A first run on a kernel of the
-> 0.12 line showed findings; the fixes have not run on a kernel yet. Kernel 0.12.9 is to fix two
-> things the module meets (local names across one order, and unique names after a deletion); see
-> [developer/building.md](../developer/building.md#prerequisites). Keep instances that run this module on the kernel 0.11 line with 0.4.0
+> 0.12 line showed findings; the fixes have not run on a kernel yet. Keep instances that run this module on the kernel 0.11 line with 0.4.0
 > until 0.5.0 is released.
 
 ## Installing
@@ -117,7 +112,7 @@ first and then the placement rules for the stock. The hook is **built** and unit
 - **Kernels up to 0.12.8.** A repair or upgrade that recreates a group deleted earlier (for example
   after a removal) fails there with `value.not_unique`, because the kernel keeps the unique name
   of the deleted group. In the upgrade this shows as `projects.upgrade_failed`, and the module is
-  held. Kernel 0.12.9 is to fix this.
+  held. Kernel 0.13.0, which 0.5.0 needs, has this fixed.
 - The profiles change shape. In 0.4.0 `member`, `manager`, `lead` and `planner` carry conditions,
   which the 0.12 line refuses; reading accounts moves from `planner` into the new profile
   `directory`. The module's own assignments replace those of `member`, `manager` and `lead`. The
