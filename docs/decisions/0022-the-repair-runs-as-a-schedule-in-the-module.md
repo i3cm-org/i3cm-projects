@@ -53,20 +53,26 @@ Three ways were open:
    an archived project binds its people, not the module's account). `closeProject` refuses a
    project that still carries a finding (`projects.open_finding`) and names `settleFinding`:
    frozen with the project, a finding could never be settled. The project's versions keep the
-   finding. A manager can neither close a finding (the status is reserved, and the manager holds
-   no `delete` on tasks) nor pass a task part of their project off as one (only the module sets
-   the role `projects:admin`).
-6. Administrators of projects hold no right on `tasks:Task` (the agent's decision, to be
+   finding. What makes a task part a finding is its role `projects:admin`, which only the module
+   sets. A manager, who writes tasks in the project's room, can change its text (subject, origin,
+   description) but not that it is a finding: `closeProject` still refuses, and `settleFinding`
+   takes it off whatever the text says, answering the points the description still names. A
+   point a changed description no longer names is not cleared by the repair; the finding stays
+   until `settleFinding`. A manager can neither close a finding (the status is reserved, and the
+   manager holds no `delete` on tasks) nor pass a task part of their project off as one. For a
+   repair still open (`NeedsRepair` given up), `settleFinding` clears `findingState` as well and
+   answers `needsRepair: true`; `retryRepair` or `repairAccess` then finishes it.
+5. Administrators of projects hold no right on `tasks:Task` (the agent's decision, to be
    confirmed). They see a finding at the project through this module (the task part of the
    project, `lastError` and `findingState` of `NeedsRepair`, the answers of `repairAccess`,
    `retryRepair` and `settleFinding`) and settle it with `settleFinding`. Whoever holds a profile
    of `tasks` at the root room sees the finding in their task list anyway. A right on every task
    in `projects` would have been wider than the finding needs: the `tasks` module gives the holders
    of a task's role no rights of its own, and profiles take no conditions on attributes.
-7. A new version of the module puts the projects the queue gave up on back into it: the upgrade
+6. A new version of the module puts the projects the queue gave up on back into it: the upgrade
    clears `failures`, `findingState` and `attemptAt` (answer `requeued`), as the new version may
    mend the cause.
-5. A closed project is frozen and takes no type and no finding: the upgrade leaves it out and lists
+7. A closed project is frozen and takes no type and no finding: the upgrade leaves it out and lists
    it when it is still in an earlier form.
 
 This is the agent's decision, to be confirmed by the project's coordinator. The decision counts

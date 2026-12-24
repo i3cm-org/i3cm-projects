@@ -9573,7 +9573,7 @@ fn close_project_refuses_a_finding_until_settle_finding_takes_it_off() {
     let out = dispatch(&f.caller(), "settleFinding", &json!({ "project": p })).unwrap();
     assert_eq!(
         out,
-        json!({ "project": p, "removed": true, "points": ["removal"] })
+        json!({ "project": p, "removed": true, "points": ["removal"], "needsRepair": false })
     );
     assert!(!f.obj(&p).has(TASK));
     // the project is archived: the module's account takes the part off all the same
@@ -9589,8 +9589,52 @@ fn close_project_refuses_a_finding_until_settle_finding_takes_it_off() {
     let e = dispatch(&f.caller(), "settleFinding", &json!({ "project": p }));
     assert_eq!(
         e.unwrap(),
-        json!({ "project": p, "removed": false, "points": [] })
+        json!({ "project": p, "removed": false, "points": [], "needsRepair": false })
     );
+}
+
+#[test]
+fn a_finding_with_a_changed_subject_stays_a_finding_and_settle_finding_takes_it_off() {
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    finding_on(&f, &p, "open", "- [removal] Archived instead.");
+    // the manager writes tasks in the project's room: subject and origin change, the role does not
+    f.set(&p, TASK, "subject", json!("Something else"));
+    f.set(&p, TASK, "origin", json!("manual"));
+    let e = dispatch(&f.caller(), "closeProject", &json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.open_finding");
+    f.admin();
+    let out = dispatch(&f.caller(), "settleFinding", &json!({ "project": p })).unwrap();
+    assert_eq!(out["removed"], json!(true));
+    assert_eq!(out["points"], json!(["removal"]));
+    dispatch(&f.caller(), "closeProject", &json!({ "project": p })).unwrap();
+}
+
+#[test]
+fn a_finding_with_an_emptied_description_is_settled_all_the_same() {
+    let f = Fake::new();
+    f.project_named("q", "active");
+    f.admin();
+    finding_on(&f, "q", "open", "- [repair] The repair queue gave up.");
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("q")
+        .unwrap()
+        .types
+        .push((NEEDS_REPAIR.into(), false));
+    f.set("q", NEEDS_REPAIR, "failures", json!(FAILURE_LIMIT));
+    f.set("q", NEEDS_REPAIR, "findingState", json!("raised"));
+    f.set("q", TASK, "description", json!(""));
+    let out = dispatch(&f.caller(), "settleFinding", &json!({ "project": "q" })).unwrap();
+    assert_eq!(
+        out,
+        json!({ "project": "q", "removed": true, "points": [], "needsRepair": true })
+    );
+    assert!(!f.obj("q").has(TASK));
+    // the repair stays open, and the queue raises no finding again
+    assert!(f.obj("q").has(NEEDS_REPAIR));
+    assert_eq!(f.attr("q", NEEDS_REPAIR, "findingState"), Value::Null);
 }
 
 #[test]
@@ -9599,7 +9643,7 @@ fn settle_finding_leaves_a_task_of_someone_else_alone() {
     f.project_named("q", "active");
     f.admin();
     finding_on(&f, "q", "open", "- [repair] x");
-    f.set("q", TASK, "origin", json!("fibu"));
+    f.set("q", TASK, "role", json!("fibu:clerk"));
     let out = dispatch(&f.caller(), "settleFinding", &json!({ "project": "q" })).unwrap();
     assert_eq!(out["removed"], json!(false));
     assert!(f.obj("q").has(TASK));

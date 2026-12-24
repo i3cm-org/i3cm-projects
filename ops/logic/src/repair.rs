@@ -1938,14 +1938,12 @@ fn finding_points(view: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Whether the project's `tasks:Task` part is the module's finding: origin, role and subject as
-/// the module writes them. This tells the module's finding from a task part someone attached for
-/// another purpose; it does not protect against someone who writes the same values on purpose.
+/// Whether the project's `tasks:Task` part is the module's finding: it has the role
+/// `projects:admin`, which only the module sets (`tasks` lets only the carrier of the module whose
+/// type the object carries write the role). Subject, origin and description may be changed by
+/// whoever writes tasks in the project's room; they do not decide it.
 pub(crate) fn is_finding(view: &Value) -> bool {
-    carries(view, TASK)
-        && attr_str(view, TASK, "origin") == Some(FINDING_ORIGIN)
-        && attr_str(view, TASK, "role") == Some(PROFILE_ADMIN)
-        && attr_str(view, TASK, "subject") == Some(FINDING_SUBJECT)
+    carries(view, TASK) && attr_str(view, TASK, "role") == Some(PROFILE_ADMIN)
 }
 
 /// Whether the project carries a `tasks:Task` part that is not the module's finding: then the
@@ -1993,7 +1991,8 @@ fn raise_point(view: &Value, id: &str, key: &str, text: &str) -> Vec<Value> {
 }
 
 /// The operations that take the point `key` out of the project's finding; the finding goes when
-/// no point is left.
+/// no point is left. A description someone changed so that it no longer names the point is left
+/// as it is: the finding then stays until `settleFinding`, which takes it off whatever it says.
 fn clear_point(view: &Value, id: &str, key: &str) -> Vec<Value> {
     if !is_finding(view) {
         return vec![];
@@ -2433,8 +2432,10 @@ pub fn retry_repair(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// ends it by detaching it, and this is how a person tells the module the points are settled. It
 /// works on an archived project too (the block of an archived project binds its people, not the
 /// module's account); a closed project is frozen and keeps its finding (`projects.closed`). A task
-/// part of someone else is left alone. Answers `{project, removed, points}`: the keys of the
-/// points taken off; `removed` is `false` when the project has no finding.
+/// part of someone else (another role) is left alone. The finding goes whatever its subject or
+/// description says now; a still open repair keeps `NeedsRepair`, and its `findingState` is
+/// cleared so the queue raises no finding again. Answers `{project, removed, points, needsRepair}`:
+/// the keys the description still names; `removed` is `false` when the project has no finding.
 pub fn settle_finding(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys = host.system()?;
     let project = params["project"]
@@ -2443,7 +2444,9 @@ pub fn settle_finding(host: &dyn Host, params: &Value) -> Result<Value, String> 
     may_repair(host, sys.as_ref(), project)?;
     let view = sys.get(project)?;
     if !is_finding(&view) {
-        return Ok(json!({ "project": project, "removed": false, "points": [] }));
+        return Ok(
+            json!({ "project": project, "removed": false, "points": [], "needsRepair": carries(&view, NEEDS_REPAIR) }),
+        );
     }
     if state::closed(&view) {
         return Err(error(
@@ -2453,7 +2456,21 @@ pub fn settle_finding(host: &dyn Host, params: &Value) -> Result<Value, String> 
             "the versions keep the finding; nothing is left to settle",
         ));
     }
+    // the points as the description names them; a changed or emptied text names fewer or none,
+    // and the finding goes all the same
     let points: Vec<String> = finding_points(&view).into_iter().map(|(k, _)| k).collect();
-    sys.order(&json!([{ "op": "detach", "id": project, "type": TASK }]))?;
-    Ok(json!({ "project": project, "removed": true, "points": points }))
+    let mut ops = vec![json!({ "op": "detach", "id": project, "type": TASK })];
+    // a repair still open (the queue gave up): the finding state goes with the finding, so that
+    // the queue raises none again; NeedsRepair stays for retryRepair or repairAccess
+    let needs_repair = carries(&view, NEEDS_REPAIR);
+    if needs_repair && needs(&view, "findingState").is_some_and(|v| !v.is_null()) {
+        ops.push(
+            json!({ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
+            "findingState": null } } }),
+        );
+    }
+    sys.order(&Value::Array(ops))?;
+    Ok(
+        json!({ "project": project, "removed": true, "points": points, "needsRepair": needs_repair }),
+    )
 }
