@@ -2,7 +2,7 @@
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
-> **Status:** 0.5.0 is in development and not released. It needs kernel 0.13.0
+> **Status:** 0.5.0 is released for kernel 0.13.0 and has not yet run on such a kernel. It needs kernel 0.13.0
 > (0.13.0-alpha.1 or later), which brings transaction hooks. Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
@@ -49,7 +49,7 @@ or a step and are shared for reading with the project's members and manager, and
 step also with its lead; mails and other frozen items
 can be attached as well.
 
-Version 0.5.0 for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later), under development and not released yet;
+Version 0.5.0 for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later), released, not yet run on such a kernel;
 [docs/](docs/README.md) says per feature what is built. The last release, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).

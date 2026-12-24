@@ -1,6 +1,6 @@
 # Documentation
 
-> **Status:** 0.5.0 is in development and not released. It needs kernel 0.13.0
+> **Status:** 0.5.0 is released for kernel 0.13.0 and has not yet run on such a kernel. It needs kernel 0.13.0
 > (0.13.0-alpha.1 or later), which brings transaction hooks. Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
@@ -16,7 +16,7 @@
 The `projects` module of i3cm: projects and project steps with their own rooms, dependencies and
 milestones, rights derived from who manages, takes part in or leads something, and a Gantt chart
 in which steps are moved by drag and drop. This documentation describes version 0.5.0 of the
-module, for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later); 0.5.0 is under development and not released
+module, for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later); 0.5.0 is released and has not yet run on such a kernel
 yet. Each page
 says per feature whether it is **built** or **not built yet**. **Built** means implemented and
 unit-tested against a stand-in for the kernel; nothing of 0.5.0 has run on a kernel yet. Version
