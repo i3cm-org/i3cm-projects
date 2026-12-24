@@ -122,12 +122,12 @@ manifest writes each profile and operation out in full.
 >
 > From 0.6.0 no operation is `humanOnly`
 > ([decision 0023](../decisions/0023-profile-rights-instead-of-human-only-operations.md)): each asks
-> the caller for a right of its profiles. `removeStep`, `removeFolder` and `repairAccess` act as
-> the granting account `system`, so the type compiler warns `operation.grants_without_human` for
+> the caller for a right of its profiles. `removeStep`, `removeFolder`, `repairAccess` and
+> `retryRepair` act as the granting account `system`, so the type compiler warns `operation.grants_without_human` for
 > them; the kernel refuses the grants such an operation would make for an invited agent itself
 > (`grant.reserved`). It also warns `profile.user_moves` for `manager` and `admin`, which freeze
 > for the check of `closeProject`; the hook `guardFreeze` refuses every direct freeze. The type
-> compiler of kernel v0.13.0-alpha.1 reports these five warnings and no error; `freeze` is given
+> compiler of kernel v0.13.0-alpha.1 reports these six warnings and no error; `freeze` is given
 > on the project and its state types only, not on `NeedsRepair` (`@noFreeze`).
 
 ```sh
