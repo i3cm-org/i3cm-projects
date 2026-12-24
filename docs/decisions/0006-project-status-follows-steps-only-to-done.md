@@ -1,6 +1,6 @@
 # 0006 — The project status follows its steps only towards done and back to active
 
-- Status: accepted
+- Status: superseded by [0017](0017-project-state-is-attached-types-progress-is-computed.md)
 - Date: 2026-11-28
 
 ## Context
@@ -25,3 +25,8 @@ project, such as on hold or cancelled, are decisions that the steps cannot expre
 
 The derived part is small and predictable. The hooks run whenever a step enters or leaves the open
 or done steps, is deleted, or moves between projects.
+
+**Update of 2026-12-24.** Superseded: the progress is computed and stored nowhere, and on hold,
+cancelled and archived are types attached to the project
+([0017](0017-project-state-is-attached-types-progress-is-computed.md)). The hooks of points 1 and 2
+are gone.

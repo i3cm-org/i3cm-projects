@@ -1,6 +1,6 @@
-# CI of the projects module: every push is checked (lint, typecat, clippy, build, test); a tag
-# v<x.y.z> also packs the module and signs and publishes it. Built on the shared workflows of
-# i3cm-org/.github.
+# CI of the projects module: every push is checked (lint, clippy, build, test; typecat once
+# enabled); a tag v<x.y.z> also packs the module and signs and publishes it. Built on the shared
+# workflows of i3cm-org/.github.
 name: ci
 
 on:
@@ -22,7 +22,7 @@ jobs:
       # typecat needs the packages of the required modules tasks and dms; switch it on once
       # they are published (module-deps)
       typecat: false
-      kernel-ref: v0.11.3
+      kernel-ref: v0.13.0-alpha.1        # minKernel "0.13.0": a pre-release kernel counts as its release
       # the tests of the browser code run on Node against the frame of the checked-out base
       lint-command: I3CM_BASE="$PWD/.i3cm-kernel" node --import ./ui-tests/setup.mjs --test ui-tests/*.test.mjs
       # the component crate only builds for wasm32-wasip2; the logic crate holds the tests

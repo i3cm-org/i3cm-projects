@@ -1,9 +1,15 @@
 # Types
 
-The module declares three types in the namespace `projects:` (`i3cm/types/projects.ts`).
-`i3cm/index.ts` re-exports them, so other modules can declare references to them. How types,
+The module declares nine types in the namespace `projects:` (`i3cm/types/projects.ts`): the
+project, its steps and their dependencies, its parties and the catalog of roles they take
+(`Party`, `RoleKind`), and four types attached to a project for its state (`OnHold`, `Cancelled`,
+`Archived`) and for work still to do (`NeedsRepair`). `i3cm/index.ts`
+re-exports them, so other modules can declare references to them. How types,
 references and decorators work in general is in the kernel's
 [types.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/developer/types.md).
+
+Project, step and dependency carry `@noFreeze`: a plan is a living record. A project that is closed
+and kept is archived (`Archived` attached) instead of being frozen.
 
 ## `projects:Project`
 
@@ -11,11 +17,15 @@ references and decorators work in general is in the kernel's
 |---|---|---|
 | `name` | string, indexed | required |
 | `description` | Markdown text | optional |
-| `status` | `planned`, `active`, `on_hold`, `done`, `cancelled`, indexed | required; becomes `done` when its steps are finished and `active` again when that no longer holds, see [hooks.md](hooks.md#project-status) |
-| `room` | reference to `base:Room`, end `roomProject`, `0..1` | the project's own room; one room belongs to at most one project |
-| `projectManager` | reference to a carrier (account or group), end `managedProjects` | who manages the project; required |
-| `projectMembers` | references to carriers, end `projectMemberships` | who takes part |
-| `stepRooms` | references to `base:Room`, end `stepRoomProject`, `0..1` each | the rooms of the project's steps, kept by the module; they carry the rights to what lies in a step room (**planned** to be removed on kernel 0.12) |
+| `status` | `planned`, `active`, `on_hold`, `done`, `cancelled`, `archived`, indexed | deprecated, optional: new projects leave it empty, and `createProject` refuses it. Projects of earlier builds keep it until they are converted; until then `on_hold`, `cancelled` and `archived` here count as the state type of that name ([hooks.md](hooks.md#project-state)). `resumeProject`, `cancelProject` (ending a hold) and `reopenProject` clear the value they end |
+| `room` | reference to `base:Room`, end `roomProject`, `0..1` | the project room, below `projects` (below `projects/archive` while archived); set by the module only |
+| `attachedRoom` | reference to `base:Room`, end `attachedOfProject`, `0..1` | the project's read room below `projects/attached`, where attached items lie for reading; set by the module only |
+| `parties` | the parties of the project (end of `projects:Party.partyProject`) | who takes part, and in which role; see [Parties and roles](#parties-and-roles) |
+| `projectManager` | reference to a carrier (account or group), end `managedProjects`, optional | deprecated: the manager is the party in the role `projects:manager`. Projects of earlier builds keep the link until they are converted; until then it counts as a manager party (when the module reads who manages, in `checkParties` and for the group `manager`) |
+| `projectMembers` | references to carriers, end `projectMemberships` | deprecated: members are parties in the role `projects:member`. Projects of earlier builds keep the links until they are converted; until then each counts as a member party |
+| `leadMayHandOver` | boolean, optional | `true`: a step's current lead may change the step's `stepLead` itself and so hand the step over ([hooks.md](hooks.md#who-may-appoint)); missing means `false` |
+| `attachments` | references to any object, end `attachedToProjects` | items shared with the project for reading, frozen ones (a mail) included; see [operations.md](operations.md#attaching) |
+| `removal` | text, optional | set by the module only, by the removal of projects in earlier builds; projects are no longer removed and nothing sets it any more. Cleared when the project leaves the archive; see [operations.md](operations.md#versions). Missing on projects that no removal has begun, also those from before 0.5.0 |
 
 ## `projects:Step`
 
@@ -27,9 +37,18 @@ references and decorators work in general is in the kernel's
 | `start`, `finish` | calendar days, indexed | required; both inclusive |
 | `milestone` | boolean | a milestone starts and finishes on the same day |
 | `status` | `planned`, `active`, `done`, `cancelled`, indexed | required |
-| `progress` | integer, percent | 0 to 100; set to 100 when the step becomes done |
+| `progress` | integer, percent | 0 to 100, written by hand; the Gantt chart shows a done step as complete |
 | `stepLead` | reference to a carrier, end `ledSteps` | who leads the step |
-| `room` | reference to `base:Room`, end `roomStep`, `0..1` | the step's own room, for what is attached to the step |
+| `room` | reference to `base:Room`, end `roomStep`, `0..1` | the step room, directly below the project room; set by the module only |
+| `attachedRoom` | reference to `base:Room`, end `attachedOfStep`, `0..1` | the step's read room, directly below the project's read room; set by the module only |
+| `attachments` | references to any object, end `attachedToSteps` | items shared with the step for reading, as at the project |
+
+The four room references are `0..1`. The hook `settleAccess` sets them, as the module's account,
+in the order that creates the project or first links the step to its project, whether that order
+comes from `createProject`, `addStep` or a plain create through the API. No reference leads from a
+project or step to its groups: the module finds them by name, `projects:<id>:<role>`
+([decision 0012](../decisions/0012-group-names-carry-the-project-or-step-id.md)). The reference `stepRooms` of version
+0.4.0 is gone; the room tree alone links a project to the rooms of its steps.
 
 ## `projects:Dependency`
 
@@ -43,29 +62,117 @@ references and decorators work in general is in the kernel's
 The successor starts at the earliest on the day after the predecessor finishes, plus the lag. The
 full set of rules is in [hooks.md](hooks.md#schedule-rules).
 
+## State types
+
+Each is attached to a project (`@requires(projects:Project)`) and taken off again; while attached it
+is the record of when, by whom and why, and once taken off the project's versions keep it. The
+operations set the time from the clock and link the caller's account; a direct attach gives the
+time and may leave the account out (the project's versions name it in any case). Why so:
+
+- The times are `DateTime` (a point in time, stored in UTC): the kernel has no local date-time,
+  and when something was decided is an instant.
+- The names differ per type (`heldSince`, `cancelledAt`, `archivedAt`, …): a name may occur only
+  once within a module, and the named filters on `projects:Project` read them by name.
+- Who (`…By`) is optional: a required reference must be linked in the same order as the attach,
+  and the hook `guardState`, which runs before the attach, cannot check it. The operations link it
+  in the same order as the attach, as the module's account. This matters for `archivedBy`: once
+  `Archived` hangs, the block stops the manager's own writes, so nobody taking part can set it
+  afterwards; a manager who archives directly links it in the same order or leaves it to the
+  versions.
+
+| Type | Attributes and references | Attached by | Taken off by |
+|---|---|---|---|
+| `projects:OnHold` | `heldSince` (date-time, required), `heldBy` (carrier, end `heldProjects`, optional), `holdReason` (Markdown, optional) | `holdProject`, or directly; only on a project that is neither cancelled nor archived | `resumeProject`, or directly |
+| `projects:Cancelled` | `cancelledAt`, `cancelledBy` (end `cancelledProjects`), `cancelReason` | `cancelProject` (which ends a hold), or directly; not on an archived project, directly not on one on hold | nobody: work goes on in a copy |
+| `projects:Archived` | `archivedAt`, `archivedBy` (end `archivedProjects`), `archiveReason` | `archiveProject`, or directly | `reopenProject` (the block stops the manager's own `delete`) |
+| `projects:NeedsRepair` | `repairReason` (string, required), `failures` (integer), `lastError` (string); `@noFreeze` | an administrator of projects or the module's account | the same |
+
+`state()` is the progress of the steps, overlaid by the state types in this rank: on hold, then
+cancelled, then archived; the last one wins, and a frozen archived project is `closed`. Cancelling
+does not stop anyone from writing; archiving does ([architecture.md](../architecture.md#archive)).
+The rules for attaching and taking off are checked by the hook `guardState`
+([hooks.md](hooks.md#project-state)).
+
+## Parties and roles
+
+Who takes part in a project is data: one `projects:Party` per person, group or organisation and
+role. The roles come from a catalog, `projects:RoleKind`, kept in the module room
+`projects/roles`.
+
+### `projects:RoleKind`
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `key` | string, indexed, unique in the tenant (a second role with the same key: `value.not_unique`) | with a namespace: `projects:manager`, `tenant:surveyor`, so that roles of modules and of the tenant do not collide |
+| `label` | string, indexed | the name people see |
+| `access` | `none`, `read`, `write` | what a filled party of the role reaches in its project: nothing; reading everything in the project room and its step rooms (profile `member`); reading everything and creating and writing documents and tasks there (profile `contributor`). The project, its plan, its parties and its state are written by the manager and administrators of projects only, whatever the role. Fixed once a party has the role, and a role parties have is not deleted (`projects.role_in_use`) |
+| `cardinality` | `one`, `many`, optional | `one`: at most one party of the role per project (filled or not). Missing means many |
+| `minimum` | integer, optional | filled parties of the role every project needs. Missing means none. It applies to every project of the tenant, so a tenant role with a minimum makes every project name someone in it |
+
+The module brings three roles and puts them into the catalog when it is activated (lifecycle hook
+`setupRoles`), when it is upgraded, and whenever it needs one that is missing:
+
+| Key | Access | Cardinality | Minimum | Group in the project room |
+|---|---|---|---|---|
+| `projects:manager` | write (profile `manager`) | one | 1 | `manager` |
+| `projects:member` | read | many | – | `members` |
+| `projects:contributor` | write | many | – | `contributors` |
+
+Their key, access, cardinality and minimum are changed, and the roles deleted, by the module's
+account only (`projects.module_role`); their label may be changed. Other modules and the tenant add
+roles of their own (profile `admin` creates, writes and deletes in `projects/roles`); each role
+with access gets a group `role-<role id>` in a project once someone fills it there.
+
+### `projects:Party`
+
+| Attribute or reference | Type | Meaning |
+|---|---|---|
+| `partyProject` | reference to `projects:Project`, end `parties`, `@partOf` | the project; a change of a party is a change of the project (a new version, kind `part` for its transaction hooks), and a party takes the rights the caller has on the project |
+| `role` | reference to `projects:RoleKind`, end `roleParties` | required |
+| `who` | reference to any object, end `partyIn`, optional | who fills the role: an account, a group, a person, a company. Empty is a role not filled yet: it gives nobody access. A role with access needs an account or a group here (`projects.party_needs_account`) |
+| `from`, `until` | calendar days, optional | describe only; they change no rights. Deleting the party ends the access |
+| `note` | Markdown text, optional | describes only |
+| `byDefault` | boolean, optional | set by the module on the manager party it gives the creator of a project that names no manager; a manager party added to the project later replaces it rather than standing beside it |
+
+A party lies in the project room. The manager creates, writes and deletes parties (profile
+`manager`), administrators of projects in every project (profile `admin`), the archived one
+included. Naming someone in a role with access needs the right to grant at the project; a filled
+party of a role with access is emptied (`who` unlinked) before it is deleted or moved to another
+project, in the same order. The manager hands the project over with `handOverProject`.
+How access follows the parties is in [hooks.md](hooks.md#parties).
+
 ## Named filters
 
 | Filter | Type | Where |
 |---|---|---|
-| `activeProjects` | `projects:Project` | `status in ('planned', 'active', 'on_hold')` |
+| `activeProjects` | `projects:Project` | open projects: neither `Cancelled` nor `Archived` attached nor the deprecated `status` `cancelled` or `archived`, and not done (a step planned or active, or none done); on hold counts as open. The Gantt chart's project list |
 | `openSteps` | `projects:Step` | `status in ('planned', 'active')` |
 | `doneSteps` | `projects:Step` | `status = 'done'` |
 | `closedSteps` | `projects:Step` | `status in ('done', 'cancelled')`; offered for views, the module does not use it |
+| `archivedProjects` | `projects:Project` | `archivedAt.exists() or status = 'archived'`; offered for views |
+| `withSteps` | `projects:Project` | `steps.exists()`: projects with a step |
+| `withStartedSteps` | `projects:Project` | `steps.status in ('active', 'done')`: projects with a step begun or done |
+| `withOpenSteps` | `projects:Project` | `steps.status in ('planned', 'active')`: projects with an open step |
+| `withDoneSteps` | `projects:Project` | `steps.status = 'done'`: projects with a done step; offered for views |
+| `rolesWithMinimum` | `projects:RoleKind` | `minimum > 0`: the roles `checkParties` counts in every project |
 
-`openSteps` and `doneSteps` also drive hooks ([hooks.md](hooks.md#project-status)).
+A filter on `projects:Project` reads the attributes of the state types by name; they are absent
+where the type is not attached. `projectState` asks `withSteps`, `withStartedSteps` and
+`withOpenSteps` for one project at a time (one object each, by ID), so that computing the progress
+does not read all its steps. A step's `status` is required, so the filters need no case for a step
+without one. No hook binds a filter any more.
 
 ## Attached tasks and documents
 
-The module declares no reference of its own to tasks or documents. Tasks (`tasks:Task`,
-`tasks:Deadline`) and documents (`dms:Document`, `dms:Rendition`) carry their own reference
-`concerns`, which may point to a project or a step. The views show them in the tabs *Tasks* and
-*Documents*; [operations.md](operations.md#fileitem) explains `fileItem`, which attaches an item and
-moves it into the right room in one call.
+Tasks (`tasks:Task`, `tasks:Deadline`) and documents (`dms:Document`, `dms:Rendition`) carry their
+own reference `concerns`, which may point to a project or a step. The views show them in the tabs
+*Tasks* and *Documents*. An item that can no longer change its own references, because it is
+frozen, is attached from the project's or step's side through `attachments` instead.
 
-## Planned changes (kernel 0.12)
-
-> **Planned.** `stepRooms` goes away; the project room becomes the only link between a project and
-> the rooms of its steps. Projects get the status `archived`. Projects and steps get a reference
-> `attachments` for frozen mails and documents, which cannot point to the project themselves, and
-> a reference to their read room for attached items. The roles stay the references
-> `projectManager`, `projectMembers` and `stepLead`. Names may change until it is built.
+- Items linked at `attachments` get a placement of the module's own in the read room of the
+  project or step from the hook `settleAttachments`; unlinking takes back only that placement
+  (**built**).
+- A link at `concerns` alone places nothing in a read room: the kernel has no placement rule over
+  this polymorphic end ([decision 0015](../decisions/0015-attachments-placed-only-by-the-module.md)).
+- [operations.md](operations.md#fileitem) explains `fileItem`, which attaches an item and also
+  places it in the project or step room, where the project's people work on it.

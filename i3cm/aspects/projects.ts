@@ -1,7 +1,7 @@
 import { aspect } from "@i3cm/lib";
 
 const projectNode = {
-  attributes: { name: "name", status: "status", stepCount: "steps.count()" },
+  attributes: { name: "name", stepCount: "steps.count()", leadMayHandOver: "leadMayHandOver" },
   subNodes: { steps: { path: "steps", folder: true } },
   tabs: {
     steps: { path: "steps", columns: { name: "name", start: "start", finish: "finish", status: "status", progress: "progress" } },
@@ -23,9 +23,14 @@ const stepNode = {
   },
 };
 
-/** Projects by status, with their steps; the snippet of a project shows the Gantt chart. */
+/**
+ * Projects with their steps; the snippet of a project shows the Gantt chart. Not grouped by state:
+ * a project's state is the types attached to it over the computed progress of its steps, which a
+ * grouping rule (an attribute of the entry type) cannot express; the operation projectState
+ * computes it.
+ */
 export const projects = aspect("projects", {
-  entry: { type: "projects:Project", groupBy: ["status"] },
+  entry: { type: "projects:Project" },
   nodes: { "projects:Project": projectNode, "projects:Step": stepNode },
 });
 

@@ -79,3 +79,30 @@ test("a busy server keeps the idempotency key for the next try", async () => {
   assert.equal(keys.length, 2);
   assert.equal(keys[0], keys[1]);
 });
+
+test("the toolbar shows the project's state from projectState, and the chart works without it", async () => {
+  const routes = scheduleRoutes();
+  routes["POST /v1/modules/projects/ops/projectState"] = { body: { project: "p", progress: "active", state: "on_hold", states: ["on_hold"], needsRepair: false } };
+  const g = await gantt(routes);
+  assert.deepEqual(g.projectState, { progress: "active", state: "on_hold" });
+  assert.match(g.querySelector(".projects-gantt-state").textContent, /On hold/);
+  const call = g.api.calls.find((c) => c.path === "/v1/modules/projects/ops/projectState");
+  assert.deepEqual(call.body, { project: "p" });
+  const bare = await gantt(scheduleRoutes());
+  assert.equal(bare.projectState, null);
+  assert.equal(bare.schedule.steps.length, 2);
+  assert.equal(bare.querySelector(".projects-gantt-state"), null);
+});
+
+test("saving a move asks the state again", async () => {
+  const routes = scheduleRoutes();
+  routes["POST /v1/orders"] = { body: { txn: 99 } };
+  let n = 0;
+  routes["POST /v1/modules/projects/ops/projectState"] = () => ({ body: { project: "p", progress: ++n === 1 ? "planned" : "active", state: n === 1 ? "planned" : "active" } });
+  const g = await gantt(routes);
+  assert.equal(g.projectState.state, "planned");
+  g.onKey({ key: "ArrowRight", shiftKey: false, preventDefault() {} }, "a");
+  assert.equal(await g.save(), true);
+  assert.equal(g.api.calls.filter((c) => c.path === "/v1/modules/projects/ops/projectState").length, 2);
+  assert.equal(g.projectState.state, "active");
+});

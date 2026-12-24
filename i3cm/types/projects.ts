@@ -1,38 +1,69 @@
-import { ns, indexed, partOf, Ref, Text, LocalDate, Int, Enum } from "@i3cm/lib";
+import { ns, indexed, unique, partOf, noFreeze, requires, Ref, Text, LocalDate, DateTime, Int, Enum, AnyObject } from "@i3cm/lib";
 import { Carrier, Room } from "@i3cm/base";
 
 /**
- * A project. It has exactly one room of its own (created by the module when the project is
- * created) below the module room `projects`; its steps get rooms below that one. Access comes from
- * the project's references: members read, the manager writes (see the profiles in module.ts), both
- * for what is attached through `concerns` and for whatever lies in the project room or a step room.
+ * A project. The module gives it two rooms when it is created: the project room below `projects`
+ * (below `projects/archive` while archived), where the project, its steps and dependencies and the
+ * project's own documents and tasks lie, and a read room below `projects/attached`, where items
+ * attached to the project lie for reading. Who takes part, and in which role, are its parties
+ * (`Party`); access comes from groups in the project room, one per role with access, that the
+ * module keeps in step with the parties.
+ * Its state is a set of types attached to it: `OnHold`, `Cancelled`, `Archived`.
+ * Not frozen: a plan is a living record; an archived project is kept instead.
  */
 @ns("projects")
+@noFreeze
 export class Project {
   @indexed name!: string;
   description?: Text<"MD">;
-  @indexed status!: Enum<"planned" | "active" | "on_hold" | "done" | "cancelled">;
-  /** The room of the project; one room belongs to at most one project. */
-  room!: Ref<Room, "roomProject", "0..1">;
-  /** Who manages the project: writes the project, its steps and dependencies. */
-  projectManager!: Ref<Carrier, "managedProjects">;
-  /** Who takes part: reads the project, its steps, and the tasks and documents attached to them. */
-  projectMembers!: Ref<Carrier, "projectMemberships">[];
   /**
-   * The rooms of the project's steps, kept by the module (adding a step, moving a step to another
-   * project). A right on what lies in a step room reaches the project over this reference in one
-   * step; over the step it would take one too many.
+   * Deprecated: the state of a project is the state types attached to it (`OnHold`, `Cancelled`,
+   * `Archived`) over the progress of its steps, which is computed. New projects leave this empty;
+   * projects of earlier builds keep it until they are converted, and until then `on_hold`,
+   * `cancelled` and `archived` here count as the state type of that name.
    */
-  stepRooms?: Ref<Room, "stepRoomProject", "0..1">[];
+  @indexed status?: Enum<"planned" | "active" | "on_hold" | "done" | "cancelled" | "archived">;
+  /** The project room; set by the module only. */
+  room!: Ref<Room, "roomProject", "0..1">;
+  /** The read room of the project below `projects/attached`; set by the module only. */
+  attachedRoom!: Ref<Room, "attachedOfProject", "0..1">;
+  /**
+   * Deprecated: the manager is the party in the role `projects:manager`. Projects of earlier builds
+   * keep the link until they are converted; until then it counts as a manager party.
+   */
+  projectManager?: Ref<Carrier, "managedProjects">;
+  /**
+   * Deprecated: members are parties in the role `projects:member`. Projects of earlier builds keep
+   * the links until they are converted; until then each counts as a member party.
+   */
+  projectMembers?: Ref<Carrier, "projectMemberships">[];
+  /**
+   * Whether a step's current lead may hand the step over, changing `stepLead` itself. Missing means
+   * no: then only the manager, a member and an administrator of projects name a step's lead.
+   */
+  leadMayHandOver?: boolean;
+  /**
+   * Items shared with the project for reading, also frozen ones (a mail): whoever writes the
+   * project and reads the item may attach it; it is placed in the project's read room.
+   */
+  attachments?: Ref<AnyObject, "attachedToProjects">[];
+  /**
+   * A removal begun by an earlier build, which removed projects in sections; projects are no longer
+   * removed, and nothing sets it any more. Taking the project out of the archive clears it.
+   * Missing on projects that no removal has begun.
+   */
+  removal?: string;
 }
 
 /**
  * A step of a project, with dates. `start` and `finish` are calendar days, both inclusive; a
  * milestone is a step with `milestone` set and `start` equal to `finish`. The person or group
- * leading the step (`stepLead`) writes the step and what is attached to it. The step's room is a
- * child of the project room. Part of its project: deleted with it.
+ * leading the step (`stepLead`) writes the step and what lies in its room. The step room is a
+ * child of the project room, its read room a child of the project's read room. Part of its
+ * project: deleted with it.
  */
 @ns("projects")
+@noFreeze
 export class Step {
   @indexed name!: string;
   description?: Text<"MD">;
@@ -44,7 +75,12 @@ export class Step {
   /** Progress in percent, 0 to 100. Set to 100 by the module when the step becomes done. */
   progress?: Int;
   stepLead?: Ref<Carrier, "ledSteps">;
-  room?: Ref<Room, "roomStep", "0..1">;
+  /** The step room; set by the module only. */
+  room!: Ref<Room, "roomStep", "0..1">;
+  /** The read room of the step; set by the module only. */
+  attachedRoom!: Ref<Room, "attachedOfStep", "0..1">;
+  /** Items shared with the step for reading, as at the project. */
+  attachments?: Ref<AnyObject, "attachedToSteps">[];
 }
 
 /**
@@ -54,9 +90,111 @@ export class Step {
  * second dependency between the same steps, no cycle. Part of its successor: deleted with it.
  */
 @ns("projects")
+@noFreeze
 export class Dependency {
   @partOf successor!: Ref<Step, "predecessorLinks">;
   predecessor!: Ref<Step, "successorLinks">;
   kind!: Enum<"finish_start">;
   lag?: Int;
+}
+
+/**
+ * A project on hold: attached by holdProject (or directly by its manager or an administrator of
+ * projects), taken off by resumeProject. Only on a project that is neither cancelled nor archived.
+ * While attached it is the record of who put the project on hold, when and why; once taken off,
+ * the project's versions keep it.
+ */
+@ns("projects")
+@requires(Project)
+export class OnHold {
+  heldSince!: DateTime;
+  /** Who put the project on hold; set by the module's operations. */
+  heldBy?: Ref<Carrier, "heldProjects">;
+  holdReason?: Text<"MD">;
+}
+
+/**
+ * A cancelled project: attached by cancelProject (or directly), never taken off; work goes on in a
+ * copy. Cancelling does not stop writing: the project stays readable and writable until it is
+ * archived. Not on an archived project.
+ */
+@ns("projects")
+@requires(Project)
+export class Cancelled {
+  cancelledAt!: DateTime;
+  /** Who cancelled the project; set by the module's operations. */
+  cancelledBy?: Ref<Carrier, "cancelledProjects">;
+  cancelReason?: Text<"MD">;
+}
+
+/**
+ * An archived project: attached by archiveProject (or directly), taken off by reopenProject. While
+ * it is attached, the project room hangs below `projects/archive` and nobody taking part writes,
+ * creates or deletes in the project's rooms, the manager included.
+ */
+@ns("projects")
+@requires(Project)
+export class Archived {
+  archivedAt!: DateTime;
+  /** Who archived the project; set by the module's operations. */
+  archivedBy?: Ref<Carrier, "archivedProjects">;
+  archiveReason?: Text<"MD">;
+}
+
+/**
+ * A project that needs repair, work still to do: attached and taken off by an administrator of
+ * projects or by the module's account. The project is not frozen while it is attached.
+ */
+@ns("projects")
+@requires(Project)
+@noFreeze
+export class NeedsRepair {
+  repairReason!: string;
+  /** Failed attempts so far. */
+  failures?: Int;
+  lastError?: string;
+}
+
+/**
+ * A role a party takes in a project. The module brings `projects:manager` (write, exactly one per
+ * project), `projects:member` (read, many) and `projects:contributor` (write, many); other modules
+ * and the tenant add their own. Kept in the room `projects/roles`.
+ */
+@ns("projects")
+export class RoleKind {
+  /** With a namespace (`projects:manager`, `tenant:surveyor`), so that roles of modules and of the tenant do not collide. */
+  @indexed @unique key!: string;
+  @indexed label!: string;
+  /**
+   * What a filled party of this role reaches in its project: nothing, reading everything, or
+   * reading everything and creating and writing documents and tasks. The project, its plan, its
+   * parties and its state are written by the manager (and administrators of projects) only. Fixed
+   * once a party has the role.
+   */
+  access!: Enum<"none" | "read" | "write">;
+  /** `one`: at most one party of this role per project. Missing means many. */
+  cardinality?: Enum<"one" | "many">;
+  /** Filled parties of this role every project needs. Missing means none. */
+  minimum?: Int;
+}
+
+/**
+ * Someone taking part in a project, in a role. Part of the project. An empty `who` is a role not
+ * filled yet: it gives nobody access. A role with access needs an account or a group at `who`.
+ * `from`, `until` and `note` only describe; they change no rights (deleting the party ends the
+ * access).
+ */
+@ns("projects")
+export class Party {
+  @partOf partyProject!: Ref<Project, "parties">;
+  role!: Ref<RoleKind, "roleParties">;
+  who?: Ref<AnyObject, "partyIn">;
+  from?: LocalDate;
+  until?: LocalDate;
+  note?: Text<"MD">;
+  /**
+   * Set by the module on the manager party it gives the creator of a project that names no
+   * manager. A manager party added to the project later replaces it, rather than standing beside it.
+   */
+  byDefault?: boolean;
 }

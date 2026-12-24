@@ -1,0 +1,137 @@
+// Invariants of the module manifest (i3cm/module.ts) that the rights design rests on.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { profiles, operations, hooks, rooms, placements } from "../i3cm/module.ts";
+
+const byName = Object.fromEntries(profiles.map((p) => [p.name, p]));
+const assigned = ["member", "contributor", "manager", "lead", "planReader", "attachedReader"];
+const data = [...assigned, "archived"];
+const within = (room, outer) => outer === "root" || room === outer || room.startsWith(`${outer}/`);
+const grants = (p) => p.rights.filter((r) => r.sign === "+");
+
+test("profiles carry no conditions and no minus rights", () => {
+  for (const p of profiles) for (const r of p.rights) {
+    assert.equal(r.when, undefined, `${p.name}: when`);
+    assert.notEqual(r.sign, "-", `${p.name}: minus right`);
+  }
+});
+
+test("profiles the module assigns name no room and are meant for data; the others name one", () => {
+  for (const p of profiles) {
+    const isData = data.includes(p.name);
+    assert.equal(p.assign, isData ? "data" : undefined, `${p.name}: assign`);
+    for (const r of p.rights) assert.equal(r.room === undefined, isData, `${p.name}: room ${r.room}`);
+  }
+});
+
+test("the module account holds every right of each profile it assigns, in every room below projects", () => {
+  // the module assigns them at project rooms, step rooms and read rooms, all below `projects`
+  const sys = grants(byName.system);
+  for (const name of assigned) for (const r of grants(byName[name])) for (const art of r.art) for (const type of r.types) {
+    const held = sys.some((s) => s.art.includes(art) && (s.types.includes("*") || s.types.includes(type)) && within("projects", s.room));
+    assert.ok(held, `system lacks ${art} on ${type} below projects (from ${name})`);
+  }
+});
+
+test("only the module account deletes steps; nobody is granted deleting projects", () => {
+  for (const p of profiles) {
+    if (p.name === "system") continue;
+    for (const r of grants(p)) if (r.art.includes("delete") || r.art.includes("*")) {
+      for (const t of ["projects:Project", "projects:Step", "*"]) assert.ok(!r.types.includes(t), `${p.name} may delete ${t}`);
+    }
+  }
+});
+
+test("nobody is granted taking Cancelled off; only administrators and the module account attach NeedsRepair", () => {
+  for (const p of profiles) for (const r of grants(p)) {
+    if (r.art.includes("delete") || r.art.includes("*")) assert.ok(!r.types.includes("projects:Cancelled"), `${p.name} may take Cancelled off`);
+    if (!["admin", "system"].includes(p.name) && (r.art.includes("create") || r.art.includes("delete"))) {
+      assert.ok(!r.types.includes("projects:NeedsRepair"), `${p.name} may change NeedsRepair`);
+    }
+  }
+});
+
+test("guardState watches every state type, and no placement rule reads the deprecated status", () => {
+  for (const r of placements) assert.notEqual(r.on, "status", `${r.name}: a rule on the deprecated status`);
+  const guarded = new Set(hooks.filter((h) => h.op === "guardState").map((h) => `${h.type} ${h.on}`));
+  for (const t of ["projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"]) {
+    for (const on of ["create", "delete"]) assert.ok(guarded.has(`${t} ${on}`), `guardState lacks ${t} ${on}`);
+  }
+});
+
+test("no user profile places or removes", () => {
+  for (const p of profiles) {
+    if (p.name === "system") continue;
+    for (const r of grants(p)) for (const a of ["place", "remove", "*"]) assert.ok(!r.art.includes(a), `${p.name} has ${a}`);
+  }
+});
+
+test("blocks only in the profile archived, and the module account blocks nothing", () => {
+  for (const p of profiles) for (const r of p.rights) if (r.sign === "block") assert.equal(p.name, "archived");
+  assert.ok(byName.archived.rights.every((r) => r.sign === "block"));
+  assert.ok(byName.system.rights.every((r) => r.sign === "+"));
+});
+
+test("rights name rooms of the module or the root, includes name existing profiles, qualified", () => {
+  for (const p of profiles) {
+    for (const r of p.rights) assert.ok(r.room === undefined || r.room === "root" || rooms.includes(r.room), `${p.name}: room ${r.room}`);
+    for (const i of p.includes ?? []) {
+      assert.ok(i.startsWith("projects:"), `${p.name} includes ${i}: name it with the namespace`);
+      assert.ok(byName[i.slice("projects:".length)], `${p.name} includes ${i}`);
+    }
+  }
+});
+
+test("hook handlers are hook-only and each has a hook; requests reach only the other operations", () => {
+  const hooked = new Set(hooks.map((h) => h.op));
+  for (const o of operations) {
+    if (o.hookOnly) assert.ok(hooked.has(o.name), `${o.name} has no hook`);
+    else assert.ok(!hooked.has(o.name), `${o.name} runs as a hook but is not hook-only`);
+  }
+  for (const h of hooks) assert.ok(operations.some((o) => o.name === h.op), `hook op ${h.op} is not an operation`);
+});
+
+test("operations that grant through the module account run only on a person's own request", () => {
+  // they make or end memberships, assignments or the block (directly or through the hooks they set off)
+  const granting = ["createProject", "addStep", "moveStep", "removeStep", "archiveProject", "reopenProject", "handOverProject", "repairAccess"];
+  for (const o of operations) {
+    assert.equal(o.humanOnly === true, granting.includes(o.name), `${o.name}: humanOnly`);
+    if (o.humanOnly) assert.ok(!o.hookOnly, `${o.name}: humanOnly and hookOnly`);
+  }
+});
+
+test("placement rules have unique names and aim at the module's rooms or at room ends", () => {
+  const names = placements.map((r) => r.name);
+  assert.equal(new Set(names).size, names.length);
+  for (const r of placements) {
+    assert.ok(r.name && !r.name.includes(":"), `bad name ${r.name}`);
+    assert.ok(["place", "reparent"].includes(r.action), `${r.name}: action`);
+    for (const f of [r.target, r.fallback]) {
+      if (f?.startsWith("@")) assert.ok(rooms.includes(f.slice(1)), `${r.name}: ${f} is not a room of the module`);
+    }
+    assert.equal(r.room !== undefined, r.action === "reparent", `${r.name}: room only with reparent`);
+    // the kernel waives the fallback only for a reference trigger with a minimum of 1; none of the
+    // module's triggers is one (room, concerns and status may all be empty)
+    assert.ok(r.fallback?.startsWith("@"), `${r.name}: needs a fallback room`);
+  }
+});
+
+test("parties: settleAccess follows every end of a party, checkParties runs once per order, a filled party is not deleted directly", () => {
+  const settled = new Set(hooks.filter((h) => h.op === "settleAccess" && h.type === "projects:Party").map((h) => `${h.on} ${h.end}`));
+  for (const end of ["partyProject", "role", "who"]) for (const on of ["link", "unlink"]) assert.ok(settled.has(`${on} ${end}`), `settleAccess lacks ${on} ${end}`);
+  const check = hooks.find((h) => h.op === "checkParties");
+  assert.equal(check.phase, "transaction");
+  assert.equal(check.type, "projects:Project");
+  assert.ok(check.on.includes("part"), "checkParties must see a changed party as a part of its project");
+  assert.ok(hooks.some((h) => h.op === "guardDelete" && h.type === "projects:Party" && h.on === "delete" && h.phase === "before"));
+  assert.ok(hooks.some((h) => h.op === "guardRole" && h.type === "projects:RoleKind" && h.on === "update"));
+  assert.ok(hooks.some((h) => h.op === "checkParties" && h.type === "projects:Party" && h.phase === "transaction"), "checkParties on parties");
+  for (const on of ["link", "unlink"]) assert.ok(hooks.some((h) => h.op === "guardParty" && h.on === on && h.end === "partyProject" && h.phase === "before"), `guardParty ${on}`);
+  assert.ok(hooks.some((h) => h.on === "activate" && h.op === "setupRoles"));
+  // only the manager, administrators and the module account create or delete parties
+  for (const p of profiles) for (const r of grants(p)) {
+    if (!["manager", "admin", "system"].includes(p.name) && (r.art.includes("create") || r.art.includes("delete"))) {
+      assert.ok(!r.types.includes("projects:Party"), `${p.name} may change parties`);
+    }
+  }
+});

@@ -2,6 +2,18 @@
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
+> **Status:** 0.5.0 is released for kernel 0.13.0 and has not yet run on such a kernel. It needs kernel 0.13.0
+> (0.13.0-alpha.1 or later), which brings transaction hooks. Its access hooks, the removal of steps in sections, the repair of drifted access
+> (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
+> creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
+> project's state is types attached to it, its progress is computed from its steps), names who takes part as parties in roles of a
+> catalog (manager, member, contributor and roles of the tenant), and creates,
+> changes, moves and removes steps, keeping their groups and assignments. Projects are archived,
+> never deleted. It is
+> unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use
+> 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
+> line.
+
 **i3cm brings agentic work to systems of record.** AI agents are fast, flexible and productive. Business software has to be traceable, true to its data and reliable. i3cm joins the two. Every change is a transaction and creates a new version, nothing is overwritten, and every state can be traced and restored. That makes it safe to let agents work directly on the data a business depends on. The same base scales from one person's knowledge store to replacing an ERP.
 
 **Agents work the way they already do.** Today's agents are at home with Unix tools and file systems: `ls`, `cat`, `grep`, `find`, editors and pipes. i3cm meets them there instead of inventing a protocol of their own. The data appears as a file system, and Unix tools read and write it, with the same rights and the same versioning as the API. Agents need no adapter and no training on a new interface, so they work at full speed; our current tests confirm this.
@@ -26,14 +38,36 @@ The projects module of i3cm, namespace `projects:`: project management with
 graphical planning.
 
 It provides projects and project steps, each with its own room; dates, durations,
-dependencies between steps and milestones; access rules derived from project
-membership and step responsibility instead of one group per project; and a Gantt
-chart in which steps can be moved and resized by drag and drop. Every change made
-in the chart is an ordinary request to the server, which validates it, for example
-against a violated dependency. Tasks and documents attach to a project or a step.
+dependencies between steps and milestones; rights that follow project membership,
+the project's manager and step responsibility, kept by the module as groups and
+assignments at the project's rooms, so that nobody has to set up a group per project;
+and a Gantt chart in which steps can be moved and resized by drag and drop. Every
+change made in the chart is an ordinary request to the server, which validates it,
+for example against a violated dependency. Tasks and documents attach to a project
+or a step and are shared for reading with the project's members and manager, and for a
+step also with its lead; mails and other frozen items
+can be attached as well.
 
-Version 0.4.0, under development. The module requires the modules `base`, `tasks` and `dms`. Its
-texts come in German and English (`de`, `en`).
+Version 0.5.0 for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later), released, not yet run on such a kernel;
+[docs/](docs/README.md) says per feature what is built. The last release, 0.4.0, runs
+on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
+German and English (`de`, `en`).
+
+### Changes in 0.5.0
+
+- Needs kernel 0.13.0 (0.13.0-alpha.1 or later). Rights come from groups and assignments at a room per
+  project and step, kept in step by the module's hooks; a read room per project and step holds
+  what is attached for reading.
+- Plan checks (dates, dependencies, rooms, the manager rule) run once per order on its end state,
+  as a transaction hook.
+- A project's state is a set of types attached to it (`OnHold`, `Cancelled`, `Archived`); its
+  progress is computed from its steps. New operations: `holdProject`, `resumeProject`,
+  `cancelProject`, `archiveProject`, `reopenProject`, `projectState`.
+- Who takes part is a set of parties in roles from a catalog (manager, member, contributor and
+  roles of the tenant); `handOverProject` names the next manager. `projectManager` and
+  `projectMembers` are deprecated and still count.
+- Projects are archived, never deleted; steps are removed in sections within a write budget.
+- `repairAccess` reconciles drifted access; `upgradeAccess` brings projects of 0.4.0 over.
 
 ## Documentation
 
@@ -49,7 +83,7 @@ The reference documentation is in [docs/](docs/README.md):
 
 ## Layout
 
-- `i3cm/module.ts` — module manifest: room, profiles, the module's account, operations, hooks, filters
+- `i3cm/module.ts` — module manifest: rooms, profiles, the module's account, operations, hooks, filters
 - `i3cm/types/` — types; `i3cm/index.ts` re-exports them for other modules
 - `i3cm/aspects/` — aspects (views)
 - `i3cm/i18n/{de,en}.ftl` — texts

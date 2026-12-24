@@ -1,9 +1,25 @@
 # Documentation
 
+> **Status:** 0.5.0 is released for kernel 0.13.0 and has not yet run on such a kernel. It needs kernel 0.13.0
+> (0.13.0-alpha.1 or later), which brings transaction hooks. Its access hooks, the removal of steps in sections, the repair of drifted access
+> (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
+> creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
+> project's state is types attached to it, its progress is computed from its steps), names who takes part as parties in roles of a
+> catalog (manager, member, contributor and roles of the tenant), and creates,
+> changes, moves and removes steps, keeping their groups and assignments. Projects are archived,
+> never deleted. It is
+> unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use
+> 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
+> line.
+
 The `projects` module of i3cm: projects and project steps with their own rooms, dependencies and
 milestones, rights derived from who manages, takes part in or leads something, and a Gantt chart
-in which steps are moved by drag and drop. This documentation describes version 0.4.0, which runs
-on the kernel 0.11 line. Work for the kernel 0.12 line is marked **planned**.
+in which steps are moved by drag and drop. This documentation describes version 0.5.0 of the
+module, for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later); 0.5.0 is released and has not yet run on such a kernel
+yet. Each page
+says per feature whether it is **built** or **not built yet**. **Built** means implemented and
+unit-tested against a stand-in for the kernel; nothing of 0.5.0 has run on a kernel yet. Version
+0.4.0, the last release, runs on the kernel 0.11 line only.
 
 Where to start, by what you want to do:
 
@@ -22,8 +38,15 @@ The kernel's own documentation explains objects, rooms, profiles, orders and the
 
 ## A first project with the API
 
-With a token of an account that holds the profiles `planner` and `manager` (see
-[tenant-admin/README.md](tenant-admin/README.md)) and `H="Authorization: Bearer $TOKEN"`:
+> **Behaviour of 0.5.0, not yet run on a kernel.** On 0.4.0 the same calls work in its own form:
+> there the caller also needs the profile `manager`, which the tenant administrator assigns by
+> hand.
+
+With a token of a person's account that holds the profile `planner` (see
+[tenant-admin/README.md](tenant-admin/README.md)) and `H="Authorization: Bearer $TOKEN"`; as the
+project's manager, the caller then writes the project through the groups the module keeps. Agents
+and drones cannot call these operations
+([decision 0013](decisions/0013-granting-operations-only-on-a-persons-request.md)):
 
 ```sh
 # create a project managed by yourself; the answer names the project and its room

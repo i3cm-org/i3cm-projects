@@ -8,7 +8,7 @@ the objects it stores.
 ```mermaid
 flowchart TB
   subgraph Package["Package projects-<version>.tar.gz"]
-    Decl["Declarative part (TypeScript)<br/>types, profiles, room, carrier,<br/>filters, views, texts, templates"]
+    Decl["Declarative part (TypeScript)<br/>types, profiles, rooms, carrier,<br/>filters, views, texts, templates"]
     Wasm["WebAssembly component<br/>operations and hooks (Rust)"]
     UI["Browser code<br/>&lt;projects-gantt&gt;"]
   end
@@ -27,8 +27,8 @@ flowchart TB
 
 | Part | Where | What it does |
 |---|---|---|
-| Types | `i3cm/types/projects.ts` | `projects:Project`, `projects:Step`, `projects:Dependency` with their references; see [developer/types.md](developer/types.md) |
-| Manifest | `i3cm/module.ts` | the room `projects`, the profiles, the module's account `projects:system`, the operations, the hooks and the named filters |
+| Types | `i3cm/types/projects.ts` | `projects:Project`, `projects:Step`, `projects:Dependency` with their references, and the types attached to a project for its state (`OnHold`, `Cancelled`, `Archived`) and for work still to do (`NeedsRepair`); see [developer/types.md](developer/types.md) |
+| Manifest | `i3cm/module.ts` | the rooms `projects`, `projects/archive` and `projects/attached`, the profiles, the module's account `projects:system`, the operations, the hooks and the named filters |
 | Views | `i3cm/aspects/projects.ts` | the views *Projects*, *My steps* and *Milestones* |
 | Texts | `i3cm/i18n/{de,en}.ftl` | German and English texts of the views, the chart and its messages |
 | Templates | `i3cm/ui/projects.html` | snippets of the views and the tool page *Gantt* |
@@ -41,58 +41,168 @@ flowchart TB
 1. A caller (a person in the UI, the Gantt chart, an agent, a script) sends an order: an operation
    of the module, or plain object writes through the API.
 2. The kernel checks the caller's rights for every write against the profiles.
-3. Before the order commits, the module's hooks of phase `commit` run on its end state and check
-   the schedule rules and the room links ([developer/hooks.md](developer/hooks.md)). One broken
-   rule refuses the whole order.
-4. Hooks of phase `after` and filter hooks settle derived values in the same order: the progress
-   of a done step and the status of the project.
+3. Before each write, `guardPlan` (phase `before`) checks that the writer may change the plan
+   there, and `guardState` that the writer may change the project's state and that the states go
+   together. Before the order commits, the module's transaction hook `checkPlan` runs once per type
+   on its end state, with every project, step and dependency the order changed, and checks the
+   schedule rules, the room rules and the manager rule ([developer/hooks.md](developer/hooks.md)).
+   One broken rule refuses the whole order.
+4. Hooks of phase `after` settle derived values in the same order: the rooms, groups, memberships
+   and assignments of the project, the block and the place of an archived project's room, and the
+   placement of attached items. At the end of the order the kernel applies the module's placement
+   rule `stepInRoom`. Nothing stores a project's progress: it is computed from the steps when asked
+   (`projectState`).
 5. The order commits as one transaction; every changed object gets a new version.
 
 Because the rules sit in hooks on the end state, they hold for every way of writing: an operation,
 the chart, a direct `PATCH`, a file written through the file system. The operations add what a
-single write cannot do: creating rooms, checking a cycle before the dependency exists, moving
-attached items, and cleaning up rooms when steps or projects go.
+single write cannot do: checking a cycle before the dependency exists, moving a step with its
+rooms to another project, placing items in a project's rooms, changing a project's state while the
+block of the archive stops its manager, and cleaning up rooms and groups when steps go.
 
-## Rooms and rights (built)
+## Rooms
 
-The module owns one room, `projects`. Each project gets a room below it, each step a room below
-the project's room. Projects and steps lie in the project's room; a step's own room is for what is
-attached to the step.
+The module owns three rooms: `projects`, `projects/archive` and `projects/attached`.
 
-Rights come from profiles whose conditions follow the data: who is named in `projectManager`,
-`projectMembers` or `stepLead`, directly or through a group. On top of that, whatever lies in a
-project room or a step room is shared with the people of that project or step. The details are in
-[tenant-admin/README.md](tenant-admin/README.md).
+```text
+projects                  module room
+├── <project>             project room: the project, its steps and dependencies, the
+│   │                     project's own documents and tasks
+│   ├── <step>            step room: what belongs to the step
+│   └── <step>
+├── archive               archived project rooms lie below it
+└── attached              root of the read rooms
+    └── <project>         read room of the project: items attached to it
+        └── <step>        read room of the step: items attached to it
+```
 
-The module's account `projects:system` creates and deletes the rooms and moves attached items. It
-acts only inside operations that have checked the caller first, and inside hooks.
+- **Built:** the hook `settleAccess` creates, in the order that creates a project, its project
+  room below `projects` and its read room below `projects/attached`, and moves the project into its
+  project room. In the order that first links a step to its project, it creates the step room below
+  the project room and the step's read room below the project's read room. `createProject` and
+  `addStep` set these orders off; a plain create through the API does the same. Only the module's
+  account links these rooms (`room`, `attachedRoom`), and `checkPlan` checks on every order
+  that each lies where it belongs ([developer/hooks.md](developer/hooks.md#room-rules)).
+- A project lies of its own only in its project room, a step only in its project's room, and a
+  dependency only in the project room. The placement rule `stepInRoom` places every step in its
+  step room as well. **Built.**
+- The read rooms lie in a branch of their own because rights flow down the room tree: below the
+  project room, the manager's write would reach what is only attached. Attached items stay
+  readable only ([decision 0002](decisions/0002-attached-items-writable-only-in-the-module-room.md)).
+- An item lies in several rooms at once. Filing an item into a project (`fileItem`) places it in
+  the project or step room in addition to where it lies; attaching it places it in a read room.
 
-## Planned: rights through room assignments (kernel 0.12)
+## Rights
 
-> **Planned.** The kernel 0.12 line drops conditions on profiles. Rights then come only from
-> profiles assigned to groups at rooms, and they flow down the room tree. Version 0.4.0 does not
-> load on that line. The design for it is decided but not built yet; it waits for kernel features
-> that are still being built. See [decision 0008](decisions/0008-rights-through-room-assignments.md).
+Profiles carry no conditions on the kernel 0.12 line. Rights come from profiles assigned to groups
+at rooms, and they flow down the room tree; rights on a whole apply to its parts. See
+[decision 0008](decisions/0008-rights-through-room-assignments.md).
 
-The planned design, in short:
+- Who takes part is data: the parties of a project (`projects:Party`), each in a role of the
+  catalog `projects:RoleKind` (module room `projects/roles`) with an access `none`, `read` or
+  `write`. Each project room holds one group per role with access (`manager`, `members`,
+  `contributors`, `role-<id>` for further roles) and `participants` (those groups and the `lead`
+  group of every step); each step room holds a group `lead`. Their memberships follow the parties
+  (and, on projects of earlier builds, the deprecated `projectMembers` and `projectManager`) and
+  `stepLead`. The hook `checkParties` checks on the end state of every order that a project has
+  exactly one manager and fits the cardinality and minimum of every role.
+- The module's account assigns the profiles `member`, `contributor`, `manager`, `lead`, `planReader`,
+  `attachedReader` and, while a project is archived, the block `archived` to these groups at the
+  project room, the step rooms and the read rooms. The table is in
+  [tenant-admin/README.md](tenant-admin/README.md#who-gets-which-profile).
+- The tenant administrator assigns only `planner`, `admin` and `directory`.
+- Groups are found by name. The kernel keeps group names unique in a tenant, so each name carries
+  the ID of the project or step: `projects:<id>:members`, `projects:<id>:manager`,
+  `projects:<id>:participants`, `projects:<step id>:lead`
+  ([decision 0012](decisions/0012-group-names-carry-the-project-or-step-id.md)).
 
-- Each project room gets groups for its members, its managers and everyone taking part, and each
-  step room a group for the step's lead; the module creates them and keeps their memberships in
-  line with `projectManager`, `projectMembers` and `stepLead`.
-- Profiles are assigned to these groups at the project room and the step rooms, so a step's lead
-  reaches the step room but not the rooms of other steps. Rights on a project apply to its steps
-  and dependencies.
-- Tasks and documents attached to a project or step are filed by a rule of the kernel into a read
-  room of that project or step. Frozen mails and documents are attached from the project's side.
-- Removing a project archives it first: its room moves below an archive branch and a lock makes it
-  read-only for everyone taking part; it can be reopened. A plain delete is refused.
-- New operations move a step to another project and repair a project's groups and assignments.
-- The reference `stepRooms`, which exists only to carry rights, goes away.
+**Built:** the profiles, the rooms, the module's account with the rights it needs, creating the
+groups, keeping their memberships and assigning the profiles (`settleAccess`), the rule that a
+project is created only with the caller or one of its groups as manager (the manager rule in
+`checkPlan`), and the rule on who may change `projectMembers`, `projectManager` and
+`stepLead`: the project's manager or an administrator, for a lead also a member, because such a
+link grants rights ([developer/hooks.md](developer/hooks.md#who-may-appoint)), and the full
+reconciliation. The hooks write only the difference a single change asks for, so drift does not
+heal by itself: an administrator repairs a project with `repairAccess`, and the lifecycle hook
+`upgradeAccess` reconciles every project when a new version comes into a tenant, the upgrade from
+0.4.0 included. Both create what is missing and end what is too much, in sections within a write
+budget ([developer/operations.md](developer/operations.md#repairaccess),
+[developer/hooks.md](developer/hooks.md#deletes-and-the-upgrade)). A project or step can have a
+room outside `projects`, out of the module account's reach. It is left out and reported before
+anything of it is written, and the run goes on. The upgrade from a version before 0.5.0 also links
+the items whose `concerns` named a project or step at its `attachments`, once, so that members keep
+reading them.
+
+## Projects are kept, steps are removed in sections
+
+Projects are not deleted: a project that is done or was created by mistake is archived, and the
+hook `guardDelete` refuses deleting a project for everyone, an administrator of projects and the
+module's own account included. Documents, mails and tasks in a project are deleted on their own
+([decision 0016](decisions/0016-projects-are-never-deleted-plan-checks-run-as-a-transaction-hook.md)).
+
+Removing a step can touch many objects, and module code has a fixed time per order.
+`removeStep` and `repairAccess` therefore work in sections: each call does what fits into a budget
+of writes and reads and answers `done: false` until the work is done, and every state between two
+calls is a valid one. `removeStep` first checks, in sections and writing nothing, that no frozen
+item is attached through `concerns`; then it moves what lies only in the step's rooms out of them
+and deletes the step with its dependencies and rooms
+([developer/operations.md](developer/operations.md#sections-and-the-write-budget)). Before a room is
+deleted it is read again, so nothing is deleted that no check has seen, whatever the cursor says.
+The cursor also carries a mark of the step being removed: a call with the cursor refuses with
+`version.changed` when someone changed the step since the previous call.
+**Built.**
+
+The module's account `projects:system` creates, moves and deletes the rooms, groups, memberships
+and assignments and places and removes items. It reads every type in the root room, so that it
+sees every part of an item before placing it. It acts only inside operations that have checked the
+caller first, and inside hooks
+([decision 0009](decisions/0009-check-the-caller-first-then-act-as-the-module.md)). The operations
+that make or end memberships, assignments or the block through it run only on a person's own
+request; agents and drones cannot call them. A plain order still sets off the granting hooks, so
+this does not keep every agent from creating a project
+([decision 0013](decisions/0013-granting-operations-only-on-a-persons-request.md)).
+
+## Attaching
+
+- **Frozen items**, such as an imported mail, can no longer change their own references. Projects
+  and steps therefore hold a reference `attachments` on their side, open to items that are not
+  frozen as well. Whoever writes the project or step and reads every part of the item of the five
+  readable types (document, rendition, image, task, deadline) may attach it; the hook
+  `settleAttachments` keeps a placement of its own in the read room while the link lasts. What is
+  attached to a project is read by its members and manager, what is attached to a step also by the
+  step's lead. **Built.** See
+  [decision 0010](decisions/0010-attaching-shares-only-what-the-caller-reads.md).
+- **Tasks and documents** point to a project or step through their own reference `concerns`.
+  That link says what an item is about, but places nothing in a read room: the kernel has no
+  placement rule over this polymorphic end, so sharing for reading goes only through
+  `attachments` (or `fileItem`), with the check above
+  ([decision 0015](decisions/0015-attachments-placed-only-by-the-module.md)). `fileItem` links
+  `concerns` and places the item in the project or step room, where the project's people work on
+  it.
+
+## Archive
+
+A project's state is a set of types attached to it: `OnHold`, `Cancelled`, `Archived`. Its progress
+(planned, active, done) is computed from its steps and stored nowhere
+([decision 0017](decisions/0017-project-state-is-attached-types-progress-is-computed.md)). A project
+with `Archived` attached is closed and kept: its room lies below `projects/archive`, and the block
+`archived` at `participants` keeps everyone taking part from writing, creating and deleting there.
+Archiving is attaching `Archived` (`archiveProject`, or directly by the manager). The hook
+`settleAccess` then hangs the room below `projects/archive` and assigns the block; a placement rule
+cannot do it, because a rule triggers only on an attribute or a data end of its own type, not on a
+type attached to the object. `reopenProject` takes `Archived` off as the module's account, for a
+member of the project's group `manager` or a holder of `projects:admin` at the project (an unmasked
+assignment at the project's room or a room above it); the block ends and the room hangs below
+`projects` again. A cancelled project is not blocked: it stays readable and writable until it is
+archived, and it stays cancelled. Projects of earlier builds hold their state in the deprecated
+attribute `status` until they are converted; it counts as the state type of that name. **Built.**
 
 ## Limits by design
 
 - Dates are calendar days; there are no working calendars, hours or resources.
 - The only kind of dependency is finish to start, with a lag in days.
-- Operations and hooks run under the kernel's limits for module code (time per order, depth of a
-  chain of hooks). The module adds its own limits for reading dependencies and steps; see
+- Operations and hooks run under the kernel's limits for module code (10 s per order and per
+  lifecycle section, 1 000 000 filter events, a call depth of 16, 10 000 sections). The module adds
+  its own limits for reading dependencies and steps and a budget of writes and reads per call for
+  the operations in sections; see
   [developer/operations.md](developer/operations.md#limits).

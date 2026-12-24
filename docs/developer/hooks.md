@@ -1,25 +1,63 @@
 # Hooks and schedule rules
 
-The module's hooks run inside the order that triggers them. Hooks of phase `commit` check the end
-state of the order and may refuse it as a whole; hooks of phase `after` and filter hooks write
-derived values in the same order. They run whatever started the order: an operation, the Gantt
-chart, a direct API call or a file written through the file system.
+The module's hooks run inside the order that triggers them. The hook of phase `transaction`
+(`checkPlan`) runs once per type at the end of the order, with every project, step or dependency the
+order changed, checks the end state and may refuse the order as a whole; hooks of phase `before` may
+refuse a change before it happens; hooks of phase `after` and filter hooks write derived values in
+the same order. Transaction hooks need a kernel of the 0.13 line (see
+[building.md](building.md#prerequisites)). They
+run whatever started the order: an operation, the Gantt chart, a direct API call or a file written
+through the file system.
 
 ## Hook table
 
-| Trigger | Phase | Operation |
-|---|---|---|
-| `projects:Step` created or updated | commit | `checkSchedule` |
-| `projects:Step` linked to or unlinked from a project (`stepProject`) | commit | `checkSchedule` |
-| `projects:Step` linked to a room (`room`) | commit | `checkSchedule` |
-| `projects:Dependency` updated, or one of its ends (`successor`, `predecessor`) linked | commit | `checkSchedule` |
-| `projects:Project` linked to a room (`room`, `stepRooms`) | commit | `checkSchedule` |
-| `projects:Step` linked to or unlinked from a project | after | `settleProject` |
-| a step enters `@doneSteps` | filter | `onStepDone` |
-| a step leaves `@doneSteps`, enters or leaves `@openSteps` | filter | `settleProject` |
+| Trigger | Phase | Operation | State |
+|---|---|---|---|
+| `projects:Step` created (or its type attached), updated, linked or unlinked, or one of its dependencies (a part) changed (`part`) | transaction | `checkPlan` | built |
+| `projects:Dependency` created (or its type attached), updated, linked or unlinked | transaction | `checkPlan` | built |
+| `projects:Project` created (or its type attached), a type attached to or detached from it, updated, linked or unlinked | transaction | `checkPlan` | built |
+| `projects:Step` about to be linked to or unlinked from a project (`stepProject`) | before | `guardPlan` | built |
+| `projects:Dependency` about to be updated, or one of its ends (`successor`, `predecessor`) about to be linked | before | `guardPlan` | built |
+| an item linked at or unlinked from `attachments` of a project or step | after | `settleAttachments` | built |
+| `projects:OnHold`, `projects:Cancelled`, `projects:Archived` or `projects:NeedsRepair` about to be attached or detached (their `create` and `delete` hooks) | before | `guardState` | built |
+| `projects:Project` created or updated, linked to or unlinked from `projectMembers` or `projectManager` | after | `settleAccess` | built |
+| `projects:Party` linked to or unlinked from its project (`partyProject`), its role (`role`) or who fills it (`who`) | after | `settleAccess` | built |
+| `projects:Project` created, linked or unlinked, or one of its parties (a part) changed (`part`) | transaction | `checkParties` | built |
+| `projects:Party` about to be deleted | before | `guardDelete` | built |
+| `projects:Party` about to be linked to or unlinked from a project (`partyProject`) | before | `guardParty` | built |
+| `projects:Party` created, updated, linked, unlinked or deleted | transaction | `checkParties` | built |
+| `projects:RoleKind` about to be updated or deleted | before | `guardRole` | built |
+| `projects:Archived` attached to or detached from a project | after | `settleAccess` | built |
+| `projects:Step` linked to or unlinked from `stepLead` or a project (`stepProject`) | after | `settleAccess` | built |
+| `projects:Project` or `projects:Step` deleted | before | `guardDelete` | built |
+| the module is activated in a tenant | lifecycle | `setupRoles` | built |
+| the module is upgraded | lifecycle | `upgradeAccess` (puts the module's roles into the catalog first) | built |
 
-`checkSchedule` reads as the module's account, so the rules hold even where the caller cannot read
-every step concerned.
+`checkPlan` reads as the module's account (the kernel runs transaction hooks as the module's first
+carrier), so the rules hold even where the caller cannot read every step concerned. It runs once
+per order and type: a drag in the chart that moves ten steps is one order and one check, at the
+end. Attaching one of the module's types to an object that existed already counts as creating it.
+A transaction hook cannot ask the rights of the account that wrote: the rules about the writer's
+rights run in `guardPlan` before each write, in the identity of the frame that writes. Where an
+operation writes through the module's account, that is the module's account, so every such
+operation checks the caller's rights itself before it acts as the module's account. The manager
+rule reads the groups and assignments of each account the kernel names as a writer of the new
+project (`by`); a new project for which the kernel names no account is refused.
+
+Besides the hooks, the kernel applies the module's placement rules as the module's account at the
+end of every order:
+
+| Rule | Type | Does |
+|---|---|---|
+| `stepInRoom` | `projects:Step` | places the step in its step room (`room`) as well; its fallback `projects` applies only when taking back the rule's placement would leave the step in no room |
+
+The room of an archived project is hung below `projects/archive` by `settleAccess`, not by a rule: a
+placement rule triggers only on an attribute or a data end of its own type, and `Archived` is a type
+attached to the project ([below](#project-state)).
+
+There is no placement rule for attached items: the kernel has none over the polymorphic end
+`concerns`. Items come into a read room only through the module's own placement
+([below](#attachments), [decision 0015](../decisions/0015-attachments-placed-only-by-the-module.md)).
 
 ## Schedule rules
 
@@ -37,41 +75,383 @@ An order that breaks one of these rules is refused with `projects.schedule_viola
 Rule 5 is not checked while one of the two steps is cancelled. The other rules still hold for such
 a dependency.
 
-## Room links
+Two rules are about who changes the plan (`guardPlan`, `projects.not_permitted` otherwise):
 
-The links between projects, steps and rooms decide who reaches what lies in a room, so
-`checkSchedule` also checks them at the end of every order, whoever made them and however
-(`projects.foreign_room` otherwise):
+- Creating, updating or relinking a dependency needs write on the project of its successor. A
+  step's lead writes the step, and with it the dependencies that are parts of it, but must not
+  free the step from its predecessors by changing the lag.
+- Linking an existing step to another project, or unlinking it, needs write on both projects; use
+  `moveStep` ([operations.md](operations.md#movestep)).
 
-- a room newly linked to `stepRooms` is the room of one of the project's steps;
-- a project's `room` lies directly below the module room and is no step room;
-- a step's `room` is no project room and belongs to the step's project: linked to it through
-  `stepRooms`, or, for a room made by 0.3 and not linked yet, directly below the project's room.
+## Room rules
 
-Moving a step to another project needs write on both projects (`projects.not_permitted`
-otherwise). The step's room is relinked to the new project (`stepRooms`); the room itself stays
-where it is in the room tree.
+The rooms of projects and steps decide who reaches what lies in them, so `checkPlan` also
+checks them at the end of every order, whoever writes and however (`projects.foreign_room`
+otherwise):
 
-From kernel 0.11.2 on, the kernel itself refuses linking a room through a reference that decides rights unless the caller
-may write both ends. These checks stay beside it as rules of the module: they also hold for
-callers who may write everything, such as a tenant administrator, and they keep the links to the
-module's own rooms. See [decision 0004](../decisions/0004-room-links-checked-by-the-module.md).
+- a project's `room` lies directly below `projects`, or directly below `projects/archive` exactly
+  while the project is archived;
+- a project's `attachedRoom` lies directly below `projects/attached`;
+- a step's `room` lies directly below the room of its project, its `attachedRoom` directly below
+  the read room of its project;
+- each of these rooms is the room of this one project or step and of nothing else.
 
-## Project status
+Placements are checked as well:
 
-- A step that becomes `done` gets progress 100 (`onStepDone`).
-- When a step enters or leaves the open or done steps, is deleted, or is linked to or unlinked from
-  a project, `settleProject` settles the project's status: it becomes `done` when every step is
-  done or cancelled and at least one is done; a `done` project for which this no longer holds
-  becomes `active`. A project that is `cancelled` or `on_hold` is left alone.
-- `planned`, `on_hold` and `cancelled` are only set by hand. See
-  [decision 0006](../decisions/0006-project-status-follows-steps-only-to-done.md).
+- a project lies of its own only in its project room;
+- a step lies of its own only in its project's room (in its step room it lies through the rule
+  `stepInRoom`);
+- a new dependency lies of its own only in the project room of its successor's project.
 
-## Planned changes (kernel 0.12)
+The project's rooms are checked whenever the project is created, updated, linked or unlinked; the
+step's rooms when the step is created, linked or unlinked, at any end. This is stricter than
+before: a transaction hook names the kind of change, not the end, so a link at `stepLead` or
+`attachments` checks the step's rooms as well, and a step whose rooms drifted out of place blocks
+such a link until it is repaired (`repairAccess`). A dependency's room is checked when it is
+created. Only the
+module's account links these references; the checks stay beside the kernel's own protection as
+rules of the module, so they also hold for callers who may write everything, such as a tenant
+administrator. See [decision 0004](../decisions/0004-room-links-checked-by-the-module.md).
 
-> **Planned.** The schedule rules stay as they are. The checks of `stepRooms` go away with that
-> reference; the remaining room checks stay as a second line next to the kernel's protection of
-> room references. New hooks keep the groups of a project in line with `projectManager`,
-> `projectMembers` and `stepLead`, file frozen attachments, and refuse a plain delete of a project
-> or step with a pointer to the operations. Where a hook acts for a person, it checks that person's
-> standing by reading the groups, memberships and assignments.
+**Not seen by any hook:** a tenant administrator who moves a step room or read room elsewhere in
+the room tree triggers no hook; the room is checked again at the next change of the step.
+
+## Attachments
+
+### `settleAttachments`
+
+`settleAttachments` (phase `after`, as the module's account) places every item linked at
+`attachments` in the read room of the project or step, a placement of the module's own (origin
+`own` in the kernel's `placements`). On unlink it ends that placement, and only once that project's
+or step's `attachments` no longer names the item; other placements of the item, such as the one
+`fileItem` made in the project or step room, stay. A link at `concerns` alone places nothing in a
+read room.
+
+An own placement that is the item's last placement anywhere stays on unlink; the item is then
+stranded in the read room and `repairAccess` counts it. The hook refuses items without a document
+or task part (`projects.wrong_type`) and items with a part of the five readable types (document,
+rendition, image, task, deadline) that the identity of the order cannot read
+(`projects.not_permitted`). See
+[decision 0010](../decisions/0010-attaching-shares-only-what-the-caller-reads.md).
+
+It also refuses a link while the project or step has no read room yet (`projects.no_read_room`),
+such as at a new step not yet linked to its project (hooks run after each operation, so linking
+`stepProject` in an earlier operation of the same order is enough), or at a project or step whose
+read room is missing (an administrator runs `repairAccess` for the project):
+nothing would check that link later, and the reconciliation places what lies at `attachments`
+trusting that every link passed the checks above. When a project or step is built, `settleAccess`
+checks the items already linked at its `attachments` the same way, as the identity of the order,
+before anything places them.
+
+Items linked only at `concerns` are not shared for reading; to share one, link it at
+`attachments` (or file it with `fileItem`, which does so for a frozen item).
+
+## Project state
+
+A project's state is a set of types attached to it, `projects:OnHold`, `projects:Cancelled` and
+`projects:Archived`, over the progress of its steps, which is computed and stored nowhere
+([decision 0017](../decisions/0017-project-state-is-attached-types-progress-is-computed.md)).
+Nothing writes a step's progress or a project's status any more: the hooks `onStepDone` and
+`settleProject` of earlier builds are gone.
+
+**`guardState`** (phase `before`, on the `create` and `delete` hooks of the four types, which run when
+a type is attached or detached) checks every change, also one made directly with an order, in the
+identity of whoever writes it:
+
+- a state type or `NeedsRepair` is attached only to an existing project, never given with a new
+  object (`projects.state_on_create`, 409);
+- `Cancelled` is never taken off, by nobody (`projects.cancel_final`, 409); work goes on in a copy;
+- the state types are attached and taken off by the project's manager (a member of its group
+  `manager`, also through groups) or an administrator of projects, `NeedsRepair` only by an
+  administrator of projects (`projects.not_permitted`). The module's account passes: every
+  operation that changes a state as the module's account has checked its caller first;
+- `OnHold` is not attached to a cancelled or archived project, `Cancelled` not to an archived one
+  nor to one on hold (`projects.state_conflict`, 409); `cancelProject` takes `OnHold` off first.
+
+The kernel decides first: attaching needs `create` on the type, taking off `delete`. While a project
+is archived the block stops its manager's own writes, so state changes then go through the
+operations ([operations.md](operations.md#project-state)).
+
+A project of an earlier build may still hold its state in the deprecated attribute `status`. Until it
+is converted, `on_hold`, `cancelled` and `archived` there count as the state type of that name,
+next to the types the project carries; the hooks and the operations read both, the type first.
+`guardState` also runs before every create and update of a project and guards that value: only
+the module's account writes a value (`projects.status_deprecated`, 409, for anyone else, the manager
+included), `cancelled` is never cleared (`projects.cancel_final`) except by the module's account
+once `Cancelled` is attached (converting a project), and `archived` or `on_hold` is cleared only by
+the project's manager or an administrator of projects. Writing the value stored again passes, so a
+client may send a project back as it read it.
+
+`progress()` (`none`, `planned`, `active`, `done`) and `state()` are computed by the data source
+`projectState` ([operations.md](operations.md#projectstate)), which asks the named filters
+`withSteps`, `withStartedSteps` and `withOpenSteps` for the one project (one query of one object
+each), so that the cost does not grow with the number of steps. Only for a project whose ID is no
+UUID does it read the steps; a step without a status then counts as open. The Gantt chart shows a
+done step as complete whatever its stored progress.
+
+## Access
+
+**`settleAccess`** (phase `after`, as the module's account) writes, for each change, what that
+change needs and leaves alone what exists already. One exception: a link at `projectManager` or
+`stepLead` also ends the memberships of whoever that end no longer names, in case the kernel
+replaces the single target without an unlink:
+
+- **A project is created:** it must be created directly in `projects` (`projects.foreign_room`
+  otherwise). The hook creates its project room and read room, the groups `members`, `manager` and
+  `participants` in the project room (`members` and `manager` become members of `participants`),
+  the memberships of what is linked at `projectMembers` and `projectManager`, and the assignments
+  of `member`, `manager` and `planReader` at the project room and of `attachedReader` at the read
+  room. Then it moves the project into its project room.
+- **A step is linked to its first project:** if the step already names a lead, the caller's right
+  to appoint the lead is checked first. Then the hook creates its step room and read room, the
+  group `lead` in the step room, the memberships of what is linked at `stepLead`, the assignments
+  of `lead` at the step room and of `attachedReader` at the step's read room, and makes `lead` a
+  member of the project's `participants`.
+- **A project created by a person:** when it names no manager yet, the creator becomes its manager
+  as a party in the role `projects:manager` marked `byDefault` ([Parties](#parties)).
+- **A link or unlink at a party's `partyProject`, `role` or `who`:** see [Parties](#parties).
+- **A link or unlink at the deprecated `projectMembers` or `projectManager`:** first the caller's
+  right to appoint is checked ([below](#who-may-appoint)). Then the group `members` or `manager`
+  is brought in step with the member or manager role ([Parties](#parties)); a link at
+  `projectManager` replaces a default manager party.
+- **A link or unlink at `stepLead`:** first the caller's right to appoint is checked. Then one
+  membership in the step's `lead` is made or ended; a link also ends the membership of anyone the
+  end no longer names, in case the kernel replaces the single target without an unlink.
+- **A step is linked to a later project or unlinked from one:** its group `lead` joins or leaves
+  that project's `participants` (this is how `moveStep` moves it).
+- **A project is updated, or `Archived` is attached to it or taken off:** the block `archived` at
+  the project room for `participants` and the place of the project room follow whether the project
+  is archived: while it is, the block is assigned and the project room hangs directly below
+  `projects/archive`; otherwise the block is ended and the room hangs directly below `projects`. A
+  project room that hangs anywhere else (moved by hand) is left to `repairAccess`. A project out of
+  the archive loses a `removal` an earlier build left.
+
+Each assignment is created in an order of its own, with its link to the holder, as the kernel
+requires.
+
+The groups are found by name, `projects:<project or step id>:<role>`, because the kernel keeps
+group names unique in a tenant
+([decision 0012](../decisions/0012-group-names-carry-the-project-or-step-id.md)). Only a group of
+that name in the owner's own room counts: the project room for the project's groups, the step room
+for `lead`. A group of the same name elsewhere is ignored; but because names are unique, it stops
+the module from creating its own group, and the order is refused. The hook reads no overall
+state. Drift does not heal by itself; an administrator finds and repairs it with `repairAccess`
+([operations.md](operations.md#repairaccess)), which also reports such decoys.
+
+**A step needs its project's `participants`:** when a step is linked to its first project, or moved
+to another one (`moveStep`), and that project has no group `participants` (deleted by hand, or
+blocked by a decoy of the same name), the hook refuses the order with `projects.group_missing`
+(409) instead of leaving the step's lead without the plan. An administrator runs `repairAccess` for
+the project first; if it reports a decoy, the tenant administrator removes or renames the decoy
+before that, since the module cannot.
+
+### Parties
+
+Who takes part in a project are its parties (`projects:Party`, [types.md](types.md#parties-and-roles)).
+Each role with access has one group in the project room, whose members are exactly who fills the
+role in the project: the `who` of its filled parties and, for the manager and member roles, what
+the deprecated `projectManager` and `projectMembers` still name.
+
+| Role | Group | Profiles at the project room | At the read room |
+|---|---|---|---|
+| `projects:manager` | `manager` | `manager` | `attachedReader` |
+| `projects:member`, any role with access `read` | `members`, `role-<role id>` | `member` | `attachedReader` |
+| `projects:contributor`, any role with access `write` | `contributors`, `role-<role id>` | `contributor` | `attachedReader` |
+
+Each of these groups is a member of `participants`, so the block of an archived project reaches
+it. A person in two roles is in both groups: the rights add up, the widest access wins. A role
+without access has no group, and an unfilled party (`who` empty) gives nobody access.
+
+**`settleAccess` on a party** (a link or unlink at `partyProject`, `role` or `who`):
+
+1. Once the party has a project and a role with access and names someone, the caller's right to
+   appoint is checked ([below](#who-may-appoint)): naming someone in a role with access grants
+   rights through the module's account. An unfilled party, or one in a role without access, needs
+   no such right.
+2. A manager party that is not a default party replaces the project's default manager party: the
+   hook unlinks its `who` and deletes it.
+3. The group of the party's role in its project is brought in step: missing memberships are made,
+   those of anyone the role no longer names end, and the group holds the profile of its role
+   (another of `manager`, `member`, `contributor` at the project room ends). On an unlink at
+   `partyProject` or `role`, the group of the project or role named before is brought in step as
+   well. A link at `role` may replace the old role without an unlink of its own, so after it every
+   role group of the project is brought in step: the groups of the manager and member roles, of
+   every party's role, and every role group that is a member of `participants`. The group of a
+   role other than manager and member is created when someone first fills the role in the
+   project, with its assignments and its membership in `participants`.
+
+**`guardParty`** (phase `before`, a link or unlink at `partyProject`) keeps a filled party of a role
+with access in its project: unlinking it from its project or linking it to another one is refused
+(`projects.party_filled`, 409). Unlink `who` first, in the same order; then the party moves and
+takes no access along. Linking a new party to its first project is free.
+
+**The creator becomes the manager.** A project created by a person (not by the module's own
+account) that names no manager yet gets a manager party for its creator, marked `byDefault`, in the
+same order. A manager party added to the project later, or a manager linked at the deprecated
+`projectManager`, replaces it; `createProject` relies on this when it names another manager. A
+hook cannot see the rest of the order, so the default party is made at once and removed again,
+rather than made only where the order names no one else. A transaction hook sees the whole order,
+but it only reads (`module.read_only`), so it cannot add the party.
+
+**`checkParties`** (phase `transaction`, as the module's account) runs on `projects:Project` and on
+`projects:Party` (create, update, link, unlink, delete), so a project is checked even where a link
+at a party's `who` or `role` does not reach it as `part`. It checks every project the order
+created, linked or changed a party of, on the end state, and only reads: where the catalog lacks
+the manager role, only the deprecated `projectManager` counts, and it must name exactly one.
+
+- exactly one manager, filled: one party in `projects:manager` (counting `projectManager` as one
+  where no party names the same), and it names someone (`projects.manager_count`, 409);
+- at most one party of a role with cardinality `one` (`projects.role_cardinality`, 409);
+- at least `minimum` filled parties of every role with a minimum, in every project
+  (`projects.role_minimum`, 409);
+- an account or a group at every filled party of a role with access
+  (`projects.party_needs_account`, 422).
+
+The manager hands the project over with `handOverProject`
+([operations.md](operations.md#overview)): it checks that the caller manages the project or
+administers projects, and the module's account relinks `who` of the manager party in one order. The
+manager cannot do the same by a plain order: once it unlinks itself it no longer manages the
+project, so naming the next one is no longer its right. An administrator may also change the
+manager by a plain order (unlink `who` of the old party, delete it, add a new one, or relink `who`).
+The state between, without a manager, does not count.
+
+**`guardDelete` on a party** refuses deleting a party that still names someone in a role with access
+(`projects.party_filled`, 409): unlink `who` first, in the same order. Unlinking ends the
+membership at once; a delete runs no unlink hook the module could rely on.
+
+**`guardRole`** (phase `before`) keeps the access of a role once a party has it
+(`projects.role_in_use`, 409): a different access would change the rights in every project at
+once; add a new role and move the parties to it instead. A role that parties have is not deleted
+either (`projects.role_in_use`). The module's own roles keep their key,
+access, cardinality and minimum and are not deleted, except by the module's account
+(`projects.module_role`, 409); their label may change.
+
+**`setupRoles`** (lifecycle `activate`) and `upgradeAccess` put the module's roles into the catalog
+by key, once; a role that exists stays as it is. The module also creates them when it needs one
+that is missing.
+
+### Who may appoint
+
+A link or unlink at `projectMembers` or `projectManager`, and naming someone in a party of a role
+with access, grants or takes rights through the module's account, so write on the project is not
+enough. It is allowed for:
+
+- a member of the project's group `manager` (also through groups);
+- a holder of `projects:admin` at the project;
+- the module's account itself.
+
+At `stepLead` the members of the project's group `members` may also appoint. Where the project has
+`leadMayHandOver` set to `true`, the step's current lead (a member of the step's group `lead`, also
+through groups) may also change that step's `stepLead`, to hand the step over; once it has left the
+group, it no longer may. The kernel does not replace the single target of `stepLead` on a link, so
+the old lead must be unlinked in the same order. A hand-over by the lead works in one order, in one
+sequence only:
+
+- **link the new lead, then unlink oneself.** The kernel counts the cardinality of `stepLead` only
+  at the end of the order, so both may be named in between; the lead is still in `lead` for both
+  operations.
+
+The other sequence is refused: unlinking oneself first ends the lead's membership in `lead` at once
+(hooks run right after each operation), so the link that follows is no longer the lead's and fails
+with `projects.not_permitted`. The manager, the members and the administrators of projects may
+change `stepLead` in either sequence.
+
+For `leadMayHandOver`, a missing value counts as `false`; `createProject` takes it as a parameter. It applies only to a step
+that has its group `lead`: when a step is first linked to its project, the lead it names is checked
+as before.
+While the project has
+an empty group `manager`, or is not built yet (no project room), anyone who may write the project
+may link at these ends. A built project whose group `manager` is missing (moved or deleted by
+hand) refuses instead. This
+covers the order that creates a project; the manager rule then checks the creator at the end of
+the order. It also means that a project left without a manager can be claimed by anyone who writes
+it: when the last manager leaves, an administrator should name a new one.
+
+Otherwise the order is refused with `projects.not_permitted` (404), `params.art: "appoint"` and
+`params.end` naming the end. The check runs in the identity of the order, right after the
+operation, and sees the groups as the earlier operations of the order left them.
+
+`projects:admin` counts only as an assignment without a mask at the project's room or a room above
+it. A masked copy, such as an agent's read-only copy of a person's assignments, does not count.
+This holds for every check of the module that names `projects:admin`.
+
+### The manager rule
+
+In `checkPlan`, when a project is created: every account that wrote it in the order (`by` of the
+transaction hook), other than the module's own account, must be the project's manager (named by
+the manager party or at `projectManager`), belong to a group named there (also through groups), or
+hold `projects:admin` at the project;
+otherwise `projects.not_permitted`. The check reads the groups, memberships and assignments as
+they stand within the order, because rights count from the start of an order. It looks through at
+most 500 groups of the caller (`projects.too_many_groups` beyond that).
+
+### Deletes and the upgrade
+
+**`guardDelete`** (phase `before`) refuses deleting a project, for everyone, an administrator of
+projects and the module's own account included, with `projects.not_deletable` (409): projects are
+archived, not deleted. Documents, mails and tasks in a project are deleted on their own. It refuses
+a plain delete of a step with `projects.use_operation` (409), naming `removeStep`, as long as the
+step's group `lead` exists; `removeStep` deletes that group first. It refuses deleting a filled
+party of a role with access ([Parties](#parties)).
+
+**`upgradeAccess`** (lifecycle `upgrade`, as the module's account) reconciles every project of the
+tenant in full when a new version of the module comes into it, the upgrade from 0.4.0 in
+particular. It goes through the projects by ID and through each project's steps by ID and does for
+each what `repairAccess` does ([operations.md](operations.md#repairaccess)): rooms created where
+missing and hung where they belong (a step room still below the room of the project the step
+belonged to in 0.4.0 moves below its project's room now; a project without a project room gets one
+first), groups, memberships and assignments, and every project, step and dependency lying of its
+own in its project room only (a step moved to another project in 0.4.0 still lay in the old
+project room). Decoy groups are counted, not fought.
+
+It works in sections, as the kernel provides for lifecycle hooks: a section stops before a piece of
+work past the budget (weighted as for `repairAccess`, see
+[operations.md](operations.md#sections-and-the-write-budget)) and answers `{"more": true, "state":
+{...}}`; the kernel commits the section and calls again with `state` and `section`. `state` holds
+the last project done (`after`), the one in progress (`project`), where it stands (`step`), where
+the counting of the module rooms stands (`scan`), the counts so far (`totals`) and the failures
+(`failedItems`, `duplicateGroupIds`, `keptGroupIds`). Each piece of work finds what exists by the room ends and the
+group names, so a section run twice, or a run that starts over, ends in the same state.
+
+One broken project does not stop the upgrade. A project, step or dependency whose room, read room
+or own placement lies outside `projects` is out of the module account's reach: the account can move and
+remove only there, and the order would be refused with `rights.denied`. The hook checks this
+before writing anything of the project or step. It leaves it out with `projects.out_of_reach` in
+`failedItems` (`step` set for a step), together with the step's attachments, and goes on. The
+tenant administrator hangs the room back below `projects`; then an administrator of projects runs
+`repairAccess` for the project.
+
+A project whose reconciliation fails with an error of
+the module or of a read, before the failing piece of work has written anything, is left out,
+listed in `failedItems` (at most 50, each `{project, step, errorId}`) and counted in `failed`, and
+the hook goes on with the next project. A step that breaks a schedule rule is left out the same way
+before anything is written for it, because the schedule check would refuse the whole section. Two
+errors end the hook instead: a refused order, because the kernel aborts the whole order of the
+section at its end, and an error after the failing piece has written, which would leave the
+project half written in a section the kernel commits. The hook then answers
+`projects.upgrade_failed` with `params.project`, `params.step` (if a step was in progress),
+`params.position`, the original `params.errorId` and the whole error in `params.cause`. Run
+`repairAccess` on each project in `failedItems` once its cause is mended.
+
+The last section answers `{projects, steps, created, ended, moved, legacyFiled, orphanRooms,
+strandedItems, duplicateGroups, decoyGroups, failed, failedItems, duplicateGroupIds,
+keptGroupIds}` over the
+whole run. `legacyFiled` counts documents and tasks lying only in a project's room or step rooms:
+those `fileItem` moved there in 0.4.0, and those created there. The module cannot tell the two
+apart. They stay, and such a project can only be archived, not removed.
+`orphanRooms` counts rooms that belong to no project or step (step rooms of steps deleted in 0.4.0,
+rooms of deleted projects), `strandedItems` items only the module's account still reads. After the
+hook, the kernel applies the placement rules to the stock, which puts each step into its step room.
+
+In 0.4.0 the members of a project read the documents and tasks whose `concerns` named the project
+or one of its steps (conditions of the profiles). So that they keep reading them, the upgrade from a
+version before 0.5.0 (`from` of the lifecycle event) links each such item, once, at `attachments` of that project or step and places it in its read room, a
+placement of the module's own; `created` counts these links. After the upgrade a link at
+`concerns` alone shares nothing ([decision 0015](../decisions/0015-attachments-placed-only-by-the-module.md)).
+Later upgrades and `repairAccess` never link items this way. The hook reads the items of a project
+or step one at a time, so that a section reads a bounded amount however many there are.
+
+While the module syncs, the whole tenant answers `503 tenant.syncing`, not only the module's
+routes. A section has the kernel's limits (10 s, see
+[operations.md](operations.md#sections-and-the-write-budget)); the budget of the hook is the
+module's own.
