@@ -971,7 +971,7 @@ impl Handle<'_> {
                             .all(|(t, _)| PLACES.contains(&t.as_str()))
                 }
             }
-            "detach" => [ON_HOLD, ARCHIVED].contains(&op["type"].as_str().unwrap_or("")),
+            "detach" => [ON_HOLD, ARCHIVED, TASK].contains(&op["type"].as_str().unwrap_or("")),
             "freeze" => self.fake.exists(id) && clerk_freezes(&self.fake.obj(id)),
             "update" => op["types"]
                 .as_object()
@@ -9448,4 +9448,131 @@ fn repair_access_links_concerns_for_a_project_the_old_upgrade_queued() {
     upgrade(&f, None);
     until_done(&f, "repairAccess", json!({ "project": "q" }), 40);
     assert_eq!(f.refs("q", "attachments"), vec!["minutes"]);
+}
+
+#[test]
+fn a_unit_that_wrote_and_then_failed_is_taken_back_and_counted_by_its_old_mark() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    // the step's read room is gone: its unit writes a new one, then fails reading its group
+    let read = f.refs(&s, "attachedRoom")[0].clone();
+    f.unlink(&s, "attachedRoom", &read);
+    let lead = f.find(&s, "lead").unwrap();
+    f.state.borrow_mut().broken_reads.insert(lead.clone());
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    let runs = drain_until(&f, |r| r.is_err());
+    // the work run answers with the error: the kernel takes it back, nothing half written stays
+    let last = runs.last().unwrap();
+    assert!(last.is_err(), "{runs:?}");
+    assert!(f.refs(&s, "attachedRoom").is_empty(), "taken back");
+    // runs later than the window count it by the old mark
+    later(&f, ATTEMPT_WINDOW_SECS);
+    let runs = drain_until(&f, |r| r.as_ref().is_ok_and(|o| o["phase"] == "failed"));
+    assert_eq!(runs.last().unwrap().as_ref().unwrap()["failures"], json!(1));
+    f.state.borrow_mut().broken_reads.clear();
+    drain(&f);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    assert_eq!(f.refs(&s, "attachedRoom").len(), 1);
+}
+
+const FINDING: &str = "Project needs an administrator of projects";
+
+/// Puts the module's finding with `points` on `p`, in `status`.
+fn finding_on(f: &Fake, p: &str, status: &str, points: &str) {
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(p)
+        .unwrap()
+        .types
+        .push((TASK.into(), false));
+    for (k, v) in [
+        ("subject", json!(FINDING)),
+        ("status", json!(status)),
+        ("role", json!("projects:admin")),
+        ("origin", json!("projects")),
+        ("description", json!(points)),
+    ] {
+        f.set(p, TASK, k, v);
+    }
+}
+
+#[test]
+fn close_project_refuses_an_open_finding_and_takes_a_settled_one_off() {
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    finding_on(
+        &f,
+        &p,
+        "open",
+        "- [removal] An earlier build had begun to remove this project.",
+    );
+    let e = dispatch(&f.caller(), "closeProject", &json!({ "project": p })).unwrap_err();
+    assert_eq!(
+        (error_id(&e).as_str(), status(&e)),
+        ("projects.open_finding", 409)
+    );
+    assert!(!f.obj(&p).frozen);
+    // the administrator settles it: the task is done
+    f.set(&p, TASK, "status", json!("done"));
+    dispatch(&f.caller(), "closeProject", &json!({ "project": p })).unwrap();
+    assert!(f.obj(&p).frozen);
+    assert!(
+        !f.obj(&p).has(TASK),
+        "the settled finding went before the freeze"
+    );
+}
+
+#[test]
+fn retry_repair_takes_off_a_finding_a_person_settled() {
+    let f = Fake::new();
+    f.project_named("q", "active");
+    f.admin();
+    finding_on(&f, "q", "open", "- [removal] Archived instead.");
+    let out = dispatch(&f.caller(), "retryRepair", &json!({ "project": "q" })).unwrap();
+    assert_eq!(
+        (out["queued"].clone(), out["findingRemoved"].clone()),
+        (json!(false), json!(false))
+    );
+    assert!(f.obj("q").has(TASK), "an open finding stays");
+    f.set("q", TASK, "status", json!("cancelled"));
+    let out = dispatch(&f.caller(), "retryRepair", &json!({ "project": "q" })).unwrap();
+    assert_eq!(out["findingRemoved"], json!(true));
+    assert!(!f.obj("q").has(TASK));
+}
+
+#[test]
+fn conversion_of_a_cancelled_project_that_is_archived_keeps_archived() {
+    let f = Fake::new();
+    f.project_named("q", "cancelled");
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("q")
+        .unwrap()
+        .types
+        .push((ARCHIVED.into(), false));
+    f.set("q", ARCHIVED, "archivedAt", json!("2026-11-01T00:00:00Z"));
+    upgrade_from(&f, "0.5.0", "0.6.0").unwrap();
+    assert!(f.obj("q").has(ARCHIVED) && !f.obj("q").has(CANCELLED));
+    assert_eq!(f.attr("q", PROJECT, "status"), Value::Null);
+    assert!(!f.obj("q").has(NEEDS_REPAIR));
+}
+
+#[test]
+fn a_new_version_puts_projects_the_queue_gave_up_on_back_into_it() {
+    let f = Fake::new();
+    stock_040(&f);
+    upgrade(&f, None);
+    f.state.borrow_mut().broken_writes.insert("dep".into());
+    drain(&f);
+    assert_eq!(f.attr("q", NEEDS_REPAIR, "failures"), json!(FAILURE_LIMIT));
+    f.state.borrow_mut().broken_writes.clear();
+    let out = upgrade_from(&f, "0.6.0", "0.6.1").unwrap();
+    assert_eq!(out["requeued"], json!(1));
+    assert!(
+        !f.obj("q").has(NEEDS_REPAIR),
+        "repaired by the queue after the upgrade"
+    );
 }

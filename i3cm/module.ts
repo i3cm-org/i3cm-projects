@@ -130,13 +130,14 @@ export const profiles: ProfileDef[] = [
    * the project room it moves to (moveStep), and taking Archived or OnHold off an archived
    * project, whose block stops its manager (reopenProject, resumeProject), and freezing an
    * archived project (closeProject, after checking that the caller holds `freeze` on it; the hook
-   * guardFreeze lets only the clerk freeze a project, so there is one way for everyone). It reads
+   * guardFreeze lets only the clerk freeze a project, so there is one way for everyone), taking a
+   * finding a person settled (its task done or cancelled) off the project before it freezes. It reads
    * everything in the module's rooms and every type in the root room, for the checks.
    */
   { name: "clerk", rights: [
     { sign: "+", art: ["read"], types: ["*"], room: "projects" },
     { sign: "+", art: ["place"], types: ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline", "projects:Step"], room: "projects" },
-    { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived"], room: "projects" },
+    { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived", "tasks:Task"], room: "projects" },
     { sign: "+", art: ["write"], types: ["projects:Project"], room: "projects" },
     { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },

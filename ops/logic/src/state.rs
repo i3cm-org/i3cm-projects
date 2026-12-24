@@ -460,6 +460,21 @@ pub fn close_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
         || attr(&p, PROJECT, "removal").is_some()
         || !all_ends(clerk.as_ref(), &id, "projectManager")?.is_empty()
         || !all_ends(clerk.as_ref(), &id, "projectMembers")?.is_empty();
+    // a finding a person settled (its task done or cancelled) goes before the freeze; its
+    // versions keep it. The clerk takes it off: no profile holds `freeze` on tasks
+    let mut ops = vec![];
+    if repair::finding_settled(&p) {
+        ops.push(json!({ "op": "detach", "id": id, "type": TASK }));
+    }
+    ops.push(json!({ "op": "freeze", "id": id }));
+    if repair::open_finding(&p) {
+        return Err(error(
+            "projects.open_finding",
+            "a project with an open finding is not closed: frozen, the finding could not be settled any more",
+            json!({ "id": id }),
+            "settle the points of the finding, set its task to done, then close the project",
+        ));
+    }
     if legacy {
         return Err(error(
             "projects.not_converted",
@@ -468,12 +483,7 @@ pub fn close_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "close it once the module has converted it to parties and state types",
         ));
     }
-    apply(
-        clerk.as_ref(),
-        params,
-        &id,
-        vec![json!({ "op": "freeze", "id": id })],
-    )?;
+    apply(clerk.as_ref(), params, &id, ops)?;
     let mut out = answer(&id, &st, true);
     out["closed"] = json!(true);
     Ok(out)
@@ -654,7 +664,7 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
 ///   attached (`projects.status_deprecated`);
 /// - writing the value stored again changes nothing and passes;
 /// - `cancelled` is never cleared (`projects.cancel_final`), except by the module's account once
-///   `Cancelled` is attached (converting a project of an earlier build);
+///   `Cancelled` or `Archived` is attached (converting a project of an earlier build);
 /// - `archived` and `on_hold` are cleared only by the project's manager, an administrator of
 ///   projects or the module's account (`projects.not_permitted`).
 fn guard_status(host: &dyn Host, params: &Value, on: &str) -> Result<Value, String> {
@@ -700,7 +710,10 @@ fn guard_status(host: &dyn Host, params: &Value, on: &str) -> Result<Value, Stri
     };
     match attr_str(&p, PROJECT, "status") {
         // converting a project: the module's account clears the value once the type carries it
-        Some("cancelled") if carrier && carries(&p, CANCELLED) => Ok(json!({})),
+        // (or `Archived`, the stronger state, which the conversion keeps instead)
+        Some("cancelled") if carrier && (carries(&p, CANCELLED) || carries(&p, ARCHIVED)) => {
+            Ok(json!({}))
+        }
         Some("cancelled") => Err(error(
             "projects.cancel_final",
             "a cancelled project stays cancelled",

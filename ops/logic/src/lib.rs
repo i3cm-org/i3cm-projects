@@ -172,6 +172,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.has_frozen_items"
         | "projects.closed"
         | "projects.not_converted"
+        | "projects.open_finding"
         | "projects.freeze_with_project"
         | "projects.role_frozen"
         | "projects.group_missing"

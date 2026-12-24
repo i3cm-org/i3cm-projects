@@ -635,7 +635,10 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   the tenant answered `503 tenant.syncing`, and for how many projects). The hook's answer:
   `queued` 3, `closed` 1, `closedUnconverted` empty; P5 to P7 carry `NeedsRepair` with
   `repairReason` `upgrade`, P8 none, and the kernel reports no `frozenSkipped` for the module (the
-  hook leaves P8 out before writing; if the kernel reports some, record it).
+  hook leaves P8 out before writing; if the kernel reports some, record it). Then query each filter of the queue
+  and record its hits: `@projects:repairQueue` lists P5 to P7 (by ID), `@projects:repairInProgress`
+  none, `@projects:repairFindings` none; after the first run `repairInProgress` lists P5 only. A
+  filter that lists more, fewer or P8 fails the check.
 - C110. The schedule: `GET` the module's schedules lists `repairQueue` (`FREQ=MINUTELY`). Two runs
   in a row (within 150 s): the first answers `phase: marked` and writes `attemptAt` on P5; the second
   `phase: done` (or `section`): P5 carries `OnHold` and no `status`, a manager party for `me` and
@@ -668,7 +671,10 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   budget and the chunk can be set from them.
 - C115. A project whose room `tadmin` hung outside `projects` (a drifted room) is queued by the
   upgrade (the attachment of `NeedsRepair` is not refused by `checkPlan`), and the marks and counts
-  of the queue are written; after `given_up` it waits for people (C112).
+  of the queue are written; after `given_up` it waits for people (C112). Also: a tenant administrator (`base:admin`)
+  starts `repairQueue` by request (`POST /v1/modules/projects/ops/repairQueue`); record whether the module
+  refuses it (`projects.not_permitted`) or runs it in the administrator's identity, with every
+  write checked, as 0022 expects for an account that may create rooms in `projects`.
 
 ### Package and user interface
 

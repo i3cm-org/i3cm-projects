@@ -99,6 +99,9 @@ operation asks for a right.
 - A tenant administrator who holds `freeze` on every type (`base:admin`) closes projects as well:
   `may` answers for that right like for the module's profiles. That is deliberate; a direct freeze
   stays refused by `guardFreeze` for them too.
+- A part of another module (`@partOf`) at a project or a step is frozen with it. `guardFreeze`
+  sees only the module's own types, so it neither refuses nor checks such a part; what keeps a
+  part from being frozen on its own is the other module's rights, not this module.
 - Still open, as in 0020: an invited agent holding a copy of `projects:admin` can take `Archived`
   off directly, and `settleAccess` then ends the block; the kernel checks `grant.reserved` only when
   something is created, not when a block ends. Whether it should is a question to the kernel.

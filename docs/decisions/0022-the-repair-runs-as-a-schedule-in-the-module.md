@@ -44,11 +44,28 @@ Three ways were open:
    its finding names the point. A finding is the project's part `tasks:Task` with the role
    `projects:admin`, one line per point, at most one per project; the module takes its points
    out when settled. It is not a failure list of its own. `retryRepair` puts the project back into
-   the queue; a complete `repairAccess` settles it.
+   the queue; a complete `repairAccess` settles it. A point the module cannot settle itself (an
+   earlier build had begun to remove the project, which is archived instead) is settled by a
+   person: setting the task to `done` (or `cancelled`) settles every point, and the next complete
+   repair, `retryRepair` or `closeProject` takes the finding off the project. `closeProject`
+   refuses a project whose finding is open (`projects.open_finding`); for one settled it lets the
+   clerk take the finding off before the freeze (`delete` on `tasks:Task` in `projects`; no profile
+   holds `freeze` on tasks, and a frozen finding could not be closed any more).
+6. Administrators of projects read and settle findings through their profile: `projects:admin`
+   holds `read` and `write` on every `tasks:Task` in `projects`, not only on findings. That is
+   wider than the finding needs. The `tasks` module gives the holders of a task's role no rights
+   of its own (its profiles give them; its view by role reads through them), and profiles take no
+   conditions on attributes, so this kernel offers nothing narrower. Tenant administrators should
+   know that the profile reaches the tasks of every project.
+7. A new version of the module puts the projects the queue gave up on back into it: the upgrade
+   clears `failures`, `findingState` and `attemptAt` (answer `requeued`), as the new version may
+   mend the cause.
 5. A closed project is frozen and takes no type and no finding: the upgrade leaves it out and lists
    it when it is still in an earlier form.
 
-This is the agent's decision, to be confirmed by the project's coordinator.
+This is the agent's decision, to be confirmed by the project's coordinator. The decision counts
+as confirmed once the runtime checks C109 to C115 ([runtime checks](../developer/runtime-checks.md))
+have passed on a kernel; until then it rests on unit tests against a model of the kernel.
 
 ## Later: way A
 
@@ -65,6 +82,11 @@ list.
   not appear in `GET /v1/failures`; it shows as `NeedsRepair` with `failures` and as the finding.
 - **The error of a failed run.** A refused order takes back the run, so the module cannot keep the
   error; `lastError` names the mark, and the error is only in the kernel's record of the run.
+- **Skipping a project whose count fails.** When the order that counts a stale attempt is itself
+  refused, the kernel takes back the run, so the same run cannot go on with the next project;
+  that project stays first. The count writes only `NeedsRepair`, which makes this rare; a person
+  then takes `NeedsRepair` off or calls `retryRepair`.
+- **A narrower right on findings.** See point 6 of the decision.
 - **Earlier states.** Earlier builds do not store which state an archived project had before. The
   module interface reads no earlier versions, so the conversion cannot attach both types for a
   project archived while it was on hold or cancelled, unless it carries the other type already.

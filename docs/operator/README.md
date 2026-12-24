@@ -100,7 +100,7 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
   closed project still in the form of an earlier build is listed in `closedUnconverted`; neither
   the conversion nor a finding reaches it. `closeProject` refuses such projects, so only data
   frozen by other means can show up there.
-- The hook answers `{projects, queued, alreadyQueued, closed, closedUnconverted,
+- The hook answers `{projects, queued, alreadyQueued, requeued, closed, closedUnconverted,
   closedUnconvertedCount, failed, failedItems}`; `failedItems` lists projects it could not read.
   The kernel keeps what the sync reported per module; read the answer of the upgrade hook there
   (the operator's module sync report, see the kernel's operator guide), in particular

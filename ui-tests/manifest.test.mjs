@@ -141,6 +141,8 @@ test("the granting account acts in hooks and in four operations; no operation as
     assert.ok(!r.art.includes("create"), "clerk creates");
     if (r.art.includes("write")) assert.deepEqual(r.types, ["projects:Project"], "clerk writes only projects");
     if (r.art.includes("freeze")) assert.deepEqual(r.types, ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], "clerk freezes only projects");
+    // closeProject takes a settled finding off before the freeze: no profile freezes tasks
+    if (r.art.includes("delete")) assert.deepEqual(r.types, ["projects:OnHold", "projects:Archived", "tasks:Task"], "clerk takes off only holds, archives and findings");
   }
   // the manager and administrators hold `freeze` on projects, for the check of closeProject, and
   // `system` with them, since it assigns the manager's profile; nobody else, and nobody on

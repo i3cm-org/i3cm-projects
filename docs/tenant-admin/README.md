@@ -299,4 +299,11 @@ add them again with `addStep` if they are needed. Archive the project again if i
   `projects`), then call `retryRepair` with `{"project": "<id>"}` to put it back into the queue, or
   run `repairAccess` for it until `done: true`. Either way the finding goes when nothing is left
   open. A project an earlier build had begun to remove is archived instead, with a finding that
-  says so; reopen it if it is still needed.
+  says so; reopen it if it is still needed. That point the module cannot settle: set the task to
+  `done` once you have looked at the project; the next `retryRepair`, complete repair or
+  `closeProject` takes the finding off. A project with an open finding is not closed
+  (`projects.open_finding`).
+- The profile `projects:admin` reads and writes every task in the module's rooms, not only the
+  findings: the `tasks` module gives the holders of a task's role no rights of its own, and this
+  kernel has no narrower right. Give the profile only to people who may see the tasks of every
+  project.

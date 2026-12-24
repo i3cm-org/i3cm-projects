@@ -1834,6 +1834,7 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
     }
     let count = |k: &str| state[k].as_u64().unwrap_or(0);
     let mut unconverted_count = count("closedUnconvertedCount");
+    let mut requeued = count("requeued");
     let (mut projects, mut queued, mut already, mut closed) = (
         count("projects"),
         count("queued"),
@@ -1852,7 +1853,7 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
         if writes >= BUDGET || looks >= UPGRADE_LOOKS {
             return Ok(json!({ "more": true, "state": {
                 "after": after, "projects": projects, "queued": queued, "alreadyQueued": already,
-                "closed": closed, "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "failed": failed,
+                "closed": closed, "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "requeued": requeued, "failed": failed,
                 "failedItems": failed_items,
             } }));
         }
@@ -1880,6 +1881,19 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
                 }
             } else if carries(&v, NEEDS_REPAIR) {
                 already += 1;
+                // a new version may mend what made the queue give up: back into the queue
+                let gave_up = attr(&v, NEEDS_REPAIR, "failures")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|n| n >= FAILURE_LIMIT)
+                    || attr(&v, NEEDS_REPAIR, "findingState").is_some();
+                if gave_up {
+                    sys.order(
+                        &json!([{ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
+                        "failures": null, "findingState": null, "attemptAt": null } } }]),
+                    )?;
+                    requeued += 1;
+                    writes += 1;
+                }
             } else {
                 sys.order(
                     &json!([{ "op": "attach", "id": project, "type": NEEDS_REPAIR,
@@ -1893,7 +1907,7 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
     }
     Ok(json!({
         "projects": projects, "queued": queued, "alreadyQueued": already, "closed": closed,
-        "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "failed": failed, "failedItems": failed_items,
+        "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "requeued": requeued, "failed": failed, "failedItems": failed_items,
     }))
 }
 
@@ -1927,7 +1941,7 @@ fn finding_points(view: &Value) -> Vec<(String, String)> {
 /// Whether the project's `tasks:Task` part is the module's finding: origin, role and subject as
 /// the module writes them. This tells the module's finding from a task part someone attached for
 /// another purpose; it does not protect against someone who writes the same values on purpose.
-fn is_finding(view: &Value) -> bool {
+pub(crate) fn is_finding(view: &Value) -> bool {
     carries(view, TASK)
         && attr_str(view, TASK, "origin") == Some(FINDING_ORIGIN)
         && attr_str(view, TASK, "role") == Some(PROFILE_ADMIN)
@@ -1984,6 +1998,10 @@ fn clear_point(view: &Value, id: &str, key: &str) -> Vec<Value> {
     if !is_finding(view) {
         return vec![];
     }
+    // a person closed the finding: every point counts as settled
+    if finding_settled(view) {
+        return vec![json!({ "op": "detach", "id": id, "type": TASK })];
+    }
     let mut points = finding_points(view);
     let n = points.len();
     points.retain(|(k, _)| k != key);
@@ -1996,6 +2014,16 @@ fn clear_point(view: &Value, id: &str, key: &str) -> Vec<Value> {
     vec![
         json!({ "op": "update", "id": id, "types": { TASK: { "description": finding_text(&points) } } }),
     ]
+}
+
+/// Whether the project's finding was closed by a person: its task is `done` or `cancelled`.
+pub(crate) fn finding_settled(view: &Value) -> bool {
+    is_finding(view) && matches!(attr_str(view, TASK, "status"), Some("done" | "cancelled"))
+}
+
+/// Whether the project carries the module's finding and it is still open.
+pub(crate) fn open_finding(view: &Value) -> bool {
+    is_finding(view) && !finding_settled(view)
 }
 
 /// Whether the project still has the form of an earlier build: a deprecated `status`, a removal
@@ -2079,11 +2107,17 @@ fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
         if let Some(t) = t
             && !carries(&v, t)
         {
-            let stronger = [CANCELLED, ARCHIVED].iter().any(|x| carries(&v, x));
-            if t == CANCELLED && carries(&v, ON_HOLD) {
-                ops.push(json!({ "op": "detach", "id": id, "type": ON_HOLD }));
-            }
-            if !(t == ON_HOLD && stronger) {
+            // a stronger state the project carries already wins: OnHold not beside Cancelled or
+            // Archived, Cancelled not beside Archived (guardState refuses both)
+            let stronger = match t {
+                ON_HOLD => [CANCELLED, ARCHIVED].iter().any(|x| carries(&v, x)),
+                CANCELLED => carries(&v, ARCHIVED),
+                _ => false,
+            };
+            if !stronger {
+                if t == CANCELLED && carries(&v, ON_HOLD) {
+                    ops.push(json!({ "op": "detach", "id": id, "type": ON_HOLD }));
+                }
                 ops.extend(state::attach_ops(t, id, &now, None));
             }
         }
@@ -2341,7 +2375,9 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     let next = match out {
         Ok(next) => next,
         // a refused order: the kernel takes back the run; the next run counts it
-        Err(e) if rec.order_failed => return Err(e),
+        // a unit that wrote and then failed: committing it would leave the project half written;
+        // the run is taken back as well, and the next run counts it by the old mark
+        Err(e) if rec.order_failed || rec.unit_wrote => return Err(e),
         Err(e) => {
             let view = get_live(sys, &id)?.unwrap_or(view);
             return count_failure(sys, &view, &id, &error_name(&e), false);
@@ -2398,12 +2434,21 @@ pub fn retry_repair(host: &dyn Host, params: &Value) -> Result<Value, String> {
         .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
     may_repair(host, sys.as_ref(), project)?;
     let view = sys.get(project)?;
-    if !carries(&view, NEEDS_REPAIR) {
-        return Ok(json!({ "project": project, "queued": false }));
+    // a finding a person closed goes now: its points count as settled
+    let settled = finding_settled(&view) && !state::closed(&view);
+    let mut ops = vec![];
+    if settled {
+        ops.push(json!({ "op": "detach", "id": project, "type": TASK }));
     }
-    sys.order(
-        &json!([{ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
-        "attemptAt": null, "failures": null, "lastError": null, "findingState": null } } }]),
-    )?;
-    Ok(json!({ "project": project, "queued": true }))
+    let queued = carries(&view, NEEDS_REPAIR);
+    if queued {
+        ops.push(
+            json!({ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
+            "attemptAt": null, "failures": null, "lastError": null, "findingState": null } } }),
+        );
+    }
+    if !ops.is_empty() {
+        sys.order(&Value::Array(ops))?;
+    }
+    Ok(json!({ "project": project, "queued": queued, "findingRemoved": settled }))
 }
