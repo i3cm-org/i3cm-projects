@@ -146,5 +146,6 @@ unsigned.
 `.github/workflows/ci.yml` runs on every push, using the shared workflows of the i3cm
 organisation: format check, the UI tests, clippy, the component build and the unit tests. A tag
 `v<major>.<minor>.<patch>` also packs the module and hands it to the release workflow, which signs
-and publishes it. The type check is switched off in CI; it runs there once the packages of the
-required modules are published, for 0.5.0 those of the 0.12 line.
+and publishes it. CI fetches the published packages of the required modules `tasks` and `dms`
+(`module-deps` in `ci.yml`, each with its SHA-256); the type check and packing use them. The
+module checkouts above (`--module`) may be given as these package files as well.
