@@ -55,6 +55,6 @@ cannot be met, only its contents can be deleted. A project that is done or was c
 is archived. Projects left partly removed by earlier development builds are reopened and repaired
 with `repairAccess`.
 
-The plan checks need a kernel with transaction hooks. They read each step once per call, and they
+The plan checks need a kernel with transaction hooks: kernel 0.13.0 (0.13.0-alpha.1 or later). They read each step once per call, and they
 check a step's rooms on any link or unlink, since the kernel names the kind of change but not the
 end: a step whose rooms drifted out of place blocks such links until it is repaired.

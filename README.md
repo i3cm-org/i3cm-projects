@@ -2,10 +2,8 @@
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
-> **Status:** 0.5.0 is in development and not released. It needs a kernel with transaction
-> hooks, which come with 0.13.0. Until that kernel is tagged, the manifest declares `minKernel`
-> 0.12.9, so that the module installs on development builds of the 0.13 line; it then moves to
-> 0.13.0. Its access hooks, the removal of steps in sections, the repair of drifted access
+> **Status:** 0.5.0 is in development and not released. It needs kernel 0.13.0
+> (0.13.0-alpha.1 or later), which brings transaction hooks. Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
 > project's state is types attached to it, its progress is computed from its steps), names who takes part as parties in roles of a
@@ -50,10 +48,26 @@ or a step and are shared for reading with the project's members and manager, and
 step also with its lead; mails and other frozen items
 can be attached as well.
 
-Version 0.5.0 for a kernel with transaction hooks (0.13.0; until it is tagged, a development build of the 0.13 line, `minKernel` 0.12.9), under development and not released yet;
+Version 0.5.0 for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later), under development and not released yet;
 [docs/](docs/README.md) says per feature what is built. The last release, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).
+
+### Changes in 0.5.0
+
+- Needs kernel 0.13.0 (0.13.0-alpha.1 or later). Rights come from groups and assignments at a room per
+  project and step, kept in step by the module's hooks; a read room per project and step holds
+  what is attached for reading.
+- Plan checks (dates, dependencies, rooms, the manager rule) run once per order on its end state,
+  as a transaction hook.
+- A project's state is a set of types attached to it (`OnHold`, `Cancelled`, `Archived`); its
+  progress is computed from its steps. New operations: `holdProject`, `resumeProject`,
+  `cancelProject`, `archiveProject`, `reopenProject`, `projectState`.
+- Who takes part is a set of parties in roles from a catalog (manager, member, contributor and
+  roles of the tenant); `handOverProject` names the next manager. `projectManager` and
+  `projectMembers` are deprecated and still count.
+- Projects are archived, never deleted; steps are removed in sections within a write budget.
+- `repairAccess` reconciles drifted access; `upgradeAccess` brings projects of 0.4.0 over.
 
 ## Documentation
 

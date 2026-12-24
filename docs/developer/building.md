@@ -11,18 +11,15 @@ and `ui/`.
   Cargo fetches.
 - Node 22.18 or later for the kernel's tools and the UI tests.
 - Checkouts of the base and of the required modules `tasks` and `dms`.
-- To run the module: a kernel with transaction hooks, which come with 0.13.0. Until the kernel
-  tag v0.13.0-alpha.1 exists, `minKernel` in the manifest is 0.12.9, so that the module installs
-  on development builds of the 0.13 line, and CI checks against v0.12.9 (`kernel-ref` in
-  `.github/workflows/ci.yml`). Once the tag exists, `minKernel` becomes 0.13.0 and CI uses the
-  image of v0.13.0-alpha.1; a pre-release kernel counts as its release. The released kernel 0.12.9 is not enough: it has no transaction hooks, so the plan checks would
-  not run there. Do not install this build on it.
-  Version 0.5.0 is not released ([operator/README.md](../operator/README.md#requirements)).
-  Kernel 0.12.9 is to fix two things the module meets. First, the kernel keeps the local names of
-  an order (`ref` of `create`) for the whole order instead of one `order` call; the module works
-  around this (see [Local names](#local-names-in-orders)). Second, a unique name (such as a group
-  name) cannot be used again after the object that held it was deleted in an earlier order. A
-  `repairAccess` or an upgrade that recreates a group after a removal meets this.
+- To run the module: kernel 0.13.0 (0.13.0-alpha.1 or later), which brings transaction hooks
+  (`minKernel` "0.13.0" in the manifest, which takes only MAJOR.MINOR.PATCH; a pre-release
+  kernel counts as its release; CI checks out the kernel at the tag
+  v0.13.0-alpha.1, `kernel-ref` in `.github/workflows/ci.yml`, for its tools typecat and
+  `pack.mjs`). Version 0.5.0 is not released ([operator/README.md](../operator/README.md#requirements)).
+  Earlier kernels kept the local names of an order (`ref` of `create`) for the whole order instead
+  of one `order` call, which the module still works around (see
+  [Local names](#local-names-in-orders)), and did not let a unique name (such as a group name) be
+  used again after the object that held it was deleted.
 
 ## Crates
 
@@ -32,7 +29,7 @@ and `ui/`.
 | `projects-ops` | `ops/component/` | the WebAssembly component (`cdylib`) that implements the trait with the kernel's WIT world; builds only for `wasm32-wasip2` |
 
 `ops/wit/` holds a copy of the kernel's WIT world `i3cm:module` 0.11.0 from kernel v0.12.6 (later kernels still load it); the transaction hook needs no newer WIT, its parameters are JSON.
-CI checks against the kernel v0.12.9 until v0.13.0-alpha.1 is tagged.
+CI checks against the kernel v0.13.0-alpha.1.
 
 ## Local names in orders
 
