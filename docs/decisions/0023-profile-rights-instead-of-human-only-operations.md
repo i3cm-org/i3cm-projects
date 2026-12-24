@@ -83,7 +83,7 @@ operation asks for a right.
   check warns `operation.grants_without_human` for `removeStep`, `removeFolder` and
   `repairAccess`, which act as `system` without `humanOnly`; the kernel refuses the grants such an
   operation would make for an invited agent itself.
-- The kernel's catalog check may warn `profile.user_moves` for `projects:manager` and
+- The kernel's catalog check warns `profile.user_moves` for `projects:manager` and
   `projects:admin`, profiles that no carrier holds and that freeze. That is meant: the right is the
   check of `closeProject`, and `guardFreeze` refuses every direct freeze.
 - Still open, as in 0020: an invited agent holding a copy of `projects:admin` can take `Archived`
