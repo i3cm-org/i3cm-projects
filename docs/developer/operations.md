@@ -40,7 +40,8 @@ check those writes exactly as they check a plain order. The module's two account
 | `reopenProject` | the clerk | the operation (`delete` on `Archived`, held by the manager or `projects:admin`, read past the block) |
 | `closeProject` | the clerk freezes the project | the operation (`freeze` on the project, held by the manager and `projects:admin`, and by `base:admin` through `*`; archived; not in the form of an earlier build); `guardFreeze` lets only the clerk freeze a project |
 | `handOverProject` | the caller | the operation (write on the project); `settleAccess` (who may name the manager), `checkParties` |
-| `removeStep`, `removeFolder`, `repairAccess` | `projects:system` | the operation: `delete` on the step, `delete` on the folder, `create` on `projects:RoleKind` in `projects/roles` (only `projects:admin`) |
+| `removeStep`, `removeFolder`, `repairAccess`, `retryRepair` | `projects:system` | the operation: `delete` on the step (and write on the project), `delete` on the folder; for `repairAccess` and `retryRepair` `create` on `projects:RoleKind` in `projects/roles` (only `projects:admin`; for one project also `projects:admin` at its room or above) |
+| `repairQueue` (schedule) | `projects:system`, as the kernel runs schedules | `guardState` and the hooks of each write; a request runs it in the caller's identity and rights |
 | `projectState` | reads only (data source) | the kernel (read on the project) |
 
 The clerk acts in three places, each for a reason the kernel sets:
@@ -179,6 +180,8 @@ rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked
 | `removeFolder` | `id`; optional `moveContent` (boolean), `expectVersions` (the folder) | `delete` on the folder (the manager, `projects:admin`); not while the project is archived | refuses a folder with subfolders or with content in its room (`projects.folder_not_empty`); with `moveContent` what lies only in the folder moves to the project's room "General" in the same order, where more roles may see it, and what lies elsewhere too only leaves the folder. Then, in one order, the folder's parties are emptied and deleted, the groups in its room deleted, the folder (with its entries) and its room deleted | `folder`, `project`, `moved` |
 | `projectState` | `project` | read on the project | data source: computes `progress()` and `state()`, see [below](#projectstate) | `project`, `progress`, `state`, `states`, `needsRepair` |
 | `repairAccess` | optional `project`, `cursor`, `count` | `create` on `projects:RoleKind` in `projects/roles`, which of the profiles of people only `projects:admin` holds (without a mask); with `project` also read on it, and there `projects:admin` without a mask at the project's room or above suffices | reconciles a project's rooms, groups, memberships, assignments and placements in full, in sections, or only counts; without `project` counts across the tenant, see [below](#repairaccess) | `done`, `cursor`, `created`, `ended`, `moved`, `duplicateGroups`, `duplicateGroupIds`, `keptGroupIds`, `decoyGroups`, `strandedItems`, `orphanRooms`, `failed`, `failedItems` |
+| `retryRepair` | `project` | as `repairAccess` with `project` | puts a project the repair queue gave up on back into it: `failures`, `attemptAt` and `lastError` of `NeedsRepair` cleared, the position kept; the point `repair` of its finding stays until the repair is done | `project`, `queued` (`false` without `NeedsRepair`) |
+| `repairQueue` | none | the schedule runs it every minute as `projects:system`; refused (`projects.not_permitted`) for an account that may not create rooms in `projects` | one project carrying `NeedsRepair` per run: marks an attempt, converts and reconciles it, counts a failed attempt, or writes the finding of a project it gave up on, see [hooks.md](hooks.md#deletes-and-the-upgrade) | `project`, `phase`, and `position`, `failures`, `lastError` where they apply |
 
 All of these are **built**. `createProject` names at most 10 members in its own order, so that the
 order stays small; further members are added as parties afterwards (`projects.bad_params`
@@ -212,16 +215,16 @@ which only the clerk holds.
 
 ## Sections and the write budget
 
-`removeStep`, `repairAccess` and the upgrade hook `upgradeAccess` split their
+`removeStep`, `repairAccess`, the schedule `repairQueue` and the upgrade hook `upgradeAccess` split their
 work into pieces and stop before a call would go past a budget of 50 writes (a starting value until
 it is measured on a kernel); the removals also start no further unit once 150 reads are spent. The
-budgets are the module's own: the kernel counts no writes, but gives each order, and each section
-of a lifecycle hook, at most 10 s, 1 000 000 filter events and a call depth of 16, and an upgrade at
+budgets are the module's own: the kernel counts no writes, but gives each order (a run of a
+schedule is one), and each section of a lifecycle hook, at most 10 s, 1 000 000 filter events and a call depth of 16, and an upgrade at
 most 10 000 sections. The module's budgets are meant to keep each call well within the 10 s. A call
 answers `done: false` when work is left; the caller calls again
 with the same parameters and the `cursor` of the answer until `done` is `true`. Every call makes
 progress: in the removals the first piece of work of a call is always done, however large; in
-`repairAccess` and `upgradeAccess` the first write of a call always goes through, and a piece cut
+`repairAccess` and `repairQueue` the first write of a call always goes through, and a piece cut
 short after it runs again in the next call and finds what is done. Every state between two calls
 is a valid one: a step with fewer dependencies, a project with part of its access repaired.
 
@@ -230,7 +233,8 @@ deleted: deleting a step counts 10 (the step, its group `lead` with its membersh
 `participants` and its assignments, its two rooms and the placements that end with them) and 3 for
 each carrier named at `stepLead`; each dependency 1; each placement or room moved 1; each placement that ends with a deleted room, of an item that also lies elsewhere, 1.
 
-`repairAccess` and `upgradeAccess` count each operation of their orders as a write, each read as a
+`repairAccess` and `repairQueue` count each operation of their orders as a write (a party the
+conversion creates as 3 more, for the memberships its hooks write), each read as a
 tenth of a write, and each piece of work they look at as a fifth of a write, so a project or step
 that needs nothing costs little and a section still ends in time. Their pieces are small: a
 project's own part (rooms, groups, the memberships of `members` and `manager`, assignments); each
@@ -439,6 +443,17 @@ membership and no assignment, except the block `archived`, which takes rights aw
 assignment ended by hand, or a group deleted, stays so; what is too much still ends, and `count`
 counts the same way. The same holds at the folder rooms of a closed project.
 
+Before the reconciliation, `repairAccess` converts a project of an earlier build as the repair
+queue does (a removal begun, the deprecated `status`, `projectManager` and `projectMembers`, see
+[hooks.md](hooks.md#deletes-and-the-upgrade)), and moves what lies of its own in the project room
+and is not of the plan into the room "General". Counting mode leaves the conversion out. The call
+that ends a complete run and left nothing out (`failedItems` empty) takes `NeedsRepair` off the
+project and the point `repair` out of its finding: this is how an administrator settles a project
+the queue gave up on. A run whose earlier call left something out carries that in its cursor (it
+starts with `!`), so its last call does not take `NeedsRepair` off. For a project the upgrade
+from before 0.5.0 queued (`repairReason` `upgrade from before 0.5.0`) it links what `concerns`
+names at `attachments`, as the queue does.
+
 Without `project`, it writes nothing and counts across the tenant in sections along `cursor`:
 `withoutParticipants`, the projects without their group `participants` (the first 50 in `items`;
 run `repairAccess` on each), and `decoyGroups` for the project groups; a project whose counting
@@ -625,9 +640,8 @@ Every error carries a `hint` in English with the next step.
 | `projects.dependency_exists` | 409 | the two steps are already linked |
 | `projects.rooms_not_empty` | 409 | `removeStep`: something that is not part of the plan lies only in the rooms the removal deletes, or a room to delete holds a child room or more than one listing; `params.items` (at most 50), `params.total`, `params.complete`, and `params.room` when found just before deleting a room. With `complete: false`, `total` counts only what was found so far. For `removeStep`: call it again without `cursor`, which moves out what came into the step's rooms |
 | `projects.no_read_room` | 409 | an item is linked at `attachments` of a step or project that has no read room yet. A new step: link it to its project first (an earlier operation of the same order is enough). A project, or a step from before read rooms: an administrator runs `repairAccess` for the project |
-| `projects.out_of_reach` | 409 | a room or own placement of the project or step lies outside the module room `projects`. In `repairAccess` and the upgrade it appears as `errorId` in `failedItems`, and the run goes on; `removeStep` answers with it before its first write (`params.project`, `step`, `id`, `room`). The tenant administrator hangs the room back, then an administrator of projects runs `repairAccess` or removes again |
+| `projects.out_of_reach` | 409 | a room or own placement of the project or step lies outside the module room `projects`. In `repairAccess` it appears as `errorId` in `failedItems`, and the run goes on; in the repair queue as `lastError` of a failed attempt; `removeStep` answers with it before its first write (`params.project`, `step`, `id`, `room`). The tenant administrator hangs the room back, then an administrator of projects runs `repairAccess` or removes again |
 | `version.changed` | 409 | in `removeStep`: the first call (or the call that archives) found an object of `expectVersions` changed (`expected`, `current` versions), or a call with `cursor` found the step or project changed since the previous call, also reopened (`expected`, `current` marks); `params.id`, `params.objects`; nothing written. Read the object again and start again without `cursor`. The kernel gives the same when the step or project changes between a call's checks and the order that writes it; after that refusal, call again with the same cursor |
-| `projects.upgrade_failed` | 400 | the upgrade hook stopped at a project: `params.project`, `params.step`, `params.position`, the original `params.errorId` and the whole error in `params.cause` |
 | `projects.has_frozen_items` | 409 | `removeStep`: frozen items are attached through `concerns` to the step; `params.items` (at most 50, each `{id, holder}`), `params.total`, `params.complete` (whether every holder was checked; with `false`, `total` counts only what was found so far) |
 | `projects.group_missing` | 409 | a new step, or a step moved there, cannot join its project's group `participants`, because the group is missing; `params.project`, `params.group` (its name). An administrator runs `repairAccess` for the project; if that reports a decoy group of the same name, the tenant administrator removes or renames the decoy first, which `repairAccess` cannot do |
 | `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are archived, not deleted |

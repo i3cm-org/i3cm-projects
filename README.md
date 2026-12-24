@@ -76,6 +76,12 @@ German and English (`de`, `en`).
   Whoever holds `freeze` on the project (its manager, an administrator of projects) closes it;
   only the module's clerk freezes. Nothing else freezes the module's objects: project, step and dependency no longer carry
   `@noFreeze`, only `NeedsRepair` does, and a project is not closed while it needs repair.
+- The upgrade only queues: it attaches `NeedsRepair` to every project that is not closed, so the
+  tenant is unavailable only briefly. The schedule `repairQueue` then converts projects of earlier
+  builds (state types for `status`, parties for `projectManager` and `projectMembers`, a removal
+  begun turned into an archived project) and reconciles them, one project a minute. A project it
+  cannot repair after five attempts gets a finding for administrators of projects (a task with
+  the role `projects:admin`); `retryRepair` or `repairAccess` settles it.
 
 ### Changes in 0.5.0
 

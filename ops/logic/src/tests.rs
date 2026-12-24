@@ -193,6 +193,8 @@ struct State {
     /// Whether the caller holds `freeze` on every type (as `base:admin` does); the module's
     /// profiles give it to the manager and administrators of projects on projects only.
     may_freeze: bool,
+    /// The time the clock shows, where a test moves it on (else `NOW`).
+    clock: Option<String>,
 }
 
 impl State {
@@ -1720,6 +1722,35 @@ impl Host for Handle<'_> {
                     .collect();
                 return Ok(json!({ "items": items, "next": null }));
             }
+            Some(
+                w @ ("@projects:repairQueue"
+                | "@projects:repairInProgress"
+                | "@projects:repairFindings"),
+            ) => {
+                let s = self.fake.state.borrow();
+                let after = filter["after"].as_str().unwrap_or("");
+                let set = |a: &Map<String, Value>, k: &str| a.get(k).is_some_and(|v| !v.is_null());
+                let items: Vec<Value> = s
+                    .objects
+                    .iter()
+                    .filter(|(id, o)| id.as_str() > after && o.has(PROJECT))
+                    .filter(|(_, o)| {
+                        o.attrs.get(NEEDS_REPAIR).is_some_and(|a| match w {
+                            "@projects:repairInProgress" => set(a, "attemptAt"),
+                            "@projects:repairFindings" => {
+                                a.get("findingState") == Some(&json!("pending"))
+                            }
+                            _ => a
+                                .get("failures")
+                                .and_then(Value::as_i64)
+                                .is_none_or(|n| n < FAILURE_LIMIT),
+                        })
+                    })
+                    .map(|(id, _)| json!({ "id": id }))
+                    .take(filter["limit"].as_u64().unwrap_or(100) as usize)
+                    .collect();
+                return Ok(json!({ "items": items, "next": null }));
+            }
             Some(other) => panic!("the stand-in knows no filter {other}"),
         };
         let matching: BTreeSet<String> = match named {
@@ -1796,6 +1827,10 @@ impl Host for Handle<'_> {
         }
         if self.carrier {
             return Ok(true);
+        }
+        // rooms in the module's rooms: the module's account creates them, no person
+        if art == "create@base:Room" {
+            return Ok(false);
         }
         let me = self.me();
         drop(s);
@@ -1875,7 +1910,12 @@ impl Host for Handle<'_> {
     }
 
     fn now(&self) -> String {
-        NOW.into()
+        self.fake
+            .state
+            .borrow()
+            .clock
+            .clone()
+            .unwrap_or_else(|| NOW.into())
     }
 }
 
@@ -4495,12 +4535,18 @@ fn repair_access_works_in_sections_with_a_cursor() {
     let f = Fake::new();
     let (p, _) = built(&f);
     f.admin();
-    // sixty members linked past the hooks, none with a membership
+    // sixty member parties made past the hooks, none with a membership
+    let member = role_of(&f, KEY_MEMBER);
+    let room = f.refs(&p, "room")[0].clone();
     f.state.borrow_mut().hooks = false;
     for i in 0..60 {
         let who = format!("m{i:02}");
         f.put(&who, obj("base:PersonAccount", "room-root", json!({})));
-        f.link("projects:Project.projectMembers", &p, &who);
+        let x = format!("party-{who}");
+        f.put(&x, obj(PARTY, &room, json!({})));
+        f.link("projects:Party.partyProject", &x, &p);
+        f.link("projects:Party.role", &x, &member);
+        f.link("projects:Party.who", &x, &who);
     }
     f.state.borrow_mut().hooks = true;
     let counted = repair(&f, json!({ "project": p, "count": true })).unwrap();
@@ -4577,6 +4623,63 @@ fn upgrade(f: &Fake, stop_after: Option<usize>) -> (Value, usize) {
         params["section"] = json!(section + 1);
     }
     panic!("the upgrade never ends");
+}
+
+/// Moves the stand-in's clock on by `secs` seconds.
+fn later(f: &Fake, secs: i64) {
+    let now = Handle {
+        fake: f,
+        carrier: true,
+        clerk: false,
+    }
+    .now();
+    let t = chrono::DateTime::parse_from_rfc3339(&now).unwrap() + chrono::Duration::seconds(secs);
+    f.state.borrow_mut().clock = Some(t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+}
+
+/// Runs the schedule `repairQueue` as the kernel does, once a minute, as the module's account; a
+/// run with an error is taken back whole (the stand-in restores its objects). Stops after the run
+/// `stop` accepts, or when no project waits. Returns the runs.
+fn drain_until(
+    f: &Fake,
+    stop: impl Fn(&Result<Value, String>) -> bool,
+) -> Vec<Result<Value, String>> {
+    let mut runs = vec![];
+    for _ in 0..2000 {
+        later(f, 60);
+        let (objects, next) = {
+            let st = f.state.borrow();
+            (st.objects.clone(), st.next)
+        };
+        let sys = Handle {
+            fake: f,
+            carrier: true,
+            clerk: false,
+        };
+        let out = dispatch(&sys, "repairQueue", &json!({}));
+        if out.is_err() {
+            let mut st = f.state.borrow_mut();
+            st.objects = objects;
+            st.next = next;
+        }
+        let end = out.as_ref().is_ok_and(|o| o["project"].is_null());
+        let stopped = stop(&out);
+        if !end {
+            runs.push(out);
+        }
+        if end || stopped {
+            return runs;
+        }
+    }
+    panic!("the queue never empties");
+}
+
+/// `drain_until` the queue is empty; the answers of the runs that did not fail.
+fn drain(f: &Fake) -> Vec<Value> {
+    drain_until(f, |_| false)
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect()
 }
 
 /// Stock as 0.4.0 left it (IDs differ from the local names of orders, which the fake resolves): projects without read rooms or groups, one without any room, a step
@@ -4672,45 +4775,332 @@ fn assert_upgraded(f: &Fake) {
 }
 
 #[test]
-fn upgrade_access_reconciles_the_stock_of_040_in_sections() {
+fn upgrade_access_queues_every_project_and_the_schedule_converts_and_reconciles_them() {
     let f = Fake::new();
     stock_040(&f);
-    let (out, sections) = upgrade(&f, None);
-    assert!(sections > 1, "in sections");
-    assert_upgraded(&f);
+    let (out, _) = upgrade(&f, None);
     assert_eq!(out["projects"], json!(3));
-    assert_eq!(out["steps"], json!(2));
-    assert_eq!(out["legacyFiled"], json!(1));
-    assert_eq!(out["orphanRooms"], json!(1));
-    assert_eq!(out["strandedItems"], json!(0));
-    assert_eq!(out["decoyGroups"], json!(0));
-    assert!(out["created"].as_u64().unwrap() > 0);
-    // a second run finds nothing to do
-    let (again, _) = upgrade(&f, None);
-    for k in ["created", "ended", "moved"] {
-        assert_eq!(again[k], json!(0), "{k}");
+    assert_eq!(out["queued"], json!(3));
+    for p in ["p0", "pr", "q"] {
+        assert_eq!(
+            f.attr(p, NEEDS_REPAIR, "repairReason"),
+            json!("upgrade from before 0.5.0"),
+            "{p}"
+        );
+        assert!(
+            f.refs(p, "attachedRoom").is_empty(),
+            "the upgrade itself only queues"
+        );
     }
-    assert_eq!(again["projects"], json!(3));
+    let runs = drain(&f);
+    assert!(runs.iter().all(|r| r["phase"] != "failed"), "{runs:?}");
+    assert_upgraded(&f);
+    for p in ["p0", "pr", "q"] {
+        assert!(!f.obj(p).has(NEEDS_REPAIR), "{p}");
+        assert_eq!(f.attr(p, PROJECT, "status"), Value::Null, "{p}");
+    }
+    // the old manager and member are parties now
+    assert!(f.refs("q", "projectManager").is_empty() && f.refs("q", "projectMembers").is_empty());
+    assert_eq!(f.refs("q", "parties").len(), 2);
+    // the document filed into the project room lies in "General"
+    assert_eq!(f.obj("filed").placements(), f.refs("q", "generalRoom"));
+    // a second upgrade queues them again, and the queue changes nothing else
+    let n = f.state.borrow().objects.len();
+    upgrade(&f, None);
+    drain(&f);
+    assert_eq!(f.state.borrow().objects.len(), n);
 }
 
 #[test]
-fn upgrade_access_cut_short_and_run_again_ends_in_the_same_state() {
+fn upgrade_access_goes_in_sections_and_cut_short_and_run_again_ends_in_the_same_state() {
     let f = Fake::new();
-    stock_040(&f);
+    for i in 0..(BUDGET + 10) {
+        f.project_named(&format!("p{i:03}"), "active");
+    }
     let (first, _) = upgrade(&f, Some(1));
     assert_eq!(first["more"], json!(true));
     // a newer version starts the hooks from the beginning
     let (out, _) = upgrade(&f, None);
-    assert!(out.get("more").is_none());
-    assert_upgraded(&f);
-    let (again, _) = upgrade(&f, None);
+    assert_eq!(out["projects"], json!(BUDGET + 10));
     assert_eq!(
-        (
-            again["created"].clone(),
-            again["ended"].clone(),
-            again["moved"].clone()
+        out["queued"].as_u64().unwrap() + out["alreadyQueued"].as_u64().unwrap(),
+        (BUDGET + 10) as u64
+    );
+    assert!(out["alreadyQueued"].as_u64().unwrap() > 0);
+}
+
+/// A canonical picture of the stand-in's objects, for comparing two runs.
+fn picture(f: &Fake) -> String {
+    let st = f.state.borrow();
+    let mut out = String::new();
+    for (id, o) in &st.objects {
+        let mut types: Vec<&String> = o.types.iter().map(|(t, _)| t).collect();
+        types.sort();
+        let mut attrs = o.attrs.clone();
+        if let Some(a) = attrs.get_mut(NEEDS_REPAIR) {
+            a.remove("attemptAt");
+        }
+        let mut refs: Vec<(String, Vec<String>)> = o
+            .refs
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| {
+                let mut v = v.clone();
+                v.sort();
+                (k.clone(), v)
+            })
+            .collect();
+        refs.sort();
+        let mut rooms = o.placements();
+        rooms.sort();
+        out.push_str(&format!(
+            "{id} {types:?} {rooms:?} {attrs:?} {refs:?} {}\n",
+            o.frozen
+        ));
+    }
+    out
+}
+
+#[test]
+fn a_queue_run_taken_back_and_run_again_ends_in_the_same_state() {
+    let clean = Fake::new();
+    stock_040(&clean);
+    upgrade(&clean, None);
+    drain(&clean);
+    let f = Fake::new();
+    stock_040(&f);
+    upgrade(&f, None);
+    // a refused order in the middle of q's work: the kernel takes back the whole run
+    f.state.borrow_mut().broken_writes.insert("dep".into());
+    let runs = drain_until(&f, |r| r.is_err());
+    assert!(runs.last().unwrap().is_err());
+    f.state.borrow_mut().broken_writes.clear();
+    let runs = drain(&f);
+    // the run after the one taken back lies within the window of the mark: it works again
+    assert!(runs.iter().all(|r| r["phase"] != "failed"), "{runs:?}");
+    assert_upgraded(&f);
+    assert!(!f.obj("q").has(NEEDS_REPAIR));
+    // the same objects, rooms, links and values as a run without the break
+    assert_eq!(picture(&f), picture(&clean));
+}
+
+#[test]
+fn a_queue_run_cut_short_by_the_budget_goes_on_from_its_position() {
+    let f = Fake::new();
+    let (p, _) = built_legacy(&f);
+    f.state.borrow_mut().hooks = false;
+    for i in 0..40 {
+        let who = format!("m{i:02}");
+        f.put(&who, obj("base:PersonAccount", "room-root", json!({})));
+        f.link("projects:Project.projectMembers", &p, &who);
+    }
+    f.state.borrow_mut().hooks = true;
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    let runs = drain(&f);
+    assert!(
+        runs.iter().filter(|r| r["phase"] == "section").count() > 1,
+        "{runs:?}"
+    );
+    assert!(runs.iter().all(|r| r["phase"] != "failed"), "{runs:?}");
+    assert_eq!(f.refs(&p, "parties").len(), 42);
+    assert!(f.refs(&p, "projectMembers").is_empty());
+    assert_eq!(f.members(&f.find(&p, "members").unwrap()).len(), 41);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+#[test]
+fn the_queue_counts_failures_over_two_runs_and_leaves_the_project_to_people_at_the_limit() {
+    let f = Fake::new();
+    stock_040(&f);
+    f.admin();
+    upgrade(&f, None);
+    f.state.borrow_mut().broken_writes.insert("dep".into());
+    drain(&f);
+    // every attempt of q was taken back; each counted at the next run, up to the limit
+    assert_eq!(f.attr("q", NEEDS_REPAIR, "failures"), json!(FAILURE_LIMIT));
+    assert!(
+        f.attr("q", NEEDS_REPAIR, "lastError")
+            .as_str()
+            .unwrap()
+            .contains("did not finish")
+    );
+    assert_eq!(f.attr("q", NEEDS_REPAIR, "attemptAt"), Value::Null);
+    // the finding: a task part with the role projects:admin, one point
+    assert!(f.obj("q").has(TASK));
+    assert_eq!(f.attr("q", TASK, "role"), json!("projects:admin"));
+    assert_eq!(f.attr("q", TASK, "status"), json!("open"));
+    assert!(
+        f.attr("q", TASK, "description")
+            .as_str()
+            .unwrap()
+            .starts_with("- [repair] ")
+    );
+    // the others are done
+    assert!(!f.obj("p0").has(NEEDS_REPAIR) && !f.obj("pr").has(NEEDS_REPAIR));
+    // the queue leaves q alone now
+    assert!(drain(&f).is_empty());
+    // mended and put back by an administrator, it is repaired and the finding goes
+    f.state.borrow_mut().broken_writes.clear();
+    let out = dispatch(&f.caller(), "retryRepair", &json!({ "project": "q" })).unwrap();
+    assert_eq!(out["queued"], json!(true));
+    drain(&f);
+    assert!(!f.obj("q").has(NEEDS_REPAIR));
+    assert!(!f.obj("q").has(TASK), "no point left: the finding goes");
+    assert_upgraded(&f);
+}
+
+#[test]
+fn repair_access_ends_what_the_queue_gave_up_on() {
+    let f = Fake::new();
+    stock_040(&f);
+    f.admin();
+    upgrade(&f, None);
+    f.state.borrow_mut().broken_writes.insert("dep".into());
+    drain(&f);
+    assert!(f.obj("q").has(TASK));
+    f.state.borrow_mut().broken_writes.clear();
+    until_done(&f, "repairAccess", json!({ "project": "q" }), 40);
+    assert!(!f.obj("q").has(NEEDS_REPAIR) && !f.obj("q").has(TASK));
+}
+
+#[test]
+fn retry_repair_is_for_administrators() {
+    let f = Fake::new();
+    f.project_named("q", "active");
+    let e = dispatch(&f.caller(), "retryRepair", &json!({ "project": "q" })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    f.admin();
+    let out = dispatch(&f.caller(), "retryRepair", &json!({ "project": "q" })).unwrap();
+    assert_eq!(out["queued"], json!(false));
+}
+
+#[test]
+fn retry_repair_asks_the_right_of_repair_access_an_invited_agent_too() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let (q, _) = built(&f);
+    for x in [&p, &q] {
+        f.caller()
+            .system()
+            .unwrap()
+            .order(&attach(NEEDS_REPAIR, x))
+            .unwrap();
+    }
+    let retry = |f: &Fake, x: &str| dispatch(&f.caller(), "retryRepair", &json!({ "project": x }));
+    // a person without the right: the manager, a member
+    for who in [None, Some("ann")] {
+        f.state.borrow_mut().caller_as = who.map(String::from);
+        let e = retry(&f, &p).unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{who:?}");
+    }
+    // an agent invited read only, then one with a copy of projects:admin
+    invited_agent_with_admin(&f, "reader", Some("read"));
+    let e = retry(&f, &p).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    invited_agent_with_admin(&f, "agent", None);
+    assert_eq!(retry(&f, &p).unwrap()["queued"], json!(true));
+    // an administrator of one project: that project only
+    person(&f, "local");
+    let room = f.refs(&p, "room")[0].clone();
+    f.put(
+        "asg-local",
+        obj(
+            "base:Assignment",
+            &room,
+            json!({ "profile": "projects:admin" }),
         ),
-        (json!(0), json!(0), json!(0))
+    );
+    f.link("base:Assignment.holder", "asg-local", "local");
+    f.state.borrow_mut().caller_as = Some("local".into());
+    assert_eq!(retry(&f, &p).unwrap()["queued"], json!(true));
+    let e = retry(&f, &q).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+}
+
+#[test]
+fn conversion_of_an_archived_project_that_is_on_hold_keeps_both_types() {
+    let f = Fake::new();
+    f.project_named("q", "archived");
+    // OnHold attached before the project was archived by its status
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("q")
+        .unwrap()
+        .types
+        .push((ON_HOLD.into(), false));
+    f.set("q", ON_HOLD, "heldSince", json!("2026-11-01T00:00:00Z"));
+    upgrade_from(&f, "0.5.0", "0.6.0").unwrap();
+    drain(&f);
+    assert!(f.obj("q").has(ARCHIVED) && f.obj("q").has(ON_HOLD));
+    assert!(f.attr("q", ARCHIVED, "archivedAt").is_string());
+    assert_eq!(f.attr("q", PROJECT, "status"), Value::Null);
+}
+
+#[test]
+fn conversion_turns_each_status_into_its_type() {
+    let f = Fake::new();
+    for (p, st) in [
+        ("a", "on_hold"),
+        ("b", "cancelled"),
+        ("c", "archived"),
+        ("d", "done"),
+    ] {
+        f.project_named(p, st);
+    }
+    upgrade_from(&f, "0.5.0", "0.6.0").unwrap();
+    drain(&f);
+    assert!(f.obj("a").has(ON_HOLD));
+    assert!(f.obj("b").has(CANCELLED));
+    assert!(f.obj("c").has(ARCHIVED));
+    assert!(STATE_TYPES_ALL.iter().all(|t| !f.obj("d").has(t)));
+    for p in ["a", "b", "c", "d"] {
+        assert_eq!(f.attr(p, PROJECT, "status"), Value::Null, "{p}");
+        assert!(!f.obj(p).has(NEEDS_REPAIR), "{p}");
+    }
+}
+
+#[test]
+fn conversion_reports_a_removal_in_progress_as_finding() {
+    let f = Fake::new();
+    f.project_named("q", "active");
+    f.set("q", PROJECT, "removal", json!("r:2"));
+    upgrade_from(&f, "0.5.0", "0.6.0").unwrap();
+    drain(&f);
+    assert_eq!(f.attr("q", PROJECT, "removal"), Value::Null);
+    assert!(f.obj("q").has(ARCHIVED));
+    assert!(f.exists("q"), "the removal is not continued");
+    assert_eq!(f.attr("q", TASK, "role"), json!("projects:admin"));
+    assert!(
+        f.attr("q", TASK, "description")
+            .as_str()
+            .unwrap()
+            .starts_with("- [removal] ")
+    );
+    assert!(!f.obj("q").has(NEEDS_REPAIR));
+    // the finding stays for people: the repair took off only its own point
+    assert!(f.obj("q").has(TASK));
+}
+
+#[test]
+fn the_upgrade_leaves_out_closed_projects_and_names_those_not_converted() {
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    dispatch(&f.caller(), "closeProject", &json!({ "project": p })).unwrap();
+    f.project_named("old", "archived");
+    f.state.borrow_mut().objects.get_mut("old").unwrap().frozen = true;
+    let n = f.orders().len();
+    let out = upgrade_from(&f, "0.5.0", "0.6.0").unwrap();
+    assert_eq!(out["closed"], json!(2));
+    assert_eq!(out["queued"], json!(0));
+    assert_eq!(out["closedUnconverted"], json!(["old"]));
+    assert!(!f.obj(&p).has(NEEDS_REPAIR) && !f.obj("old").has(NEEDS_REPAIR));
+    // nothing written but the catalog of roles
+    assert!(
+        f.orders()[n..]
+            .iter()
+            .all(|(_, ops)| !ops.to_string().contains(NEEDS_REPAIR))
     );
 }
 
@@ -4882,7 +5272,7 @@ fn repair_leaves_out_a_project_whose_room_hangs_outside_projects() {
 }
 
 #[test]
-fn an_upgrade_leaves_out_projects_and_steps_out_of_reach_and_goes_on() {
+fn the_queue_leaves_out_projects_and_steps_out_of_reach_and_leaves_them_to_people() {
     let f = Fake::new();
     stock_040(&f);
     // the step room of s1 and the room of a further project x hang outside projects
@@ -4890,27 +5280,31 @@ fn an_upgrade_leaves_out_projects_and_steps_out_of_reach_and_goes_on() {
     f.put("room-out", room_obj("room-root"));
     f.rehang("room-s1", "room-out");
     f.rehang("room-x", "room-out");
-    let out = upgrade_result(&f).unwrap();
-    assert_eq!(out["failed"], json!(2), "{out}");
-    let items = out["failedItems"].as_array().unwrap();
-    assert!(
-        items
-            .iter()
-            .all(|i| i["errorId"] == "projects.out_of_reach")
-    );
-    assert!(
-        items
-            .iter()
-            .any(|i| i["project"] == "x" && i["step"].is_null())
-    );
-    assert!(items.iter().any(|i| i["step"] == "s1"));
+    upgrade_result(&f).unwrap();
+    for p in ["x", "q"] {
+        assert_eq!(
+            f.attr(p, NEEDS_REPAIR, "failures"),
+            json!(FAILURE_LIMIT),
+            "{p}"
+        );
+        assert_eq!(
+            f.attr(p, NEEDS_REPAIR, "lastError"),
+            json!("projects.out_of_reach"),
+            "{p}"
+        );
+        assert_eq!(f.attr(p, TASK, "role"), json!("projects:admin"), "{p}");
+    }
     assert_eq!(f.refs("room-s1", "parent"), vec!["room-out"]);
     assert_eq!(f.refs("room-x", "parent"), vec!["room-out"]);
-    assert!(f.find("x", "members").is_none(), "nothing of x written");
-    // the others are reconciled
+    assert!(
+        f.find("x", "members").is_none(),
+        "nothing of x's access written"
+    );
+    // the rest of q is reconciled
     assert!(f.find("q", "participants").is_some());
     assert!(f.find("s2", "lead").is_some());
     assert!(f.find("s1", "lead").is_none(), "nothing of s1 written");
+    assert!(!f.obj("p0").has(NEEDS_REPAIR));
 }
 
 #[test]
@@ -4959,11 +5353,9 @@ fn a_step_that_breaks_a_rule_is_left_out_and_reported() {
         obj(STEP, "room-q", json!({ "name": "Bad", "start": "2026-12-09", "finish": "2026-12-01", "status": "planned" })),
     );
     f.link("projects:Step.stepProject", "bad", "q");
-    let (out, _) = upgrade(&f, None);
-    assert_eq!(out["failed"], json!(1));
-    assert_eq!(out["failedItems"][0]["step"], json!("bad"));
+    upgrade_result(&f).unwrap();
     assert_eq!(
-        out["failedItems"][0]["errorId"],
+        f.attr("q", NEEDS_REPAIR, "lastError"),
         json!("projects.schedule_violated")
     );
     assert!(f.refs("bad", "room").is_empty(), "left as it was");
@@ -5052,12 +5444,13 @@ fn upgrade_result(f: &Fake) -> Result<Value, String> {
     upgrade_from(f, "0.4.0", "0.5.0")
 }
 
-/// Runs the upgrade from `from` to `to` to its end.
+/// Runs the upgrade from `from` to `to` to its end, and then the repair queue until it is empty.
 fn upgrade_from(f: &Fake, from: &str, to: &str) -> Result<Value, String> {
     let mut params = json!({ "on": "upgrade", "module": "projects", "from": from, "to": to });
     for section in 0..1000 {
         let out = dispatch(&f.caller(), "upgradeAccess", &params)?;
         if out["more"] != true {
+            drain(f);
             return Ok(out);
         }
         params["state"] = out["state"].clone();
@@ -5067,7 +5460,7 @@ fn upgrade_from(f: &Fake, from: &str, to: &str) -> Result<Value, String> {
 }
 
 #[test]
-fn an_upgrade_leaves_out_a_project_that_fails_before_it_writes() {
+fn an_upgrade_leaves_out_a_project_it_cannot_read() {
     let f = Fake::new();
     stock_040(&f);
     f.state.borrow_mut().broken_reads.insert("p0".into());
@@ -5076,20 +5469,6 @@ fn an_upgrade_leaves_out_a_project_that_fails_before_it_writes() {
     assert_eq!(out["failedItems"][0]["project"], json!("p0"));
     assert_eq!(out["failedItems"][0]["errorId"], json!("store.unavailable"));
     assert!(f.find("q", "participants").is_some(), "the others go on");
-}
-
-#[test]
-fn an_upgrade_error_after_a_write_ends_the_hook_and_names_the_project() {
-    let f = Fake::new();
-    stock_040(&f);
-    // the dependency's placement cannot be set right: an order of the step's unit is refused
-    f.state.borrow_mut().broken_writes.insert("dep".into());
-    let e = upgrade_result(&f).unwrap_err();
-    assert_eq!(error_id(&e), "projects.upgrade_failed");
-    let p = &serde_json::from_str::<Value>(&e).unwrap()["params"];
-    assert_eq!(p["project"], json!("q"));
-    assert_eq!(p["errorId"], json!("store.refused"));
-    assert!(p["step"].is_string() && p["position"].is_string(), "{p}");
 }
 
 #[test]
@@ -7519,8 +7898,7 @@ fn upgrade_moves_project_room_content_to_general() {
     let room = f.refs(&p, "room")[0].clone();
     let general = f.refs(&p, "generalRoom")[0].clone();
     f.put("old", obj(DOCUMENT, &room, json!({ "title": "Old" })));
-    let (out, _) = upgrade(&f, None);
-    assert!(out["moved"].as_u64().unwrap() >= 1);
+    upgrade_from(&f, "0.5.0", "0.6.0").unwrap();
     assert_eq!(f.obj("old").placements(), vec![general]);
 }
 
@@ -8429,9 +8807,13 @@ fn repair_at_a_closed_project_creates_no_access_again_and_ends_what_is_too_much(
     assert!(f.find(&s, "lead").is_none());
     // the block stays: it takes rights away
     assert!(held_at(&participants, "projects:archived", &room).is_some());
-    // the upgrade alike
-    let (up, _) = upgrade(&f, None);
-    assert_eq!(up["created"], json!(0), "{up}");
+    // the upgrade leaves it out
+    let up = upgrade_result(&f).unwrap();
+    assert_eq!(
+        (up["closed"].clone(), up["queued"].clone()),
+        (json!(1), json!(0)),
+        "{up}"
+    );
     assert!(f.members(&members).is_empty() && f.find(&s, "lead").is_none());
     assert!(held_at(&manager, "projects:manager", &folder_room).is_none());
 }
@@ -8784,4 +9166,286 @@ fn an_administrator_of_one_project_repairs_that_project_only() {
         let e = repair(&f, params.clone()).unwrap_err();
         assert_eq!(error_id(&e), "projects.not_permitted", "{params}");
     }
+}
+
+#[test]
+fn check_plan_lets_the_module_account_repair_a_project_whose_room_drifted() {
+    let f = Fake::new();
+    f.project(&[]);
+    f.put("room-dms", room_obj("room-root"));
+    relink(&f, "p", "projects:Project.room", "room-dms");
+    let by_module = |kinds: Value, attached: Value, detached: Value| {
+        json!({ "phase": "transaction", "type": PROJECT, "changed": [{ "id": "p", "kinds": kinds,
+            "attached": attached, "detached": detached, "deleted": false, "by": [CARRIER] }],
+            "page": 0, "pages": 1 })
+    };
+    // without repair: a write of the module's account is checked like any other
+    let e = check(&f, &by_module(json!(["update"]), json!([]), json!([]))).unwrap_err();
+    assert_eq!(error_id(&e), "projects.foreign_room");
+    // NeedsRepair attached in the order, or taken off in it
+    check(
+        &f,
+        &by_module(json!(["attach"]), json!([NEEDS_REPAIR]), json!([])),
+    )
+    .unwrap();
+    check(
+        &f,
+        &by_module(json!(["detach"]), json!([]), json!([NEEDS_REPAIR])),
+    )
+    .unwrap();
+    // a project carrying NeedsRepair: marks, counts and the conversion pass
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("p")
+        .unwrap()
+        .types
+        .push((NEEDS_REPAIR.into(), false));
+    f.set("p", NEEDS_REPAIR, "repairReason", json!("upgrade"));
+    check(&f, &by_module(json!(["update"]), json!([]), json!([]))).unwrap();
+    check(
+        &f,
+        &by_module(
+            json!(["attach", "update", "link"]),
+            json!([ARCHIVED]),
+            json!([]),
+        ),
+    )
+    .unwrap();
+    // anyone else's change, or a new project, is still checked
+    let e = check(&f, &tx(PROJECT, "p", &["update"])).unwrap_err();
+    assert_eq!(error_id(&e), "projects.foreign_room");
+    let e = check(&f, &by_module(json!(["create"]), json!([]), json!([]))).unwrap_err();
+    assert_eq!(error_id(&e), "projects.foreign_room");
+}
+
+#[test]
+fn a_run_late_by_two_minutes_still_works_on_its_mark() {
+    let f = Fake::new();
+    f.project_named("q", "on_hold");
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    let sys = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+    };
+    assert_eq!(
+        dispatch(&sys, "repairQueue", &json!({})).unwrap()["phase"],
+        json!("marked")
+    );
+    later(&f, 120);
+    assert_eq!(
+        dispatch(&sys, "repairQueue", &json!({})).unwrap()["phase"],
+        json!("done")
+    );
+    assert!(f.obj("q").has(ON_HOLD));
+    // a mark older than the window counts as a failed attempt
+    f.project_named("r", "active");
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    later(&f, ATTEMPT_WINDOW_SECS + 1);
+    let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    assert_eq!(
+        (out["phase"].clone(), out["failures"].clone()),
+        (json!("failed"), json!(1))
+    );
+}
+
+#[test]
+fn a_marked_project_comes_first_so_its_mark_does_not_grow_old() {
+    let f = Fake::new();
+    f.project_named("q", "active");
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    let sys = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+    };
+    dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    // a project with a lower ID joins the queue meanwhile
+    f.project_named("a", "active");
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    later(&f, 60);
+    let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    assert_eq!(
+        (out["project"].clone(), out["phase"].clone()),
+        (json!("q"), json!("done"))
+    );
+}
+
+#[test]
+fn the_count_at_the_limit_stands_and_the_finding_follows_in_runs_of_its_own() {
+    let f = Fake::new();
+    stock_040(&f);
+    upgrade(&f, None);
+    f.state.borrow_mut().broken_writes.insert("dep".into());
+    let runs = drain(&f);
+    let at = runs.iter().position(|r| r["phase"] == "given_up").unwrap();
+    // the run that gave up wrote no finding; the next ones do
+    assert_eq!(runs[at + 1]["phase"], json!("marked"));
+    assert_eq!(runs[at + 2]["phase"], json!("finding"));
+    assert_eq!(f.attr("q", NEEDS_REPAIR, "findingState"), json!("raised"));
+}
+
+#[test]
+fn a_finding_that_cannot_be_written_leaves_the_count_and_says_so() {
+    let f = Fake::new();
+    f.project_named("q", "active");
+    // a task part of someone else
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("q")
+        .unwrap()
+        .types
+        .push((TASK.into(), false));
+    f.set("q", TASK, "subject", json!("Call the client"));
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("q")
+        .unwrap()
+        .types
+        .push((NEEDS_REPAIR.into(), false));
+    for (k, v) in [
+        ("repairReason", json!("upgrade")),
+        ("failures", json!(FAILURE_LIMIT)),
+        ("lastError", json!("projects.out_of_reach")),
+        ("findingState", json!("pending")),
+    ] {
+        f.set("q", NEEDS_REPAIR, k, v);
+    }
+    let sys = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+    };
+    let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    assert_eq!(out["phase"], json!("finding_failed"));
+    assert_eq!(f.attr("q", NEEDS_REPAIR, "failures"), json!(FAILURE_LIMIT));
+    assert_eq!(f.attr("q", NEEDS_REPAIR, "findingState"), json!("failed"));
+    assert!(
+        f.attr("q", NEEDS_REPAIR, "lastError")
+            .as_str()
+            .unwrap()
+            .contains("task part of someone else")
+    );
+    assert_eq!(
+        f.attr("q", TASK, "subject"),
+        json!("Call the client"),
+        "left alone"
+    );
+    // a finding whose run was taken back: its mark grows old, and the module gives it up
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("q")
+        .unwrap()
+        .types
+        .retain(|(t, _)| t != TASK);
+    f.set("q", NEEDS_REPAIR, "findingState", json!("pending"));
+    f.set(
+        "q",
+        NEEDS_REPAIR,
+        "attemptAt",
+        json!("2026-12-24T09:00:00Z"),
+    );
+    let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    assert_eq!(out["phase"], json!("finding_failed"));
+    assert_eq!(f.attr("q", NEEDS_REPAIR, "failures"), json!(FAILURE_LIMIT));
+    assert_eq!(
+        dispatch(&sys, "repairQueue", &json!({})).unwrap()["project"],
+        Value::Null
+    );
+}
+
+#[test]
+fn the_repair_queue_runs_only_as_the_module_account() {
+    let f = Fake::new();
+    f.project_named("q", "active");
+    let n = f.orders().len();
+    let e = dispatch(&f.caller(), "repairQueue", &json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert_eq!(f.orders().len(), n);
+}
+
+#[test]
+fn after_a_failure_the_queue_works_in_smaller_pieces() {
+    let f = Fake::new();
+    let (p, _) = built_legacy(&f);
+    f.state.borrow_mut().hooks = false;
+    for i in 0..12 {
+        let who = format!("m{i:02}");
+        f.put(&who, obj("base:PersonAccount", "room-root", json!({})));
+        f.link("projects:Project.projectMembers", &p, &who);
+    }
+    f.state.borrow_mut().hooks = true;
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    f.set(&p, NEEDS_REPAIR, "failures", json!(2));
+    let sys = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+    };
+    dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    later(&f, 60);
+    let before = f.refs(&p, "parties").len();
+    let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    assert_eq!(out["phase"], json!("section"));
+    // a fifth of the budget: a few single-party units, not the whole list
+    let made = f.refs(&p, "parties").len() - before;
+    assert!((1..12).contains(&made), "{made}");
+    assert_eq!(
+        f.attr(&p, NEEDS_REPAIR, "failures"),
+        Value::Null,
+        "progress clears the count"
+    );
+    drain(&f);
+    assert!(f.refs(&p, "projectMembers").is_empty());
+}
+
+#[test]
+fn repair_access_takes_needs_repair_off_only_when_no_call_of_its_run_left_something_out() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    f.admin();
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(&p)
+        .unwrap()
+        .types
+        .push((NEEDS_REPAIR.into(), false));
+    f.set(&p, NEEDS_REPAIR, "repairReason", json!("by hand"));
+    // the step's read room hangs outside projects: the run leaves the step out
+    let read = f.refs(&s, "attachedRoom")[0].clone();
+    f.put("room-out", room_obj("room-root"));
+    f.rehang(&read, "room-out");
+    until_done(&f, "repairAccess", json!({ "project": p }), 40);
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    // a cursor that carries the mark keeps it to the last call
+    let out = repair(&f, json!({ "project": p, "cursor": "!s:" })).unwrap();
+    assert_eq!(out["done"], json!(true));
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    f.rehang(&read, "room-attached");
+    until_done(&f, "repairAccess", json!({ "project": p }), 40);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+#[test]
+fn repair_access_links_concerns_for_a_project_the_old_upgrade_queued() {
+    let f = Fake::new();
+    stock_040(&f);
+    f.admin();
+    f.put(
+        "minutes",
+        obj(DOCUMENT, "room-dms", json!({ "title": "Minutes" })),
+    );
+    f.concern("minutes", "q");
+    upgrade(&f, None);
+    until_done(&f, "repairAccess", json!({ "project": "q" }), 40);
+    assert_eq!(f.refs("q", "attachments"), vec!["minutes"]);
 }

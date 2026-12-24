@@ -106,23 +106,15 @@ Steps:
 Expected: after step 3, D2 lies in `dms` and the project room, no longer in the read room. After
 step 4, D lies only in `dms`; `second` no longer reads it. Each unlink ends exactly one placement.
 
-### R3. Upgrade with one project whose order is refused
+### R3. A queue run whose order is refused
 
-The upgrade hook skips a project that fails before anything is written for it. A refused order is
-different: the kernel aborts the whole order of the section, so the hook stops and answers
-`projects.upgrade_failed` with `params.project`, `params.step`, `params.position`,
-`params.errorId` and the whole error in `params.cause`.
-
-Steps: build a stock of several projects where the upgrade must write for one of them, and make
-the kernel refuse that write (for example a lock held by a person on the object the hook writes).
-Run the upgrade.
-
-Expected today: the hook ends with `projects.upgrade_failed` naming that project and position.
-
-Record what the kernel then does with the upgrade: whether it stays open, whether the module is
-usable, whether the other projects were reconciled, and whether a second run after the cause is
-mended starts from the beginning and creates nothing twice. This feeds a wish to the kernel: to
-let a lifecycle hook skip one project instead of failing the run.
+Since 0.6.0 the upgrade hook only attaches `NeedsRepair`, and the work runs in the schedule
+`repairQueue`, one project per run. A refused order takes back the whole run, the count of the
+attempt included; the next run finds the old mark and counts the failure (C111, C112). Record what
+the kernel keeps of a failed run of a schedule (its record of runs, the error, whether the schedule
+rests after repeated failures as generators do after three), and whether a failed run delays the
+next one. This feeds the wish to the kernel for `fail` from module code, so that a failed attempt
+reaches the kernel's failure list.
 
 ### R4. More than 500 child rooms below `projects`
 
@@ -155,7 +147,7 @@ Each case is: action → expected. "Plain order" means not through an operation.
   refused by the hook with `grant.reserved`; `outsider` is no member. `addDependency` and
   `fileItem` work for an agent with enough rights. From 0.6.0 no operation answers
   `operation.human_only` (decision 0023); the operations ask for rights of profiles instead, see C99
-  to C109.
+  to C108 and C116.
 - C5. `owner` calls `addStep` with lead `lead1` → step room, read room, group `lead` with `lead1`,
   `lead` in `participants`; the step lies in the project room and the step room. `mem` gets
   `projects.not_permitted`.
@@ -340,10 +332,11 @@ Each case is: action → expected. "Plain order" means not through an operation.
 ### Upgrade and repair
 
 - C48. Large project and large upgrade → priority check R1.
-- C49. Upgrade with a step that ends before it starts → the upgrade runs through; `failed` is 1;
-  `failedItems` names project, step and the error ID of the schedule rule; after the step is
-  corrected, `repairAccess` for the project ends with `done: true`. A refused order during the
-  upgrade → priority check R3; an error after a piece has written → unit tests, skip.
+- C49. Upgrade with a step that ends before it starts → the upgrade runs through and queues the
+  project; the queue's attempts on it fail with `lastError` `projects.schedule_violated` up to the
+  limit (C112), the step stays as it was; after the step is corrected, `repairAccess` for the
+  project ends with `done: true` and takes `NeedsRepair` off. A refused order in a queue run →
+  priority check R3.
 - C49b. `tadmin` hangs P's project room, or S1's step room, below a room outside `projects`; then
   the upgrade runs, and `padmin` calls `repairAccess` for P → neither fails with `rights.denied`;
   `failedItems` names P (or P and S1) with `projects.out_of_reach`, nothing of it is written, the
@@ -609,29 +602,81 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   in P2's group `members` by hand, `repairAccess` on P2 → `created: 0`, and the membership stays
   ended.
 
-- C109. An agent with the right of a profile closes. P4 as P2, archived by `padmin`. An agent that
+- C116. An agent with the right of a profile closes. P4 as P2, archived by `padmin`. An agent that
   `padmin` invited in mode `own` (with the copy of `projects:admin`, unmasked) calls `closeProject`
   on P4 → `{changed: true, closed: true}`; the kernel log shows the freeze written by the clerk, and
   the order on behalf of `padmin`. The same agent invited in mode `read` (masked copy) →
   `rights.denied` (`readOnlyAgent`: it runs only data sources) or `projects.not_permitted`. An agent
   that `owner` invited (no copy of the manager's profile, which comes from a group) → refused
-  (`object.not_found` or `projects.not_permitted`). With a further archived project P5 the
+  (`object.not_found` or `projects.not_permitted`). With a further archived project P10 the
   `padmin` agent calls `removeStep` on a step and `removeFolder` on an empty folder of a project
   that is not archived → both work; `mem` calling them → `projects.not_permitted`; `owner` calling
   them on an archived project → `projects.not_permitted` (the block names `delete`), `padmin`, who
   takes no part, → works for `removeStep`, `projects.not_permitted` for `removeFolder` (not in an
-  archived project). `owner` deletes a step of P5 and a folder of P5 by plain order (also after
+  archived project). `owner` deletes a step of P10 and a folder of P10 by plain order (also after
   `tadmin` deleted the step's group `lead` or unlinked the folder's room by hand) →
   `projects.use_operation`. Fixed rooms: report `may` for `create@projects:RoleKind` in
   `projects/roles` (through `repairAccess` without a project) for the `padmin` agent's copy of
-  `projects:admin` and for a person holding `projects:admin` only at P5's project room; the latter
-  repairs P5 (`repairAccess` with `project`) and gets `projects.not_permitted` without a project.
+  `projects:admin` and for a person holding `projects:admin` only at P10's project room; the latter
+  repairs P10 (`repairAccess` with `project`) and gets `projects.not_permitted` without a project.
+  The `padmin` agent calls `retryRepair` on a project the queue gave up on (as in C112) →
+  `queued: true`; the agent that `owner` invited and `ann` → `projects.not_permitted`.
   `tadmin` (`base:admin`) closes an archived project through `closeProject` → works (deliberate).
+
+### Repair queue (0.6.0)
+
+Setup: a tenant with the 0.5.0 package and stock: P5 with `status` `on_hold`, `projectManager`
+`me` and three `projectMembers`, a document lying of its own in its project room; P6 `archived`
+with a removal begun (`removal` set, as 0.5.0 left it); P7 `cancelled`; P8 closed (archived and
+frozen). Then the operator syncs to 0.6.0. Time each step; a schedule can be run at once in a
+development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
+
+- C109. The upgrade: the sync answers within seconds for a handful of projects (record how long
+  the tenant answered `503 tenant.syncing`, and for how many projects). The hook's answer:
+  `queued` 3, `closed` 1, `closedUnconverted` empty; P5 to P7 carry `NeedsRepair` with
+  `repairReason` `upgrade`, P8 none, and the kernel reports no `frozenSkipped` for the module (the
+  hook leaves P8 out before writing; if the kernel reports some, record it).
+- C110. The schedule: `GET` the module's schedules lists `repairQueue` (`FREQ=MINUTELY`). Two runs
+  in a row (within 150 s): the first answers `phase: marked` and writes `attemptAt` on P5; the second
+  `phase: done` (or `section`): P5 carries `OnHold` and no `status`, a manager party for `me` and
+  three member parties, no `projectManager` or `projectMembers` links, its groups unchanged, the
+  document in "General", no `NeedsRepair`. Then P6: `Archived`, no `removal`, and a `tasks:Task`
+  part with `role` `projects:admin`, status `open`, origin `projects` and the line `- [removal] …`;
+  check that a holder of the role sees it in the views of `tasks`. P7: `Cancelled`. After all,
+  the next run answers `{project: null}`. Record the kernel's record of each run.
+- C111. Abort and restart: queue P5 again (attach `NeedsRepair` as `padmin`), give it 30 members
+  by `projectMembers` past the module (as `tadmin`), and make one write of its work fail (for
+  example a lock held on one of its steps). Run twice: the work run fails and the kernel takes it
+  back (P5 unchanged, `attemptAt` still the first mark). Release the lock, run again after more
+  than 150 s → `phase: failed`, `failures: 1`, `lastError` names the mark; then two runs →
+  `section` or `done`; repeat until done. Expected: the same parties, groups and memberships as a
+  run without the lock, no party twice.
+- C112. The failure limit: hang the room of P5 (queued again) outside `projects` as `tadmin`. Run
+  the schedule until it answers `given_up`: `failures` 5, `lastError` `projects.out_of_reach`,
+  `findingState` `pending`; the next two runs answer `marked` and `finding`, and the finding names
+  `- [repair] …`; further runs leave P5 alone; the
+  kernel's failure list (`GET /v1/failures`) holds nothing for P5 (module code cannot write there).
+  Hang the room back; `retryRepair` on P5 as `padmin` → `queued: true`; two runs → `done`,
+  `NeedsRepair` and the finding gone. Repeat with `repairAccess` instead of `retryRepair` → same
+  end.
+- C113. As `ann` (no `projects:admin`): `retryRepair` → `projects.not_permitted`;
+  `POST /v1/modules/projects/ops/repairQueue` → `projects.not_permitted`, nothing written.
+- C114. Measure a large project: P9 with 300 `projectMembers` (as 0.5.0 left it) queued. Record the
+  time of each work run and the number of runs until `done`; if a run hits the kernel's 10 s, it is
+  taken back, and the next attempts work in smaller pieces (one party per unit, a fifth of the
+  budget): record whether P9 still ends `done` before 5 failures, and the timings, so that the
+  budget and the chunk can be set from them.
+- C115. A project whose room `tadmin` hung outside `projects` (a drifted room) is queued by the
+  upgrade (the attachment of `NeedsRepair` is not refused by `checkPlan`), and the marks and counts
+  of the queue are written; after `given_up` it waits for people (C112).
 
 ### Package and user interface
 
 - C57. `typecat check` against the kernel with `tasks` and `dms` → no errors; no
-  `profile.user_moves`, `placement.no_carrier_right`, `placement.into_block`. The warning
+  `profile.user_moves`, `placement.no_carrier_right`, `placement.into_block`. The right `freeze` of
+  the clerk on the `@noFreeze` type `projects:NeedsRepair` brings no warning (checked with
+  0.13.0-alpha.1; record whether the kernel's own check at sync warns), nor does the schedule
+  `repairQueue`. The warning
   `operation.grants_without_human` is expected for 0.5.0 and gone from 0.6.0 (see
   [building.md](building.md)). The 0.4.0
   package is refused by the kernel with `module.conditions_unsupported`. No right in

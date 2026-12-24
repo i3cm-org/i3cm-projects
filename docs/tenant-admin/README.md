@@ -288,4 +288,15 @@ add them again with `addStep` if they are needed. Archive the project again if i
   (`projects.rooms_not_empty`) instead of being deleted. A room you hung outside `projects` stops
   it as well (`projects.out_of_reach`); hang it back first.
 - While the module is upgraded, the whole tenant answers `503 tenant.syncing`; plan upgrades
-  outside working hours.
+  outside working hours. From 0.6.0 the upgrade itself only marks every project with
+  `NeedsRepair`, which keeps that time short; the module's schedule `repairQueue` then converts
+  and repairs one project a minute while the tenant works. Until its turn a project cannot be
+  closed.
+- A project the schedule cannot repair after five attempts keeps `NeedsRepair` and gets a
+  finding: a task part of the project with the role `projects:admin` (give that role in `tasks` to
+  the same people who hold the profile `projects:admin`), whose description names the point.
+  Mend the cause (`lastError` of `NeedsRepair` names the error, for example a room hung outside
+  `projects`), then call `retryRepair` with `{"project": "<id>"}` to put it back into the queue, or
+  run `repairAccess` for it until `done: true`. Either way the finding goes when nothing is left
+  open. A project an earlier build had begun to remove is archived instead, with a finding that
+  says so; reopen it if it is still needed.

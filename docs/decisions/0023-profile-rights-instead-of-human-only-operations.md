@@ -66,7 +66,9 @@ operation asks for a right.
    the tenant). For one project the operation also passes a holder of `projects:admin` assigned,
    without a mask, at the project's room or a room above it, as before: an administrator of that
    project only, whose profile's fixed rooms need not reach `projects/roles`. Both are rights of
-   the same profile.
+   the same profile. `retryRepair`, which came with the repair queue
+   ([0022](0022-the-repair-runs-as-a-schedule-in-the-module.md)), asks exactly what
+   `repairAccess` asks for one project, without `humanOnly` either.
 
 ## Alternatives considered
 
@@ -104,7 +106,7 @@ operation asks for a right.
   group, admin by assignment at the project's room or above, also through a group, masks, the
   block, `freeze` passing from the project to its parts); not modelled are the fixed rooms of a
   profile through `profileRooms`, so whether a copy of `projects:admin` or an administrator of one
-  project holds `create` on RoleKind in `projects/roles` is runtime check C109. The decision counts
+  project holds `create` on RoleKind in `projects/roles` is runtime check C116. The decision counts
   as confirmed once the runtime
-  checks C100, C101, C105 to C108 and C109 ([runtime checks](../developer/runtime-checks.md)) have
+  checks C100, C101, C105 to C108 and C116 ([runtime checks](../developer/runtime-checks.md)) have
   passed on a kernel.

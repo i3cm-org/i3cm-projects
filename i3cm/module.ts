@@ -1,4 +1,4 @@
-import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef } from "@i3cm/lib";
+import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, ScheduleDef } from "@i3cm/lib";
 
 /**
  * Project management with graphical planning. Rights come from room assignments, which the module
@@ -96,15 +96,17 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:Step", "projects:Dependency"], room: "projects" },
     { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived"], room: "projects" },
+    { sign: "+", art: ["read", "write"], types: ["tasks:Task"], room: "projects" },
     { sign: "+", art: ["read"], types: ["base:Room"], room: "projects" } ] },
   /**
-   * Only for the module's account `system`, which acts in hooks and in the three operations that
-   * act on rooms, groups and content in ways no direct right covers (removeStep, removeFolder,
-   * repairAccess, each after checking the caller's right): builds and removes rooms, groups,
-   * memberships and assignments, places items in read rooms, hangs the room of an archived project
-   * below `projects/archive`. Holds every right of the profiles it assigns, except the block, so
-   * also `freeze` on projects (the manager's); the hook guardFreeze refuses it all the same. Reads
-   * every type in the root room, so that it sees every part of an item.
+   * Only for the module's account `system`, which acts in hooks, in the schedule repairQueue and
+   * in the operations that act on rooms, groups and content in ways no direct right covers
+   * (removeStep, removeFolder, repairAccess, retryRepair, each after checking the caller's right):
+   * builds and removes rooms, groups, memberships and assignments, places items in read rooms,
+   * hangs the room of an archived project below `projects/archive`. Holds every right of the
+   * profiles it assigns, except the block, so also `freeze` on projects (the manager's); the hook
+   * guardFreeze refuses it all the same. Reads every type in the root room, so that it sees every
+   * part of an item.
    */
   { name: "system",
     selfService: "module account: keeps rooms, groups and assignments in step with the project data inside hooks, which check the writer first",
@@ -119,6 +121,7 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived"], room: "projects" },
     { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects" },
+    { sign: "+", art: ["delete"], types: ["tasks:Task"], room: "projects" },
     { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
   /**
    * Only for the module's account `clerk`, which never grants. Operations use it, after checking
@@ -210,6 +213,16 @@ export const placements = [
  *   project by projects:admin assigned at its room or above): full reconciliation of a project's rooms, groups,
  *   memberships, assignments and placements in sections, or counts what it would change; without a
  *   project it counts across the tenant. It creates assignments and memberships through `system`.
+ *   It converts a project of an earlier build first (as repairQueue does); complete and with
+ *   nothing left out, it takes NeedsRepair off.
+ * - repairQueue (schedule, every minute, as `system`): one project carrying NeedsRepair per run
+ *   (filter repairQueue): marks an attempt, and in the next run converts the project from the
+ *   form of an earlier build (removal, status, projectManager, projectMembers) and reconciles it
+ *   as far as the budget goes; done, it takes NeedsRepair off. A failed attempt counts in
+ *   `failures`; after 5 the project stays with NeedsRepair and its finding (a tasks:Task part with
+ *   the role projects:admin) names the point, until repairAccess or retryRepair.
+ * - retryRepair (projects:admin, the same right as repairAccess for one project): puts a project
+ *   the queue gave up on back into it.
  * Hook handlers (hookOnly):
  * - settleAccess: the rooms, groups, memberships and assignments a single change needs; with
  *   Archived attached or taken off, the block and the place of the project room; with a state type
@@ -255,7 +268,8 @@ export const placements = [
  *   in the same order). guardFolder refuses deleting a folder by anyone but the module's account
  *   (removeFolder). The manager and administrators hold `delete` on steps and folders only for the
  *   check of these operations.
- * - upgradeAccess (lifecycle upgrade): full reconciliation of every project, in sections.
+ * - upgradeAccess (lifecycle upgrade): the module's roles, then NeedsRepair on every project that
+ *   is not closed, in sections; repairQueue does the rest after the upgrade.
  */
 export const operations: OperationDef[] = [
   { name: "createProject" },
@@ -274,6 +288,8 @@ export const operations: OperationDef[] = [
   { name: "removeFolder", impersonates: ["system"] },
   { name: "projectState", dataSource: true },
   { name: "repairAccess", impersonates: ["system"] },
+  { name: "retryRepair", impersonates: ["system"] },
+  { name: "repairQueue" },
   { name: "settleAccess", impersonates: ["system", "clerk"], hookOnly: true },
   { name: "settleAttachments", impersonates: ["system"], hookOnly: true },
   { name: "checkPlan", hookOnly: true },
@@ -288,6 +304,8 @@ export const operations: OperationDef[] = [
   { name: "setupRoles", impersonates: ["system"], hookOnly: true },
   { name: "upgradeAccess", impersonates: ["system"], hookOnly: true },
 ];
+/** The repair queue: one project carrying NeedsRepair per run, as the module's account `system`. */
+export const schedules: ScheduleDef[] = [ { op: "repairQueue", rrule: "FREQ=MINUTELY" } ];
 export const hooks: HookDef[] = [
   { type: "projects:Project", on: "create", phase: "after", op: "settleAccess" },
   { type: "projects:Project", on: "update", phase: "after", op: "settleAccess" },
@@ -389,6 +407,12 @@ export const filters: Record<string, FilterDef> = {
   withOpenSteps: { type: "projects:Project", where: "steps.status in ('planned', 'active')" },
   /** Projects with a step that is done. */
   withDoneSteps: { type: "projects:Project", where: "steps.status = 'done'" },
+  /** Projects the schedule repairQueue still works on: NeedsRepair attached, fewer than 5 failures. */
+  repairQueue: { type: "projects:Project", where: "repairReason.exists() and (failures.empty() or failures < 5)" },
+  /** Projects of the repair queue with an attempt marked; the schedule takes them first. */
+  repairInProgress: { type: "projects:Project", where: "repairReason.exists() and attemptAt.exists()" },
+  /** Projects the repair queue gave up on whose finding is still to be written. */
+  repairFindings: { type: "projects:Project", where: "findingState = 'pending'" },
   /** Roles every project needs at least one filled party of; checkParties asks it. */
   rolesWithMinimum: { type: "projects:RoleKind", where: "minimum > 0" },
 };

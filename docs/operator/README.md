@@ -55,18 +55,76 @@ comes with the kernel's upgrade to the 0.12 line, which runs per tenant the modu
 first and then the placement rules for the stock. The hook is **built** and unit-tested against
 0.4.0-shaped data; try it on a copy of an instance first.
 
-The upgrade to 0.6.0 (in development) gives every project its room "General" and moves what lies
-of its own in a project room into it, in the same sections; the folder rooms of a project are
-brought in step outside the write budget, so a project with many folders makes for a longer
-section.
+From 0.6.0 (in development) the upgrade hook only queues the work, and a schedule of the module
+does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-schedule-in-the-module.md)):
 
-- The module's hook `upgradeAccess` reconciles every project, by ID, and each project's steps, by
-  ID: it creates the read rooms, the missing project and step rooms, the groups, memberships and
-  assignments; it hangs step rooms that 0.4.0 left below a former project below the step's project
-  room now, and makes every project, step and dependency lie of its own in its project room only,
-  so that the manager of the former project no longer writes a moved step. The module's placement
-  rules then place every step in its step room. Items at `attachments` get the module's own
-  placement in the read room from the hook.
+- The module's hook `upgradeAccess` puts the module's roles into the catalog, then attaches
+  `projects:NeedsRepair` (`repairReason` `upgrade`, or `upgrade from before 0.5.0`) to every
+  project that is not closed, by ID, in sections of at most 50 attachments. That is one write per
+  project, so the upgrade, and the time the tenant answers `503 tenant.syncing`, stays short.
+- The module's schedule `repairQueue` runs every minute in every tenant as the module's account
+  `projects:system`, one project carrying `NeedsRepair` per run, in one order. A run marks an
+  attempt (`attemptAt`); the next run does the work: it converts a project of an earlier build
+  (a removal begun, the deprecated `status`, `projectManager` and `projectMembers`), then
+  reconciles it in full as `repairAccess` does, as far as the write budget goes. A project that
+  does not fit goes on in later attempts from the position kept in `position`. Done, it takes
+  `NeedsRepair` off. Each project therefore takes two minutes or more; a tenant with many projects
+  is converted over hours, and the hooks of the new version handle both forms meanwhile. A project
+  carries `NeedsRepair` until then and cannot be closed.
+- A failed attempt counts in `failures` and `lastError`. A refused order takes back everything its
+  run wrote, the count included, so the count is written by the run after it: an attempt whose
+  mark is older than 150 s did not finish (within that window the next run simply tries again). The error of such a run is in the kernel's record of the
+  schedule's runs, not in `lastError`. A project or step left out (`projects.out_of_reach`, a step
+  that breaks a schedule rule) counts as a failure with its error in `lastError`. After 5 failures
+  in a row the queue leaves the project: it keeps `NeedsRepair` (`findingState` `pending`), and
+  the next two runs write its finding (a `tasks:Task` part of the project with the role
+  `projects:admin`, see below) with the point `repair` (`findingState` `raised`). If that cannot be
+  written, `findingState` is `failed` and `lastError` says why; the count stands either way. After
+  a failure the queue works on the project in smaller pieces, so that a large project is not given
+  up for its size. Mend
+  the cause, then have an administrator of projects run `retryRepair` (back into the queue) or
+  `repairAccess` with that `project` until `done: true`; either ends with `NeedsRepair` taken off
+  and the point gone.
+- **Findings.** What the conversion cannot settle becomes a finding for people, not a list of its
+  own: the project gets the part `tasks:Task` with the role `projects:admin`, status `open`,
+  origin `projects` and one line per point in its description (`- [repair] …`, `- [removal] …`);
+  a project carries at most one. Whoever holds the role in `tasks` sees it in the role's views.
+  The module takes a point out when it is settled, and the task off when no point is left. A
+  project that carries a task part of someone else gets no finding; the point goes to
+  `NeedsRepair.lastError` instead. The module tells its finding by origin, role and subject, which
+  does not guard against someone writing the same values on purpose.
+  Projects the queue gave up on are **not** entered into the kernel's failure list (`GET
+  /v1/failures`): module code cannot write there (see the decision).
+- **Closed projects** are frozen and take no type: the upgrade leaves them out before it writes
+  (`closed` counts them), and the kernel would leave out such a write anyway (`frozenSkipped`). A
+  closed project still in the form of an earlier build is listed in `closedUnconverted`; neither
+  the conversion nor a finding reaches it. `closeProject` refuses such projects, so only data
+  frozen by other means can show up there.
+- The hook answers `{projects, queued, alreadyQueued, closed, closedUnconverted,
+  closedUnconvertedCount, failed, failedItems}`; `failedItems` lists projects it could not read.
+  The kernel keeps what the sync reported per module; read the answer of the upgrade hook there
+  (the operator's module sync report, see the kernel's operator guide), in particular
+  `closedUnconvertedCount` (all of them) and `closedUnconverted` (the first 50 IDs).
+
+What the conversion and the reconciliation do, project by project (each step finds what is done,
+so a run taken back or cut short and run again ends in the same state):
+
+1. a removal begun by an earlier build: `removal` cleared, `Archived` attached, the point
+   `removal` in the finding; the removal is not continued;
+2. `status` `on_hold`, `cancelled` or `archived`: the state type attached (`at` the time of the
+   conversion; `by` stays empty, since the module's account wrote it), then `status` cleared. A
+   type the project carries already stays, so an archived project that carries `OnHold` keeps
+   both. Which state an archived project had before is not stored by earlier builds and cannot be
+   recovered;
+3. `projectManager`: a party in the role `projects:manager`, then the link ended;
+4. `projectMembers`: a party in the role `projects:member` each, one per account, then the links
+   ended;
+5. the groups follow the parties (`settleAccess`);
+6. the room "General" is created and what lies of its own in the project room and is not of the
+   plan (documents, mails, tasks) moves there; steps, dependencies and the project stay.
+
+The reconciliation as in 0.5.0:
+
 - **Items linked through `concerns`.** In 0.4.0 the members of a project read the documents and
   tasks whose `concerns` names the project or one of its steps (conditions of the profiles). 0.5.0
   shares for reading only through `attachments`
@@ -78,47 +136,21 @@ section.
 - The type `projects:Project` gains the optional attribute `removal`, which the module sets while
   a removal is under way. The sync adds it; existing projects have none, and nothing needs to be
   migrated.
-- The hook works in sections within a budget of its own, as the kernel provides for lifecycle hooks
-  (`more` and `state`). The kernel gives each section at most 10 s and a run at most 10 000
-  sections. **While the module syncs, the whole tenant is unavailable:** every route of the tenant
-  answers `503 tenant.syncing`, not only those of `projects`. If the hook fails, the kernel holds the
-  module: its routes answer `409 module.upgrade_pending`, the rest of the tenant works again. The
-  next sync (the operator's `POST /v1/operator/modules/sync`) resumes from the mark of the last
-  committed section. A section run twice, or a run that starts over after a newer version
-  arrives, ends in the same state. Frozen
-  items are only placed; the kernel leaves out what would change a frozen object.
-- When it is done, the hook answers `{projects, steps, created, ended, moved, legacyFiled,
-  orphanRooms, strandedItems, duplicateGroups, decoyGroups, failed, failedItems,
-  duplicateGroupIds, keptGroupIds}`. `legacyFiled` counts documents and tasks that lie only in a project's room
-  or step rooms: those 0.4.0 moved there with `fileItem`, and those created there (the module cannot
-  tell them apart). They stay there and lie nowhere else, so their project can no longer be removed,
-  only archived. `orphanRooms` counts rooms that belong
-  to no project or step, such as step rooms of steps deleted in 0.4.0 and rooms of deleted projects;
-  they stay, readable as before, and an administrator can remove them by hand. `decoyGroups` counts
-  groups that carry the name of one of the module's groups but lie elsewhere; they block the
-  module's group of that name; the tenant administrator removes them, and an administrator of
-  projects (`projects:admin`) runs `repairAccess` for the project concerned.
-- **Failed projects.** One broken project does not stop the upgrade: a project whose reconciliation
-  fails with an error of the module or of a read, and a step that breaks a schedule rule (for
-  example it ends before it starts), are left out and the hook goes on. So is a project or step
-  whose room, read room or own placement lies outside the module room `projects`, where the
-  module's account cannot move or remove (`projects.out_of_reach`); it is left out before anything
-  of it is written, its attachments included. The tenant administrator hangs the room back below
-  `projects` first. `failed` counts them, `failedItems` lists the first 50 as
-  `{project, step, errorId}`. For each, mend the cause (correct the step's dates, remove a decoy
-  group), then have an administrator of projects (`projects:admin`) run `repairAccess` with that
-  `project` until it answers `done: true`. A refused order, or an error after a piece of work
-  has written, cannot be caught this way: the hook ends with `projects.upgrade_failed`, and the
-  module is held (`409 module.upgrade_pending`); see the kernel's operator guide for a pending
-  upgrade. To find the project,
-  read the error's `params`: `project` is its ID, `step` the step in progress (if any), `position`
-  where the hook stood, `errorId` and `cause` the original error. Mend that project (for example
-  its dates or a decoy group), then sync again (`POST /v1/operator/modules/sync`); the hook resumes
-  from its mark and finds what is done.
+- The hook works in sections, as the kernel provides for lifecycle hooks (`more` and `state`). The
+  kernel gives each section at most 10 s. **While the module syncs, the whole tenant is
+  unavailable:** every route of the tenant answers `503 tenant.syncing`, not only those of
+  `projects`. Since 0.6.0 this window holds only the queuing, one write per project. If the hook
+  fails, the kernel holds the module: its routes answer `409 module.upgrade_pending`, the rest of
+  the tenant works again; the next sync (`POST /v1/operator/modules/sync`) resumes from the mark of
+  the last committed section. A run that starts over ends in the same state.
+- `repairAccess` without `project` counts what the module rooms hold: `orphanRooms` (rooms that
+  belong to no project or step, such as step rooms of steps deleted in 0.4.0; they stay, and an
+  administrator can remove them by hand), `strandedItems`, and per project `decoyGroups` (groups
+  that carry the name of one of the module's groups but lie elsewhere; the tenant administrator
+  removes them, then an administrator of projects runs `repairAccess` for the project).
 - **Kernels up to 0.12.8.** A repair or upgrade that recreates a group deleted earlier (for example
   after a removal) fails there with `value.not_unique`, because the kernel keeps the unique name
-  of the deleted group. In the upgrade this shows as `projects.upgrade_failed`, and the module is
-  held. Kernel 0.13.0, which 0.5.0 needs, has this fixed.
+  of the deleted group. Kernel 0.13.0, which 0.5.0 needs, has this fixed.
 - The profiles change shape. In 0.4.0 `member`, `manager`, `lead` and `planner` carry conditions,
   which the 0.12 line refuses; reading accounts moves from `planner` into the new profile
   `directory`. The module's own assignments replace those of `member`, `manager` and `lead`. The
@@ -134,7 +166,7 @@ The module's work happens inside orders. Every check reads only the steps and de
 concerned; limits for reading are listed in
 [developer/operations.md](../developer/operations.md#limits). The kernel gives each order, and
 each section of a lifecycle hook, at most 10 s; it counts no writes. `removeStep`,
-`repairAccess` and the upgrade hook work in sections within a budget of the module's own (50 writes
+`repairAccess`, the schedule `repairQueue` and the upgrade hook work in sections within a budget of the module's own (50 writes
 per call, and for the removals no further unit once 150 reads are spent; starting values until
 measured on a kernel), so that
 neither the checks before a removal nor the deletion grow with the project in one call. Adding a
