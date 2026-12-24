@@ -1,8 +1,9 @@
 # Types
 
-The module declares seven types in the namespace `projects:` (`i3cm/types/projects.ts`): the
-project, its steps and their dependencies, and four types attached to a project for its state
-(`OnHold`, `Cancelled`, `Archived`) and for work still to do (`NeedsRepair`). `i3cm/index.ts`
+The module declares nine types in the namespace `projects:` (`i3cm/types/projects.ts`): the
+project, its steps and their dependencies, its parties and the catalog of roles they take
+(`Party`, `RoleKind`), and four types attached to a project for its state (`OnHold`, `Cancelled`,
+`Archived`) and for work still to do (`NeedsRepair`). `i3cm/index.ts`
 re-exports them, so other modules can declare references to them. How types,
 references and decorators work in general is in the kernel's
 [types.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/developer/types.md).
@@ -19,8 +20,9 @@ and kept is archived (`Archived` attached) instead of being frozen.
 | `status` | `planned`, `active`, `on_hold`, `done`, `cancelled`, `archived`, indexed | deprecated, optional: new projects leave it empty, and `createProject` refuses it. Projects of earlier builds keep it until they are converted; until then `on_hold`, `cancelled` and `archived` here count as the state type of that name ([hooks.md](hooks.md#project-state)). `resumeProject`, `cancelProject` (ending a hold) and `reopenProject` clear the value they end |
 | `room` | reference to `base:Room`, end `roomProject`, `0..1` | the project room, below `projects` (below `projects/archive` while archived); set by the module only |
 | `attachedRoom` | reference to `base:Room`, end `attachedOfProject`, `0..1` | the project's read room below `projects/attached`, where attached items lie for reading; set by the module only |
-| `projectManager` | reference to a carrier (account or group), end `managedProjects` | who manages the project; required |
-| `projectMembers` | references to carriers, end `projectMemberships` | who takes part |
+| `parties` | the parties of the project (end of `projects:Party.partyProject`) | who takes part, and in which role; see [Parties and roles](#parties-and-roles) |
+| `projectManager` | reference to a carrier (account or group), end `managedProjects`, optional | deprecated: the manager is the party in the role `projects:manager`. Projects of earlier builds keep the link until they are converted; until then it counts as a manager party (when the module reads who manages, in `checkParties` and for the group `manager`) |
+| `projectMembers` | references to carriers, end `projectMemberships` | deprecated: members are parties in the role `projects:member`. Projects of earlier builds keep the links until they are converted; until then each counts as a member party |
 | `leadMayHandOver` | boolean, optional | `true`: a step's current lead may change the step's `stepLead` itself and so hand the step over ([hooks.md](hooks.md#who-may-appoint)); missing means `false` |
 | `attachments` | references to any object, end `attachedToProjects` | items shared with the project for reading, frozen ones (a mail) included; see [operations.md](operations.md#attaching) |
 | `removal` | text, optional | set by the module only, by the removal of projects in earlier builds; projects are no longer removed and nothing sets it any more. Cleared when the project leaves the archive; see [operations.md](operations.md#versions). Missing on projects that no removal has begun, also those from before 0.5.0 |
@@ -91,6 +93,53 @@ does not stop anyone from writing; archiving does ([architecture.md](../architec
 The rules for attaching and taking off are checked by the hook `guardState`
 ([hooks.md](hooks.md#project-state)).
 
+## Parties and roles
+
+Who takes part in a project is data: one `projects:Party` per person, group or organisation and
+role. The roles come from a catalog, `projects:RoleKind`, kept in the module room
+`projects/roles`.
+
+### `projects:RoleKind`
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `key` | string, indexed, unique in the tenant | with a namespace: `projects:manager`, `tenant:surveyor`, so that roles of modules and of the tenant do not collide |
+| `label` | string, indexed | the name people see |
+| `access` | `none`, `read`, `write` | what a filled party of the role reaches in its project: nothing; reading everything in the project room and its step rooms (profile `member`); reading everything and creating and writing documents and tasks there (profile `contributor`). The project, its plan, its parties and its state are written by the manager and administrators of projects only, whatever the role. Fixed once a party has the role (`projects.role_in_use`) |
+| `cardinality` | `one`, `many`, optional | `one`: at most one party of the role per project (filled or not). Missing means many |
+| `minimum` | integer, optional | filled parties of the role every project needs. Missing means none. It applies to every project of the tenant, so a tenant role with a minimum makes every project name someone in it |
+
+The module brings three roles and puts them into the catalog when it is activated (lifecycle hook
+`setupRoles`), when it is upgraded, and whenever it needs one that is missing:
+
+| Key | Access | Cardinality | Minimum | Group in the project room |
+|---|---|---|---|---|
+| `projects:manager` | write (profile `manager`) | one | 1 | `manager` |
+| `projects:member` | read | many | – | `members` |
+| `projects:contributor` | write | many | – | `contributors` |
+
+Their key, access, cardinality and minimum are changed, and the roles deleted, by the module's
+account only (`projects.module_role`); their label may be changed. Other modules and the tenant add
+roles of their own (profile `admin` creates, writes and deletes in `projects/roles`); each role
+with access gets a group `role-<role id>` in a project once someone fills it there.
+
+### `projects:Party`
+
+| Attribute or reference | Type | Meaning |
+|---|---|---|
+| `partyProject` | reference to `projects:Project`, end `parties`, `@partOf` | the project; a change of a party is a change of the project (a new version, kind `part` for its transaction hooks), and a party takes the rights the caller has on the project |
+| `role` | reference to `projects:RoleKind`, end `roleParties` | required |
+| `who` | reference to any object, end `partyIn`, optional | who fills the role: an account, a group, a person, a company. Empty is a role not filled yet: it gives nobody access. A role with access needs an account or a group here (`projects.party_needs_account`) |
+| `from`, `until` | calendar days, optional | describe only; they change no rights. Deleting the party ends the access |
+| `note` | Markdown text, optional | describes only |
+| `byDefault` | boolean, optional | set by the module on the manager party it gives the creator of a project that names no manager; a manager party added to the project later replaces it rather than standing beside it |
+
+A party lies in the project room. The manager creates, writes and deletes parties (profile
+`manager`), administrators of projects in every project (profile `admin`), the archived one
+included. Naming someone in a role with access needs the right to grant at the project; a filled
+party of a role with access is emptied (`who` unlinked) before it is deleted, in the same order.
+How access follows the parties is in [hooks.md](hooks.md#parties).
+
 ## Named filters
 
 | Filter | Type | Where |
@@ -104,6 +153,7 @@ The rules for attaching and taking off are checked by the hook `guardState`
 | `withStartedSteps` | `projects:Project` | `steps.status in ('active', 'done')`: projects with a step begun or done |
 | `withOpenSteps` | `projects:Project` | `steps.status in ('planned', 'active')`: projects with an open step |
 | `withDoneSteps` | `projects:Project` | `steps.status = 'done'`: projects with a done step; offered for views |
+| `rolesWithMinimum` | `projects:RoleKind` | `minimum > 0`: the roles `checkParties` counts in every project |
 
 A filter on `projects:Project` reads the attributes of the state types by name; they are absent
 where the type is not attached. `projectState` asks `withSteps`, `withStartedSteps` and

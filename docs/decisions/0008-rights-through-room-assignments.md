@@ -125,3 +125,10 @@ instead of setting the status `archived`. The placement rule `archiveProject` is
 cannot trigger on a type attached to the project, so the hook `settleAccess` hangs the project room
 below `projects/archive` and back, next to the block of point 6
 ([0017](0017-project-state-is-attached-types-progress-is-computed.md)).
+
+**Update of 2026-12-24 (parties).** The groups of point 1 follow the parties of a project
+(`projects:Party`, in a role of the catalog `projects:RoleKind`) instead of `projectManager` and
+`projectMembers`, which stay deprecated and count as parties until a project is converted. There is
+one group per role with access; a role with access `write` other than the manager's gets the new
+profile `contributor`
+([0018](0018-parties-and-a-catalog-of-roles-replace-the-member-links.md)).

@@ -447,6 +447,33 @@ These need a kernel with transaction hooks.
   `status = on_hold`, `mem` clearing it → refused, `owner` → works.
 - C80. The Gantt chart of P shows the state in its toolbar (for example "On hold" after
   `holdProject`); the browser's network log shows one `projectState` request per load.
+- C81. After activating the module, `projects/roles` holds `projects:manager`, `projects:member` and
+  `projects:contributor` once; activating or upgrading again adds none. The catalog accepts
+  `@unique` on `RoleKind.key` (a second role with the same key → `integrity.not_unique`).
+- C82. `planner` creates a project by plain order in `projects`, naming no manager → in the same
+  order a party in `projects:manager` with `who = planner` and `byDefault = true`; `planner` is
+  in the group `manager`. `createProject` with `projectManager = second` by `admin` → one manager
+  party (`second`), no default party left.
+- C83. `owner` adds a party in `projects:member` for `outsider` (create in the project room, link
+  `partyProject`, `role`, `who` in one order) → `outsider` reads P. `mem` (a member) tries the same
+  for another account → `projects.not_permitted`; `mem` adds an unfilled party → works, nobody
+  gains access. A party in `projects:member` naming a `base:Person` → `projects.party_needs_account`.
+- C84. `owner` adds a party in `projects:contributor` for `mem` → group `contributors` in the project
+  room with `contributor` and `attachedReader`, a member of `participants`; `mem` creates a
+  document in the project room; once P is archived, `mem` no longer writes there.
+- C85. Two manager parties at the end of an order → `projects.manager_count`; the change of the
+  manager as one order (unlink `who` of the old party, delete it, add the new one) → works, and
+  the old manager loses the group `manager` when the order ends. Deleting a filled party directly
+  → `projects.party_filled`.
+- C86. A change of a party gives P a new version (kind `part`), and `checkParties` runs once per
+  order with P in `changed`; a party of P is read by everyone who reads P and written only by whom
+  writes P or holds `projects:Party` rights at its room.
+- C87. Rights an after hook grants within an order (the creator's default manager party and its
+  assignments) count for the creator's later operations in the same order: `planner` creates P and
+  then, in the same order, a party in P's project room (`sameRoomsAs: P`) → works, or the kernel
+  answers which right is missing.
+- C88. `admin` changes the access of a tenant role a party has → `projects.role_in_use`; changes
+  the label of `projects:member` → works, its access → `projects.module_role`.
 
 ### Package and user interface
 

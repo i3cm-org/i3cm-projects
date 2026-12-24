@@ -37,12 +37,15 @@ fn reference(name: &str) -> (&'static str, &'static str, bool) {
         "projects:OnHold.heldBy" => ("heldBy", "heldProjects", false),
         "projects:Cancelled.cancelledBy" => ("cancelledBy", "cancelledProjects", false),
         "projects:Archived.archivedBy" => ("archivedBy", "archivedProjects", false),
+        "projects:Party.partyProject" => ("partyProject", "parties", true),
+        "projects:Party.role" => ("role", "roleParties", false),
+        "projects:Party.who" => ("who", "partyIn", false),
         other => panic!("unknown reference {other}"),
     }
 }
 
 /// Every reference the fake knows, by name.
-const REFERENCES: [&str; 22] = [
+const REFERENCES: [&str; 25] = [
     "projects:Project.projectManager",
     "projects:Project.projectMembers",
     "projects:Project.room",
@@ -65,6 +68,9 @@ const REFERENCES: [&str; 22] = [
     "projects:OnHold.heldBy",
     "projects:Cancelled.cancelledBy",
     "projects:Archived.archivedBy",
+    "projects:Party.partyProject",
+    "projects:Party.role",
+    "projects:Party.who",
 ];
 
 /// The end at the target of the reference whose end at the holder `o` is `end`.
@@ -273,6 +279,7 @@ impl Fake {
         f.put("room-projects", room_obj("room-root"));
         f.room("room-archive", "room-projects");
         f.room("room-attached", "room-projects");
+        f.room("room-roles", "room-projects");
         f.put("me", obj("base:PersonAccount", "room-root", json!({})));
         f.state.borrow_mut().hooks = true;
         f
@@ -663,6 +670,7 @@ impl Handle<'_> {
             "projects" => "room-projects".to_string(),
             "projects/archive" => "room-archive".to_string(),
             "projects/attached" => "room-attached".to_string(),
+            "projects/roles" => "room-roles".to_string(),
             r => r.to_string(),
         };
         let s = |k: &str| op[k].as_str().map(String::from);
@@ -860,7 +868,10 @@ impl Handle<'_> {
 }
 
 /// The ends whose links and unlinks run the hook `settleAccess`, with the holder's type.
-const ACCESS_ENDS: [(&str, &str); 4] = [
+const ACCESS_ENDS: [(&str, &str); 7] = [
+    ("partyProject", PARTY),
+    ("role", PARTY),
+    ("who", PARTY),
     ("projectMembers", PROJECT),
     ("projectManager", PROJECT),
     ("stepLead", STEP),
@@ -883,7 +894,13 @@ impl Handle<'_> {
             "delete" => {
                 let id = op["id"].as_str()?;
                 let o = self.fake.state.borrow().objects.get(id)?.clone();
-                let t = [PROJECT, STEP].into_iter().find(|t| o.has(t))?;
+                if o.has(ROLE_KIND) {
+                    return Some((
+                        "guardRole",
+                        json!({ "phase": "before", "on": "delete", "type": ROLE_KIND, "id": id }),
+                    ));
+                }
+                let t = [PROJECT, STEP, PARTY].into_iter().find(|t| o.has(t))?;
                 Some((
                     "guardDelete",
                     json!({ "phase": "before", "on": "delete", "type": t, "id": id }),
@@ -912,6 +929,10 @@ impl Handle<'_> {
                     json!({ "phase": "before", "on": "create", "type": t, "op": op }),
                 ))
             }
+            "update" if op["types"].get(ROLE_KIND).is_some() => Some((
+                "guardRole",
+                json!({ "phase": "before", "on": "update", "type": ROLE_KIND, "id": op["id"], "op": op }),
+            )),
             "update" if op["types"].get(PROJECT).is_some() => Some((
                 "guardState",
                 json!({ "phase": "before", "on": "update", "type": PROJECT, "id": op["id"], "op": op }),
@@ -1149,6 +1170,22 @@ impl Host for Handle<'_> {
             Some("@projects:withStartedSteps") => Some(&["active", "done"]),
             Some("@projects:withOpenSteps") => Some(&["planned", "active"]),
             Some("@projects:withDoneSteps") => Some(&["done"]),
+            Some("@projects:rolesWithMinimum") => {
+                let s = self.fake.state.borrow();
+                let items: Vec<Value> = s
+                    .objects
+                    .iter()
+                    .filter(|(_, o)| {
+                        o.attrs
+                            .get(ROLE_KIND)
+                            .and_then(|a| a.get("minimum"))
+                            .and_then(Value::as_u64)
+                            .is_some_and(|m| m > 0)
+                    })
+                    .map(|(id, _)| json!({ "id": id }))
+                    .collect();
+                return Ok(json!({ "items": items, "next": null }));
+            }
             Some(other) => panic!("the stand-in knows no filter {other}"),
         };
         let matching: BTreeSet<String> = match named {
@@ -1198,6 +1235,7 @@ impl Host for Handle<'_> {
             "projects": "room-projects",
             "projects/archive": "room-archive",
             "projects/attached": "room-attached",
+            "projects/roles": "room-roles",
         }))
     }
 
@@ -2224,7 +2262,7 @@ fn create_project_refuses_many_members_and_a_status() {
     )
     .unwrap_err();
     assert_eq!(error_id(&e), "projects.bad_params");
-    assert!(hint(&e).contains("projectMembers afterwards"), "{e}");
+    assert!(hint(&e).contains("as parties afterwards"), "{e}");
     let e = dispatch(
         &f.caller(),
         "createProject",
@@ -3064,6 +3102,30 @@ fn built(f: &Fake) -> (String, String) {
     (p, s)
 }
 
+/// As `built`, the way an earlier build left it: manager and member named at the deprecated ends
+/// `projectManager` and `projectMembers`, and no parties.
+fn built_legacy(f: &Fake) -> (String, String) {
+    let (p, s) = built(f);
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    sys.order(&json!([
+        { "op": "link", "reference": "projects:Project.projectManager", "from": p, "to": "me" },
+        { "op": "link", "reference": "projects:Project.projectMembers", "from": p, "to": "ann" },
+    ]))
+    .unwrap();
+    for x in f.refs(&p, "parties") {
+        let mut ops: Vec<Value> = f
+            .refs(&x, "who")
+            .iter()
+            .map(|w| json!({ "op": "unlink", "id": x, "end": "who", "target": w }))
+            .collect();
+        ops.push(json!({ "op": "delete", "id": x }));
+        sys.order(&Value::Array(ops)).unwrap();
+    }
+    assert!(f.refs(&p, "parties").is_empty());
+    (p, s)
+}
+
 #[test]
 fn add_step_builds_the_group_lead_and_its_assignments() {
     let f = Fake::new();
@@ -3090,7 +3152,7 @@ fn add_step_builds_the_group_lead_and_its_assignments() {
 #[test]
 fn links_at_members_manager_and_lead_make_and_end_one_membership() {
     let f = Fake::new();
-    let (p, s) = built(&f);
+    let (p, s) = built_legacy(&f);
     f.put("bo", obj("base:PersonAccount", "room-root", json!({})));
     let members = f.find(&p, "members").unwrap();
     let lead = f.find(&s, "lead").unwrap();
@@ -3169,7 +3231,7 @@ fn a_legacy_archived_status_blocks_participants_and_reopen_lifts_it() {
 #[test]
 fn reopen_project_only_for_the_manager_group_or_an_admin() {
     let f = Fake::new();
-    let (p, _) = built(&f);
+    let (p, _) = built_legacy(&f);
     f.caller()
         .system()
         .unwrap()
@@ -3358,8 +3420,8 @@ fn a_link_that_replaces_the_lead_drops_the_old_one_from_the_group() {
 #[test]
 fn projects_admin_counts_only_unmasked_and_at_or_above_the_project() {
     let f = Fake::new();
-    let (p, _) = built(&f);
-    let (q, _) = built(&f);
+    let (p, _) = built_legacy(&f);
+    let (q, _) = built_legacy(&f);
     f.put("bob", obj("base:PersonAccount", "room-root", json!({})));
     relink(&f, &p, "projects:Project.projectManager", "bob");
     let created = tx(PROJECT, &p, &["create"]);
@@ -3389,7 +3451,7 @@ fn projects_admin_counts_only_unmasked_and_at_or_above_the_project() {
 #[test]
 fn only_the_manager_or_an_admin_names_members_and_manager_and_members_name_leads() {
     let f = Fake::new();
-    let (p, s) = built(&f);
+    let (p, s) = built_legacy(&f);
     f.put("eve", obj("base:PersonAccount", "room-root", json!({})));
     let manager = f.find(&p, "manager").unwrap();
     let lead = f.find(&s, "lead").unwrap();
@@ -3494,7 +3556,7 @@ fn a_lead_hands_over_only_where_the_project_allows_it() {
 #[test]
 fn a_project_whose_manager_group_is_empty_takes_a_manager_from_anyone_who_writes_it() {
     let f = Fake::new();
-    let (p, _) = built(&f);
+    let (p, _) = built_legacy(&f);
     f.caller()
         .order(&json!([{ "op": "unlink", "id": p, "end": "projectManager", "target": "me" }]))
         .unwrap();
@@ -5443,7 +5505,7 @@ fn progress_is_planned_active_done_or_none_from_the_steps() {
 #[test]
 fn guard_state_lets_manager_and_admin_change_state_at_an_archived_project() {
     let f = Fake::new();
-    let (p, _) = built(&f);
+    let (p, _) = built_legacy(&f);
     op(&f, "holdProject", json!({ "project": p })).unwrap();
     op(&f, "archiveProject", json!({ "project": p })).unwrap();
     // the block stops the manager's direct writes; the operations go on, as the module's account
@@ -5688,4 +5750,531 @@ fn the_module_account_clears_a_legacy_cancelled_once_the_type_hangs() {
     f.set(&p, PROJECT, "status", json!("cancelled"));
     let e = f.caller().order(&clear).unwrap_err();
     assert_eq!(error_id(&e), "projects.cancel_final");
+}
+
+// ---------- parties and roles ----------
+
+/// The role with `key` in the catalog, created with the module's roles if missing.
+fn role_of(f: &Fake, key: &str) -> String {
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    parties::module_role(sys.as_ref(), key)
+        .or_else(|_| parties::find_role(sys.as_ref(), key).map(|r| r.unwrap()))
+        .unwrap()
+}
+
+/// A role of the tenant, created by the module's account.
+fn tenant_role(f: &Fake, key: &str, access: &str, values: Value) -> String {
+    let mut v = json!({ "key": key, "label": key, "access": access });
+    for (k, x) in values.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    let caller = f.caller();
+    let out = caller
+        .system()
+        .unwrap()
+        .order(&json!([{ "op": "create", "ref": format!("role-{key}"), "room": "projects/roles", "types": { ROLE_KIND: v } }]))
+        .unwrap();
+    out[format!("role-{key}").as_str()]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// The operations that add a party of `role` to project `p` in its room, filled with `who`.
+fn party(f: &Fake, p: &str, role: &str, who: Option<&str>) -> Value {
+    let room = f.refs(p, "room")[0].clone();
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let x = format!(
+        "party-{}",
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let mut ops = vec![
+        json!({ "op": "create", "ref": x, "room": room, "types": { PARTY: {} } }),
+        json!({ "op": "link", "reference": "projects:Party.partyProject", "from": x, "to": p }),
+        json!({ "op": "link", "reference": "projects:Party.role", "from": x, "to": role }),
+    ];
+    if let Some(w) = who {
+        ops.push(json!({ "op": "link", "reference": "projects:Party.who", "from": x, "to": w }));
+    }
+    Value::Array(ops)
+}
+
+/// The parties of `p` as (role key, who).
+fn party_list(f: &Fake, p: &str) -> Vec<(String, Option<String>)> {
+    f.refs(p, "parties")
+        .iter()
+        .map(|x| {
+            let role = f.refs(x, "role")[0].clone();
+            let key = f
+                .attr(&role, ROLE_KIND, "key")
+                .as_str()
+                .unwrap()
+                .to_string();
+            (key, f.refs(x, "who").first().cloned())
+        })
+        .collect()
+}
+
+/// `checkParties` as the kernel runs it, on the end state, as the module's first carrier.
+fn check_parties_of(f: &Fake, p: &str) -> Result<Value, String> {
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    dispatch(sys.as_ref(), "checkParties", &tx(PROJECT, p, &["part"]))
+}
+
+/// The party of `p` in `key` naming `who`.
+fn party_id(f: &Fake, p: &str, key: &str, who: &str) -> String {
+    let role = role_of(f, key);
+    f.refs(p, "parties")
+        .into_iter()
+        .find(|x| {
+            f.refs(x, "role") == vec![role.clone()] && f.refs(x, "who") == vec![who.to_string()]
+        })
+        .unwrap()
+}
+
+/// `built`, with the manager named by a party of its own rather than the default party.
+fn built_named(f: &Fake) -> (String, String) {
+    let (p, s) = built(f);
+    let manager = role_of(f, KEY_MANAGER);
+    f.caller()
+        .order(&party(f, &p, &manager, Some("me")))
+        .unwrap();
+    assert_eq!(
+        party_list(f, &p)
+            .iter()
+            .filter(|(k, _)| k == KEY_MANAGER)
+            .count(),
+        1
+    );
+    (p, s)
+}
+
+#[test]
+fn setup_roles_puts_the_module_roles_into_the_catalog_once() {
+    let f = Fake::new();
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    assert_eq!(
+        dispatch(sys.as_ref(), "setupRoles", &json!({ "on": "activate" })).unwrap()["created"],
+        json!(3)
+    );
+    assert_eq!(
+        dispatch(sys.as_ref(), "setupRoles", &json!({ "on": "activate" })).unwrap()["created"],
+        json!(0)
+    );
+    let manager = role_of(&f, KEY_MANAGER);
+    assert_eq!(f.obj(&manager).room, "room-roles");
+    assert_eq!(f.attr(&manager, ROLE_KIND, "access"), json!("write"));
+    assert_eq!(f.attr(&manager, ROLE_KIND, "cardinality"), json!("one"));
+    assert_eq!(f.attr(&manager, ROLE_KIND, "minimum"), json!(1));
+    assert_eq!(
+        f.attr(&role_of(&f, KEY_MEMBER), ROLE_KIND, "access"),
+        json!("read")
+    );
+    assert_eq!(
+        f.attr(&role_of(&f, KEY_CONTRIBUTOR), ROLE_KIND, "access"),
+        json!("write")
+    );
+}
+
+#[test]
+fn create_without_manager_makes_the_creator_manager() {
+    // directly: a create in the room projects
+    let f = Fake::new();
+    let out = f
+        .caller()
+        .order(&json!([{ "op": "create", "ref": "n", "room": "projects", "types": { PROJECT: { "name": "N" } } }]))
+        .unwrap();
+    let p = out["n"].as_str().unwrap().to_string();
+    assert_eq!(
+        party_list(&f, &p),
+        vec![(KEY_MANAGER.to_string(), Some("me".to_string()))]
+    );
+    let x = f.refs(&p, "parties")[0].clone();
+    assert_eq!(f.attr(&x, PARTY, "byDefault"), json!(true));
+    assert_eq!(f.members(&f.find(&p, "manager").unwrap()), vec!["me"]);
+    check_parties_of(&f, &p).unwrap();
+    check(&f, &tx(PROJECT, &p, &["create"])).unwrap();
+    // through the operation, naming no manager
+    let p = op(&f, "createProject", json!({ "name": "O" })).unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        party_list(&f, &p),
+        vec![(KEY_MANAGER.to_string(), Some("me".to_string()))]
+    );
+    check_parties_of(&f, &p).unwrap();
+    // naming another manager replaces the default party
+    f.put("bob", obj("base:PersonAccount", "room-root", json!({})));
+    let p = op(
+        &f,
+        "createProject",
+        json!({ "name": "P", "projectManager": "bob" }),
+    )
+    .unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        party_list(&f, &p),
+        vec![(KEY_MANAGER.to_string(), Some("bob".to_string()))]
+    );
+    assert_eq!(f.members(&f.find(&p, "manager").unwrap()), vec!["bob"]);
+    check_parties_of(&f, &p).unwrap();
+    // and the creator then does not manage it: the manager rule refuses unless an administrator
+    assert!(check(&f, &tx(PROJECT, &p, &["create"])).is_err());
+    // the module's account creating a project gets no default party
+    let caller = f.caller();
+    let out = caller
+        .system()
+        .unwrap()
+        .order(&json!([{ "op": "create", "ref": "q", "room": "projects", "types": { PROJECT: { "name": "Q" } } }]))
+        .unwrap();
+    assert!(f.refs(out["q"].as_str().unwrap(), "parties").is_empty());
+}
+
+#[test]
+fn check_parties_wants_exactly_one_manager() {
+    let f = Fake::new();
+    let (p, _) = built_named(&f);
+    check_parties_of(&f, &p).unwrap();
+    let manager = role_of(&f, KEY_MANAGER);
+    // a second manager party (none of them a default one) stands beside the first
+    f.caller()
+        .order(&party(&f, &p, &manager, Some("ann")))
+        .unwrap();
+    let e = check_parties_of(&f, &p).unwrap_err();
+    assert_eq!(error_id(&e), "projects.manager_count");
+    assert_eq!(status(&e), 409);
+    // a manager party left empty is no manager
+    let f = Fake::new();
+    let (p, _) = built_named(&f);
+    let x = party_id(&f, &p, KEY_MANAGER, "me");
+    f.caller()
+        .order(&json!([{ "op": "unlink", "id": x, "end": "who", "target": "me" }]))
+        .unwrap();
+    let e = check_parties_of(&f, &p).unwrap_err();
+    assert_eq!(error_id(&e), "projects.manager_count");
+    assert!(f.members(&f.find(&p, "manager").unwrap()).is_empty());
+}
+
+#[test]
+fn party_with_access_needs_an_account() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.put(
+        "pat",
+        obj("base:Person", "room-root", json!({ "lastName": "Doe" })),
+    );
+    let member = role_of(&f, KEY_MEMBER);
+    f.caller()
+        .order(&party(&f, &p, &member, Some("pat")))
+        .unwrap();
+    let e = check_parties_of(&f, &p).unwrap_err();
+    assert_eq!(error_id(&e), "projects.party_needs_account");
+    assert_eq!(status(&e), 422);
+    // a person without an account takes a role without access
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.put(
+        "pat",
+        obj("base:Person", "room-root", json!({ "lastName": "Doe" })),
+    );
+    let client = tenant_role(&f, "tenant:client", "none", json!({}));
+    f.caller()
+        .order(&party(&f, &p, &client, Some("pat")))
+        .unwrap();
+    check_parties_of(&f, &p).unwrap();
+    // and gets no group for it
+    assert!(f.find(&p, &format!("role-{client}")).is_none());
+    // a group may fill a role with access
+    let member = role_of(&f, KEY_MEMBER);
+    f.put(
+        "team",
+        obj("base:Group", "room-root", json!({ "name": "team" })),
+    );
+    f.caller()
+        .order(&party(&f, &p, &member, Some("team")))
+        .unwrap();
+    check_parties_of(&f, &p).unwrap();
+    assert_eq!(
+        f.members(&f.find(&p, "members").unwrap()),
+        vec!["ann", "team"]
+    );
+}
+
+#[test]
+fn granting_a_role_with_access_needs_rights_grant() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let member = role_of(&f, KEY_MEMBER);
+    // ann is a member, not the manager: they may not name a member
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = f
+        .caller()
+        .order(&party(&f, &p, &member, Some("lee")))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    // an unfilled role and a role without access grant nothing, so they need no right to grant
+    f.caller().order(&party(&f, &p, &member, None)).unwrap();
+    f.put("pat", obj("base:Person", "room-root", json!({})));
+    let client = tenant_role(&f, "tenant:client", "none", json!({}));
+    f.caller()
+        .order(&party(&f, &p, &client, Some("pat")))
+        .unwrap();
+    // filling the empty member party is granting
+    let x = f
+        .refs(&p, "parties")
+        .into_iter()
+        .find(|x| f.refs(x, "role") == vec![member.clone()] && f.refs(x, "who").is_empty())
+        .unwrap();
+    let e = f
+        .caller()
+        .order(
+            &json!([{ "op": "link", "reference": "projects:Party.who", "from": x, "to": "lee" }]),
+        )
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    // the manager may, and so may an administrator of projects
+    f.state.borrow_mut().caller_as = None;
+    f.caller()
+        .order(
+            &json!([{ "op": "link", "reference": "projects:Party.who", "from": x, "to": "lee" }]),
+        )
+        .unwrap();
+    assert_eq!(
+        f.members(&f.find(&p, "members").unwrap()),
+        vec!["ann", "lee"]
+    );
+}
+
+#[test]
+fn empty_who_is_an_unfilled_role_and_gives_no_access() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let members = f.find(&p, "members").unwrap();
+    let member = role_of(&f, KEY_MEMBER);
+    f.caller().order(&party(&f, &p, &member, None)).unwrap();
+    assert_eq!(f.members(&members), vec!["ann"]);
+    check_parties_of(&f, &p).unwrap();
+    let x = f
+        .refs(&p, "parties")
+        .into_iter()
+        .find(|x| f.refs(x, "who").is_empty())
+        .unwrap();
+    f.caller()
+        .order(
+            &json!([{ "op": "link", "reference": "projects:Party.who", "from": x, "to": "lee" }]),
+        )
+        .unwrap();
+    assert_eq!(f.members(&members), vec!["ann", "lee"]);
+    // emptied again, the role gives no access again
+    f.caller()
+        .order(&json!([{ "op": "unlink", "id": x, "end": "who", "target": "lee" }]))
+        .unwrap();
+    assert_eq!(f.members(&members), vec!["ann"]);
+    // an unfilled party is deleted directly
+    f.caller()
+        .order(&json!([{ "op": "delete", "id": x }]))
+        .unwrap();
+}
+
+#[test]
+fn role_access_write_gives_contributor_in_project_room() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let read = f.refs(&p, "attachedRoom")[0].clone();
+    let contributor = role_of(&f, KEY_CONTRIBUTOR);
+    f.caller()
+        .order(&party(&f, &p, &contributor, Some("lee")))
+        .unwrap();
+    let g = f.find(&p, "contributors").unwrap();
+    assert_eq!(f.obj(&g).room, room);
+    assert_eq!(f.members(&g), vec!["lee"]);
+    let mut got = f.assignments(&g);
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("projects:attachedReader".to_string(), read.clone()),
+            ("projects:contributor".to_string(), room.clone()),
+        ]
+    );
+    // the group belongs to participants, so the block of an archived project reaches it
+    assert!(f.members(&f.find(&p, "participants").unwrap()).contains(&g));
+    // a tenant role with access write gets a group of its own with the same profile
+    let site = tenant_role(&f, "tenant:site", "write", json!({}));
+    f.caller()
+        .order(&party(&f, &p, &site, Some("ann")))
+        .unwrap();
+    let h = f.find(&p, &format!("role-{site}")).unwrap();
+    assert!(
+        f.assignments(&h)
+            .contains(&("projects:contributor".to_string(), room))
+    );
+}
+
+#[test]
+fn widest_access_wins_for_a_person_in_two_roles() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let contributor = role_of(&f, KEY_CONTRIBUTOR);
+    f.caller()
+        .order(&party(&f, &p, &contributor, Some("ann")))
+        .unwrap();
+    let members = f.find(&p, "members").unwrap();
+    let contributors = f.find(&p, "contributors").unwrap();
+    // ann reads as a member and writes as a contributor: the rights of both groups add up
+    assert_eq!(f.members(&members), vec!["ann"]);
+    assert_eq!(f.members(&contributors), vec!["ann"]);
+    check_parties_of(&f, &p).unwrap();
+    // taking one role away leaves the other
+    let x = party_id(&f, &p, KEY_CONTRIBUTOR, "ann");
+    f.caller()
+        .order(&json!([{ "op": "unlink", "id": x, "end": "who", "target": "ann" }, { "op": "delete", "id": x }]))
+        .unwrap();
+    assert!(f.members(&contributors).is_empty());
+    assert_eq!(f.members(&members), vec!["ann"]);
+}
+
+#[test]
+fn manager_change_is_delete_old_create_new_in_one_order() {
+    let f = Fake::new();
+    let (p, _) = built_named(&f);
+    let old = party_id(&f, &p, KEY_MANAGER, "me");
+    // a filled party is emptied before it is deleted
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "delete", "id": old }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.party_filled");
+    let manager = role_of(&f, KEY_MANAGER);
+    let mut ops = vec![
+        json!({ "op": "unlink", "id": old, "end": "who", "target": "me" }),
+        json!({ "op": "delete", "id": old }),
+    ];
+    ops.extend(
+        party(&f, &p, &manager, Some("lee"))
+            .as_array()
+            .unwrap()
+            .clone(),
+    );
+    f.caller().order(&Value::Array(ops)).unwrap();
+    check_parties_of(&f, &p).unwrap();
+    assert_eq!(f.members(&f.find(&p, "manager").unwrap()), vec!["lee"]);
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    assert!(!access::manages(sys.as_ref(), "me", &p).unwrap());
+    assert!(access::manages(sys.as_ref(), "lee", &p).unwrap());
+}
+
+#[test]
+fn the_deprecated_ends_count_as_parties_when_read() {
+    let f = Fake::new();
+    let (p, _) = built_legacy(&f);
+    check_parties_of(&f, &p).unwrap();
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    assert!(access::manages(sys.as_ref(), "me", &p).unwrap());
+    // a member party naming ann as well keeps one membership; unlinking the old end keeps it
+    let member = role_of(&f, KEY_MEMBER);
+    f.caller()
+        .order(&party(&f, &p, &member, Some("ann")))
+        .unwrap();
+    let members = f.find(&p, "members").unwrap();
+    assert_eq!(f.members(&members), vec!["ann"]);
+    f.caller()
+        .order(&json!([{ "op": "unlink", "id": p, "end": "projectMembers", "target": "ann" }]))
+        .unwrap();
+    assert_eq!(f.members(&members), vec!["ann"]);
+    // a manager party beside a different manager at the old end makes two
+    let manager = role_of(&f, KEY_MANAGER);
+    f.caller()
+        .order(&party(&f, &p, &manager, Some("lee")))
+        .unwrap();
+    assert_eq!(
+        error_id(&check_parties_of(&f, &p).unwrap_err()),
+        "projects.manager_count"
+    );
+}
+
+#[test]
+fn roles_keep_their_access_once_used_and_the_module_roles_their_rules() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.admin();
+    let member = role_of(&f, KEY_MEMBER);
+    let update = |id: &str, v: Value| {
+        f.caller()
+            .order(&json!([{ "op": "update", "id": id, "types": { ROLE_KIND: v } }]))
+    };
+    assert_eq!(
+        error_id(&update(&member, json!({ "access": "write" })).unwrap_err()),
+        "projects.module_role"
+    );
+    assert_eq!(
+        error_id(&update(&member, json!({ "minimum": 2 })).unwrap_err()),
+        "projects.module_role"
+    );
+    update(&member, json!({ "label": "Team member" })).unwrap();
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "delete", "id": member }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.module_role");
+    // a tenant role: its access is fixed once a party has it
+    let site = tenant_role(&f, "tenant:site", "read", json!({}));
+    update(&site, json!({ "access": "write" })).unwrap();
+    f.caller()
+        .order(&party(&f, &p, &site, Some("lee")))
+        .unwrap();
+    let e = update(&site, json!({ "access": "read" })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.role_in_use");
+    update(&site, json!({ "label": "Site lead", "access": "write" })).unwrap();
+}
+
+#[test]
+fn check_parties_counts_cardinality_and_minimum_of_every_role() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.put("pat", obj("base:Person", "room-root", json!({})));
+    f.put("kim", obj("base:Person", "room-root", json!({})));
+    let client = tenant_role(
+        &f,
+        "tenant:client",
+        "none",
+        json!({ "cardinality": "one", "minimum": 1 }),
+    );
+    // every project needs a filled client now
+    let e = check_parties_of(&f, &p).unwrap_err();
+    assert_eq!(error_id(&e), "projects.role_minimum");
+    // an unfilled one does not count
+    f.caller().order(&party(&f, &p, &client, None)).unwrap();
+    assert_eq!(
+        error_id(&check_parties_of(&f, &p).unwrap_err()),
+        "projects.role_minimum"
+    );
+    let x = f
+        .refs(&p, "parties")
+        .into_iter()
+        .find(|x| f.refs(x, "who").is_empty())
+        .unwrap();
+    f.caller()
+        .order(
+            &json!([{ "op": "link", "reference": "projects:Party.who", "from": x, "to": "pat" }]),
+        )
+        .unwrap();
+    check_parties_of(&f, &p).unwrap();
+    // at most one client
+    f.caller()
+        .order(&party(&f, &p, &client, Some("kim")))
+        .unwrap();
+    assert_eq!(
+        error_id(&check_parties_of(&f, &p).unwrap_err()),
+        "projects.role_cardinality"
+    );
 }

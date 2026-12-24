@@ -98,10 +98,15 @@ Profiles carry no conditions on the kernel 0.12 line. Rights come from profiles 
 at rooms, and they flow down the room tree; rights on a whole apply to its parts. See
 [decision 0008](decisions/0008-rights-through-room-assignments.md).
 
-- Each project room holds the groups `members`, `manager` and `participants` (everyone taking
-  part: `members`, `manager` and the `lead` group of every step); each step room holds a group
-  `lead`. Their memberships follow `projectMembers`, `projectManager` and `stepLead`.
-- The module's account assigns the profiles `member`, `manager`, `lead`, `planReader`,
+- Who takes part is data: the parties of a project (`projects:Party`), each in a role of the
+  catalog `projects:RoleKind` (module room `projects/roles`) with an access `none`, `read` or
+  `write`. Each project room holds one group per role with access (`manager`, `members`,
+  `contributors`, `role-<id>` for further roles) and `participants` (those groups and the `lead`
+  group of every step); each step room holds a group `lead`. Their memberships follow the parties
+  (and, on projects of earlier builds, the deprecated `projectMembers` and `projectManager`) and
+  `stepLead`. The hook `checkParties` checks on the end state of every order that a project has
+  exactly one manager and fits the cardinality and minimum of every role.
+- The module's account assigns the profiles `member`, `contributor`, `manager`, `lead`, `planReader`,
   `attachedReader` and, while a project is archived, the block `archived` to these groups at the
   project room, the step rooms and the read rooms. The table is in
   [tenant-admin/README.md](tenant-admin/README.md#who-gets-which-profile).

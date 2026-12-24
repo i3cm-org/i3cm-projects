@@ -8,7 +8,8 @@ Due to limitations in my Claude plan, work on the next milestone is paused: this
 > 0.13.0. Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
-> project's state is types attached to it, its progress is computed from its steps), and creates,
+> project's state is types attached to it, its progress is computed from its steps), names who takes part as parties in roles of a
+> catalog (manager, member, contributor and roles of the tenant), and creates,
 > changes, moves and removes steps, keeping their groups and assignments. Projects are archived,
 > never deleted. It is
 > unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use

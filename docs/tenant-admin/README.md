@@ -50,8 +50,9 @@ hand. The groups are named `projects:<project or step id>:<role>`, for example
 
 | Profile | Assigned at | To the group | Grants there and below |
 |---|---|---|---|
-| `member` | project room | `members` (everyone at `projectMembers`) | read everything in the project room and its step rooms |
-| `manager` | project room | `manager` (the carrier at `projectManager`) | read everything; write the project; create and write steps and dependencies; delete dependencies; create and write documents, tasks and deadlines |
+| `member` | project room | `members` (the parties in the role `projects:member`) and the group of every other role with access `read` | read everything in the project room and its step rooms |
+| `contributor` | project room | `contributors` (the parties in the role `projects:contributor`) and the group of every other role with access `write` | read everything in the project room and its step rooms; create and write documents, tasks and deadlines |
+| `manager` | project room | `manager` (the party in the role `projects:manager`) | read everything; write the project; create, write and delete its parties; create and write steps and dependencies; delete dependencies; create and write documents, tasks and deadlines |
 | `lead` | step room | `lead` of the step (the carrier at `stepLead`) | read everything in the step room; write the step; create and write documents, tasks and deadlines |
 | `planReader` | project room | `participants` (the groups `members`, `manager` and every step's `lead`) | read projects, steps and dependencies, nothing else; so a step's lead reads the whole plan but not the rooms of other steps |
 | `attachedReader` | project's read room; step's read room | `members` and `manager` at the project's read room; the step's `lead` at the step's read room | read documents, renditions, images, tasks and deadlines attached to the project or step |
@@ -59,8 +60,23 @@ hand. The groups are named `projects:<project or step id>:<role>`, for example
 
 Rights on a whole apply to its parts, so whoever reads or writes a project reads or writes its
 steps and dependencies. Members also read the groups, memberships and assignments in the project
-room, so they see who takes part. Who is removed from `projectMembers`, `projectManager` or
-`stepLead` loses the rights from the project when the order ends.
+room, so they see who takes part. Who leaves a party (its `who` unlinked, or the party deleted),
+or is removed from the deprecated `projectMembers` or `projectManager` or from `stepLead`, loses
+the rights from the project when the order ends.
+
+### Parties and the catalog of roles
+
+Who takes part in a project, and in which role, are its parties (`projects:Party`). The roles are
+a catalog (`projects:RoleKind`) in the module room `projects/roles`. The module brings
+`projects:manager` (writes, exactly one per project), `projects:member` (reads) and
+`projects:contributor` (reads, files documents and tasks); an administrator of projects adds the
+tenant's own roles there, each with a key with a namespace (`tenant:surveyor`), a label, an
+access (`none`, `read`, `write`), optionally a cardinality (`one`) and a minimum of filled parties
+every project needs. A role with access needs an account or a group to fill it; a person or
+company without an account takes a role without access. The access of a role is fixed once a
+party has it; add a new role instead. The module's own roles keep their rules; only their label
+may change. Projects of earlier builds keep the deprecated links `projectManager` and
+`projectMembers`; they count as parties until the project is converted.
 
 Writing the project is not enough to change who takes part, because such a link grants rights.
 Members and the manager are named by a member of the project's group `manager` or by a holder of

@@ -1,12 +1,13 @@
-import { ns, indexed, partOf, noFreeze, requires, Ref, Text, LocalDate, DateTime, Int, Enum, AnyObject } from "@i3cm/lib";
+import { ns, indexed, unique, partOf, noFreeze, requires, Ref, Text, LocalDate, DateTime, Int, Enum, AnyObject } from "@i3cm/lib";
 import { Carrier, Room } from "@i3cm/base";
 
 /**
  * A project. The module gives it two rooms when it is created: the project room below `projects`
  * (below `projects/archive` while archived), where the project, its steps and dependencies and the
  * project's own documents and tasks lie, and a read room below `projects/attached`, where items
- * attached to the project lie for reading. Access comes from groups in the project room (members,
- * manager, participants) that the module keeps in step with `projectMembers` and `projectManager`.
+ * attached to the project lie for reading. Who takes part, and in which role, are its parties
+ * (`Party`); access comes from groups in the project room, one per role with access, that the
+ * module keeps in step with the parties.
  * Its state is a set of types attached to it: `OnHold`, `Cancelled`, `Archived`.
  * Not frozen: a plan is a living record; an archived project is kept instead.
  */
@@ -26,10 +27,16 @@ export class Project {
   room!: Ref<Room, "roomProject", "0..1">;
   /** The read room of the project below `projects/attached`; set by the module only. */
   attachedRoom!: Ref<Room, "attachedOfProject", "0..1">;
-  /** Who manages the project: writes the project, its steps and dependencies. */
-  projectManager!: Ref<Carrier, "managedProjects">;
-  /** Who takes part: reads the project, its steps and what is attached to them. */
-  projectMembers!: Ref<Carrier, "projectMemberships">[];
+  /**
+   * Deprecated: the manager is the party in the role `projects:manager`. Projects of earlier builds
+   * keep the link until they are converted; until then it counts as a manager party.
+   */
+  projectManager?: Ref<Carrier, "managedProjects">;
+  /**
+   * Deprecated: members are parties in the role `projects:member`. Projects of earlier builds keep
+   * the links until they are converted; until then each counts as a member party.
+   */
+  projectMembers?: Ref<Carrier, "projectMemberships">[];
   /**
    * Whether a step's current lead may hand the step over, changing `stepLead` itself. Missing means
    * no: then only the manager, a member and an administrator of projects name a step's lead.
@@ -146,4 +153,48 @@ export class NeedsRepair {
   /** Failed attempts so far. */
   failures?: Int;
   lastError?: string;
+}
+
+/**
+ * A role a party takes in a project. The module brings `projects:manager` (write, exactly one per
+ * project), `projects:member` (read, many) and `projects:contributor` (write, many); other modules
+ * and the tenant add their own. Kept in the room `projects/roles`.
+ */
+@ns("projects")
+export class RoleKind {
+  /** With a namespace (`projects:manager`, `tenant:surveyor`), so that roles of modules and of the tenant do not collide. */
+  @indexed @unique key!: string;
+  @indexed label!: string;
+  /**
+   * What a filled party of this role reaches in its project: nothing, reading everything, or
+   * reading everything and creating and writing documents and tasks. The project, its plan, its
+   * parties and its state are written by the manager (and administrators of projects) only. Fixed
+   * once a party has the role.
+   */
+  access!: Enum<"none" | "read" | "write">;
+  /** `one`: at most one party of this role per project. Missing means many. */
+  cardinality?: Enum<"one" | "many">;
+  /** Filled parties of this role every project needs. Missing means none. */
+  minimum?: Int;
+}
+
+/**
+ * Someone taking part in a project, in a role. Part of the project. An empty `who` is a role not
+ * filled yet: it gives nobody access. A role with access needs an account or a group at `who`.
+ * `from`, `until` and `note` only describe; they change no rights (deleting the party ends the
+ * access).
+ */
+@ns("projects")
+export class Party {
+  @partOf partyProject!: Ref<Project, "parties">;
+  role!: Ref<RoleKind, "roleParties">;
+  who?: Ref<AnyObject, "partyIn">;
+  from?: LocalDate;
+  until?: LocalDate;
+  note?: Text<"MD">;
+  /**
+   * Set by the module on the manager party it gives the creator of a project that names no
+   * manager. A manager party added to the project later replaces it, rather than standing beside it.
+   */
+  byDefault?: boolean;
 }

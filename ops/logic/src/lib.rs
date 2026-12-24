@@ -26,6 +26,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod access;
+mod parties;
 mod remove;
 mod repair;
 mod state;
@@ -34,6 +35,10 @@ mod tests;
 
 use access::{ACCESS_TYPES, LEAD, PARTICIPANTS, own_rooms};
 pub use access::{guard_delete, settle_access};
+pub use parties::{
+    KEY_CONTRIBUTOR, KEY_MANAGER, KEY_MEMBER, PARTY, ROLE_KIND, check_parties, guard_role,
+    setup_roles,
+};
 pub use remove::{READ_BUDGET, remove_step};
 pub use repair::{BUDGET, repair_access, upgrade_access};
 use state::archived;
@@ -130,6 +135,12 @@ fn status_of(id: &str) -> u16 {
         | "projects.cancel_final"
         | "projects.state_on_create"
         | "projects.status_deprecated"
+        | "projects.manager_count"
+        | "projects.role_cardinality"
+        | "projects.role_minimum"
+        | "projects.role_in_use"
+        | "projects.module_role"
+        | "projects.party_filled"
         | "projects.dependency_exists"
         | "projects.rooms_not_empty"
         | "projects.use_operation"
@@ -143,7 +154,8 @@ fn status_of(id: &str) -> u16 {
         | "projects.too_many_dependencies"
         | "projects.too_many_steps"
         | "projects.foreign_room"
-        | "projects.too_many_groups" => 422,
+        | "projects.too_many_groups"
+        | "projects.party_needs_account" => 422,
         _ => 400,
     }
 }
@@ -190,6 +202,9 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "checkPlan" => check_plan(host, params),
         "guardPlan" => guard_plan(host, params),
         "guardState" => guard_state(host, params),
+        "checkParties" => check_parties(host, params),
+        "guardRole" => guard_role(host, params),
+        "setupRoles" => setup_roles(host, params),
         other => Err(error(
             "projects.unknown_operation",
             "no such operation",
@@ -612,20 +627,27 @@ fn check_step(sys: &dyn Host, id: &str) -> Result<(), String> {
 /// Most members `createProject` links in its own order.
 const MAX_NEW_MEMBERS: usize = 10;
 
-/// `createProject`: `name`, `projectManager`, optional
-/// `projectMembers` (one ID or a list of at most 10) and `leadMayHandOver` (a boolean). Creates the project in `projects` and links
-/// manager and members as the caller; the hook `settleAccess` builds its rooms, groups and
-/// assignments in the same order and moves it into its project room, and on the end state the
-/// caller must manage it (the manager rule in `checkPlan`). Returns `{project, room}`.
+/// `createProject`: `name`, optional `projectManager` (one ID), `projectMembers` (one ID or a list
+/// of at most 10) and `leadMayHandOver` (a boolean). Creates the project in `projects` as the
+/// caller; the hook `settleAccess` builds its rooms, groups and assignments in the same order, moves
+/// it into its project room and makes the caller its manager (a default party). A `projectManager`
+/// other than the caller and the members become parties (roles `projects:manager` and
+/// `projects:member`), written by the module's account in the project room; a manager named so
+/// replaces the default party. On the end state the caller must manage the project (the manager
+/// rule in `checkPlan`) and the parties must fit (`checkParties`). Returns `{project, room}`.
 pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let name =
         param_str(params, "name").ok_or_else(|| bad_params("name", "give the project a name"))?;
-    let manager = param_str(params, "projectManager").ok_or_else(|| {
-        bad_params(
-            "projectManager",
-            "give the account or group that manages the project",
-        )
-    })?;
+    let manager = match &params["projectManager"] {
+        Value::Null => None,
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        _ => {
+            return Err(bad_params(
+                "projectManager",
+                "give the account or group that manages the project, or leave it out to manage it yourself",
+            ));
+        }
+    };
     if params.get("status").is_some_and(|s| !s.is_null()) {
         return Err(bad_params(
             "status",
@@ -636,7 +658,7 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     if members.len() > MAX_NEW_MEMBERS {
         return Err(bad_params(
             "projectMembers",
-            "name at most 10 members here; link further members through projectMembers afterwards",
+            "name at most 10 members here; add further members as parties afterwards",
         ));
     }
     let mut attrs = json!({ "name": name });
@@ -651,20 +673,38 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         }
     }
     let p = local("project", "new");
-    let mut ops = vec![
-        json!({ "op": "create", "ref": p, "room": ROOM_PROJECTS, "types": { PROJECT: attrs } }),
-        json!({ "op": "link", "reference": "projects:Project.projectManager", "from": p, "to": manager }),
-    ];
-    for m in members {
-        ops.push(json!({ "op": "link", "reference": "projects:Project.projectMembers", "from": p, "to": m }));
-    }
-    let out = host.order(&Value::Array(ops))?;
+    let out = host.order(&json!([
+        { "op": "create", "ref": p, "room": ROOM_PROJECTS, "types": { PROJECT: attrs } },
+    ]))?;
     let project = out[p.as_str()]
         .as_str()
         .ok_or("order returned no project")?
         .to_string();
     let sys = host.system()?;
     let room = one_ref(&sys.get(&project)?, "room");
+    let mut named: Vec<(&str, String)> = vec![];
+    if let Some(m) = manager.filter(|m| *m != host.me()) {
+        named.push((KEY_MANAGER, m));
+    }
+    for m in members {
+        named.push((KEY_MEMBER, m));
+    }
+    if let (Some(r), false) = (&room, named.is_empty()) {
+        let mut ops = vec![];
+        for (key, who) in named {
+            let role = parties::module_role(sys.as_ref(), key)?;
+            let x = local("party", &project);
+            ops.push(json!({ "op": "create", "ref": x, "room": r, "types": { PARTY: {} } }));
+            ops.push(json!({ "op": "link", "reference": "projects:Party.partyProject", "from": x, "to": project }));
+            ops.push(
+                json!({ "op": "link", "reference": "projects:Party.role", "from": x, "to": role }),
+            );
+            ops.push(
+                json!({ "op": "link", "reference": "projects:Party.who", "from": x, "to": who }),
+            );
+        }
+        sys.order(&Value::Array(ops))?;
+    }
     Ok(json!({ "project": project, "room": room }))
 }
 

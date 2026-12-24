@@ -711,9 +711,17 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
     let members = sync_group(rec, id, MEMBERS, &room)?;
     let manager = sync_group(rec, id, MANAGER, &room)?;
     let participants = sync_group(rec, id, PARTICIPANTS, &room)?;
-    for (group, end) in [(&members, "projectMembers"), (&manager, "projectManager")] {
+    for (group, end, key) in [
+        (&members, "projectMembers", KEY_MEMBER),
+        (&manager, "projectManager", KEY_MANAGER),
+    ] {
         if let Some(g) = group {
-            let want = rec.ends(id, end)?;
+            let mut want = rec.ends(id, end)?;
+            for w in party_whos(rec, id, key)? {
+                if !want.contains(&w) {
+                    want.push(w);
+                }
+            }
             sync_members(rec, g, &room, &want)?;
         }
     }
@@ -750,6 +758,26 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
         members,
         manager,
     }))
+}
+
+/// Who fills the module's role `key` in the project through a party.
+fn party_whos(rec: &mut Rec, id: &str, key: &str) -> Result<Vec<String>, String> {
+    let mut out = vec![];
+    for party in rec.ends(id, "parties")? {
+        let Some(v) = rec.view(&party)? else {
+            continue;
+        };
+        let (Some(role), Some(who)) = (one_ref(&v, "role"), one_ref(&v, "who")) else {
+            continue;
+        };
+        let is_key = rec
+            .view(&role)?
+            .is_some_and(|r| attr_str(&r, ROLE_KIND, "key") == Some(key));
+        if is_key && !out.contains(&who) {
+            out.push(who);
+        }
+    }
+    Ok(out)
 }
 
 /// The context of a project whose core unit ran in an earlier call. `None` when the project is
@@ -1384,7 +1412,7 @@ fn scan_unit(rec: &mut Rec, stage: usize, at: &str) -> Result<Option<(usize, Str
         let Some(parent) = module_room(rec.sys, names[stage])? else {
             return Ok(Some((stage + 1, String::new())));
         };
-        let module: Vec<String> = [ROOM_ARCHIVE, ROOM_ATTACHED]
+        let module: Vec<String> = [ROOM_ARCHIVE, ROOM_ATTACHED, parties::ROOM_ROLES]
             .iter()
             .filter_map(|n| module_room(rec.sys, n).ok().flatten())
             .collect();
@@ -1686,6 +1714,10 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
     // only the upgrade from a version before 0.5.0 links what `concerns` names at `attachments`:
     // there read came from `concerns`; later the check of who shares an item holds
     let relink = from_before_050(params["from"].as_str());
+    // the module's roles first, once: every later section finds them
+    if state.is_null() {
+        parties::ensure_roles(sys)?;
+    }
     let mut rec = Rec::new(sys, false);
     rec.n = Counts::from_json(&state["totals"]);
     rec.failed = state["failedItems"].as_array().cloned().unwrap_or_default();

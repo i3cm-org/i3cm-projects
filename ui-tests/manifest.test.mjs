@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { profiles, operations, hooks, rooms, placements } from "../i3cm/module.ts";
 
 const byName = Object.fromEntries(profiles.map((p) => [p.name, p]));
-const assigned = ["member", "manager", "lead", "planReader", "attachedReader"];
+const assigned = ["member", "contributor", "manager", "lead", "planReader", "attachedReader"];
 const data = [...assigned, "archived"];
 const within = (room, outer) => outer === "root" || room === outer || room.startsWith(`${outer}/`);
 const grants = (p) => p.rights.filter((r) => r.sign === "+");
@@ -113,5 +113,23 @@ test("placement rules have unique names and aim at the module's rooms or at room
     // the kernel waives the fallback only for a reference trigger with a minimum of 1; none of the
     // module's triggers is one (room, concerns and status may all be empty)
     assert.ok(r.fallback?.startsWith("@"), `${r.name}: needs a fallback room`);
+  }
+});
+
+test("parties: settleAccess follows every end of a party, checkParties runs once per order, a filled party is not deleted directly", () => {
+  const settled = new Set(hooks.filter((h) => h.op === "settleAccess" && h.type === "projects:Party").map((h) => `${h.on} ${h.end}`));
+  for (const end of ["partyProject", "role", "who"]) for (const on of ["link", "unlink"]) assert.ok(settled.has(`${on} ${end}`), `settleAccess lacks ${on} ${end}`);
+  const check = hooks.find((h) => h.op === "checkParties");
+  assert.equal(check.phase, "transaction");
+  assert.equal(check.type, "projects:Project");
+  assert.ok(check.on.includes("part"), "checkParties must see a changed party as a part of its project");
+  assert.ok(hooks.some((h) => h.op === "guardDelete" && h.type === "projects:Party" && h.on === "delete" && h.phase === "before"));
+  assert.ok(hooks.some((h) => h.op === "guardRole" && h.type === "projects:RoleKind" && h.on === "update"));
+  assert.ok(hooks.some((h) => h.on === "activate" && h.op === "setupRoles"));
+  // only the manager, administrators and the module account create or delete parties
+  for (const p of profiles) for (const r of grants(p)) {
+    if (!["manager", "admin", "system"].includes(p.name) && (r.art.includes("create") || r.art.includes("delete"))) {
+      assert.ok(!r.types.includes("projects:Party"), `${p.name} may change parties`);
+    }
   }
 });

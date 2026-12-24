@@ -26,10 +26,12 @@ like a missing object (see
 [decision 0009](../decisions/0009-check-the-caller-first-then-act-as-the-module.md)).
 
 `createProject` checks nothing itself: it creates the project in the caller's identity, and the
-kernel decides by the caller's right to create it in `projects` (`planner` or `admin`). On the end
-state of the order, the manager rule in `checkPlan` refuses a project that does not name the
-caller or one of its groups as manager, unless the caller holds `projects:admin` at the project
-([hooks.md](hooks.md#access)).
+kernel decides by the caller's right to create it in `projects` (`planner` or `admin`). The caller
+becomes its manager (a default party, [hooks.md](hooks.md#parties)); the parties for another
+manager and for members are written by the module's account. On the end state of the order, the
+manager rule in `checkPlan` refuses a project that does not name the caller or one of its groups
+as manager, unless the caller holds `projects:admin` at the project, and `checkParties` checks the
+parties ([hooks.md](hooks.md#access)).
 
 Changing who is named at `projectMembers`, `projectManager` or `stepLead` grants rights through
 the module's account, so write on the project or step is not enough for it. The hook
@@ -104,7 +106,7 @@ rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked
 
 | Operation | Parameters | Needs | Does | Returns |
 |---|---|---|---|---|
-| `createProject` | `name`, `projectManager`; optional `projectMembers` (an ID or a list of at most 10), `leadMayHandOver` (a boolean) | the right to create a project in `projects`; the caller or one of its groups as manager, or `projects:admin` | creates the project in `projects` and links manager and members; in the same order the hook `settleAccess` creates its rooms, groups and assignments and moves the project into its project room | `project`, `room` |
+| `createProject` | `name`; optional `projectManager` (an ID; missing: the caller), `projectMembers` (an ID or a list of at most 10), `leadMayHandOver` (a boolean) | the right to create a project in `projects`; the caller or one of its groups as manager, or `projects:admin` | creates the project in `projects`; in the same order the hook `settleAccess` creates its rooms, groups and assignments, moves the project into its project room and makes the caller its manager; a different manager and the members become parties (roles `projects:manager`, `projects:member`) in the project room | `project`, `room` |
 | `addStep` | `project`, `name`, `start`, `finish`; optional `status` (default `planned`), `milestone`, `stepLead` | write on the project | creates the step in the project room and links it to the project; in the same order `settleAccess` creates its step room, read room, group and assignments | `step`, `room` |
 | `addDependency` | `predecessor`, `successor`; optional `kind` (default `finish_start`), `lag` (default 0) | write on the successor's project | checks same project, duplicates, cycles and dates, then creates the dependency in the project room | `dependency` |
 | `moveStep` | `step`, `project` (the project it moves to) | write on both projects | moves the step with its step room and read room to the other project, see [below](#movestep); refused with `projects.group_missing` while that project lacks its group `participants` | `step`, `project`, `room` |
@@ -118,9 +120,10 @@ rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked
 | `projectState` | `project` | read on the project | data source: computes `progress()` and `state()`, see [below](#projectstate) | `project`, `progress`, `state`, `states`, `needsRepair` |
 | `repairAccess` | optional `project`, `cursor`, `count` | `projects:admin` without a mask at `projects` or a room above it, or at the project's room or a room above it (without `project`: at `projects` or above) | reconciles a project's rooms, groups, memberships, assignments and placements in full, in sections, or only counts; without `project` counts across the tenant, see [below](#repairaccess) | `done`, `cursor`, `created`, `ended`, `moved`, `duplicateGroups`, `duplicateGroupIds`, `keptGroupIds`, `decoyGroups`, `strandedItems`, `orphanRooms`, `failed`, `failedItems` |
 
-All of these are **built**. `createProject` links at most 10 members in its own order, so that the
-order stays small; further members are linked through `projectMembers` afterwards
-(`projects.bad_params` otherwise).
+All of these are **built**. `createProject` names at most 10 members in its own order, so that the
+order stays small; further members are added as parties afterwards (`projects.bad_params`
+otherwise). There is no operation for parties: the manager and administrators of projects create,
+change and delete them directly ([types.md](types.md#parties-and-roles)).
 
 `settleAccess`, `settleAttachments`, `checkPlan`, `guardPlan`, `guardState`,
 `guardDelete` and `upgradeAccess` are declared as operations too, because hooks call them. They are hook-only:
@@ -479,12 +482,19 @@ Every error carries a `hint` in English with the next step.
 | `projects.cancel_final` | 409 | `Cancelled` taken off, or a deprecated `status` `cancelled` cleared, by anyone: a cancelled project goes on in a copy |
 | `projects.status_deprecated` | 409 | a value written to the deprecated `status` of a project by anyone but the module's account: attach a state type or use the operations |
 | `projects.state_on_create` | 409 | a new object given a state type or `NeedsRepair` at once: create the project, then attach |
+| `projects.manager_count` | 409 | a project does not have exactly one manager, filled, on the end state of the order; `params.managers`, `params.parties` |
+| `projects.role_cardinality` | 409 | more than one party of a role with cardinality `one` in a project |
+| `projects.role_minimum` | 409 | fewer filled parties of a role than its `minimum`; `params.filled`, `params.minimum` |
+| `projects.party_filled` | 409 | a delete of a party that still names someone in a role with access: unlink `who` first, in the same order |
+| `projects.role_in_use` | 409 | the access of a role changed while a party has the role |
+| `projects.module_role` | 409 | the key, access, cardinality or minimum of one of the module's roles changed, or such a role deleted, by anyone but the module's account |
 | `projects.use_operation` | 409 | a plain delete of a step while its group `lead` exists; `params.operation` names `projects:removeStep` |
 | `projects.schedule_violated` | 422 | a schedule rule is broken; `params` name the `step`, the `rule` (`order`, `milestone`, `progress`, `project`, `dependency`) and, for a dependency, `dependency` and `earliestStart` |
 | `projects.dependency_cycle` | 422 | a step depends on itself, or the dependency closes a cycle |
 | `projects.too_many_dependencies` | 422 | a step has more than 500 dependencies on one side |
 | `projects.too_many_steps` | 422 | the cycle check would visit more than 1000 steps |
 | `projects.foreign_room` | 422 | a room of a project or step is not where it belongs, a project, step or new dependency lies of its own in a room where it does not belong, or a project was not created directly in `projects`; `params` name the `holder` and the `room` |
+| `projects.party_needs_account` | 422 | a filled party of a role with access names neither an account nor a group |
 | `projects.too_many_groups` | 422 | the caller belongs to more than 500 groups, more than the module looks through for the manager rule or a change of a project's state |
 
 `projects.not_permitted` answers with 404, like the kernel does for objects the caller may not
@@ -497,7 +507,8 @@ kernel's `operation.human_only`.
 
 - A schedule check reads at most 500 dependencies on each side of a step; the cycle check visits
   at most 1000 steps. Beyond that the order is refused.
-- `createProject` links at most 10 members.
+- `createProject` names at most 10 members.
+- `checkParties` counts at most 100 roles with a minimum.
 - Lists in the parameters of an error name at most 50 entries, with the `total`.
 - Operations and hooks run under the kernel's limits for module code (10 s per order and per
   section of a lifecycle hook, 1 000 000 filter events, a call depth of 16, at most 10 000

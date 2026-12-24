@@ -23,6 +23,7 @@ pub(crate) const PARTICIPANTS: &str = "participants";
 pub(crate) const LEAD: &str = "lead";
 
 pub(crate) const PROFILE_MEMBER: &str = "projects:member";
+pub(crate) const PROFILE_CONTRIBUTOR: &str = "projects:contributor";
 pub(crate) const PROFILE_MANAGER: &str = "projects:manager";
 pub(crate) const PROFILE_LEAD: &str = "projects:lead";
 pub(crate) const PROFILE_PLAN_READER: &str = "projects:planReader";
@@ -30,8 +31,9 @@ pub(crate) const PROFILE_ATTACHED_READER: &str = "projects:attachedReader";
 pub(crate) const PROFILE_ARCHIVED: &str = "projects:archived";
 pub(crate) const PROFILE_ADMIN: &str = "projects:admin";
 /// The profiles the module assigns to its groups.
-pub(crate) const MODULE_PROFILES: [&str; 6] = [
+pub(crate) const MODULE_PROFILES: [&str; 7] = [
     PROFILE_MEMBER,
+    PROFILE_CONTRIBUTOR,
     PROFILE_MANAGER,
     PROFILE_LEAD,
     PROFILE_PLAN_READER,
@@ -79,7 +81,7 @@ pub(crate) fn find_group(
 }
 
 /// The group `role` of `owner` in `room`: the one there is, or a new one.
-fn ensure_group(
+pub(crate) fn ensure_group(
     sys: &dyn Host,
     owner: &str,
     role: &str,
@@ -151,7 +153,7 @@ fn memberships_of(
 
 /// Make `member` a member of `group` unless it is one; the membership lies in the group's room.
 /// `by_member` as for `memberships_of`. Returns whether it wrote.
-fn ensure_member(
+pub(crate) fn ensure_member(
     sys: &dyn Host,
     group: &str,
     member: &str,
@@ -205,7 +207,7 @@ pub(crate) fn assignment_ops(profile: &str, room: &str, holder: &str) -> Vec<Val
 
 /// One order each for the assignments `(profile, room, holder)` the holder lacks; a holder that is
 /// new in this run (`fresh`) has none yet, so it is not read.
-fn missing_assignments(
+pub(crate) fn missing_assignments(
     sys: &dyn Host,
     wanted: &[(&str, &str, &str, bool)],
 ) -> Result<Vec<Value>, String> {
@@ -537,11 +539,9 @@ fn settle_member(
             .and_then(|g| room_of(&g))
             .ok_or("group has no room")?;
         ensure_member(sys, &group, other, &room, by_member)?;
-        // a link may replace the target of a single end (`projectManager`, `stepLead`) without an
-        // unlink of its own: whoever the end no longer names leaves the group
-        // `projectMembers` takes many targets, so a link there never replaces one
+        // a link may replace the target of a single end (`stepLead`) without an unlink of its
+        // own: whoever the end no longer names leaves the group
         let end = match role {
-            MANAGER => "projectManager",
             LEAD => "stepLead",
             _ => return Ok(()),
         };
@@ -566,8 +566,13 @@ fn settle_member(
 /// - a project updated, or `Archived` attached to or taken off it: the block `archived` and the
 ///   place of the project room (below `projects/archive` or `projects`) follow whether it is
 ///   archived, and a project out of the archive loses its `removal`;
-/// - a link or unlink at `projectMembers`, `projectManager` or `stepLead`: one membership in
-///   `members`, `manager` or the step's `lead`;
+/// - a project created by a person who names no manager: its creator becomes the manager (a
+///   default party);
+/// - a link or unlink at `partyProject`, `role` or `who` of a party: the groups of the roles
+///   involved follow the parties (`parties::settle_party`);
+/// - a link or unlink at the deprecated `projectMembers` or `projectManager`: the group of the
+///   member or manager role;
+/// - a link or unlink at `stepLead`: one membership in the step's `lead`;
 /// - a step linked to a project: on its first project the step's rooms, group and assignments
 ///   (`build_step`), on a later one `lead` joins the new project's `participants`;
 /// - a step unlinked from a project: `lead` leaves that project's `participants`.
@@ -592,20 +597,19 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             }
             check_attached_before(host, sys.as_ref(), id)?;
             build_project(sys.as_ref(), id)?;
+            parties::give_creator(host, sys.as_ref(), id)?;
         }
         (Some(PROJECT), "update", _, _) | (Some(ARCHIVED), "create" | "delete", _, _) => {
             settle_archive_block(sys.as_ref(), id)?;
             settle_archive_room(sys.as_ref(), id)?;
             end_removal(sys.as_ref(), id)?;
         }
-        (Some(PROJECT), "link" | "unlink", "projectMembers" | "projectManager", Some(other)) => {
-            let role = if end == "projectMembers" {
-                MEMBERS
-            } else {
-                MANAGER
-            };
+        (Some(PROJECT), "link" | "unlink", "projectMembers" | "projectManager", Some(_)) => {
             check_appoint(host, sys.as_ref(), id, None, end)?;
-            settle_member(sys.as_ref(), id, role, other, on == "link")?;
+            parties::settle_legacy(sys.as_ref(), id, end, on)?;
+        }
+        (Some(PARTY), "link" | "unlink", "partyProject" | "role" | "who", Some(other)) => {
+            parties::settle_party(host, sys.as_ref(), id, on, end, other)?;
         }
         (Some(STEP), "link" | "unlink", "stepLead", Some(other)) => {
             // a step without a project has no group yet; its first project checks the lead
@@ -661,7 +665,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// unlinks itself (the kernel counts the cardinality of `stepLead` on the end state of the order).
 /// While it links, the lead still belongs to `lead`. Unlinking itself first ends that membership
 /// at once, so a link that follows in the same order is refused.
-fn check_appoint(
+pub(crate) fn check_appoint(
     host: &dyn Host,
     sys: &dyn Host,
     project: &str,
@@ -728,6 +732,11 @@ pub fn guard_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": id }),
             "archive the project instead (status archived); documents, mails and tasks in it are deleted on their own",
         )),
+        Some(PARTY) => {
+            let sys = host.system()?;
+            parties::guard_party_delete(sys.as_ref(), id)?;
+            Ok(json!({}))
+        }
         Some(STEP) => {
             let sys = host.system()?;
             if find_group(sys.as_ref(), id, LEAD)?.is_some() {
@@ -823,12 +832,12 @@ pub(crate) fn holds_at(
     Ok(false)
 }
 
-/// Whether `account` is named at `projectManager` of the project, belongs to a group named there
-/// (also through groups), or holds `projects:admin`. Read as the carrier on the state of the open
+/// Whether `account` is the project's manager (a manager party or the deprecated `projectManager`),
+/// belongs to a group named there (also through groups), or holds `projects:admin`. Read as the carrier on the state of the open
 /// order: rights the order itself grants do not count for the caller until it ends.
 pub(crate) fn manages(sys: &dyn Host, account: &str, project: &str) -> Result<bool, String> {
     let carriers = carriers_of(sys, account)?;
-    let named = all_ends(sys, project, "projectManager")?;
+    let named = parties::manager_whos(sys, project)?;
     Ok(
         named.iter().any(|m| carriers.contains(m))
             || holds(sys, &carriers, PROFILE_ADMIN, project)?,
@@ -873,6 +882,6 @@ pub(crate) fn check_manager_rule(
         "projects.not_permitted",
         "a new project names its creator, or a group of the creator, as its manager",
         json!({ "id": project, "art": "manage" }),
-        "name yourself or one of your groups at projectManager; an administrator of projects may name anyone",
+        "name yourself or one of your groups as the manager, or name no manager to become it; an administrator of projects may name anyone",
     ))
 }

@@ -21,10 +21,15 @@ through the file system.
 | an item linked at or unlinked from `attachments` of a project or step | after | `settleAttachments` | built |
 | `projects:OnHold`, `projects:Cancelled`, `projects:Archived` or `projects:NeedsRepair` about to be attached or detached (their `create` and `delete` hooks) | before | `guardState` | built |
 | `projects:Project` created or updated, linked to or unlinked from `projectMembers` or `projectManager` | after | `settleAccess` | built |
+| `projects:Party` linked to or unlinked from its project (`partyProject`), its role (`role`) or who fills it (`who`) | after | `settleAccess` | built |
+| `projects:Project` created, linked or unlinked, or one of its parties (a part) changed (`part`) | transaction | `checkParties` | built |
+| `projects:Party` about to be deleted | before | `guardDelete` | built |
+| `projects:RoleKind` about to be updated or deleted | before | `guardRole` | built |
 | `projects:Archived` attached to or detached from a project | after | `settleAccess` | built |
 | `projects:Step` linked to or unlinked from `stepLead` or a project (`stepProject`) | after | `settleAccess` | built |
 | `projects:Project` or `projects:Step` deleted | before | `guardDelete` | built |
-| the module is upgraded | lifecycle | `upgradeAccess` | built |
+| the module is activated in a tenant | lifecycle | `setupRoles` | built |
+| the module is upgraded | lifecycle | `upgradeAccess` (puts the module's roles into the catalog first) | built |
 
 `checkPlan` reads as the module's account (the kernel runs transaction hooks as the module's first
 carrier), so the rules hold even where the caller cannot read every step concerned. It runs once
@@ -200,11 +205,16 @@ replaces the single target without an unlink:
   group `lead` in the step room, the memberships of what is linked at `stepLead`, the assignments
   of `lead` at the step room and of `attachedReader` at the step's read room, and makes `lead` a
   member of the project's `participants`.
-- **A link or unlink at `projectMembers`, `projectManager` or `stepLead`:** first the caller's
-  right to appoint is checked ([below](#who-may-appoint)). Then one membership in `members`,
-  `manager` or the step's `lead` is made or ended. A link at `projectManager` or `stepLead` also
-  ends the membership of anyone the end no longer names, in case the kernel replaces the single
-  target without an unlink.
+- **A project created by a person:** when it names no manager yet, the creator becomes its manager
+  as a party in the role `projects:manager` marked `byDefault` ([Parties](#parties)).
+- **A link or unlink at a party's `partyProject`, `role` or `who`:** see [Parties](#parties).
+- **A link or unlink at the deprecated `projectMembers` or `projectManager`:** first the caller's
+  right to appoint is checked ([below](#who-may-appoint)). Then the group `members` or `manager`
+  is brought in step with the member or manager role ([Parties](#parties)); a link at
+  `projectManager` replaces a default manager party.
+- **A link or unlink at `stepLead`:** first the caller's right to appoint is checked. Then one
+  membership in the step's `lead` is made or ended; a link also ends the membership of anyone the
+  end no longer names, in case the kernel replaces the single target without an unlink.
 - **A step is linked to a later project or unlinked from one:** its group `lead` joins or leaves
   that project's `participants` (this is how `moveStep` moves it).
 - **A project is updated, or `Archived` is attached to it or taken off:** the block `archived` at
@@ -233,10 +243,77 @@ blocked by a decoy of the same name), the hook refuses the order with `projects.
 the project first; if it reports a decoy, the tenant administrator removes or renames the decoy
 before that, since the module cannot.
 
+### Parties
+
+Who takes part in a project are its parties (`projects:Party`, [types.md](types.md#parties-and-roles)).
+Each role with access has one group in the project room, whose members are exactly who fills the
+role in the project: the `who` of its filled parties and, for the manager and member roles, what
+the deprecated `projectManager` and `projectMembers` still name.
+
+| Role | Group | Profiles at the project room | At the read room |
+|---|---|---|---|
+| `projects:manager` | `manager` | `manager` | `attachedReader` |
+| `projects:member`, any role with access `read` | `members`, `role-<role id>` | `member` | `attachedReader` |
+| `projects:contributor`, any role with access `write` | `contributors`, `role-<role id>` | `contributor` | `attachedReader` |
+
+Each of these groups is a member of `participants`, so the block of an archived project reaches
+it. A person in two roles is in both groups: the rights add up, the widest access wins. A role
+without access has no group, and an unfilled party (`who` empty) gives nobody access.
+
+**`settleAccess` on a party** (a link or unlink at `partyProject`, `role` or `who`):
+
+1. Once the party has a project and a role with access and names someone, the caller's right to
+   appoint is checked ([below](#who-may-appoint)): naming someone in a role with access grants
+   rights through the module's account. An unfilled party, or one in a role without access, needs
+   no such right.
+2. A manager party that is not a default party replaces the project's default manager party: the
+   hook unlinks its `who` and deletes it.
+3. The group of the party's role in its project is brought in step: missing memberships are made,
+   those of anyone the role no longer names end. On an unlink or a relink of `partyProject` or
+   `role`, the group of the project or role named before is brought in step as well. The group of
+   a role other than manager and member is created when someone first fills the role in the
+   project, with its assignments and its membership in `participants`.
+
+**The creator becomes the manager.** A project created by a person (not by the module's own
+account) that names no manager yet gets a manager party for its creator, marked `byDefault`, in the
+same order. A manager party added to the project later, or a manager linked at the deprecated
+`projectManager`, replaces it; `createProject` relies on this when it names another manager. A
+hook cannot see the rest of the order, so the default party is made at once and removed again,
+rather than made only where the order names no one else.
+
+**`checkParties`** (phase `transaction`, as the module's account) checks every project the order
+created, linked or changed a party of, on the end state:
+
+- exactly one manager, filled: one party in `projects:manager` (counting `projectManager` as one
+  where no party names the same), and it names someone (`projects.manager_count`, 409);
+- at most one party of a role with cardinality `one` (`projects.role_cardinality`, 409);
+- at least `minimum` filled parties of every role with a minimum, in every project
+  (`projects.role_minimum`, 409);
+- an account or a group at every filled party of a role with access
+  (`projects.party_needs_account`, 422).
+
+A change of the manager is one order: unlink `who` of the old manager party, delete it, add the new
+one. The state between, without a manager, does not count.
+
+**`guardDelete` on a party** refuses deleting a party that still names someone in a role with access
+(`projects.party_filled`, 409): unlink `who` first, in the same order. Unlinking ends the
+membership at once; a delete runs no unlink hook the module could rely on.
+
+**`guardRole`** (phase `before`) keeps the access of a role once a party has it
+(`projects.role_in_use`, 409): a different access would change the rights in every project at
+once; add a new role and move the parties to it instead. The module's own roles keep their key,
+access, cardinality and minimum and are not deleted, except by the module's account
+(`projects.module_role`, 409); their label may change.
+
+**`setupRoles`** (lifecycle `activate`) and `upgradeAccess` put the module's roles into the catalog
+by key, once; a role that exists stays as it is. The module also creates them when it needs one
+that is missing.
+
 ### Who may appoint
 
-A link or unlink at `projectMembers` or `projectManager` grants or takes rights through the
-module's account, so write on the project is not enough. It is allowed for:
+A link or unlink at `projectMembers` or `projectManager`, and naming someone in a party of a role
+with access, grants or takes rights through the module's account, so write on the project is not
+enough. It is allowed for:
 
 - a member of the project's group `manager` (also through groups);
 - a holder of `projects:admin` at the project;
@@ -280,8 +357,9 @@ This holds for every check of the module that names `projects:admin`.
 ### The manager rule
 
 In `checkPlan`, when a project is created: every account that wrote it in the order (`by` of the
-transaction hook), other than the module's own account, must be named at `projectManager`,
-belong to a group named there (also through groups), or hold `projects:admin` at the project;
+transaction hook), other than the module's own account, must be the project's manager (named by
+the manager party or at `projectManager`), belong to a group named there (also through groups), or
+hold `projects:admin` at the project;
 otherwise `projects.not_permitted`. The check reads the groups, memberships and assignments as
 they stand within the order, because rights count from the start of an order. It looks through at
 most 500 groups of the caller (`projects.too_many_groups` beyond that).
@@ -292,7 +370,8 @@ most 500 groups of the caller (`projects.too_many_groups` beyond that).
 projects and the module's own account included, with `projects.not_deletable` (409): projects are
 archived, not deleted. Documents, mails and tasks in a project are deleted on their own. It refuses
 a plain delete of a step with `projects.use_operation` (409), naming `removeStep`, as long as the
-step's group `lead` exists; `removeStep` deletes that group first.
+step's group `lead` exists; `removeStep` deletes that group first. It refuses deleting a filled
+party of a role with access ([Parties](#parties)).
 
 **`upgradeAccess`** (lifecycle `upgrade`, as the module's account) reconciles every project of the
 tenant in full when a new version of the module comes into it, the upgrade from 0.4.0 in

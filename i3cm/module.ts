@@ -3,33 +3,42 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef } from "@
 /**
  * Project management with graphical planning. Rights come from room assignments, which the module
  * keeps in step with the data: every project has a project room below `projects` and every step a
- * step room below that; groups in these rooms (`members`, `manager`, `participants`, and `lead` per
- * step) follow `projectMembers`, `projectManager` and `stepLead`, and the module's account assigns
- * the profiles below at these rooms (hook settleAccess). Items attached to a project or step lie,
+ * step room below that; groups in these rooms (one per role with access, among them `manager` and
+ * `members`; `participants`; and `lead` per step) follow the project's parties (`Party`, in a role of
+ * the catalog `RoleKind` in `projects/roles`) and `stepLead`, and the module's account assigns the
+ * profiles below at these rooms (hook settleAccess). Items attached to a project or step lie,
  * readable only, in a separate read room below `projects/attached`. A project's state is a set of
  * types attached to it (`OnHold`, `Cancelled`, `Archived`); while `Archived` is attached its room
  * lies below `projects/archive` and carries a block on writing for everyone taking part.
  */
 export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.5.0", minKernel: "0.12.9" };
-export const rooms: string[] = ["projects", "projects/archive", "projects/attached"];
+export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles"];
 
 /*
- * The profiles member, manager, lead, planReader, attachedReader and archived name no room and are
+ * The profiles member, contributor, manager, lead, planReader, attachedReader and archived name no room and are
  * assigned only by the module's account (hook settleAccess), at a project room, step room or read
  * room, where their rights act. The others are assigned by the tenant administrator.
  */
 export const profiles: ProfileDef[] = [
-  /** Reads everything in the project room, the step rooms below it included. Assigned to the group `members`. */
+  /** Reads everything in the project room, the step rooms below it included. Assigned to the group of a role with access read (`members`). */
   { name: "member", assign: "data", rights: [
     { sign: "+", art: ["read"], types: ["*"] } ] },
   /**
+   * Reads everything in the project room and creates and writes documents and tasks there. Assigned
+   * to the group of a role with access write other than the manager's (`contributors`).
+   */
+  { name: "contributor", assign: "data", rights: [
+    { sign: "+", art: ["read"], types: ["*"] },
+    { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"] } ] },
+  /**
    * Writes the project, creates and writes steps, dependencies, documents and tasks in its rooms,
-   * puts the project on hold, cancels and archives it (attaches the state types; takes off OnHold
-   * and Archived). Assigned to the group `manager`.
+   * names the parties, puts the project on hold, cancels and archives it (attaches the state types;
+   * takes off OnHold and Archived). Assigned to the group `manager`.
    */
   { name: "manager", assign: "data", rights: [
     { sign: "+", art: ["read"], types: ["*"] },
     { sign: "+", art: ["write"], types: ["projects:Project"] },
+    { sign: "+", art: ["create", "write", "delete"], types: ["projects:Party"] },
     { sign: "+", art: ["create", "write"], types: ["projects:Step", "projects:Dependency"] },
     { sign: "+", art: ["delete"], types: ["projects:Dependency"] },
     { sign: "+", art: ["create"], types: ["projects:OnHold", "projects:Cancelled", "projects:Archived"] },
@@ -49,19 +58,26 @@ export const profiles: ProfileDef[] = [
   /** Nobody taking part writes, creates or deletes in an archived project. Assigned to `participants` while archived. */
   { name: "archived", assign: "data", rights: [
     { sign: "block", art: ["write", "create", "delete"], types: ["*"] } ] },
-  /** Reads the accounts and groups of the tenant, to name members, a manager or a lead. */
+  /** Reads the accounts and groups of the tenant and the catalog of roles, to name parties or a lead. */
   { name: "directory", rights: [
-    { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
-  /** Creates projects. The module refuses one that does not name the caller or one of its groups as manager. */
+    { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" },
+    { sign: "+", art: ["read"], types: ["projects:RoleKind"], room: "projects/roles" } ] },
+  /**
+   * Creates projects. Whoever creates a project without naming a manager becomes its manager; the
+   * module refuses a new project whose manager is not the caller or one of its groups.
+   */
   { name: "planner", includes: ["projects:directory"], rights: [
     { sign: "+", art: ["create"], types: ["projects:Project"], room: "projects" } ] },
   /**
    * Administers every project of the tenant. Deletes steps only through the operation; projects are
    * archived, never deleted. Attaches and takes off the state types and NeedsRepair (Cancelled is
-   * never taken off).
+   * never taken off). Names the parties of every project, also of an archived one, and keeps the
+   * tenant's roles in the catalog.
    */
   { name: "admin", includes: ["projects:directory"], rights: [
     { sign: "+", art: ["read", "write", "create"], types: ["projects:Project", "projects:Step", "projects:Dependency"], room: "projects" },
+    { sign: "+", art: ["read", "write", "create", "delete"], types: ["projects:Party"], room: "projects" },
+    { sign: "+", art: ["read", "write", "create", "delete"], types: ["projects:RoleKind"], room: "projects/roles" },
     { sign: "+", art: ["read", "create"], types: ["projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:Dependency"], room: "projects" },
@@ -80,7 +96,8 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["create", "write", "delete", "place", "remove"], types: ["base:Room"], room: "projects" },
     { sign: "+", art: ["grant"], types: ["base:Group", "base:GroupMembership", "base:Assignment"], room: "projects" },
     { sign: "+", art: ["create", "write"], types: ["projects:Project"], room: "projects" },
-    { sign: "+", art: ["create", "write", "delete"], types: ["projects:Step", "projects:Dependency"], room: "projects" },
+    { sign: "+", art: ["create", "write", "delete"], types: ["projects:Step", "projects:Dependency", "projects:Party"], room: "projects" },
+    { sign: "+", art: ["create", "write"], types: ["projects:RoleKind"], room: "projects/roles" },
     { sign: "+", art: ["create", "write"], types: ["projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects" },
@@ -116,6 +133,8 @@ export const placements = [
  * - archiveProject, holdProject, resumeProject, cancelProject, reopenProject change a project's
  *   state: they attach or take off Archived, OnHold or Cancelled as the module's account after
  *   checking that the caller manages the project or administers projects (also while archived).
+ * - setupRoles (lifecycle activate; upgradeAccess does it too): puts the module's roles
+ *   projects:manager, projects:member and projects:contributor into the catalog, by key, once.
  * - projectState (data source): progress() and state() of a project, computed from its steps and
  *   its state types; nothing stores them.
  * - repairAccess (projects:admin): full reconciliation of a project's rooms, groups, memberships,
@@ -123,7 +142,15 @@ export const placements = [
  *   counts across the tenant.
  * Hook handlers (hookOnly):
  * - settleAccess: the rooms, groups, memberships and assignments a single change needs; with
- *   Archived attached or taken off, the block and the place of the project room.
+ *   Archived attached or taken off, the block and the place of the project room. A project created
+ *   by a person gets a manager party for its creator (byDefault), which a manager party added
+ *   later replaces. A party linked or unlinked brings the group of its role in step with the
+ *   project's parties of that role; naming someone in a role with access needs the right to grant
+ *   at the project (its manager, an administrator of projects).
+ * - checkParties (phase transaction): exactly one manager, the cardinality and minimum of every
+ *   role, and an account or group at every filled party of a role with access.
+ * - guardRole (phase before): the access of a role is fixed once a party has it; the module's own
+ *   roles are changed and deleted by the module's account only.
  * - settleAttachments: places an item linked at `attachments` in the read room of the project or
  *   step, a placement of the module's own, and ends only that placement on unlink.
  * - checkPlan (phase transaction): once per order and type, on the end state, as the module's
@@ -137,7 +164,8 @@ export const placements = [
  *   projects or the module's account). On a project it guards the deprecated status: only the
  *   module's account writes a value, cancelled is never cleared, archived and on_hold only by the
  *   manager or an administrator.
- * - guardDelete refuses deleting a project, for everyone, and a step past removeStep.
+ * - guardDelete refuses deleting a project, for everyone, a step past removeStep, and a party that
+ *   still names someone in a role with access (unlink `who` first, in the same order).
  * - upgradeAccess (lifecycle upgrade): full reconciliation of every project, in sections.
  */
 export const operations: OperationDef[] = [
@@ -160,6 +188,9 @@ export const operations: OperationDef[] = [
   { name: "guardPlan", impersonates: ["system"], hookOnly: true },
   { name: "guardState", impersonates: ["system"], hookOnly: true },
   { name: "guardDelete", impersonates: ["system"], hookOnly: true },
+  { name: "checkParties", hookOnly: true },
+  { name: "guardRole", impersonates: ["system"], hookOnly: true },
+  { name: "setupRoles", impersonates: ["system"], hookOnly: true },
   { name: "upgradeAccess", impersonates: ["system"], hookOnly: true },
 ];
 export const hooks: HookDef[] = [
@@ -169,6 +200,12 @@ export const hooks: HookDef[] = [
   { type: "projects:Project", on: "unlink", end: "projectMembers", phase: "after", op: "settleAccess" },
   { type: "projects:Project", on: "link", end: "projectManager", phase: "after", op: "settleAccess" },
   { type: "projects:Project", on: "unlink", end: "projectManager", phase: "after", op: "settleAccess" },
+  { type: "projects:Party", on: "link", end: "partyProject", phase: "after", op: "settleAccess" },
+  { type: "projects:Party", on: "unlink", end: "partyProject", phase: "after", op: "settleAccess" },
+  { type: "projects:Party", on: "link", end: "role", phase: "after", op: "settleAccess" },
+  { type: "projects:Party", on: "unlink", end: "role", phase: "after", op: "settleAccess" },
+  { type: "projects:Party", on: "link", end: "who", phase: "after", op: "settleAccess" },
+  { type: "projects:Party", on: "unlink", end: "who", phase: "after", op: "settleAccess" },
   { type: "projects:Step", on: "link", end: "stepLead", phase: "after", op: "settleAccess" },
   { type: "projects:Step", on: "unlink", end: "stepLead", phase: "after", op: "settleAccess" },
   { type: "projects:Step", on: "link", end: "stepProject", phase: "after", op: "settleAccess" },
@@ -179,6 +216,9 @@ export const hooks: HookDef[] = [
   { type: "projects:Step", on: "unlink", end: "attachments", phase: "after", op: "settleAttachments" },
   { type: "projects:Project", on: "delete", phase: "before", op: "guardDelete" },
   { type: "projects:Step", on: "delete", phase: "before", op: "guardDelete" },
+  { type: "projects:Party", on: "delete", phase: "before", op: "guardDelete" },
+  { type: "projects:RoleKind", on: "update", phase: "before", op: "guardRole" },
+  { type: "projects:RoleKind", on: "delete", phase: "before", op: "guardRole" },
   { type: "projects:Step", on: "link", end: "stepProject", phase: "before", op: "guardPlan" },
   { type: "projects:Step", on: "unlink", end: "stepProject", phase: "before", op: "guardPlan" },
   { type: "projects:Dependency", on: "update", phase: "before", op: "guardPlan" },
@@ -187,6 +227,7 @@ export const hooks: HookDef[] = [
   { type: "projects:Project", phase: "transaction", on: ["create", "attach", "detach", "update", "link", "unlink"], op: "checkPlan" },
   { type: "projects:Step", phase: "transaction", on: ["create", "attach", "update", "link", "unlink", "part"], op: "checkPlan" },
   { type: "projects:Dependency", phase: "transaction", on: ["create", "attach", "update", "link", "unlink"], op: "checkPlan" },
+  { type: "projects:Project", phase: "transaction", on: ["create", "link", "unlink", "part"], op: "checkParties" },
   { type: "projects:Project", on: "create", phase: "before", op: "guardState" },
   { type: "projects:Project", on: "update", phase: "before", op: "guardState" },
   { type: "projects:OnHold", on: "create", phase: "before", op: "guardState" },
@@ -199,6 +240,7 @@ export const hooks: HookDef[] = [
   { type: "projects:NeedsRepair", on: "delete", phase: "before", op: "guardState" },
   { type: "projects:Archived", on: "create", phase: "after", op: "settleAccess" },
   { type: "projects:Archived", on: "delete", phase: "after", op: "settleAccess" },
+  { on: "activate", op: "setupRoles" },
   { on: "upgrade", op: "upgradeAccess" },
 ];
 
@@ -222,4 +264,6 @@ export const filters: Record<string, FilterDef> = {
   withOpenSteps: { type: "projects:Project", where: "steps.status in ('planned', 'active')" },
   /** Projects with a step that is done. */
   withDoneSteps: { type: "projects:Project", where: "steps.status = 'done'" },
+  /** Roles every project needs at least one filled party of; checkParties asks it. */
+  rolesWithMinimum: { type: "projects:RoleKind", where: "minimum > 0" },
 };
