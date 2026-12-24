@@ -12,6 +12,12 @@
 //! attached it. Only where the block of an archived project stops its manager (taking `Archived`
 //! or `OnHold` off) does an operation check the caller itself and act as the module's carrier
 //! `projects:clerk`, which holds no `grant`.
+//!
+//! Closing (`closeProject`) freezes an archived project for good, with its parts (parties, steps,
+//! dependencies, folders and their entries): the kernel binds its links to the state of that
+//! moment, and nothing attaches a type to it, takes one off or writes it any more. Work goes on in a
+//! copy. Freezing is done by the clerk only, after the operation checked the caller; the hook
+//! `guardFreeze` refuses every other freeze of the module's types.
 
 use super::*;
 
@@ -121,6 +127,25 @@ pub fn project_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "states": names(&states(&p)),
         "needsRepair": carries(&p, NEEDS_REPAIR),
     }))
+}
+
+/// Whether the project is closed: frozen by `closeProject` (only an archived project is).
+pub(crate) fn closed(project: &Value) -> bool {
+    project["frozen"] == true
+}
+
+/// Refuses a change to a closed project before anything is written: the kernel would refuse it
+/// too (`object.frozen`), but without saying what to do instead.
+pub(crate) fn refuse_closed(id: &str, project: &Value) -> Result<(), String> {
+    if closed(project) {
+        return Err(error(
+            "projects.closed",
+            "a closed project stays as it was closed",
+            json!({ "id": id }),
+            "go on in a copy of the project",
+        ));
+    }
+    Ok(())
 }
 
 /// The project of a state operation, read in the caller's identity.
@@ -266,6 +291,9 @@ pub fn hold_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
 pub fn resume_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let (id, p) = begin(host, params)?;
     let mut st = states(&p);
+    if st.contains(ON_HOLD) {
+        refuse_closed(&id, &p)?;
+    }
     if !st.contains(ON_HOLD) {
         expected(params, &[])?;
         return Ok(answer(&id, &st, false));
@@ -365,6 +393,7 @@ pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         out["reopened"] = json!(false);
         return Ok(out);
     }
+    refuse_closed(&id, &p)?;
     let clerk = clerk_for(host, &id, "reopens")?;
     // the clerk reads every part, also a removal the caller may not see
     let p = clerk.get(&id)?;
@@ -385,6 +414,106 @@ pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     let mut out = answer(&id, &st, true);
     out["reopened"] = json!(true);
     Ok(out)
+}
+
+/// `closeProject`: `project`, optional `expectVersions`. Freezes an archived project for good, with
+/// its parts, as the module's carrier `projects:clerk` after checking that the caller manages the
+/// project or administers projects (the block of the archived project stops its manager, and no
+/// profile of people holds `freeze`). Refused for a project that is not archived
+/// (`projects.state_conflict`) and for one an earlier build left in its old form, with a
+/// deprecated `status`, manager or members, or a removal begun (`projects.not_converted`): frozen,
+/// it would keep that form. The kernel refuses it while `NeedsRepair` or another type marking work
+/// still to do hangs at the project or a part (`object.no_freeze`). A closed project stays as it
+/// is. Answers `{project, states, changed, closed}`.
+pub fn close_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let (id, p) = begin(host, params)?;
+    let st = states(&p);
+    if closed(&p) {
+        expected(params, &[])?;
+        let mut out = answer(&id, &st, false);
+        out["closed"] = json!(true);
+        return Ok(out);
+    }
+    let clerk = clerk_for(host, &id, "closes")?;
+    // the clerk reads every part, also a removal or a deprecated end the caller may not see
+    let p = clerk.get(&id)?;
+    if !carries(&p, ARCHIVED) && attr_str(&p, PROJECT, "status") != Some("archived") {
+        return Err(conflict(
+            &id,
+            "closed",
+            "not archived",
+            "archive the project first; only an archived project is closed",
+        ));
+    }
+    let legacy = attr_str(&p, PROJECT, "status").is_some_and(|v| !v.is_empty())
+        || attr(&p, PROJECT, "removal").is_some()
+        || !all_ends(clerk.as_ref(), &id, "projectManager")?.is_empty()
+        || !all_ends(clerk.as_ref(), &id, "projectMembers")?.is_empty();
+    if legacy {
+        return Err(error(
+            "projects.not_converted",
+            "a project an earlier build left in its old form is not closed: frozen, it would keep that form",
+            json!({ "id": id }),
+            "close it once the module has converted it to parties and state types",
+        ));
+    }
+    apply(
+        clerk.as_ref(),
+        params,
+        &id,
+        vec![json!({ "op": "freeze", "id": id })],
+    )?;
+    let mut out = answer(&id, &st, true);
+    out["closed"] = json!(true);
+    Ok(out)
+}
+
+/// The module's types whose freezing `guardFreeze` sees: the project, its parts, the roles.
+pub(crate) const FREEZE_GUARDED: [&str; 7] = [
+    PROJECT,
+    STEP,
+    DEPENDENCY,
+    PARTY,
+    FOLDER,
+    FOLDER_ACCESS,
+    ROLE_KIND,
+];
+
+/// Hook `guardFreeze` (phase `before`, on `freeze` of the module's types; the kernel runs it for
+/// the object named, not for the parts frozen with it, and only for a writer who may freeze it):
+/// - a project is frozen only by `closeProject`, which acts as the clerk (`projects.use_operation`);
+/// - a party, step, dependency, folder or folder entry only with its project
+///   (`projects.freeze_with_project`);
+/// - a role of the catalog never (`projects.role_frozen`).
+pub fn guard_freeze(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let t = params["type"].as_str().unwrap_or("");
+    let id = hook_id(params)?;
+    match t {
+        PROJECT => {
+            if host.me() == host.clerk()?.me() {
+                return Ok(json!({}));
+            }
+            Err(error(
+                "projects.use_operation",
+                "a project is frozen only by closing it",
+                json!({ "id": id, "operation": "projects:closeProject" }),
+                "archive the project and close it with closeProject",
+            ))
+        }
+        ROLE_KIND => Err(error(
+            "projects.role_frozen",
+            "a role of the catalog is never frozen",
+            json!({ "id": id }),
+            "leave the role as it is; closed projects keep their parties' roles",
+        )),
+        _ if FREEZE_GUARDED.contains(&t) => Err(error(
+            "projects.freeze_with_project",
+            "a part of a project is frozen only with its project",
+            json!({ "id": id, "type": t }),
+            "close the project with closeProject",
+        )),
+        _ => Ok(json!({})),
+    }
 }
 
 /// Hook `guardState` (phase `before`, on `create` and `delete` of `OnHold`, `Cancelled`,

@@ -37,6 +37,7 @@ check those writes exactly as they check a plain order. The module's two account
 | `holdProject`, `cancelProject`, `archiveProject` | the caller | `guardState` |
 | `resumeProject` | the caller; on an archived project the clerk; `humanOnly` | `guardState`; on an archived project the operation first (manager or `projects:admin`) |
 | `reopenProject` | the clerk; `humanOnly` | the operation (manager or `projects:admin`) |
+| `closeProject` | the clerk freezes the project; `humanOnly` | the operation (manager or `projects:admin`, archived, not in the form of an earlier build); `guardFreeze` lets only the clerk freeze a project |
 | `handOverProject` | the caller | the operation (write on the project); `settleAccess` (who may name the manager), `checkParties` |
 | `removeStep`, `removeFolder`, `repairAccess` | `projects:system`, `humanOnly` | the operation |
 | `projectState` | reads only (data source) | the kernel (read on the project) |
@@ -49,6 +50,9 @@ The clerk acts in three places, each for a reason the kernel sets:
   would let a manager put a step of one project into another project's room. So `fileItem` stays
   the rule for filing, and `moveStep` places the step before the caller relinks it (linking a part
   to a whole it does not lie with yet needs `place` there).
+- **Closing** (`closeProject`). No profile of people holds `freeze`, and the block of an archived
+  project stops its manager anyway. The operation checks the caller as for reopening, then the
+  clerk freezes the project; the hook `guardFreeze` refuses a freeze of a project by anyone else.
 - **Archived projects** (`reopenProject`, `resumeProject`). The block of an archived project stops
   every participant, its manager included, from writing, creating and deleting, the state types
   included. The operations check that the caller manages the project (a member of its group
@@ -79,8 +83,9 @@ kernel wants `place` in the new project room for it, which only the clerk holds
 ([hooks.md](hooks.md#who-may-appoint)).
 
 **Agents.** No operation asks whether the caller is a person, except the five marked `humanOnly`
-(`removeStep`, `removeFolder`, `repairAccess`, `reopenProject`, `resumeProject`; the kernel answers
-`operation.human_only` for agents, drones and carriers). `reopenProject` and `resumeProject` are
+(`removeStep`, `removeFolder`, `repairAccess`, `reopenProject`, `resumeProject`, `closeProject`;
+the kernel answers `operation.human_only` for agents, drones and carriers). `closeProject` is among
+them because closing cannot be undone. `reopenProject` and `resumeProject` are
 among them because, through the clerk, they end the block of an archived project, and the kernel
 keeps invited agents only from creating rights, not from ending a block. Taking `Archived` off by
 a plain order stays open to whoever holds `delete` on it there, an invited agent with a copy of
@@ -162,6 +167,7 @@ rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked
 | `cancelProject` | `project`; optional `reason` | as `holdProject` | attaches `Cancelled` and ends a hold; refused for an archived project | `project`, `states`, `changed` |
 | `archiveProject` | `project`; optional `reason` | as `holdProject` | attaches `Archived`; `settleAccess` sets the block and hangs the project room below `projects/archive` | `project`, `states`, `changed` |
 | `reopenProject` | `project` | as `holdProject`, checked by the operation | takes an archived project out of the archive, see [below](#reopenproject) | `project`, `states`, `changed`, `reopened` |
+| `closeProject` | `project`; optional `expectVersions` (the project) | as `holdProject`, checked by the operation; the project archived | freezes the project for good with its parts, see [below](#closeproject) | `project`, `states`, `changed`, `closed` |
 | `handOverProject` | `project`, `to` (an account or group the caller reads); optional `expectVersions` (the project) | write on the project; `settleAccess` checks who may name the manager (membership in the project's group `manager`, also through groups, or `projects:admin`). An archived project only an administrator of projects hands over: the block stops its manager | the manager party names `to` instead (linked in the caller's own order; `settleAccess` then ends the earlier `who`; created where the project has none); the deprecated `projectManager` is unlinked and the party's default mark ends. Refused with `projects.party_needs_account` for anything but an account or group | `project`, `manager`, `party` |
 | `removeFolder` | `id`; optional `moveContent` (boolean), `expectVersions` (the folder) | membership in the project's group `manager` (also through groups) or `projects:admin`; not while the project is archived | refuses a folder with subfolders or with content in its room (`projects.folder_not_empty`); with `moveContent` what lies only in the folder moves to the project's room "General" in the same order, where more roles may see it, and what lies elsewhere too only leaves the folder. Then, in one order, the folder's parties are emptied and deleted, the groups in its room deleted, the folder (with its entries) and its room deleted | `folder`, `project`, `moved` |
 | `projectState` | `project` | read on the project | data source: computes `progress()` and `state()`, see [below](#projectstate) | `project`, `progress`, `state`, `states`, `needsRepair` |
@@ -455,6 +461,35 @@ On hold and cancelled stay. A project that is not archived stays as it is: the a
 `reopened: false`. A `status`, which earlier builds took, is refused with `projects.bad_params`:
 the progress follows from the steps.
 
+## `closeProject`
+
+Closes an archived project for good. After checking that the caller manages the project or
+administers projects, the clerk freezes it; the kernel freezes its parts with it (parties, steps,
+dependencies, folders and their entries) at the end of the order. Then:
+
+- the project's links at its own data ends (parties' `who` and `role`, `attachments`, rooms, who
+  attached a state type) show the state of that moment; the kernel lists them pinned to the
+  version that froze the project;
+- nothing attaches a type to the project or takes one off: it stays archived, and takes no
+  `NeedsRepair`. `reopenProject`, `resumeProject` (on a closed project on hold) and `fileItem` (to
+  the project or one of its steps) answer `projects.closed`; every other change to the project or
+  a part the kernel refuses with `object.frozen`;
+- placements and rooms stay free: the project can be filed elsewhere, and its rooms, groups and
+  memberships stay as they are (access ends through the groups);
+- work goes on in a copy.
+
+Refused with `projects.state_conflict` for a project that is not archived, and with
+`projects.not_converted` for a project an earlier build left in its old form (a deprecated
+`status`, `projectManager` or `projectMembers`, or a removal begun): frozen, it would keep that form.
+While `NeedsRepair` or another type marking work still to do hangs at the project or a part, the
+kernel refuses with `object.no_freeze`; finish the work, then close. A type of another module
+attached to the project that the clerk holds no `freeze` on makes the kernel refuse with
+`rights.denied`. A closed project stays as it is: the answer has `changed: false`.
+
+Known limits on this kernel: an account, group or item a closed project points to at a data end
+(a party's `who`, an `attachments` entry) cannot be deleted any more (`object.frozen`), and
+`repairAccess` cannot rebuild links of the project itself (a missing room) once it is closed.
+
 ## `projectState`
 
 A data source (it writes nothing, whoever calls it): computes, in the caller's identity, for one
@@ -543,7 +578,11 @@ Every error carries a `hint` in English with the next step.
 | `projects.has_frozen_items` | 409 | `removeStep`: frozen items are attached through `concerns` to the step; `params.items` (at most 50, each `{id, holder}`), `params.total`, `params.complete` (whether every holder was checked; with `false`, `total` counts only what was found so far) |
 | `projects.group_missing` | 409 | a new step, or a step moved there, cannot join its project's group `participants`, because the group is missing; `params.project`, `params.group` (its name). An administrator runs `repairAccess` for the project; if that reports a decoy group of the same name, the tenant administrator removes or renames the decoy first, which `repairAccess` cannot do |
 | `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are archived, not deleted |
-| `projects.state_conflict` | 409 | `OnHold` for a cancelled or archived project, `Cancelled` for an archived one or (attached directly) one on hold; `params.state` names the state present, `params.wanted` the change |
+| `projects.state_conflict` | 409 | `OnHold` for a cancelled or archived project, `Cancelled` for an archived one or (attached directly) one on hold, `closeProject` for a project that is not archived; `params.state` names the state present, `params.wanted` the change |
+| `projects.closed` | 409 | `reopenProject`, `resumeProject` or `fileItem` on a closed (frozen) project or a step of one: work goes on in a copy |
+| `projects.not_converted` | 409 | `closeProject` for a project an earlier build left in its old form (deprecated `status`, `projectManager`, `projectMembers` or a removal begun) |
+| `projects.freeze_with_project` | 409 | a freeze of a party, step, dependency, folder or entry on its own: they freeze only with their project (`closeProject`) |
+| `projects.role_frozen` | 409 | a freeze of a role of the catalog |
 | `projects.cancel_final` | 409 | `Cancelled` taken off, or a deprecated `status` `cancelled` cleared, by anyone: a cancelled project goes on in a copy |
 | `projects.status_deprecated` | 409 | a value written to the deprecated `status` of a project by anyone but the module's account: attach a state type or use the operations |
 | `projects.state_on_create` | 409 | a new object given a state type or `NeedsRepair` at once: create the project, then attach |
@@ -553,7 +592,7 @@ Every error carries a `hint` in English with the next step.
 | `projects.party_filled` | 409 | a delete of a party that still names someone in a role with access, or such a party unlinked from its project or linked to another one: unlink `who` first, in the same order |
 | `projects.role_in_use` | 409 | the access of a role changed, or the role deleted, while a party has the role |
 | `projects.module_role` | 409 | the key, access, cardinality or minimum of one of the module's roles changed, or such a role deleted, by anyone but the module's account |
-| `projects.use_operation` | 409 | a plain delete of a step while its group `lead` exists, or of a folder that has its room; `params.operation` names `projects:removeStep` or `projects:removeFolder` |
+| `projects.use_operation` | 409 | a plain delete of a step while its group `lead` exists, or of a folder that has its room, or a plain freeze of a project; `params.operation` names `projects:removeStep`, `projects:removeFolder` or `projects:closeProject` |
 | `projects.folder_not_empty` | 409 | `removeFolder`: the folder has subfolders, or content in its room without `moveContent`; `params.subfolders`, `params.content` |
 | `projects.folder_moves` | 409 | a folder unlinked from its project or linked to another, or an entry linked to another folder |
 | `projects.entry_linked` | 409 | a delete of an entry still linked to its folder: unlink `accessFolder` first, in the same order |
@@ -572,9 +611,9 @@ Every error carries a `hint` in English with the next step.
 `projects.not_permitted` answers with 404, like the kernel does for objects the caller may not
 read, so the answer does not reveal whether the object exists.
 
-An agent or drone calling one of the five operations that run only on a person's own request
-(`removeStep`, `removeFolder`, `repairAccess`, `reopenProject`, `resumeProject`) gets the kernel's
-`operation.human_only`.
+An agent or drone calling one of the six operations that run only on a person's own request
+(`removeStep`, `removeFolder`, `repairAccess`, `reopenProject`, `resumeProject`, `closeProject`)
+gets the kernel's `operation.human_only`.
 
 ## Limits
 

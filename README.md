@@ -69,6 +69,10 @@ German and English (`de`, `en`).
   `clerk`, which never grants, places filed items and moved steps and takes a state type off an
   archived project for the operations. Agents in a project's roles use the other operations like
   people; who attached a state type is linked by the module.
+- Closing: `closeProject` freezes an archived project for good, with its parties, steps,
+  dependencies and folders; its links show the state of that moment, and work goes on in a copy.
+  Nothing else freezes the module's objects: project, step and dependency no longer carry
+  `@noFreeze`, only `NeedsRepair` does, and a project is not closed while it needs repair.
 
 ### Changes in 0.5.0
 

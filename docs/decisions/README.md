@@ -30,3 +30,4 @@ the kernel's [decisions](https://github.com/i3cm-org/i3cm-base/tree/main/docs/de
 | [0018](0018-parties-and-a-catalog-of-roles-replace-the-member-links.md) | Parties and a catalog of roles replace the member links | accepted, partly built |
 | [0019](0019-folders-have-rooms-beside-the-project-room.md) | Folders have rooms beside the project room, with plus rights only | accepted, partly built |
 | [0020](0020-rights-from-profiles-and-rooms-operations-are-comfort.md) | Rights come from profiles and rooms; operations are comfort | accepted, partly built |
+| [0021](0021-projects-are-frozen-only-when-closed.md) | Projects are frozen only when they are closed | accepted |

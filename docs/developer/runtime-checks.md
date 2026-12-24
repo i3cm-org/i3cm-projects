@@ -154,8 +154,8 @@ Each case is: action → expected. "Plain order" means not through an operation.
   each time. An agent invited by `owner` links `outsider` at `P.projectMembers` in a plain order →
   refused by the hook with `grant.reserved`; `outsider` is no member. `addDependency` and
   `fileItem` work for an agent with enough rights. From 0.6.0 only `removeStep`, `removeFolder`,
-  `repairAccess`, `reopenProject` and `resumeProject` answer `operation.human_only`; see C99 to
-  C104.
+  `repairAccess`, `reopenProject`, `resumeProject` and `closeProject` answer
+  `operation.human_only`; see C99 to C108.
 - C5. `owner` calls `addStep` with lead `lead1` → step room, read room, group `lead` with `lead1`,
   `lead` in `participants`; the step lies in the project room and the step room. `mem` gets
   `projects.not_permitted`.
@@ -558,10 +558,36 @@ count as refused.
 - C104. Handing over in one order. `owner` links `second` at `who` of P's manager party by a plain
   order → `second` manages P, `owner` no longer, one order; the kernel takes the second `who`
   within the order (cardinality counted at its end). `owner` unlinking itself first and then linking
-  `second` → `rights.denied` (`owner` lost write on the party with its membership; the hook's
-  `projects.not_permitted` only if the kernel still lets the write through). `owner` handing over
+  `second` → `rights.denied` (`owner` lost write on the party with its membership); else it goes
+  through (empty manager group). `owner` handing over
   an archived P → `projects.not_permitted` from the operation (no write, the block); by plain order
   `rights.denied`; `padmin` → works.
+
+### Closing projects (0.6.0)
+
+The unit tests freeze in a stand-in of the kernel; these checks confirm closing
+([decision 0021](../decisions/0021-projects-are-frozen-only-when-closed.md)). P2 as P, with two
+steps, a dependency, a folder with an entry, and `ann` as a member, archived.
+
+- C105. `owner` calls `closeProject` on P2 → `{changed: true, closed: true}`; `projectState` →
+  `closed`. `GET /v1/objects/{P2}` → `frozen: true`; each party, step, dependency, folder and entry
+  → `frozen: true`; the project room, groups and memberships are not frozen.
+  `GET /v1/objects/{P2}/ends/parties` lists the parties with `at` (pinned). Calling again →
+  `changed: false`. `closeProject` on an open project → `projects.state_conflict`; by `mem` →
+  `projects.not_permitted`; by `bot` → `operation.human_only`.
+- C106. After C105: `padmin` calls `reopenProject` → `projects.closed`; `fileItem` to P2 or its
+  step → `projects.closed`; `addStep` → refused (`object.frozen`, or a module error before it);
+  `handOverProject` → `object.frozen`; taking `Archived` off by a plain order (`tadmin`) →
+  `object.frozen`; attaching `NeedsRepair` → `object.frozen`. Moving P2's room or placing P2 in
+  another room of `projects` → works (placements stay free). Deleting `ann`'s account → refused
+  (`object.frozen`: a party points to it; known limit).
+- C107. A freeze by plain order: `tadmin` (holding `*` through `base:admin`) freezes P (archived, not
+  closed) → `projects.use_operation`; a step of P → `projects.freeze_with_project`; the role
+  `projects:member` → `projects.role_frozen`. Nothing is frozen afterwards.
+- C108. Work still to do: P3 archived with `NeedsRepair` attached; `closeProject` →
+  `object.no_freeze` (`params.type` `projects:NeedsRepair`); after detaching it → works. A 0.5.0
+  project with a deprecated `status`, archived → `projects.not_converted`. `repairAccess` on P2 →
+  works and changes no link of P2 (report what it counts).
 
 ### Package and user interface
 

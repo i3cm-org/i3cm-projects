@@ -870,10 +870,19 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
     // of the group `manager`, and with it its rights at the project, at once. So the new `who` is
     // linked last, and `settleAccess` ends the old one as the module's account once it has checked
     // that the caller may name the manager (a party names one `who`; linking another replaces it).
-    let legacy: Vec<Value> = all_ends(sys, project, "projectManager")?
+    // The deprecated `projectManager`: entries that name someone else go before the new `who` is
+    // linked, while the caller still writes as manager; an entry naming the caller goes last, as
+    // the caller may manage through it until then.
+    let me = host.me();
+    let (mine, others): (Vec<String>, Vec<String>) = all_ends(sys, project, "projectManager")?
         .into_iter()
-        .map(|w| json!({ "op": "unlink", "id": project, "end": "projectManager", "target": w }))
-        .collect();
+        .partition(|w| *w == me);
+    let unlink_legacy = |ws: Vec<String>| -> Vec<Value> {
+        ws.into_iter()
+            .map(|w| json!({ "op": "unlink", "id": project, "end": "projectManager", "target": w }))
+            .collect()
+    };
+    let (legacy_first, legacy_last) = (unlink_legacy(others), unlink_legacy(mine));
     let party = match parties(sys, project)?
         .into_iter()
         .find(|(_, r, _)| r.as_deref() == Some(role.as_str()))
@@ -882,11 +891,11 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
             ops.push(
                 json!({ "op": "update", "id": id, "types": { PARTY: { "byDefault": null } } }),
             );
+            ops.extend(legacy_first);
             if who.as_deref() != Some(to) {
                 ops.push(json!({ "op": "link", "reference": "projects:Party.who", "from": id, "to": to }));
             }
-            // the deprecated manager last: a caller who manages through it keeps that until then
-            ops.extend(legacy);
+            ops.extend(legacy_last);
             id
         }
         None => {
@@ -899,11 +908,11 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
             ops.push(
                 json!({ "op": "link", "reference": "projects:Party.role", "from": x, "to": role }),
             );
+            ops.extend(legacy_first);
             ops.push(
                 json!({ "op": "link", "reference": "projects:Party.who", "from": x, "to": to }),
             );
-            // the deprecated manager goes last: the caller manages through it until then
-            ops.extend(legacy);
+            ops.extend(legacy_last);
             x
         }
     };

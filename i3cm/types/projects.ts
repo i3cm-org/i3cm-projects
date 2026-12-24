@@ -9,10 +9,11 @@ import { Carrier, Room } from "@i3cm/base";
  * (`Party`); access comes from groups in the project room, one per role with access, that the
  * module keeps in step with the parties.
  * Its state is a set of types attached to it: `OnHold`, `Cancelled`, `Archived`.
- * Not frozen: a plan is a living record; an archived project is kept instead.
+ * Frozen only when it is closed (closeProject): an archived project frozen for good with its
+ * parties, steps, dependencies and folders. Its links then show the state of that moment; nothing
+ * is attached to it any more. Work goes on in a copy.
  */
 @ns("projects")
-@noFreeze
 export class Project {
   @indexed name!: string;
   description?: Text<"MD">;
@@ -65,10 +66,9 @@ export class Project {
  * milestone is a step with `milestone` set and `start` equal to `finish`. The person or group
  * leading the step (`stepLead`) writes the step and what lies in its room. The step room is a
  * child of the project room, its read room a child of the project's read room. Part of its
- * project: deleted with it.
+ * project: deleted with it, frozen with it when the project is closed.
  */
 @ns("projects")
-@noFreeze
 export class Step {
   @indexed name!: string;
   description?: Text<"MD">;
@@ -92,10 +92,10 @@ export class Step {
  * A dependency between two steps of the same project: the successor starts at the earliest on the
  * day after the predecessor finishes, plus `lag` days (negative for an overlap). This date rule is
  * not checked while one of the two steps is cancelled; the other rules still hold: same project, no
- * second dependency between the same steps, no cycle. Part of its successor: deleted with it.
+ * second dependency between the same steps, no cycle. Part of its successor: deleted with it,
+ * frozen with it.
  */
 @ns("projects")
-@noFreeze
 export class Dependency {
   @partOf successor!: Ref<Step, "predecessorLinks">;
   predecessor!: Ref<Step, "successorLinks">;
@@ -148,7 +148,8 @@ export class Archived {
 
 /**
  * A project that needs repair, work still to do: attached and taken off by an administrator of
- * projects or by the module's account. The project is not frozen while it is attached.
+ * projects or by the module's account. The project is not frozen (closed) while it is attached,
+ * and a closed project takes it no more.
  */
 @ns("projects")
 @requires(Project)

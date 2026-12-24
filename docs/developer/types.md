@@ -8,8 +8,13 @@ re-exports them, so other modules can declare references to them. How types,
 references and decorators work in general is in the kernel's
 [types.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/developer/types.md).
 
-Project, step and dependency carry `@noFreeze`: a plan is a living record. A project that is closed
-and kept is archived (`Archived` attached) instead of being frozen.
+Nothing freezes a project, its parties, steps, dependencies or folders while the project lives: a
+plan is a living record, and a finished project is archived (`Archived` attached). An archived
+project can then be closed for good with `closeProject`: the module's account `clerk` freezes it,
+and the kernel freezes its parts with it ([operations.md](operations.md#closeproject)). The hook
+`guardFreeze` refuses every other freeze of the module's types; roles of the catalog are never
+frozen. Up to 0.5.x project, step and dependency carried `@noFreeze`; from 0.6.0 only
+`NeedsRepair` does, as work still to do: a project is not closed while it hangs there.
 
 ## `projects:Project`
 

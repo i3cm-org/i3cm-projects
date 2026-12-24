@@ -186,6 +186,9 @@ struct State {
     rooms_cap: Option<usize>,
     /// Most objects one page of `room_children` holds, whatever the limit asked (the kernel: 500).
     objects_cap: Option<usize>,
+    /// Whether the caller holds `freeze` on the module's types (as `base:admin` does); no profile of
+    /// the module gives it to people.
+    may_freeze: bool,
 }
 
 impl State {
@@ -528,6 +531,63 @@ impl Fake {
         }
     }
 
+    /// The object's parts, at every level below it.
+    fn parts_of(&self, id: &str) -> Vec<String> {
+        let o = self.obj(id);
+        let mut out = vec![];
+        for end in &o.parts {
+            for p in o.refs.get(end).cloned().unwrap_or_default() {
+                if self.exists(&p) {
+                    out.extend(self.parts_of(&p));
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    /// As the kernel: a frozen object refuses writing its data; deleting it, a whole with a frozen
+    /// part, or an object a frozen object points to through one of its data ends.
+    fn refuse_frozen_delete(&self, id: &str) -> Result<(), String> {
+        let frozen = |x: &str| -> Result<(), String> {
+            if self.exists(x) && self.obj(x).frozen {
+                return Err(kernel_error("object.frozen", json!({ "id": x })));
+            }
+            Ok(())
+        };
+        frozen(id)?;
+        for p in self.parts_of(id) {
+            frozen(&p)?;
+        }
+        let st = self.state.borrow();
+        for (holder, o) in st.objects.iter().filter(|(_, o)| o.frozen) {
+            for (end, ids) in &o.refs {
+                let datum = target_end(o, end).is_some() || o.parts.contains(end);
+                if datum && ids.iter().any(|x| x == id) {
+                    return Err(kernel_error("object.frozen", json!({ "id": holder })));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A link or unlink between `id` (at its end `end`) and `other`, refused where a frozen object
+    /// holds the link as its data: the holder of a reference, and for a part both ends.
+    fn refuse_frozen_link(&self, id: &str, end: &str, other: &str) -> Result<(), String> {
+        let (o, t) = (self.obj(id), self.obj(other));
+        // (holder, whole of a part or nobody): `id` holds the end, or `other` does
+        let (holder, whole) = match target_end(&o, end) {
+            Some(te) => (id, t.parts.contains(te).then_some(other)),
+            None => (other, o.parts.contains(end).then_some(id)),
+        };
+        for x in std::iter::once(holder).chain(whole) {
+            if self.obj(x).frozen {
+                return Err(kernel_error("object.frozen", json!({ "id": x })));
+            }
+        }
+        Ok(())
+    }
+
     fn delete(&self, id: &str) {
         let Some(o) = self.state.borrow().objects.get(id).cloned() else {
             return;
@@ -724,6 +784,7 @@ impl Handle<'_> {
                 }
             }
             "detach" => [ON_HOLD, ARCHIVED].contains(&op["type"].as_str().unwrap_or("")),
+            "freeze" => self.fake.exists(id) && self.fake.obj(id).has(PROJECT),
             "update" => op["types"]
                 .as_object()
                 .is_some_and(|m| m.keys().all(|k| k == PROJECT)),
@@ -816,11 +877,20 @@ impl Handle<'_> {
                     resolve(created, op["from"].as_str().unwrap()),
                     resolve(created, op["to"].as_str().unwrap()),
                 );
+                // the holder's end is data, for a part the whole's end as well
+                let (_, _, part) = reference(op["reference"].as_str().unwrap());
+                if self.fake.obj(&from).frozen {
+                    return Err(kernel_error("object.frozen", json!({ "id": from })));
+                }
+                if part && self.fake.obj(&to).frozen {
+                    return Err(kernel_error("object.frozen", json!({ "id": to })));
+                }
                 self.fake
                     .link(op["reference"].as_str().unwrap(), &from, &to);
             }
             "unlink" => {
                 let (id, end, target) = (s("id").unwrap(), s("end").unwrap(), s("target").unwrap());
+                self.fake.refuse_frozen_link(&id, &end, &target)?;
                 self.fake.unlink(&id, &end, &target);
                 // a part that would then lie in no room refuses the order
                 if !self.fake.obj(&id).is_room() && self.fake.placed(&id).is_empty() {
@@ -837,6 +907,9 @@ impl Handle<'_> {
                 }
                 let mut st = self.fake.state.borrow_mut();
                 let o = st.objects.get_mut(&id).ok_or_else(|| not_found(&id))?;
+                if o.frozen {
+                    return Err(kernel_error("object.frozen", json!({ "id": id })));
+                }
                 for (t, vals) in op["types"].as_object().unwrap() {
                     let part = o.attrs.entry(t.clone()).or_default();
                     for (k, v) in vals.as_object().unwrap() {
@@ -930,6 +1003,9 @@ impl Handle<'_> {
                         ));
                     }
                 }
+                if self.fake.exists(&id) {
+                    self.fake.refuse_frozen_delete(&id)?;
+                }
                 if self.fake.exists(&id) && self.fake.obj(&id).is_room() {
                     // groups, memberships and assignments end with their room
                     let access: Vec<String> = self
@@ -969,6 +1045,33 @@ impl Handle<'_> {
                 // the operation itself counts as its write
                 if existed {
                     self.fake.state.borrow_mut().cascade -= 1;
+                }
+            }
+            "freeze" => {
+                let id = s("id").unwrap();
+                if !self.fake.exists(&id) {
+                    return Err(not_found(&id));
+                }
+                // the clerk passed `clerk_may`; `system` holds no `freeze`, people only as `base:admin`
+                if !self.clerk && (self.carrier || !self.fake.state.borrow().may_freeze) {
+                    return Err(kernel_error(
+                        "rights.denied",
+                        json!({ "id": id, "art": "freeze" }),
+                    ));
+                }
+                // work still to do (`@noFreeze`) at the object or a part holds it open
+                let all: Vec<String> = std::iter::once(id.clone())
+                    .chain(self.fake.parts_of(&id))
+                    .collect();
+                if let Some(x) = all.iter().find(|x| self.fake.obj(x).has(NEEDS_REPAIR)) {
+                    return Err(kernel_error(
+                        "object.no_freeze",
+                        json!({ "type": NEEDS_REPAIR, "id": x, "whole": id }),
+                    ));
+                }
+                let mut st = self.fake.state.borrow_mut();
+                for x in all {
+                    st.objects.get_mut(&x).unwrap().frozen = true;
                 }
             }
             other => panic!("unknown op {other}"),
@@ -1018,6 +1121,23 @@ impl Handle<'_> {
         };
         let guarded = |t: &str| STATE_TYPES_ALL.contains(&t);
         match op["op"].as_str()? {
+            // as the kernel: only for a writer who may freeze, for the object named
+            "freeze" => {
+                let id = op["id"].as_str()?;
+                let o = self.fake.state.borrow().objects.get(id)?.clone();
+                let may = if self.clerk {
+                    o.has(PROJECT)
+                } else {
+                    !self.carrier && self.fake.state.borrow().may_freeze
+                };
+                let t = state::FREEZE_GUARDED.into_iter().find(|t| o.has(t))?;
+                may.then(|| {
+                    (
+                        "guardFreeze",
+                        json!({ "phase": "before", "on": "freeze", "type": t, "id": id, "op": op }),
+                    )
+                })
+            }
             "delete" => {
                 let id = op["id"].as_str()?;
                 let o = self.fake.state.borrow().objects.get(id)?.clone();
@@ -7683,6 +7803,7 @@ fn operations_ask_only_for_the_carriers_they_declare() {
         ("archiveProject", &[]),
         ("resumeProject", &["clerk"]),
         ("reopenProject", &["clerk"]),
+        ("closeProject", &["clerk"]),
         ("handOverProject", &["clerk"]),
         ("fileItem", &["clerk"]),
         ("moveStep", &["clerk"]),
@@ -7703,6 +7824,9 @@ fn operations_ask_only_for_the_carriers_they_declare() {
             .to_string();
         if *name == "resumeProject" || *name == "reopenProject" {
             op(&f, "holdProject", json!({ "project": p })).unwrap();
+            op(&f, "archiveProject", json!({ "project": p })).unwrap();
+        }
+        if *name == "closeProject" {
             op(&f, "archiveProject", json!({ "project": p })).unwrap();
         }
         let params = match *name {
@@ -7790,4 +7914,259 @@ fn the_clerk_takes_off_and_updates_only_in_reopen_and_resume() {
             }
         }
     }
+}
+
+// ---------- closing: an archived project frozen for good ----------
+
+/// Every freeze written so far, as (who wrote it, the object).
+fn freezes(f: &Fake) -> Vec<(&'static str, String)> {
+    f.state
+        .borrow()
+        .writes
+        .iter()
+        .flat_map(|(who, _, ops)| {
+            let list = if ops.is_object() { &ops["ops"] } else { ops };
+            list.as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|o| o["op"] == "freeze")
+                .map(move |o| (*who, o["id"].as_str().unwrap().to_string()))
+        })
+        .collect()
+}
+
+/// A project with two steps, a dependency, parties and a folder with an entry, archived.
+fn closable(f: &Fake) -> (String, Vec<String>) {
+    let (p, s) = built(f);
+    let t = op(
+        f,
+        "addStep",
+        json!({ "project": p, "name": "Test", "start": "2026-12-06", "finish": "2026-12-08" }),
+    )
+    .unwrap()["step"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let d = op(
+        f,
+        "addDependency",
+        json!({ "predecessor": s, "successor": t }),
+    )
+    .unwrap()["dependency"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let costs = folder(f, &p, "Costs", None);
+    let member = role_of(f, KEY_MEMBER);
+    let e = entry(f, &costs, &member, "none").unwrap();
+    op(f, "archiveProject", json!({ "project": p })).unwrap();
+    let mut parts = vec![s, t, d, costs, e];
+    parts.extend(f.refs(&p, "parties"));
+    (p, parts)
+}
+
+#[test]
+fn close_project_freezes_project_parties_steps_dependencies_folders() {
+    let f = Fake::new();
+    let (p, parts) = closable(&f);
+    assert!(
+        parts.len() >= 7,
+        "steps, dependency, folder, entry, parties: {parts:?}"
+    );
+    let out = op(&f, "closeProject", json!({ "project": p })).unwrap();
+    assert_eq!(out["closed"], json!(true));
+    assert_eq!(out["changed"], json!(true));
+    assert!(f.obj(&p).frozen);
+    for x in &parts {
+        assert!(f.obj(x).frozen, "{x} is frozen with the project");
+    }
+    // the clerk froze the project, nothing else; rooms and groups stay alive
+    assert_eq!(freezes(&f), vec![("clerk", p.clone())]);
+    let room = f.refs(&p, "room")[0].clone();
+    assert!(!f.obj(&room).frozen);
+    assert!(!f.obj(&f.find(&p, "manager").unwrap()).frozen);
+    // the state says so; closing again changes nothing
+    assert_eq!(
+        op(&f, "projectState", json!({ "project": p })).unwrap()["state"],
+        json!("closed")
+    );
+    let again = op(&f, "closeProject", json!({ "project": p })).unwrap();
+    assert_eq!(again["changed"], json!(false));
+    assert_eq!(freezes(&f).len(), 1);
+    // a closed project can still be filed elsewhere: placements stay free
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    sys.order(&json!([{ "op": "place", "id": p, "room": "room-archive" }]))
+        .unwrap();
+}
+
+#[test]
+fn close_project_only_when_archived() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.state_conflict");
+    assert!(!f.obj(&p).frozen);
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    // only the manager or an administrator of projects
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    f.state.borrow_mut().caller_as = None;
+    assert!(freezes(&f).is_empty());
+    // a project an earlier build left in its old form stays open: frozen, it would keep that form
+    let f = Fake::new();
+    let (p, _) = built_legacy(&f);
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_converted");
+    assert!(freezes(&f).is_empty());
+}
+
+#[test]
+fn frozen_project_takes_no_needs_repair() {
+    // work still to do holds the project open
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap();
+    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "object.no_freeze");
+    assert!(!f.obj(&p).frozen);
+    // once closed, nothing is attached: no NeedsRepair
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    let caller = f.caller();
+    let s = caller.system().unwrap();
+    let e = s.order(&attach(NEEDS_REPAIR, &p)).unwrap_err();
+    assert_eq!(error_id(&e), "object.frozen");
+    // nor taken off, even by the module's account
+    let e = s.order(&detach(ARCHIVED, &p)).unwrap_err();
+    assert_eq!(error_id(&e), "object.frozen");
+}
+
+#[test]
+fn a_closed_project_refuses_reopening_and_further_work() {
+    let f = Fake::new();
+    let (p, parts) = closable(&f);
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    f.admin();
+    let e = op(&f, "reopenProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.closed");
+    f.put("doc1", obj(DOCUMENT, "room-root", json!({})));
+    for target in [&p, &parts[0]] {
+        let e = op(&f, "fileItem", json!({ "item": "doc1", "target": target })).unwrap_err();
+        assert_eq!(error_id(&e), "projects.closed");
+    }
+    // everything else the kernel refuses
+    let steps = f.refs(&p, "steps");
+    assert!(
+        op(
+            &f,
+            "addStep",
+            json!({ "project": p, "name": "Late", "start": "2026-12-10", "finish": "2026-12-11" }),
+        )
+        .is_err()
+    );
+    assert_eq!(f.refs(&p, "steps"), steps);
+    let e = op(&f, "handOverProject", json!({ "project": p, "to": "lee" })).unwrap_err();
+    assert_eq!(error_id(&e), "object.frozen");
+    // nobody deletes what a closed project points to at its data ends: a party's `who`
+    let e = f
+        .caller()
+        .system()
+        .unwrap()
+        .order(&json!([{ "op": "delete", "id": "ann" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "object.frozen");
+}
+
+#[test]
+fn a_closed_project_on_hold_is_not_resumed() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    let e = op(&f, "resumeProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.closed");
+    assert_eq!(state_types(&f, &p), vec![ON_HOLD, ARCHIVED]);
+}
+
+#[test]
+fn only_close_project_freezes_and_parts_never_alone() {
+    // whoever holds `freeze` (an administrator of the tenant) meets guardFreeze
+    let f = Fake::new();
+    let (p, parts) = closable(&f);
+    f.state.borrow_mut().may_freeze = true;
+    let caller = f.caller();
+    let e = caller
+        .order(&json!([{ "op": "freeze", "id": p }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.use_operation");
+    for x in &parts {
+        let e = caller
+            .order(&json!([{ "op": "freeze", "id": x }]))
+            .unwrap_err();
+        assert_eq!(error_id(&e), "projects.freeze_with_project", "{x}");
+    }
+    let role = role_of(&f, KEY_MEMBER);
+    let e = caller
+        .order(&json!([{ "op": "freeze", "id": role }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.role_frozen");
+    assert!(parts.iter().chain([&p, &role]).all(|x| !f.obj(x).frozen));
+    // the module's granting account holds no `freeze`
+    let e = caller
+        .system()
+        .unwrap()
+        .order(&json!([{ "op": "freeze", "id": p }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "rights.denied");
+}
+
+#[test]
+fn hand_over_unlinks_a_deprecated_manager_of_someone_else_first_and_the_callers_last() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.put("kim", obj("base:PersonAccount", "room-root", json!({})));
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    sys.order(&json!([
+        { "op": "link", "reference": "projects:Project.projectManager", "from": p, "to": "kim" },
+        { "op": "link", "reference": "projects:Project.projectManager", "from": p, "to": "me" },
+    ]))
+    .unwrap();
+    f.forget_writes();
+    op(&f, "handOverProject", json!({ "project": p, "to": "lee" })).unwrap();
+    let ops = f
+        .state
+        .borrow()
+        .writes
+        .iter()
+        .find(|(who, d, _)| *who == "caller" && *d == 0)
+        .map(|(_, _, o)| o.clone())
+        .unwrap();
+    let list = if ops.is_object() {
+        ops["ops"].clone()
+    } else {
+        ops
+    };
+    let pos = |pred: &dyn Fn(&Value) -> bool| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .position(pred)
+            .unwrap()
+    };
+    let kim = pos(&|o| o["end"] == "projectManager" && o["target"] == "kim");
+    let me = pos(&|o| o["end"] == "projectManager" && o["target"] == "me");
+    let who = pos(&|o| o["reference"] == "projects:Party.who");
+    assert!(kim < who && who < me, "{list}");
+    assert!(f.refs(&p, "projectManager").is_empty());
 }

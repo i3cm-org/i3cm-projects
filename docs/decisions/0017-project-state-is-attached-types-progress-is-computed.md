@@ -70,3 +70,7 @@ unconverted.
 caller's identity; only `reopenProject`, and `resumeProject` on an archived project, act through
 the clerk, which never grants. `settleAccess` links who attached a type
 ([0020](0020-rights-from-profiles-and-rooms-operations-are-comfort.md)).
+
+**Update of 2026-12-24.** From 0.6.0 an archived project can be closed for good with
+`closeProject`: frozen with its parts, its state is `closed`. `NeedsRepair` keeps `@noFreeze` and
+holds such a project open ([0021](0021-projects-are-frozen-only-when-closed.md)).

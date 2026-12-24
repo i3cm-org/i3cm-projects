@@ -126,8 +126,10 @@ directly, and the operations write in the caller's identity what the caller may 
 Agents get rights by assignment: an agent account you make and name, for example, as a project's
 manager works like a person in that role, and an agent account that holds `planner` creates
 projects. Assign `planner` and `admin` to agent accounts as deliberately as to people. Only
-`removeStep`, `removeFolder`, `repairAccess`, `reopenProject` and `resumeProject` still run only on
-a person's own request. The kernel keeps agents a person invited from granting: they fail at every
+`removeStep`, `removeFolder`, `repairAccess`, `reopenProject`, `resumeProject` and `closeProject`
+still run only on a person's own request. `closeProject` closes an archived project for good: it is
+frozen with its parts and shows the state of that moment; work goes on in a copy. Nothing else
+freezes a project; while it needs repair it is not closed. The kernel keeps agents a person invited from granting: they fail at every
 order that would create an assignment or membership (creating projects and steps, naming someone
 in a role with access, archiving), whatever rights were copied to them. An invited agent of a
 holder of `projects:admin` can still take `Archived` off a project by a plain order, which ends the
