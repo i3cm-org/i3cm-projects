@@ -460,6 +460,15 @@ pub fn close_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
         || attr(&p, PROJECT, "removal").is_some()
         || !all_ends(clerk.as_ref(), &id, "projectManager")?.is_empty()
         || !all_ends(clerk.as_ref(), &id, "projectMembers")?.is_empty();
+    // a finding still at the project: frozen with it, it could never be settled
+    if repair::is_finding(&p) {
+        return Err(error(
+            "projects.open_finding",
+            "a project with a finding is not closed: frozen, the finding could not be settled any more",
+            json!({ "id": id }),
+            "look at the points of the finding, then run settleFinding for the project and close it",
+        ));
+    }
     if legacy {
         return Err(error(
             "projects.not_converted",
@@ -556,7 +565,9 @@ pub fn guard_freeze(host: &dyn Host, params: &Value) -> Result<Value, String> {
 ///   account; the state types by the project's manager, an administrator of projects or the
 ///   module's account (whose operations checked the caller first) (`projects.not_permitted`);
 /// - `OnHold` is not attached to a cancelled or archived project, `Cancelled` not to an archived
-///   one nor to one on hold (`projects.state_conflict`; `cancelProject` ends the hold first).
+///   one nor to one on hold (`projects.state_conflict`; `cancelProject` ends the hold first); the
+///   module's account alone attaches `Cancelled` to an archived project, when it converts one an
+///   earlier build left cancelled.
 ///
 /// On `create` and `update` of `projects:Project` it guards the deprecated `status`
 /// (`guard_status`). Deleting the object itself runs the `delete` hooks too; that is left to
@@ -620,8 +631,12 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
             return Ok(json!({}));
         };
         let st = states(&p);
+        // the module's account keeps the cancellation of a project an earlier build archived
+        // (converting it): Cancelled beside Archived, never beside OnHold
+        let carrier = writer == sys.me();
         let refused = match t {
             ON_HOLD => [ARCHIVED, CANCELLED].into_iter().find(|x| st.contains(x)),
+            CANCELLED if carrier => [ON_HOLD].into_iter().find(|x| st.contains(x)),
             CANCELLED => [ARCHIVED, ON_HOLD].into_iter().find(|x| st.contains(x)),
             _ => None,
         };

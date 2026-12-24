@@ -172,6 +172,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.has_frozen_items"
         | "projects.closed"
         | "projects.not_converted"
+        | "projects.open_finding"
         | "projects.freeze_with_project"
         | "projects.role_frozen"
         | "projects.group_missing"
@@ -228,6 +229,7 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "upgradeAccess" => upgrade_access(host, params),
         "repairQueue" => repair_queue(host, params),
         "retryRepair" => retry_repair(host, params),
+        "settleFinding" => repair::settle_finding(host, params),
         "settleAccess" => settle_access(host, params),
         "guardDelete" => guard_delete(host, params),
         "settleAttachments" => settle_attachments(host, params),

@@ -68,7 +68,7 @@ operation asks for a right.
    project only, whose profile's fixed rooms need not reach `projects/roles`. Both are rights of
    the same profile. `retryRepair`, which came with the repair queue
    ([0022](0022-the-repair-runs-as-a-schedule-in-the-module.md)), asks exactly what
-   `repairAccess` asks for one project, without `humanOnly` either.
+   `repairAccess` asks for one project, without `humanOnly` either; so does `settleFinding`.
 
 ## Alternatives considered
 
@@ -89,8 +89,8 @@ operation asks for a right.
   the manager's profile comes from a group, which is never copied.
 - `repairAccess` by an invited agent counts and ends what is too much, but a call that would create
   an assignment or a membership stops with the kernel's `grant.reserved`. The kernel's catalog
-  check warns `operation.grants_without_human` for `removeStep`, `removeFolder`, `repairAccess`
-  and `retryRepair`, which act as `system` without `humanOnly`; the kernel refuses the grants such an
+  check warns `operation.grants_without_human` for `removeStep`, `removeFolder`, `repairAccess`,
+  `retryRepair` and `settleFinding`, which act as `system` without `humanOnly`; the kernel refuses the grants such an
   operation would make for an invited agent itself.
 - The kernel's catalog check warns `profile.user_moves` for `projects:manager` and
   `projects:admin`, profiles that no carrier holds and that freeze; the CI run of the type compiler
@@ -99,6 +99,9 @@ operation asks for a right.
 - A tenant administrator who holds `freeze` on every type (`base:admin`) closes projects as well:
   `may` answers for that right like for the module's profiles. That is deliberate; a direct freeze
   stays refused by `guardFreeze` for them too.
+- A part of another module (`@partOf`) at a project or a step is frozen with it. `guardFreeze`
+  sees only the module's own types, so it neither refuses nor checks such a part; what keeps a
+  part from being frozen on its own is the other module's rights, not this module.
 - Still open, as in 0020: an invited agent holding a copy of `projects:admin` can take `Archived`
   off directly, and `settleAccess` then ends the block; the kernel checks `grant.reserved` only when
   something is created, not when a block ends. Whether it should is a question to the kernel.

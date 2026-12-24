@@ -1609,6 +1609,24 @@ impl Host for Handle<'_> {
         let mut created = Map::new();
         let list = if ops.is_object() { &ops["ops"] } else { ops };
         let all = list.as_array().unwrap();
+        // as tasks (`tasks.status_reserved`): nobody, the carriers included, closes a task with a
+        // role; the module that attached it detaches it
+        for o in all {
+            let status = o["types"][TASK]["status"].as_str();
+            let id = o["id"].as_str().unwrap_or("");
+            if o["op"] == "update"
+                && matches!(status, Some("done" | "cancelled"))
+                && self.fake.exists(id)
+            {
+                let role = self.fake.attr(id, TASK, "role");
+                let role = o["types"][TASK].get("role").cloned().unwrap_or(role);
+                if role.as_str().is_some_and(|r| !r.is_empty()) {
+                    return Err(json!({ "error_id": "tasks.status_reserved", "status": 422,
+                        "params": { "id": id, "status": status } })
+                    .to_string());
+                }
+            }
+        }
         // as the kernel: an expected version is compared only for an object the order writes
         // (updates or deletes), against its version before the order; one that differs refuses
         // the whole order. An object with a version gets a new one once the order went through,
@@ -8466,7 +8484,7 @@ fn operations_ask_only_for_the_carriers_they_declare() {
 }
 
 #[test]
-fn the_clerk_takes_off_and_updates_only_in_reopen_and_resume() {
+fn the_clerk_takes_off_and_updates_only_in_reopen_resume_and_close() {
     // every operation the clerk serves, and the state operations around them: outside
     // reopenProject and resumeProject the clerk only places, and it freezes only in closeProject
     let f = Fake::new();
@@ -8536,6 +8554,31 @@ fn the_clerk_takes_off_and_updates_only_in_reopen_and_resume() {
         .flat_map(|(_, ops)| ops)
         .collect();
     assert_eq!(clerk, vec!["freeze".to_string()]);
+    // a finding: settleFinding takes it off as the module's account, never as the clerk, and
+    // the clerk then only freezes
+    let clerk_ops = |f: &Fake| -> Vec<Value> {
+        f.state
+            .borrow()
+            .writes
+            .iter()
+            .filter(|(who, d, _)| *who == "clerk" && *d == 0)
+            .flat_map(|(_, _, ops)| {
+                let list = if ops.is_object() { &ops["ops"] } else { ops };
+                list.as_array().cloned().unwrap_or_default()
+            })
+            .collect()
+    };
+    let (p2, _) = closable(&f);
+    finding_on(&f, &p2, "open", "- [removal] Archived instead.");
+    f.forget_writes();
+    op(&f, "settleFinding", json!({ "project": p2 })).unwrap();
+    op(&f, "retryRepair", json!({ "project": p2 })).unwrap();
+    assert!(clerk_ops(&f).is_empty(), "{:?}", clerk_ops(&f));
+    assert!(!f.obj(&p2).has(TASK));
+    op(&f, "closeProject", json!({ "project": p2 })).unwrap();
+    let ops = clerk_ops(&f);
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!(ops[0]["op"], "freeze");
 }
 
 // ---------- closing: an archived project frozen for good ----------
@@ -9448,4 +9491,201 @@ fn repair_access_links_concerns_for_a_project_the_old_upgrade_queued() {
     upgrade(&f, None);
     until_done(&f, "repairAccess", json!({ "project": "q" }), 40);
     assert_eq!(f.refs("q", "attachments"), vec!["minutes"]);
+}
+
+#[test]
+fn a_unit_that_wrote_and_then_failed_is_taken_back_and_counted_by_its_old_mark() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    // the step's read room is gone: its unit writes a new one, then fails reading its group
+    let read = f.refs(&s, "attachedRoom")[0].clone();
+    f.unlink(&s, "attachedRoom", &read);
+    let lead = f.find(&s, "lead").unwrap();
+    f.state.borrow_mut().broken_reads.insert(lead.clone());
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    let runs = drain_until(&f, |r| r.is_err());
+    // the work run answers with the error: the kernel takes it back, nothing half written stays
+    let last = runs.last().unwrap();
+    assert!(last.is_err(), "{runs:?}");
+    assert!(f.refs(&s, "attachedRoom").is_empty(), "taken back");
+    // runs later than the window count it by the old mark
+    later(&f, ATTEMPT_WINDOW_SECS);
+    let runs = drain_until(&f, |r| r.as_ref().is_ok_and(|o| o["phase"] == "failed"));
+    assert_eq!(runs.last().unwrap().as_ref().unwrap()["failures"], json!(1));
+    f.state.borrow_mut().broken_reads.clear();
+    drain(&f);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    assert_eq!(f.refs(&s, "attachedRoom").len(), 1);
+}
+
+const FINDING: &str = "Project needs an administrator of projects";
+
+/// Puts the module's finding with `points` on `p`, in `status`.
+fn finding_on(f: &Fake, p: &str, status: &str, points: &str) {
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(p)
+        .unwrap()
+        .types
+        .push((TASK.into(), false));
+    for (k, v) in [
+        ("subject", json!(FINDING)),
+        ("status", json!(status)),
+        ("role", json!("projects:admin")),
+        ("origin", json!("projects")),
+        ("description", json!(points)),
+    ] {
+        f.set(p, TASK, k, v);
+    }
+}
+
+#[test]
+fn close_project_refuses_a_finding_until_settle_finding_takes_it_off() {
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    finding_on(
+        &f,
+        &p,
+        "open",
+        "- [removal] An earlier build had begun to remove this project.",
+    );
+    let e = dispatch(&f.caller(), "closeProject", &json!({ "project": p })).unwrap_err();
+    assert_eq!(
+        (error_id(&e).as_str(), status(&e)),
+        ("projects.open_finding", 409)
+    );
+    assert!(e.contains("settleFinding"), "{e}");
+    assert!(!f.obj(&p).frozen);
+    // tasks lets nobody close a task with a role
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "update", "id": p, "types": { TASK: { "status": "done" } } }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "tasks.status_reserved");
+    // the manager may not settle it; an administrator of projects does, as the module's account
+    let e = dispatch(&f.caller(), "settleFinding", &json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert!(f.obj(&p).has(TASK));
+    f.admin();
+    f.forget_writes();
+    let out = dispatch(&f.caller(), "settleFinding", &json!({ "project": p })).unwrap();
+    assert_eq!(
+        out,
+        json!({ "project": p, "removed": true, "points": ["removal"], "needsRepair": false })
+    );
+    assert!(!f.obj(&p).has(TASK));
+    // the project is archived: the module's account takes the part off all the same
+    assert!(f.obj(&p).has(ARCHIVED));
+    assert!(
+        f.own_writes().iter().all(|(who, _)| *who == "system"),
+        "{:?}",
+        f.own_writes()
+    );
+    dispatch(&f.caller(), "closeProject", &json!({ "project": p })).unwrap();
+    assert!(f.obj(&p).frozen);
+    // frozen, nothing is left to settle
+    let e = dispatch(&f.caller(), "settleFinding", &json!({ "project": p }));
+    assert_eq!(
+        e.unwrap(),
+        json!({ "project": p, "removed": false, "points": [], "needsRepair": false })
+    );
+}
+
+#[test]
+fn a_finding_with_a_changed_subject_stays_a_finding_and_settle_finding_takes_it_off() {
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    finding_on(&f, &p, "open", "- [removal] Archived instead.");
+    // the manager writes tasks in the project's room: subject and origin change, the role does not
+    f.set(&p, TASK, "subject", json!("Something else"));
+    f.set(&p, TASK, "origin", json!("manual"));
+    let e = dispatch(&f.caller(), "closeProject", &json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.open_finding");
+    f.admin();
+    let out = dispatch(&f.caller(), "settleFinding", &json!({ "project": p })).unwrap();
+    assert_eq!(out["removed"], json!(true));
+    assert_eq!(out["points"], json!(["removal"]));
+    dispatch(&f.caller(), "closeProject", &json!({ "project": p })).unwrap();
+}
+
+#[test]
+fn a_finding_with_an_emptied_description_is_settled_all_the_same() {
+    let f = Fake::new();
+    f.project_named("q", "active");
+    f.admin();
+    finding_on(&f, "q", "open", "- [repair] The repair queue gave up.");
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("q")
+        .unwrap()
+        .types
+        .push((NEEDS_REPAIR.into(), false));
+    f.set("q", NEEDS_REPAIR, "failures", json!(FAILURE_LIMIT));
+    f.set("q", NEEDS_REPAIR, "findingState", json!("raised"));
+    f.set("q", TASK, "description", json!(""));
+    let out = dispatch(&f.caller(), "settleFinding", &json!({ "project": "q" })).unwrap();
+    assert_eq!(
+        out,
+        json!({ "project": "q", "removed": true, "points": [], "needsRepair": true })
+    );
+    assert!(!f.obj("q").has(TASK));
+    // the repair stays open, and the queue raises no finding again
+    assert!(f.obj("q").has(NEEDS_REPAIR));
+    assert_eq!(f.attr("q", NEEDS_REPAIR, "findingState"), Value::Null);
+}
+
+#[test]
+fn settle_finding_leaves_a_task_of_someone_else_alone() {
+    let f = Fake::new();
+    f.project_named("q", "active");
+    f.admin();
+    finding_on(&f, "q", "open", "- [repair] x");
+    f.set("q", TASK, "role", json!("fibu:clerk"));
+    let out = dispatch(&f.caller(), "settleFinding", &json!({ "project": "q" })).unwrap();
+    assert_eq!(out["removed"], json!(false));
+    assert!(f.obj("q").has(TASK));
+}
+
+#[test]
+fn conversion_of_a_cancelled_project_that_is_archived_keeps_both_types() {
+    let f = Fake::new();
+    f.project_named("q", "cancelled");
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("q")
+        .unwrap()
+        .types
+        .push((ARCHIVED.into(), false));
+    f.set("q", ARCHIVED, "archivedAt", json!("2026-11-01T00:00:00Z"));
+    upgrade_from(&f, "0.5.0", "0.6.0").unwrap();
+    // the cancellation is never lost: Cancelled beside Archived
+    assert!(f.obj("q").has(ARCHIVED) && f.obj("q").has(CANCELLED));
+    assert_eq!(f.attr("q", PROJECT, "status"), Value::Null);
+    assert!(!f.obj("q").has(NEEDS_REPAIR));
+    // reopened, it is cancelled, not live
+    f.admin();
+    let out = dispatch(&f.caller(), "reopenProject", &json!({ "project": "q" })).unwrap();
+    assert_eq!(out["states"], json!(["cancelled"]));
+    assert!(!f.obj("q").has(ARCHIVED) && f.obj("q").has(CANCELLED));
+}
+
+#[test]
+fn a_new_version_puts_projects_the_queue_gave_up_on_back_into_it() {
+    let f = Fake::new();
+    stock_040(&f);
+    upgrade(&f, None);
+    f.state.borrow_mut().broken_writes.insert("dep".into());
+    drain(&f);
+    assert_eq!(f.attr("q", NEEDS_REPAIR, "failures"), json!(FAILURE_LIMIT));
+    f.state.borrow_mut().broken_writes.clear();
+    let out = upgrade_from(&f, "0.6.0", "0.6.1").unwrap();
+    assert_eq!(out["requeued"], json!(1));
+    assert!(
+        !f.obj("q").has(NEEDS_REPAIR),
+        "repaired by the queue after the upgrade"
+    );
 }

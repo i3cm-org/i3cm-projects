@@ -38,9 +38,9 @@ check those writes exactly as they check a plain order. The module's two account
 | `holdProject`, `cancelProject`, `archiveProject` | the caller | `guardState` |
 | `resumeProject` | the caller; on an archived project the clerk | `guardState`; on an archived project the operation first (`delete` on `OnHold`, held by the manager or `projects:admin`, read past the block) |
 | `reopenProject` | the clerk | the operation (`delete` on `Archived`, held by the manager or `projects:admin`, read past the block) |
-| `closeProject` | the clerk freezes the project | the operation (`freeze` on the project, held by the manager and `projects:admin`, and by `base:admin` through `*`; archived; not in the form of an earlier build); `guardFreeze` lets only the clerk freeze a project |
+| `closeProject` | the clerk freezes the project | the operation (`freeze` on the project, held by the manager and `projects:admin`, and by `base:admin` through `*`; archived; not in the form of an earlier build; no open finding); `guardFreeze` lets only the clerk freeze a project |
 | `handOverProject` | the caller | the operation (write on the project); `settleAccess` (who may name the manager), `checkParties` |
-| `removeStep`, `removeFolder`, `repairAccess`, `retryRepair` | `projects:system` | the operation: `delete` on the step (and write on the project), `delete` on the folder; for `repairAccess` and `retryRepair` `create` on `projects:RoleKind` in `projects/roles` (only `projects:admin`; for one project also `projects:admin` at its room or above) |
+| `removeStep`, `removeFolder`, `repairAccess`, `retryRepair`, `settleFinding` | `projects:system` | the operation: `delete` on the step (and write on the project), `delete` on the folder; for `repairAccess`, `retryRepair` and `settleFinding` `create` on `projects:RoleKind` in `projects/roles` (only `projects:admin`; for one project also `projects:admin` at its room or above) |
 | `repairQueue` (schedule) | `projects:system`, as the kernel runs schedules | `guardState` and the hooks of each write; a request runs it in the caller's identity and rights |
 | `projectState` | reads only (data source) | the kernel (read on the project) |
 
@@ -181,6 +181,7 @@ rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked
 | `projectState` | `project` | read on the project | data source: computes `progress()` and `state()`, see [below](#projectstate) | `project`, `progress`, `state`, `states`, `needsRepair` |
 | `repairAccess` | optional `project`, `cursor`, `count` | `create` on `projects:RoleKind` in `projects/roles`, which of the profiles of people only `projects:admin` holds (without a mask); with `project` also read on it, and there `projects:admin` without a mask at the project's room or above suffices | reconciles a project's rooms, groups, memberships, assignments and placements in full, in sections, or only counts; without `project` counts across the tenant, see [below](#repairaccess) | `done`, `cursor`, `created`, `ended`, `moved`, `duplicateGroups`, `duplicateGroupIds`, `keptGroupIds`, `decoyGroups`, `strandedItems`, `orphanRooms`, `failed`, `failedItems` |
 | `retryRepair` | `project` | as `repairAccess` with `project` | puts a project the repair queue gave up on back into it: `failures`, `attemptAt` and `lastError` of `NeedsRepair` cleared, the position kept; the point `repair` of its finding stays until the repair is done | `project`, `queued` (`false` without `NeedsRepair`) |
+| `settleFinding` | `project` | as `retryRepair` | takes the project's finding (its `tasks:Task` part made by the module, role `projects:admin`) off as `projects:system`, with all its points, also from an archived project, whatever its subject or description say now (the role makes it the finding); a task part with another role stays; with a repair still open it clears `findingState` too; `tasks` lets nobody close a task with a role (`tasks.status_reserved`) | `project`, `removed`, `points` (the keys the description still names), `needsRepair` |
 | `repairQueue` | none | the schedule runs it every minute as `projects:system`; refused (`projects.not_permitted`) for an account that may not create rooms in `projects` | one project carrying `NeedsRepair` per run: marks an attempt, converts and reconciles it, counts a failed attempt, or writes the finding of a project it gave up on, see [hooks.md](hooks.md#deletes-and-the-upgrade) | `project`, `phase`, and `position`, `failures`, `lastError` where they apply |
 
 All of these are **built**. `createProject` names at most 10 members in its own order, so that the
@@ -527,6 +528,9 @@ dependencies, folders and their entries) at the end of the order. Then:
 Refused with `projects.state_conflict` for a project that is not archived, and with
 `projects.not_converted` for a project an earlier build left in its old form (a deprecated
 `status`, `projectManager` or `projectMembers`, or a removal begun): frozen, it would keep that form.
+Refused with `projects.open_finding` while the project's finding (its task part with the role
+`projects:admin`) still hangs at the project; `settleFinding` takes it off first, so that no task is
+frozen with the project.
 While `NeedsRepair` or another type marking work still to do hangs at the project or a part, the
 kernel refuses with `object.no_freeze`; finish the work, then close. (`may` answers `false` for
 `freeze` while such work is open; the operation then lets the clerk try for the project's manager or
@@ -647,6 +651,7 @@ Every error carries a `hint` in English with the next step.
 | `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are archived, not deleted |
 | `projects.state_conflict` | 409 | `OnHold` for a cancelled or archived project, `Cancelled` for an archived one or (attached directly) one on hold, `closeProject` for a project that is not archived; `params.state` names the state present, `params.wanted` the change |
 | `projects.closed` | 409 | `reopenProject`, `resumeProject`, `fileItem` or `removeStep` on a closed (frozen) project or a step of one, before anything is written: work goes on in a copy |
+| `projects.open_finding` | 409 | `closeProject` for a project that still carries its finding (the module's task part, role `projects:admin`); run `settleFinding` first |
 | `projects.not_converted` | 409 | `closeProject` for a project an earlier build left in its old form (deprecated `status`, `projectManager`, `projectMembers` or a removal begun) |
 | `projects.freeze_with_project` | 409 | a freeze of a party, step, dependency, folder or entry on its own: they freeze only with their project (`closeProject`) |
 | `projects.role_frozen` | 409 | a freeze of a role of the catalog |

@@ -84,10 +84,10 @@ removes, and the clerk places only documents, renditions, tasks, deadlines and s
 profile `archived` blocks; rights name only the module's rooms or the root, and `includes` name the
 module's profiles with their namespace (`projects:directory`); every hook-only operation has a
 hook, and no other operation is called by one; exactly `removeStep`, `removeFolder`,
-`repairAccess` and `retryRepair` act as the granting account `system`, and no operation is
+`repairAccess`, `retryRepair` and `settleFinding` act as the granting account `system`, and no operation is
 `humanOnly`; only the manager, administrators and the module's account delete steps and folders;
-of the profiles of people only `admin` creates roles (the right `repairAccess` and `retryRepair`
-ask for); the clerk holds no `grant`, creates nothing, writes only projects and freezes only
+of the profiles of people only `admin` creates roles (the right `repairAccess`, `retryRepair` and
+`settleFinding` ask for); the clerk holds no `grant`, creates nothing, writes only projects and freezes only
 projects; only the manager, administrators and `system` freeze besides it, and only the project
 and its state types; `guardFreeze` sees a freeze of every type of the module but `NeedsRepair` and the state
 types; `system` is the first carrier; placement rules have unique names and
@@ -122,8 +122,8 @@ manifest writes each profile and operation out in full.
 >
 > From 0.6.0 no operation is `humanOnly`
 > ([decision 0023](../decisions/0023-profile-rights-instead-of-human-only-operations.md)): each asks
-> the caller for a right of its profiles. `removeStep`, `removeFolder`, `repairAccess` and
-> `retryRepair` act as the granting account `system`, so the type compiler warns `operation.grants_without_human` for
+> the caller for a right of its profiles. `removeStep`, `removeFolder`, `repairAccess`,
+> `retryRepair` and `settleFinding` act as the granting account `system`, so the type compiler warns `operation.grants_without_human` for
 > them; the kernel refuses the grants such an operation would make for an invited agent itself
 > (`grant.reserved`). It also warns `profile.user_moves` for `manager` and `admin`, which freeze
 > for the check of `closeProject`; the hook `guardFreeze` refuses every direct freeze. The type

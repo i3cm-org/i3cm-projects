@@ -299,4 +299,11 @@ add them again with `addStep` if they are needed. Archive the project again if i
   `projects`), then call `retryRepair` with `{"project": "<id>"}` to put it back into the queue, or
   run `repairAccess` for it until `done: true`. Either way the finding goes when nothing is left
   open. A project an earlier build had begun to remove is archived instead, with a finding that
-  says so; reopen it if it is still needed.
+  says so; reopen it if it is still needed. That point the module cannot settle: once you have
+  looked at the project, call `settleFinding` with `{"project": "<id>"}`; it takes the finding off
+  (also from an archived project) and answers the points it removed. The task itself cannot be
+  set to `done`: `tasks` reserves closing a task with a role to the module that attached it. A
+  project that still carries a finding is not closed (`projects.open_finding`).
+- The profile `projects:admin` holds no right on tasks (a decision of the module, to be
+  confirmed): it sees findings at the project and settles them with `settleFinding`. Whoever
+  holds a profile of `tasks` at the root room sees the findings in their task list as well.

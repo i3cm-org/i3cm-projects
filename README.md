@@ -81,7 +81,9 @@ German and English (`de`, `en`).
   builds (state types for `status`, parties for `projectManager` and `projectMembers`, a removal
   begun turned into an archived project) and reconciles them, one project a minute. A project it
   cannot repair after five attempts gets a finding for administrators of projects (a task with
-  the role `projects:admin`); `retryRepair` or `repairAccess` settles it.
+  the role `projects:admin`); `retryRepair` or `repairAccess` settles it, and `settleFinding`
+  takes it off once an administrator has looked at a point the module cannot settle itself.
+  Administrators of projects hold no right on tasks any more.
 
 ### Changes in 0.5.0
 

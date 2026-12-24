@@ -478,10 +478,13 @@ version of the module comes into a tenant
 ([decision 0022](../decisions/0022-the-repair-runs-as-a-schedule-in-the-module.md)): it puts the
 module's roles into the catalog, then attaches `projects:NeedsRepair` to every project that is not
 closed, by ID, with `repairReason` `upgrade`, or `upgrade from before 0.5.0` when `from` of the
-lifecycle event is older than 0.5.0. A project that carries `NeedsRepair` already keeps it as it is.
+lifecycle event is older than 0.5.0. A project that carries `NeedsRepair` already keeps it; one the
+queue gave up on (`failures` at the limit, or a `findingState`) goes back into the queue, its
+`failures`, `findingState` and `attemptAt` cleared and counted in `requeued`, since the new version
+may mend the cause.
 It works in sections, as the kernel provides for lifecycle hooks: at most `BUDGET` (50) attachments
 or 200 projects looked at per section, answering `{"more": true, "state": {after, projects, queued,
-alreadyQueued, closed, closedUnconverted, closedUnconvertedCount, failed, failedItems}}`; the last section answers the
+alreadyQueued, requeued, closed, closedUnconverted, closedUnconvertedCount, failed, failedItems}}`; the last section answers the
 same counts without `more`. A closed project is frozen and takes no type: it is left out before
 anything is written and counted in `closed`; one still in the form of an earlier build (deprecated
 `status`, a removal begun, `projectManager` or `projectMembers`) is listed in `closedUnconverted`

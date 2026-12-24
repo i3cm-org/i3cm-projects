@@ -1834,6 +1834,7 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
     }
     let count = |k: &str| state[k].as_u64().unwrap_or(0);
     let mut unconverted_count = count("closedUnconvertedCount");
+    let mut requeued = count("requeued");
     let (mut projects, mut queued, mut already, mut closed) = (
         count("projects"),
         count("queued"),
@@ -1852,7 +1853,7 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
         if writes >= BUDGET || looks >= UPGRADE_LOOKS {
             return Ok(json!({ "more": true, "state": {
                 "after": after, "projects": projects, "queued": queued, "alreadyQueued": already,
-                "closed": closed, "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "failed": failed,
+                "closed": closed, "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "requeued": requeued, "failed": failed,
                 "failedItems": failed_items,
             } }));
         }
@@ -1880,6 +1881,19 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
                 }
             } else if carries(&v, NEEDS_REPAIR) {
                 already += 1;
+                // a new version may mend what made the queue give up: back into the queue
+                let gave_up = attr(&v, NEEDS_REPAIR, "failures")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|n| n >= FAILURE_LIMIT)
+                    || attr(&v, NEEDS_REPAIR, "findingState").is_some();
+                if gave_up {
+                    sys.order(
+                        &json!([{ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
+                        "failures": null, "findingState": null, "attemptAt": null } } }]),
+                    )?;
+                    requeued += 1;
+                    writes += 1;
+                }
             } else {
                 sys.order(
                     &json!([{ "op": "attach", "id": project, "type": NEEDS_REPAIR,
@@ -1893,7 +1907,7 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
     }
     Ok(json!({
         "projects": projects, "queued": queued, "alreadyQueued": already, "closed": closed,
-        "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "failed": failed, "failedItems": failed_items,
+        "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "requeued": requeued, "failed": failed, "failedItems": failed_items,
     }))
 }
 
@@ -1924,14 +1938,12 @@ fn finding_points(view: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Whether the project's `tasks:Task` part is the module's finding: origin, role and subject as
-/// the module writes them. This tells the module's finding from a task part someone attached for
-/// another purpose; it does not protect against someone who writes the same values on purpose.
-fn is_finding(view: &Value) -> bool {
-    carries(view, TASK)
-        && attr_str(view, TASK, "origin") == Some(FINDING_ORIGIN)
-        && attr_str(view, TASK, "role") == Some(PROFILE_ADMIN)
-        && attr_str(view, TASK, "subject") == Some(FINDING_SUBJECT)
+/// Whether the project's `tasks:Task` part is the module's finding: it has the role
+/// `projects:admin`, which only the module sets (`tasks` lets only the carrier of the module whose
+/// type the object carries write the role). Subject, origin and description may be changed by
+/// whoever writes tasks in the project's room; they do not decide it.
+pub(crate) fn is_finding(view: &Value) -> bool {
+    carries(view, TASK) && attr_str(view, TASK, "role") == Some(PROFILE_ADMIN)
 }
 
 /// Whether the project carries a `tasks:Task` part that is not the module's finding: then the
@@ -1979,7 +1991,8 @@ fn raise_point(view: &Value, id: &str, key: &str, text: &str) -> Vec<Value> {
 }
 
 /// The operations that take the point `key` out of the project's finding; the finding goes when
-/// no point is left.
+/// no point is left. A description someone changed so that it no longer names the point is left
+/// as it is: the finding then stays until `settleFinding`, which takes it off whatever it says.
 fn clear_point(view: &Value, id: &str, key: &str) -> Vec<Value> {
     if !is_finding(view) {
         return vec![];
@@ -2079,11 +2092,13 @@ fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
         if let Some(t) = t
             && !carries(&v, t)
         {
-            let stronger = [CANCELLED, ARCHIVED].iter().any(|x| carries(&v, x));
-            if t == CANCELLED && carries(&v, ON_HOLD) {
-                ops.push(json!({ "op": "detach", "id": id, "type": ON_HOLD }));
-            }
-            if !(t == ON_HOLD && stronger) {
+            // a stronger state the project carries already wins over OnHold; a cancellation is
+            // never lost: Cancelled goes beside Archived too (guardState lets the module's account)
+            let stronger = t == ON_HOLD && [CANCELLED, ARCHIVED].iter().any(|x| carries(&v, x));
+            if !stronger {
+                if t == CANCELLED && carries(&v, ON_HOLD) {
+                    ops.push(json!({ "op": "detach", "id": id, "type": ON_HOLD }));
+                }
                 ops.extend(state::attach_ops(t, id, &now, None));
             }
         }
@@ -2341,7 +2356,9 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     let next = match out {
         Ok(next) => next,
         // a refused order: the kernel takes back the run; the next run counts it
-        Err(e) if rec.order_failed => return Err(e),
+        // a unit that wrote and then failed: committing it would leave the project half written;
+        // the run is taken back as well, and the next run counts it by the old mark
+        Err(e) if rec.order_failed || rec.unit_wrote => return Err(e),
         Err(e) => {
             let view = get_live(sys, &id)?.unwrap_or(view);
             return count_failure(sys, &view, &id, &error_name(&e), false);
@@ -2406,4 +2423,54 @@ pub fn retry_repair(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "attemptAt": null, "failures": null, "lastError": null, "findingState": null } } }]),
     )?;
     Ok(json!({ "project": project, "queued": true }))
+}
+
+/// `settleFinding`: `project`. For an administrator of projects, with the same right as
+/// `repairAccess` for one project (`may_repair`, `projects.not_permitted` without it): takes the
+/// project's finding off as the module's account, with every point it names. The `tasks` module
+/// lets no one close a task with a role (`tasks.status_reserved`): the module that attached it
+/// ends it by detaching it, and this is how a person tells the module the points are settled. It
+/// works on an archived project too (the block of an archived project binds its people, not the
+/// module's account); a closed project is frozen and keeps its finding (`projects.closed`). A task
+/// part of someone else (another role) is left alone. The finding goes whatever its subject or
+/// description says now; a still open repair keeps `NeedsRepair`, and its `findingState` is
+/// cleared so the queue raises no finding again. Answers `{project, removed, points, needsRepair}`:
+/// the keys the description still names; `removed` is `false` when the project has no finding.
+pub fn settle_finding(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let sys = host.system()?;
+    let project = params["project"]
+        .as_str()
+        .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
+    may_repair(host, sys.as_ref(), project)?;
+    let view = sys.get(project)?;
+    if !is_finding(&view) {
+        return Ok(
+            json!({ "project": project, "removed": false, "points": [], "needsRepair": carries(&view, NEEDS_REPAIR) }),
+        );
+    }
+    if state::closed(&view) {
+        return Err(error(
+            "projects.closed",
+            "a closed project is frozen and keeps its finding",
+            json!({ "id": project }),
+            "the versions keep the finding; nothing is left to settle",
+        ));
+    }
+    // the points as the description names them; a changed or emptied text names fewer or none,
+    // and the finding goes all the same
+    let points: Vec<String> = finding_points(&view).into_iter().map(|(k, _)| k).collect();
+    let mut ops = vec![json!({ "op": "detach", "id": project, "type": TASK })];
+    // a repair still open (the queue gave up): the finding state goes with the finding, so that
+    // the queue raises none again; NeedsRepair stays for retryRepair or repairAccess
+    let needs_repair = carries(&view, NEEDS_REPAIR);
+    if needs_repair && needs(&view, "findingState").is_some_and(|v| !v.is_null()) {
+        ops.push(
+            json!({ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
+            "findingState": null } } }),
+        );
+    }
+    sys.order(&Value::Array(ops))?;
+    Ok(
+        json!({ "project": project, "removed": true, "points": points, "needsRepair": needs_repair }),
+    )
 }
