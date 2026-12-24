@@ -2,12 +2,15 @@
 //! of the project) and the catalog of roles (`projects:RoleKind`, in the room `projects/roles`).
 //!
 //! A role with access has one group in the project room; its members are the filled parties of
-//! that role. The module's roles map to the groups of earlier builds: `projects:manager` to
-//! `manager`, `projects:member` to `members`; `projects:contributor` has `contributors`, every
-//! other role `role-<id>`. Each such group gets its profile (`manager`, `member` for access read,
-//! `contributor` for access write) at the project room, `attachedReader` at the read room, and is a
-//! member of `participants`, so the block of an archived project reaches it. A person in two roles
-//! is in both groups: the widest access wins.
+//! that role without a folder. The module's roles map to the groups of earlier builds:
+//! `projects:manager` to `manager`, `projects:member` to `members`; `projects:contributor` has
+//! `contributors`, every other role `role-<id>`. Each such group gets its profile at the project
+//! room (`manager` for the manager, `member` for every other role), `contributor` at the room
+//! "General" for access write, `attachedReader` at the read room, and is a member of
+//! `participants`, so the block of an archived project reaches it. A person in two roles is in both
+//! groups: the widest access wins. A role without access that a folder entry opens has a group as
+//! well, with assignments at folder rooms only (`folders`). Parties named for a folder count in
+//! their folder only (`folders`).
 //!
 //! The deprecated ends `projectManager` and `projectMembers` count as parties of the manager and the
 //! member role while a project still has them.
@@ -17,6 +20,7 @@ use super::access::{
     PROFILE_MANAGER, PROFILE_MEMBER, check_appoint, ensure_group, ensure_member, find_group,
     membership_ops, memberships, missing_assignments,
 };
+use super::folders;
 use super::*;
 
 pub const PARTY: &str = "projects:Party";
@@ -132,22 +136,30 @@ pub(crate) fn role_group(role: &Role) -> String {
     }
 }
 
+/// The profile of a role's group at the project room: content is written in "General", not here.
 fn role_profile(role: &Role) -> &'static str {
-    match (role.key.as_str(), role.access.as_str()) {
-        (KEY_MANAGER, _) => PROFILE_MANAGER,
-        (_, "write") => PROFILE_CONTRIBUTOR,
+    match role.key.as_str() {
+        KEY_MANAGER => PROFILE_MANAGER,
         _ => PROFILE_MEMBER,
     }
+}
+
+/// The profile of a role's group at the room "General", beyond what reaches it from the project
+/// room: `contributor` for access write. The manager writes there through the project room.
+fn general_profile(role: &Role) -> Option<&'static str> {
+    (role.key != KEY_MANAGER && role.access == "write").then_some(PROFILE_CONTRIBUTOR)
 }
 
 /// A party as `(id, role, who)`.
 pub(crate) type PartyRow = (String, Option<String>, Option<String>);
 
-/// The live parties of a project.
+/// The live parties of a project, without those named for a folder (`folders::folder_parties`).
 pub(crate) fn parties(sys: &dyn Host, project: &str) -> Result<Vec<PartyRow>, String> {
     let mut out = vec![];
     for id in all_ends(sys, project, "parties")? {
-        if let Some(v) = get_live(sys, &id)? {
+        if let Some(v) = get_live(sys, &id)?
+            && one_ref(&v, "folder").is_none()
+        {
             out.push((id, one_ref(&v, "role"), one_ref(&v, "who")));
         }
     }
@@ -208,33 +220,42 @@ pub(crate) fn settle_role(sys: &dyn Host, project: &str, role: &Role) -> Result<
     let (Some(room), Some(read)) = (one_ref(&p, "room"), one_ref(&p, "attachedRoom")) else {
         return Ok(());
     };
+    let general = one_ref(&p, "generalRoom");
     let name = role_group(role);
-    let want = if role.gives_access() {
+    let in_project = role.gives_access();
+    // a role without access that a folder entry opens has a group for the folder rooms only
+    let want = if in_project || folders::reaches_folder(&folders::folders(sys, project)?, &role.id)
+    {
         whos(sys, project, role)?
     } else {
         vec![]
     };
     let group = match find_group(sys, project, &name)? {
         Some(g) => {
-            settle_profile(sys, &g, role, &room, &read)?;
+            if in_project {
+                settle_profile(sys, &g, role, &room, &read, general.as_deref())?;
+            }
             g
         }
         None if want.is_empty() => return Ok(()),
         None => {
             let (g, fresh) = ensure_group(sys, project, &name, &room)?;
-            for o in missing_assignments(
-                sys,
-                &[
+            if in_project {
+                let mut wanted = vec![
                     (role_profile(role), room.as_str(), g.as_str(), fresh),
                     (PROFILE_ATTACHED_READER, read.as_str(), g.as_str(), fresh),
-                ],
-            )? {
-                sys.order(&o)?;
+                ];
+                if let (Some(gp), Some(gr)) = (general_profile(role), general.as_deref()) {
+                    wanted.push((gp, gr, g.as_str(), fresh));
+                }
+                for o in missing_assignments(sys, &wanted)? {
+                    sys.order(&o)?;
+                }
+                // the block of an archived project reaches the group through `participants`
+                let participants = find_group(sys, project, PARTICIPANTS)?
+                    .ok_or_else(|| access::group_missing(project))?;
+                ensure_member(sys, &participants, &g, &room, true)?;
             }
-            // the block of an archived project reaches the group through `participants`
-            let participants = find_group(sys, project, PARTICIPANTS)?
-                .ok_or_else(|| access::group_missing(project))?;
-            ensure_member(sys, &participants, &g, &room, true)?;
             g
         }
     };
@@ -255,32 +276,38 @@ pub(crate) fn settle_role(sys: &dyn Host, project: &str, role: &Role) -> Result<
     Ok(())
 }
 
-/// The profiles of an existing role group: the one of its role (`role_profile`) at the project room
-/// and `attachedReader` at the read room are there; another of the role profiles at the project
-/// room ends.
+/// The profiles of an existing role group: the one of its role (`role_profile`) at the project
+/// room, `contributor` at "General" for access write and `attachedReader` at the read room are
+/// there; another of the role profiles at the project room or at "General" ends (a group of an
+/// earlier build held `contributor` at the project room).
 fn settle_profile(
     sys: &dyn Host,
     group: &str,
     role: &Role,
     room: &str,
     read: &str,
+    general: Option<&str>,
 ) -> Result<(), String> {
     let want = role_profile(role);
-    for o in missing_assignments(
-        sys,
-        &[
-            (want, room, group, false),
-            (PROFILE_ATTACHED_READER, read, group, false),
-        ],
-    )? {
+    let want_general = general_profile(role);
+    let mut wanted = vec![
+        (want, room, group, false),
+        (PROFILE_ATTACHED_READER, read, group, false),
+    ];
+    if let (Some(gp), Some(gr)) = (want_general, general) {
+        wanted.push((gp, gr, group, false));
+    }
+    for o in missing_assignments(sys, &wanted)? {
         sys.order(&o)?;
     }
+    let roles = [PROFILE_MANAGER, PROFILE_MEMBER, PROFILE_CONTRIBUTOR];
     let wrong: Vec<Value> = access::assignments(sys, group)?
         .into_iter()
         .filter(|(_, p, r)| {
-            r == room
-                && p != want
-                && [PROFILE_MANAGER, PROFILE_MEMBER, PROFILE_CONTRIBUTOR].contains(&p.as_str())
+            let p = p.as_str();
+            roles.contains(&p)
+                && ((r == room && p != want)
+                    || (Some(r.as_str()) == general && Some(p) != want_general))
         })
         .map(|(a, _, _)| json!({ "op": "delete", "id": a }))
         .collect();
@@ -415,14 +442,17 @@ pub(crate) fn settle_party(
     if on == "link"
         && let (Some(project), Some(role)) = (&project, &role)
     {
-        if who.is_some() && role.gives_access() {
+        let for_folder = view
+            .as_ref()
+            .is_some_and(|v| one_ref(v, "folder").is_some());
+        if who.is_some() && (role.gives_access() || for_folder) {
             check_appoint(host, sys, project, None, end)?;
         }
         let by_default = view
             .as_ref()
             .and_then(|v| attr(v, PARTY, "byDefault").and_then(Value::as_bool))
             == Some(true);
-        if role.key == KEY_MANAGER && !by_default {
+        if role.key == KEY_MANAGER && !by_default && !for_folder {
             replace_default(sys, project, &role.id, Some(id))?;
         }
     }
@@ -449,12 +479,20 @@ pub(crate) fn settle_party(
         && on == "link"
         && let Some(p) = &project
     {
-        return settle_project_roles(sys, p);
+        settle_project_roles(sys, p)?;
+        return folders::settle_folders(sys, p);
     }
+    let mut projects: Vec<String> = vec![];
     for (p, r) in touched {
         if let Some(role) = read_role(sys, &r)? {
             settle_role(sys, &p, &role)?;
         }
+        if !projects.contains(&p) {
+            projects.push(p);
+        }
+    }
+    for p in projects {
+        folders::settle_folders(sys, &p)?;
     }
     Ok(())
 }
@@ -479,11 +517,11 @@ pub(crate) fn settle_legacy(
     if let Some(role) = read_role(sys, &id)? {
         settle_role(sys, project, &role)?;
     }
-    Ok(())
+    folders::settle_folders(sys, project)
 }
 
 /// Whether the object is an account or a group: only these hold rights.
-fn is_carrier(view: &Value) -> bool {
+pub(crate) fn is_carrier(view: &Value) -> bool {
     let named = |t: &str| {
         t == GROUP || t == "base:Carrier" || (t.starts_with("base:") && t.ends_with("Account"))
     };
@@ -520,6 +558,8 @@ pub(crate) fn check_project_parties(
     required: &[String],
 ) -> Result<(), String> {
     let rows = parties(sys, project)?;
+    let all_folders = folders::folders(sys, project)?;
+    folders::check_folder_parties(sys, project, &all_folders)?;
     // a transaction hook only reads: without the role in the catalog (a tenant that has not run
     // the module's setup since), only the deprecated end names the manager
     let Some(manager) = find_role(sys, KEY_MANAGER)? else {
@@ -554,7 +594,7 @@ pub(crate) fn check_project_parties(
             .filter(|w| !mine.iter().any(|(_, _, pw)| pw.as_ref() == Some(*w)))
             .count();
         let count = mine.len() + legacy;
-        if role.gives_access() {
+        if role.gives_access() || folders::reaches_folder(&all_folders, &r) {
             for (pid, _, who) in &mine {
                 if let Some(w) = who
                     && !get_live(sys, w)?.is_some_and(|v| is_carrier(&v))
@@ -611,7 +651,7 @@ pub fn check_parties(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "transaction hooks are called by the kernel with the changed objects",
         )
     })?;
-    let of_parties = params["type"].as_str() == Some(PARTY);
+    let kind = params["type"].as_str().unwrap_or("");
     let mut projects: Vec<String> = vec![];
     for c in list {
         if c["deleted"] == true {
@@ -620,10 +660,16 @@ pub fn check_parties(host: &dyn Host, params: &Value) -> Result<Value, String> {
         let Some(id) = c["id"].as_str() else {
             continue;
         };
-        let project = if of_parties {
-            get_live(host, id)?.and_then(|v| one_ref(&v, "partyProject"))
-        } else {
-            Some(id.to_string())
+        let project = match kind {
+            PARTY => get_live(host, id)?.and_then(|v| one_ref(&v, "partyProject")),
+            folders::FOLDER => folders::project_of_folder(host, id)?,
+            folders::FOLDER_ACCESS => {
+                match get_live(host, id)?.and_then(|v| one_ref(&v, "accessFolder")) {
+                    Some(f) => folders::project_of_folder(host, &f)?,
+                    None => None,
+                }
+            }
+            _ => Some(id.to_string()),
         };
         if let Some(p) = project
             && !projects.contains(&p)

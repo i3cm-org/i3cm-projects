@@ -111,13 +111,14 @@ rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked
 | `addDependency` | `predecessor`, `successor`; optional `kind` (default `finish_start`), `lag` (default 0) | write on the successor's project | checks same project, duplicates, cycles and dates, then creates the dependency in the project room | `dependency` |
 | `moveStep` | `step`, `project` (the project it moves to) | write on both projects | moves the step with its step room and read room to the other project, see [below](#movestep); refused with `projects.group_missing` while that project lacks its group `participants` | `step`, `project`, `room` |
 | `removeStep` | `id`; optional `cursor` | write on the project | refuses while frozen items are attached to the step; otherwise, in sections, keeps what lies only in the step's rooms, deletes its dependencies, then its group `lead`, the step and both its rooms, see [below](#removestep) | `done`, `cursor`, `deletedRoom`, `moved`, `removedDependencies` |
-| `fileItem` | `item` (a document or task), `target` (a project or step) | write on the target; write on the item, or for a frozen item read | attaches the item and places it in the target's room, see [below](#fileitem) | `linked`, `placed`, and `room` or `reason` |
+| `fileItem` | `item` (a document or task), `target` (a project or step) | write on the target; write on the item, or for a frozen item read | attaches the item and places it in the project's room "General" or the step room, see [below](#fileitem) | `linked`, `placed`, and `room` or `reason` |
 | `holdProject` | `project`; optional `reason` | membership in the project's group `manager` (also through groups) or `projects:admin`, also while the project is archived | attaches `OnHold`; refused for a cancelled or archived project, see [below](#project-state) | `project`, `states`, `changed` |
 | `resumeProject` | `project` | as `holdProject` | takes `OnHold` off | `project`, `states`, `changed` |
 | `cancelProject` | `project`; optional `reason` | as `holdProject` | attaches `Cancelled` and ends a hold; refused for an archived project | `project`, `states`, `changed` |
 | `archiveProject` | `project`; optional `reason` | as `holdProject` | attaches `Archived`; `settleAccess` sets the block and hangs the project room below `projects/archive` | `project`, `states`, `changed` |
 | `reopenProject` | `project` | as `holdProject` | takes an archived project out of the archive, see [below](#reopenproject) | `project`, `states`, `changed`, `reopened` |
 | `handOverProject` | `project`, `to` (an account or group the caller reads); optional `expectVersions` (the project) | membership in the project's group `manager` (also through groups) or `projects:admin`, also while the project is archived | the manager party names `to` instead (relinked as the module's account, in one order; created where the project has none); the deprecated `projectManager` is unlinked and the party's default mark ends. Refused with `projects.party_needs_account` for anything but an account or group | `project`, `manager`, `party` |
+| `removeFolder` | `id`; optional `moveContent` (boolean), `expectVersions` (the folder) | membership in the project's group `manager` (also through groups) or `projects:admin`; not while the project is archived | refuses a folder with subfolders or with content in its room (`projects.folder_not_empty`); with `moveContent` the content moves to the project's room "General" in the same order, where more roles may see it. Then, in one order, the folder's parties are emptied and deleted, the groups in its room deleted, the folder (with its entries) and its room deleted | `folder`, `project`, `moved` |
 | `projectState` | `project` | read on the project | data source: computes `progress()` and `state()`, see [below](#projectstate) | `project`, `progress`, `state`, `states`, `needsRepair` |
 | `repairAccess` | optional `project`, `cursor`, `count` | `projects:admin` without a mask at `projects` or a room above it, or at the project's room or a room above it (without `project`: at `projects` or above) | reconciles a project's rooms, groups, memberships, assignments and placements in full, in sections, or only counts; without `project` counts across the tenant, see [below](#repairaccess) | `done`, `cursor`, `created`, `ended`, `moved`, `duplicateGroups`, `duplicateGroupIds`, `keptGroupIds`, `decoyGroups`, `strandedItems`, `orphanRooms`, `failed`, `failedItems` |
 
@@ -126,10 +127,11 @@ order stays small; further members are added as parties afterwards (`projects.ba
 otherwise); the caller must read every account or group it names (`projects.bad_params`
 otherwise). Apart from `handOverProject` there is no operation for parties: the manager and
 administrators of projects create, change and delete them directly
-([types.md](types.md#parties-and-roles)).
+([types.md](types.md#parties-and-roles)). Folders and their entries are created the same way;
+only their deletion goes through `removeFolder` ([types.md](types.md#folders)).
 
 `settleAccess`, `settleAttachments`, `checkPlan`, `guardPlan`, `guardState`,
-`guardDelete` and `upgradeAccess` are declared as operations too, because hooks call them. They are hook-only:
+`guardDelete`, `guardFolder` and `upgradeAccess` are declared as operations too, because hooks call them. They are hook-only:
 a direct call is refused. See [hooks.md](hooks.md).
 
 ## `moveStep`
@@ -415,7 +417,8 @@ list of projects cannot be grouped by it, and a client asks `projectState` per p
 ## `fileItem`
 
 `fileItem` links the item's `concerns` to the target, unless it is linked already, and then, as the
-module's account, places the item in the target's room (the project or step room). The item stays
+module's account, places the item in the target's room (the project's room "General", or the
+step room). The item stays
 in the rooms it lies in; it is placed, not moved. The answer says what happened: `linked` tells
 whether this call made the link, `placed` whether it placed the item in the project or step room
 (never the read room), with the `room`; otherwise
@@ -491,7 +494,14 @@ Every error carries a `hint` in English with the next step.
 | `projects.party_filled` | 409 | a delete of a party that still names someone in a role with access, or such a party unlinked from its project or linked to another one: unlink `who` first, in the same order |
 | `projects.role_in_use` | 409 | the access of a role changed, or the role deleted, while a party has the role |
 | `projects.module_role` | 409 | the key, access, cardinality or minimum of one of the module's roles changed, or such a role deleted, by anyone but the module's account |
-| `projects.use_operation` | 409 | a plain delete of a step while its group `lead` exists; `params.operation` names `projects:removeStep` |
+| `projects.use_operation` | 409 | a plain delete of a step while its group `lead` exists, or of a folder that has its room; `params.operation` names `projects:removeStep` or `projects:removeFolder` |
+| `projects.folder_not_empty` | 409 | `removeFolder`: the folder has subfolders, or content in its room without `moveContent`; `params.subfolders`, `params.content` |
+| `projects.folder_moves` | 409 | a folder unlinked from its project or linked to another, or an entry linked to another folder |
+| `projects.entry_linked` | 409 | a delete of an entry still linked to its folder: unlink `accessFolder` first, in the same order |
+| `projects.folder_manager` | 409 | a party named for a folder in the manager role |
+| `projects.folder_foreign` | 409 | a party named for, or a subfolder of, a folder of another project |
+| `projects.too_many_folders` | 409 | a project has more than 200 folders, more than the module keeps in step |
+| `projects.general_missing` | 409 | `removeFolder` with `moveContent` in a project from before the room "General": an administrator of projects runs `repairAccess` for the project first |
 | `projects.schedule_violated` | 422 | a schedule rule is broken; `params` name the `step`, the `rule` (`order`, `milestone`, `progress`, `project`, `dependency`) and, for a dependency, `dependency` and `earliestStart` |
 | `projects.dependency_cycle` | 422 | a step depends on itself, or the dependency closes a cycle |
 | `projects.too_many_dependencies` | 422 | a step has more than 500 dependencies on one side |

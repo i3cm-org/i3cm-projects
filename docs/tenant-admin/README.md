@@ -79,6 +79,21 @@ project over with the operation `handOverProject`. The module's own roles keep t
 may change. Projects of earlier builds keep the deprecated links `projectManager` and
 `projectMembers`; they count as parties until the project is converted.
 
+### Folders
+
+A project can be divided into folders (`projects:Folder`, "Costs", "Reports"), each with a room of
+its own below `projects/folders`. Documents, mails and tasks are filed into a folder by placing
+them in its room; content without a folder lies in the project's room "General". A folder entry
+(`projects:FolderAccess`) gives a role other access in a folder and its subfolders: narrower (the
+role "surveyor" reads the project but not "Costs") or wider (a role "cost auditor" without access
+to the project reads "Costs"). A party can be named for one folder only (`folder` of the party):
+that person sees the folder and its subfolders, not the project. Rights are only added, never
+taken: someone in two roles has the wider access. The manager reaches every folder; `admin`
+creates and changes folders and entries but does not read what lies in them. A folder is removed
+empty with the operation `removeFolder`, which can move the content to "General" first; that makes
+it visible to more roles, so it is a deliberate choice. In an archived project the block reaches
+every folder.
+
 Writing the project is not enough to change who takes part, because such a link grants rights.
 Members and the manager are named by a member of the project's group `manager` or by a holder of
 `admin` at the project; a step's lead also by a member of the project and, where the project has
@@ -111,8 +126,11 @@ the kernel refuses that only for invited agents. A drone or a module's agent acc
 
 ## Rooms
 
-- `projects`: the module room. Each project gets a project room below it, each step a step room
-  below its project's room. The project, its steps and dependencies lie in the project room.
+- `projects`: the module room. Each project gets a project room below it, with a room "General"
+  for its content without a folder, and each step a step room below its project's room. The
+  project, its steps, dependencies, parties and folders lie in the project room.
+- `projects/folders`: the room of every folder of every project lies below it, side by side.
+- `projects/roles`: the catalog of roles.
 - `projects/attached`: each project gets a read room below it, each step a read room below its
   project's read room. Attached items lie there for reading.
 - `projects/archive`: the project room of an archived project lies below it; the module's account
@@ -224,7 +242,13 @@ add them again with `addStep` if they are needed. Archive the project again if i
   from there ([decision 0011](../decisions/0011-strays-from-a-deleted-steps-read-room-go-to-projects-attached.md)).
 - Nobody but a tenant administrator takes an item out of a project room again once `fileItem` has
   placed it there.
-- Room names follow the name of the project or step at its creation, not later renamings.
+- Room names follow the name of the project, step or folder at its creation, not later renamings.
+- A list of "General" shows only what lies there; the project room lists "General" and the step
+  rooms with it, because the kernel lists a room with the rooms below it.
+- `repairAccess` does not rebuild folder rooms or their assignments, and does not count orphaned
+  rooms below `projects/folders`.
+- Upgrading moves what lies of its own in a project room (documents, mails and tasks filed there
+  before) into "General".
 - A tenant administrator who moves a step room or read room elsewhere in the room tree triggers no
   check of the module; the room is checked again at the next change of the step.
 - An attached item with types beyond the five readable types (document, rendition, image, task, deadline), such as a mail, is readable in a read room only

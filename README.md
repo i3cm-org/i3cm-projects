@@ -9,7 +9,8 @@ Due to limitations in my Claude plan, work on the next milestone is paused: this
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
 > project's state is types attached to it, its progress is computed from its steps), names who takes part as parties in roles of a
-> catalog (manager, member, contributor and roles of the tenant), and creates,
+> catalog (manager, member, contributor and roles of the tenant), divides a project into
+> folders with access rules of their own and a room "General" for the rest, and creates,
 > changes, moves and removes steps, keeping their groups and assignments. Projects are archived,
 > never deleted. It is
 > unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use

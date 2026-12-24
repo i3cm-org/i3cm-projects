@@ -40,12 +40,19 @@ fn reference(name: &str) -> (&'static str, &'static str, bool) {
         "projects:Party.partyProject" => ("partyProject", "parties", true),
         "projects:Party.role" => ("role", "roleParties", false),
         "projects:Party.who" => ("who", "partyIn", false),
+        "projects:Party.folder" => ("folder", "folderParties", false),
+        "projects:Project.generalRoom" => ("generalRoom", "generalOfProject", false),
+        "projects:Folder.folderProject" => ("folderProject", "folders", true),
+        "projects:Folder.parentFolder" => ("parentFolder", "subfolders", false),
+        "projects:Folder.room" => ("room", "roomFolder", false),
+        "projects:FolderAccess.accessFolder" => ("accessFolder", "accessEntries", true),
+        "projects:FolderAccess.accessRole" => ("accessRole", "folderAccessEntries", false),
         other => panic!("unknown reference {other}"),
     }
 }
 
 /// Every reference the fake knows, by name.
-const REFERENCES: [&str; 25] = [
+const REFERENCES: [&str; 32] = [
     "projects:Project.projectManager",
     "projects:Project.projectMembers",
     "projects:Project.room",
@@ -71,6 +78,13 @@ const REFERENCES: [&str; 25] = [
     "projects:Party.partyProject",
     "projects:Party.role",
     "projects:Party.who",
+    "projects:Party.folder",
+    "projects:Project.generalRoom",
+    "projects:Folder.folderProject",
+    "projects:Folder.parentFolder",
+    "projects:Folder.room",
+    "projects:FolderAccess.accessFolder",
+    "projects:FolderAccess.accessRole",
 ];
 
 /// The end at the target of the reference whose end at the holder `o` is `end`.
@@ -280,6 +294,7 @@ impl Fake {
         f.room("room-archive", "room-projects");
         f.room("room-attached", "room-projects");
         f.room("room-roles", "room-projects");
+        f.room("room-folders", "room-projects");
         f.put("me", obj("base:PersonAccount", "room-root", json!({})));
         f.state.borrow_mut().hooks = true;
         f
@@ -671,6 +686,7 @@ impl Handle<'_> {
             "projects/archive" => "room-archive".to_string(),
             "projects/attached" => "room-attached".to_string(),
             "projects/roles" => "room-roles".to_string(),
+            "projects/folders" => "room-folders".to_string(),
             r => r.to_string(),
         };
         let s = |k: &str| op[k].as_str().map(String::from);
@@ -868,10 +884,15 @@ impl Handle<'_> {
 }
 
 /// The ends whose links and unlinks run the hook `settleAccess`, with the holder's type.
-const ACCESS_ENDS: [(&str, &str); 7] = [
+const ACCESS_ENDS: [(&str, &str); 12] = [
     ("partyProject", PARTY),
     ("role", PARTY),
     ("who", PARTY),
+    ("folder", PARTY),
+    ("folderProject", FOLDER),
+    ("parentFolder", FOLDER),
+    ("accessFolder", FOLDER_ACCESS),
+    ("accessRole", FOLDER_ACCESS),
     ("projectMembers", PROJECT),
     ("projectManager", PROJECT),
     ("stepLead", STEP),
@@ -911,6 +932,12 @@ impl Handle<'_> {
                         json!({ "phase": "before", "on": "delete", "type": ROLE_KIND, "id": id }),
                     ));
                 }
+                if let Some(t) = [FOLDER, FOLDER_ACCESS].into_iter().find(|t| o.has(t)) {
+                    return Some((
+                        "guardFolder",
+                        json!({ "phase": "before", "on": "delete", "type": t, "id": id }),
+                    ));
+                }
                 let t = [PROJECT, STEP, PARTY].into_iter().find(|t| o.has(t))?;
                 Some((
                     "guardDelete",
@@ -943,6 +970,25 @@ impl Handle<'_> {
             "link" if op["reference"] == "projects:Party.partyProject" => Some((
                 "guardParty",
                 json!({ "phase": "before", "on": "link", "type": PARTY, "id": local(op["from"].as_str()?), "end": "partyProject", "other": local(op["to"].as_str()?) }),
+            )),
+            "link"
+                if op["reference"] == "projects:Folder.folderProject"
+                    || op["reference"] == "projects:FolderAccess.accessFolder" =>
+            {
+                let (end, _, _) = reference(op["reference"].as_str()?);
+                let t = if end == "folderProject" {
+                    FOLDER
+                } else {
+                    FOLDER_ACCESS
+                };
+                Some((
+                    "guardFolder",
+                    json!({ "phase": "before", "on": "link", "type": t, "id": local(op["from"].as_str()?), "end": end, "other": local(op["to"].as_str()?) }),
+                ))
+            }
+            "unlink" if op["end"] == "folderProject" => Some((
+                "guardFolder",
+                json!({ "phase": "before", "on": "unlink", "type": FOLDER, "id": op["id"], "end": "folderProject", "other": op["target"] }),
             )),
             "unlink" if op["end"] == "partyProject" => Some((
                 "guardParty",
@@ -980,6 +1026,9 @@ impl Handle<'_> {
             }
             "update" if op["types"].get(PROJECT).is_some() => Some(
                 json!({ "phase": "after", "on": "update", "type": PROJECT, "id": op["id"], "op": op }),
+            ),
+            "update" if op["types"].get(FOLDER_ACCESS).is_some() => Some(
+                json!({ "phase": "after", "on": "update", "type": FOLDER_ACCESS, "id": op["id"], "op": op }),
             ),
             // attaching runs the type's create hooks, taking off its delete hooks
             "attach" | "detach" if op["type"] == ARCHIVED => {
@@ -1255,6 +1304,7 @@ impl Host for Handle<'_> {
             "projects/archive": "room-archive",
             "projects/attached": "room-attached",
             "projects/roles": "room-roles",
+            "projects/folders": "room-folders",
         }))
     }
 
@@ -6102,10 +6152,11 @@ fn empty_who_is_an_unfilled_role_and_gives_no_access() {
 }
 
 #[test]
-fn role_access_write_gives_contributor_in_project_room() {
+fn role_access_write_gives_contributor_in_general_room() {
     let f = Fake::new();
     let (p, _) = built(&f);
     let room = f.refs(&p, "room")[0].clone();
+    let general = f.refs(&p, "generalRoom")[0].clone();
     let read = f.refs(&p, "attachedRoom")[0].clone();
     let contributor = role_of(&f, KEY_CONTRIBUTOR);
     f.caller()
@@ -6120,7 +6171,8 @@ fn role_access_write_gives_contributor_in_project_room() {
         got,
         vec![
             ("projects:attachedReader".to_string(), read.clone()),
-            ("projects:contributor".to_string(), room.clone()),
+            ("projects:contributor".to_string(), general.clone()),
+            ("projects:member".to_string(), room.clone()),
         ]
     );
     // the group belongs to participants, so the block of an archived project reaches it
@@ -6133,7 +6185,7 @@ fn role_access_write_gives_contributor_in_project_room() {
     let h = f.find(&p, &format!("role-{site}")).unwrap();
     assert!(
         f.assignments(&h)
-            .contains(&("projects:contributor".to_string(), room))
+            .contains(&("projects:contributor".to_string(), general))
     );
 }
 
@@ -6512,4 +6564,446 @@ fn hand_over_project_passes_expect_versions_of_the_project() {
     .unwrap();
     let orders = f.orders();
     assert_eq!(orders[before].1["expectVersions"], Value::Object(expect));
+}
+
+// ---------- folders ----------
+
+/// A folder `name` of `p`, created by the caller; `parent` makes it a subfolder.
+fn folder(f: &Fake, p: &str, name: &str, parent: Option<&str>) -> String {
+    let room = f.refs(p, "room")[0].clone();
+    let x = format!("folder-{name}");
+    let mut ops = vec![
+        json!({ "op": "create", "ref": x, "room": room, "types": { FOLDER: { "name": name } } }),
+        json!({ "op": "link", "reference": "projects:Folder.folderProject", "from": x, "to": p }),
+    ];
+    if let Some(parent) = parent {
+        ops.push(json!({ "op": "link", "reference": "projects:Folder.parentFolder", "from": x, "to": parent }));
+    }
+    let out = f.caller().order(&Value::Array(ops)).unwrap();
+    out[x.as_str()].as_str().unwrap().to_string()
+}
+
+/// An entry giving `role` the access `access` in `folder`, created by the caller.
+fn entry(f: &Fake, folder: &str, role: &str, access: &str) -> Result<String, String> {
+    let room = f.refs(folder, "room")[0].clone();
+    let x = format!("entry-{folder}-{role}");
+    let out = f.caller().order(&json!([
+        { "op": "create", "ref": x, "room": room, "types": { FOLDER_ACCESS: { "access": access } } },
+        { "op": "link", "reference": "projects:FolderAccess.accessFolder", "from": x, "to": folder },
+        { "op": "link", "reference": "projects:FolderAccess.accessRole", "from": x, "to": role },
+    ]))?;
+    Ok(out[x.as_str()].as_str().unwrap().to_string())
+}
+
+/// A party of `role` for `folder` of `p`, filled with `who`.
+fn folder_party(f: &Fake, p: &str, folder: &str, role: &str, who: &str) -> Value {
+    let mut ops = party(f, p, role, Some(who)).as_array().unwrap().clone();
+    let x = ops[0]["ref"].clone();
+    ops.insert(
+        3,
+        json!({ "op": "link", "reference": "projects:Party.folder", "from": x, "to": folder }),
+    );
+    Value::Array(ops)
+}
+
+/// The profiles `holder` holds at `room`.
+fn profiles_at(f: &Fake, holder: &str, room: &str) -> Vec<String> {
+    let mut out: Vec<String> = f
+        .assignments(holder)
+        .into_iter()
+        .filter(|(_, r)| r == room)
+        .map(|(p, _)| p)
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn project_gets_a_general_room_below_the_project_room() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let general = f.refs(&p, "generalRoom")[0].clone();
+    assert_eq!(f.refs(&general, "parent"), vec![room]);
+    assert_eq!(f.attr(&general, "base:Room", "name"), json!("General"));
+    // a document filed into the project lands in General
+    f.put(
+        "doc",
+        obj(DOCUMENT, "room-root", json!({ "title": "Offer" })),
+    );
+    let out = op(&f, "fileItem", json!({ "item": "doc", "target": p })).unwrap();
+    assert_eq!(out["room"], json!(general));
+    assert!(f.obj("doc").placements().contains(&general));
+}
+
+#[test]
+fn folder_gets_a_flat_room_below_the_folders_room() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let offers = folder(&f, &p, "Offers", Some(&costs));
+    for x in [&costs, &offers] {
+        let r = f.refs(x, "room")[0].clone();
+        // side by side below projects/folders, never below the project room
+        assert_eq!(f.refs(&r, "parent"), vec!["room-folders"], "{x}");
+        // the folder lies in its room of its own, and in the project's rooms as a part
+        assert!(f.obj(x).placements().contains(&r), "{x}");
+    }
+    assert_eq!(f.refs(&offers, "parentFolder"), vec![costs.clone()]);
+    // the manager reaches every folder; the members read there as in the project
+    let manager = f.find(&p, "manager").unwrap();
+    let members = f.find(&p, "members").unwrap();
+    let r = f.refs(&offers, "room")[0].clone();
+    assert_eq!(profiles_at(&f, &manager, &r), vec!["projects:manager"]);
+    assert_eq!(profiles_at(&f, &members, &r), vec!["projects:member"]);
+    // a folder stays in its project
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "unlink", "id": costs, "end": "folderProject", "target": p }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_moves");
+}
+
+#[test]
+fn folder_access_narrows_and_widens_per_role() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let offers = folder(&f, &p, "Offers", Some(&costs));
+    let member = role_of(&f, KEY_MEMBER);
+    let members = f.find(&p, "members").unwrap();
+    let costs_room = f.refs(&costs, "room")[0].clone();
+    let offers_room = f.refs(&offers, "room")[0].clone();
+    // narrower: the members do not read the costs, nor the subfolder that inherits the entry
+    let narrow = entry(&f, &costs, &member, "none").unwrap();
+    assert!(profiles_at(&f, &members, &costs_room).is_empty());
+    assert!(profiles_at(&f, &members, &offers_room).is_empty());
+    // the project room still reads as before: an entry only takes away what it gave
+    let room = f.refs(&p, "room")[0].clone();
+    assert_eq!(profiles_at(&f, &members, &room), vec!["projects:member"]);
+    // wider: a role without access in the project writes in the folder
+    let auditor = tenant_role(&f, "tenant:auditor", "none", json!({}));
+    person(&f, "kim");
+    f.caller()
+        .order(&party(&f, &p, &auditor, Some("kim")))
+        .unwrap();
+    assert!(f.find(&p, &format!("role-{auditor}")).is_none());
+    entry(&f, &costs, &auditor, "write").unwrap();
+    let g = f.find(&p, &format!("role-{auditor}")).unwrap();
+    assert_eq!(f.members(&g), vec!["kim"]);
+    assert_eq!(
+        profiles_at(&f, &g, &costs_room),
+        vec!["projects:contributor"]
+    );
+    assert_eq!(
+        profiles_at(&f, &g, &offers_room),
+        vec!["projects:contributor"]
+    );
+    // the group reaches the folders only: nothing at the project room, not in participants
+    assert!(profiles_at(&f, &g, &room).is_empty());
+    assert!(!f.members(&f.find(&p, "participants").unwrap()).contains(&g));
+    // plus rights only: no block anywhere, and the subfolder's own entry wins there
+    entry(&f, &offers, &member, "read").unwrap();
+    assert_eq!(
+        profiles_at(&f, &members, &offers_room),
+        vec!["projects:member"]
+    );
+    assert!(profiles_at(&f, &members, &costs_room).is_empty());
+    for (_, r) in f.assignments(&members) {
+        assert_ne!(r, "", "assigned somewhere");
+    }
+    assert!(
+        !f.assignments(&members)
+            .iter()
+            .any(|(pr, _)| pr == "projects:archived")
+    );
+    // an entry changes through the hooks: unlinked and deleted, the access comes back
+    f.caller()
+        .order(&json!([
+            { "op": "unlink", "id": narrow, "end": "accessFolder", "target": costs },
+            { "op": "delete", "id": narrow },
+        ]))
+        .unwrap();
+    assert_eq!(
+        profiles_at(&f, &members, &costs_room),
+        vec!["projects:member"]
+    );
+}
+
+#[test]
+fn folder_entry_needs_the_right_to_grant_and_stays_at_its_folder() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let other = folder(&f, &p, "Other", None);
+    let member = role_of(&f, KEY_MEMBER);
+    let x = entry(&f, &costs, &member, "none").unwrap();
+    // deleting a linked entry would skip the hooks
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "delete", "id": x }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.entry_linked");
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "link", "reference": "projects:FolderAccess.accessFolder", "from": x, "to": other }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_moves");
+    // someone who is not the manager may not widen access
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = entry(&f, &other, &member, "write").unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+}
+
+#[test]
+fn folder_only_person_sees_the_folder_not_the_project() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let offers = folder(&f, &p, "Offers", Some(&costs));
+    let auditor = tenant_role(&f, "tenant:auditor", "read", json!({}));
+    person(&f, "kim");
+    f.caller()
+        .order(&folder_party(&f, &p, &costs, &auditor, "kim"))
+        .unwrap();
+    let g = f.find(&costs, &format!("role-{auditor}")).unwrap();
+    assert_eq!(f.members(&g), vec!["kim"]);
+    let costs_room = f.refs(&costs, "room")[0].clone();
+    let offers_room = f.refs(&offers, "room")[0].clone();
+    // the folder and its subfolders, read as the role gives it
+    assert_eq!(profiles_at(&f, &g, &costs_room), vec!["projects:member"]);
+    assert_eq!(profiles_at(&f, &g, &offers_room), vec!["projects:member"]);
+    // and nothing of the project: no assignment elsewhere, no project group of the role
+    assert_eq!(f.assignments(&g).len(), 2);
+    assert!(f.find(&p, &format!("role-{auditor}")).is_none());
+    assert!(!f.members(&f.find(&p, "participants").unwrap()).contains(&g));
+    // the folder lies in its room, where kim reads it
+    assert!(f.obj(&costs).placements().contains(&costs_room));
+    // unlinking the person ends the membership
+    let x = f.refs(&g, "memberships");
+    assert_eq!(x.len(), 1);
+    let party = f
+        .refs(&p, "parties")
+        .into_iter()
+        .find(|x| f.refs(x, "folder") == vec![costs.clone()])
+        .unwrap();
+    f.caller()
+        .order(&json!([{ "op": "unlink", "id": party, "end": "who", "target": "kim" }]))
+        .unwrap();
+    assert!(f.members(&g).is_empty());
+}
+
+#[test]
+fn folder_party_never_manager() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let manager = role_of(&f, KEY_MANAGER);
+    f.caller()
+        .order(&folder_party(&f, &p, &costs, &manager, "ann"))
+        .unwrap();
+    let e = check_parties_of(&f, &p).unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_manager");
+}
+
+#[test]
+fn folder_party_of_another_project_is_refused() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let (q, _) = built(&f);
+    let foreign = folder(&f, &q, "Costs", None);
+    let member = role_of(&f, KEY_MEMBER);
+    f.caller()
+        .order(&folder_party(&f, &p, &foreign, &member, "ann"))
+        .unwrap();
+    let e = check_parties_of(&f, &p).unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_foreign");
+}
+
+#[test]
+fn folder_party_with_access_needs_an_account() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let member = role_of(&f, KEY_MEMBER);
+    f.put("acme", obj("base:Organization", "room-root", json!({})));
+    f.caller()
+        .order(&folder_party(&f, &p, &costs, &member, "acme"))
+        .unwrap();
+    let e = check_parties_of(&f, &p).unwrap_err();
+    assert_eq!(error_id(&e), "projects.party_needs_account");
+}
+
+#[test]
+fn check_parties_counts_cardinality_only_without_folder() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let lawyer = tenant_role(
+        &f,
+        "tenant:lawyer",
+        "read",
+        json!({ "cardinality": "one", "minimum": 1 }),
+    );
+    person(&f, "kim");
+    // a folder party alone does not fill the minimum of the project
+    f.caller()
+        .order(&folder_party(&f, &p, &costs, &lawyer, "kim"))
+        .unwrap();
+    let e = check_parties_of(&f, &p).unwrap_err();
+    assert_eq!(error_id(&e), "projects.role_minimum");
+    // a party in the project fills it, and the folder party does not count against one
+    f.caller()
+        .order(&party(&f, &p, &lawyer, Some("lee")))
+        .unwrap();
+    check_parties_of(&f, &p).unwrap();
+    assert!(f.find(&p, &format!("role-{lawyer}")).is_some());
+    assert_eq!(
+        f.members(&f.find(&p, &format!("role-{lawyer}")).unwrap()),
+        vec!["lee"]
+    );
+}
+
+#[test]
+fn archived_block_reaches_into_every_folder_room() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let auditor = tenant_role(&f, "tenant:auditor", "write", json!({}));
+    person(&f, "kim");
+    f.caller()
+        .order(&folder_party(&f, &p, &costs, &auditor, "kim"))
+        .unwrap();
+    let g = f.find(&costs, &format!("role-{auditor}")).unwrap();
+    let r = f.refs(&costs, "room")[0].clone();
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    for h in [
+        f.find(&p, "manager").unwrap(),
+        f.find(&p, "members").unwrap(),
+        g.clone(),
+    ] {
+        assert!(
+            profiles_at(&f, &h, &r).contains(&"projects:archived".to_string()),
+            "{h}"
+        );
+    }
+    // reopened, the block ends in the folder rooms too
+    op(&f, "reopenProject", json!({ "project": p })).unwrap();
+    assert!(!profiles_at(&f, &g, &r).contains(&"projects:archived".to_string()));
+}
+
+#[test]
+fn folder_contents_are_never_part_of_the_project() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let r = f.refs(&costs, "room")[0].clone();
+    f.put(
+        "bill",
+        obj(DOCUMENT, "room-root", json!({ "title": "Bill" })),
+    );
+    f.place("bill", &r);
+    // nothing links the document to the folder or the project: it lies in the room only
+    assert!(f.refs("bill", "folderProject").is_empty());
+    assert!(!f.refs(&p, "parties").contains(&"bill".to_string()));
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    let rooms = rooms_of(&sys.get("bill").unwrap());
+    assert!(!rooms.contains(&f.refs(&p, "room")[0]));
+    assert!(rooms.contains(&r));
+}
+
+#[test]
+fn remove_folder_refuses_content_unless_moved_to_general() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let offers = folder(&f, &p, "Offers", Some(&costs));
+    let r = f.refs(&costs, "room")[0].clone();
+    let general = f.refs(&p, "generalRoom")[0].clone();
+    let auditor = tenant_role(&f, "tenant:auditor", "read", json!({}));
+    person(&f, "kim");
+    f.caller()
+        .order(&folder_party(&f, &p, &costs, &auditor, "kim"))
+        .unwrap();
+    f.put(
+        "bill",
+        obj(DOCUMENT, "room-root", json!({ "title": "Bill" })),
+    );
+    f.place("bill", &r);
+    // a plain delete skips the room and the groups
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "delete", "id": costs }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.use_operation");
+    // subfolders first
+    let e = op(&f, "removeFolder", json!({ "id": costs })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_not_empty");
+    op(&f, "removeFolder", json!({ "id": offers })).unwrap();
+    assert!(!f.exists(&offers));
+    // content is refused without moveContent
+    let e = op(&f, "removeFolder", json!({ "id": costs })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_not_empty");
+    assert!(f.exists(&costs));
+    let e = op(
+        &f,
+        "removeFolder",
+        json!({ "id": costs, "moveContent": "yes" }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.bad_params");
+    // with it, the content moves to General in the same order
+    let out = op(
+        &f,
+        "removeFolder",
+        json!({ "id": costs, "moveContent": true }),
+    )
+    .unwrap();
+    assert_eq!(out["moved"], json!(1));
+    assert!(f.obj("bill").placements().contains(&general));
+    assert!(!f.exists(&costs));
+    assert!(!f.exists(&r));
+    // the folder's parties and groups are gone with it
+    assert!(
+        f.refs(&p, "parties")
+            .iter()
+            .all(|x| f.refs(x, "folder").is_empty())
+    );
+    assert!(f.find(&costs, &format!("role-{auditor}")).is_none());
+}
+
+#[test]
+fn remove_folder_is_for_the_manager_and_not_in_an_archived_project() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = op(&f, "removeFolder", json!({ "id": costs })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    f.state.borrow_mut().caller_as = None;
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    let e = op(&f, "removeFolder", json!({ "id": costs })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    // and expectVersions names the folder only
+    op(&f, "reopenProject", json!({ "project": p })).unwrap();
+    let e = op(
+        &f,
+        "removeFolder",
+        json!({ "id": costs, "expectVersions": { p.clone(): 1 } }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.bad_params");
+}
+
+#[test]
+fn upgrade_moves_project_room_content_to_general() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let general = f.refs(&p, "generalRoom")[0].clone();
+    f.put("old", obj(DOCUMENT, &room, json!({ "title": "Old" })));
+    let (out, _) = upgrade(&f, None);
+    assert!(out["moved"].as_u64().unwrap() >= 1);
+    assert_eq!(f.obj("old").placements(), vec![general]);
 }

@@ -459,8 +459,8 @@ These need a kernel with transaction hooks.
   for another account → `projects.not_permitted`; `mem` adds an unfilled party → works, nobody
   gains access. A party in `projects:member` naming a `base:Person` → `projects.party_needs_account`.
 - C84. `owner` adds a party in `projects:contributor` for `mem` → group `contributors` in the project
-  room with `contributor` and `attachedReader`, a member of `participants`; `mem` creates a
-  document in the project room; once P is archived, `mem` no longer writes there.
+  room with `member` there, `contributor` at "General" and `attachedReader`, a member of
+  `participants`; `mem` creates a document in "General"; once P is archived, `mem` no longer writes there.
 - C85. Two manager parties at the end of an order → `projects.manager_count`; `admin` changes the
   manager as one order (unlink `who` of the old party, delete it, add the new one) → works, and
   the old manager loses the group `manager` when the order ends. Deleting a filled party directly,
@@ -483,6 +483,27 @@ These need a kernel with transaction hooks.
   `second`, `second` is in `manager` and `owner` is not once the order ends; `owner` calls it
   again → `projects.not_permitted`. On archived P the same works. `mem` calls it →
   `projects.not_permitted`.
+- C91. A new P gets a room "General" below its project room; `fileItem` on P places the document
+  there. `contributor` (C84) holds `member` at the project room and `contributor` at "General":
+  `mem` creates a document in "General" → works, in the project room → refused.
+- C92. `owner` creates a folder "Costs" in P's project room and links `folderProject` in one order →
+  a room "Costs" below `projects/folders`, the folder placed there; `owner` and `mem` read it, the
+  manager group holds `manager` there. `admin` reads the folder but not a document in its room.
+- C93. `owner` adds an entry for `projects:member` with access `none` on "Costs" → `mem` reads the
+  folder (as a part of P) but not the document in its room, and still reads "General". A tenant
+  role without access with an entry `read`, filled with `outsider` → `outsider` reads the document
+  in "Costs", not P. Report whether a part with a room of its own is readable through that room
+  alone.
+- C94. A party in a read role for "Costs" only, naming `outsider` → `outsider` reads "Costs" and
+  its subfolders, not P and not "General". The same party in `projects:manager` →
+  `projects.folder_manager`.
+- C95. Archive P → nobody writes in "Costs", the folder party included; reopen → they write again.
+- C96. `removeFolder` on "Costs" with a document in it → `projects.folder_not_empty`; with
+  `moveContent: true` → the document lies in "General", the folder, its groups and its room are
+  gone in one order. Report whether deleting the room with module assignments still at it, and
+  the groups with their memberships, works in one order.
+- C97. Upgrade a tenant with a document lying of its own in a project room → it lies in "General"
+  afterwards; `moved` counts it.
 
 ### Package and user interface
 

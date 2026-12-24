@@ -93,7 +93,7 @@ test("hook handlers are hook-only and each has a hook; requests reach only the o
 
 test("operations that grant through the module account run only on a person's own request", () => {
   // they make or end memberships, assignments or the block (directly or through the hooks they set off)
-  const granting = ["createProject", "addStep", "moveStep", "removeStep", "archiveProject", "reopenProject", "handOverProject", "repairAccess"];
+  const granting = ["createProject", "addStep", "moveStep", "removeStep", "archiveProject", "reopenProject", "handOverProject", "removeFolder", "repairAccess"];
   for (const o of operations) {
     assert.equal(o.humanOnly === true, granting.includes(o.name), `${o.name}: humanOnly`);
     if (o.humanOnly) assert.ok(!o.hookOnly, `${o.name}: humanOnly and hookOnly`);
@@ -118,7 +118,7 @@ test("placement rules have unique names and aim at the module's rooms or at room
 
 test("parties: settleAccess follows every end of a party, checkParties runs once per order, a filled party is not deleted directly", () => {
   const settled = new Set(hooks.filter((h) => h.op === "settleAccess" && h.type === "projects:Party").map((h) => `${h.on} ${h.end}`));
-  for (const end of ["partyProject", "role", "who"]) for (const on of ["link", "unlink"]) assert.ok(settled.has(`${on} ${end}`), `settleAccess lacks ${on} ${end}`);
+  for (const end of ["partyProject", "role", "who", "folder"]) for (const on of ["link", "unlink"]) assert.ok(settled.has(`${on} ${end}`), `settleAccess lacks ${on} ${end}`);
   const check = hooks.find((h) => h.op === "checkParties");
   assert.equal(check.phase, "transaction");
   assert.equal(check.type, "projects:Project");
@@ -132,6 +132,25 @@ test("parties: settleAccess follows every end of a party, checkParties runs once
   for (const p of profiles) for (const r of grants(p)) {
     if (!["manager", "admin", "system"].includes(p.name) && (r.art.includes("create") || r.art.includes("delete"))) {
       assert.ok(!r.types.includes("projects:Party"), `${p.name} may change parties`);
+    }
+  }
+});
+
+test("folders: settleAccess follows folders and entries, guardFolder keeps them in place, only the manager, administrators and the module account create them", () => {
+  const settled = (t) => new Set(hooks.filter((h) => h.op === "settleAccess" && h.type === t).map((h) => `${h.on} ${h.end ?? ""}`.trim()));
+  const folder = settled("projects:Folder");
+  for (const end of ["folderProject", "parentFolder"]) for (const on of ["link", "unlink"]) assert.ok(folder.has(`${on} ${end}`), `settleAccess lacks Folder ${on} ${end}`);
+  const entry = settled("projects:FolderAccess");
+  for (const end of ["accessFolder", "accessRole"]) for (const on of ["link", "unlink"]) assert.ok(entry.has(`${on} ${end}`), `settleAccess lacks FolderAccess ${on} ${end}`);
+  assert.ok(entry.has("update"), "settleAccess lacks FolderAccess update");
+  for (const t of ["projects:Folder", "projects:FolderAccess"]) {
+    assert.ok(hooks.some((h) => h.op === "guardFolder" && h.type === t && h.on === "delete" && h.phase === "before"), `guardFolder on deleting ${t}`);
+    assert.ok(hooks.some((h) => h.op === "checkParties" && h.type === t && h.phase === "transaction"), `checkParties on ${t}`);
+  }
+  assert.ok(rooms.includes("projects/folders"));
+  for (const p of profiles) for (const r of grants(p)) {
+    if (!["manager", "admin", "system"].includes(p.name) && (r.art.includes("create") || r.art.includes("delete"))) {
+      for (const t of ["projects:Folder", "projects:FolderAccess"]) assert.ok(!r.types.includes(t), `${p.name} may change ${t}`);
     }
   }
 });

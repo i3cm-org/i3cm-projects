@@ -62,15 +62,21 @@ block of the archive stops its manager, and cleaning up rooms and groups when st
 
 ## Rooms
 
-The module owns three rooms: `projects`, `projects/archive` and `projects/attached`.
+The module owns five rooms: `projects`, `projects/archive`, `projects/attached`, `projects/roles`
+and `projects/folders`.
 
 ```text
 projects                  module room
-├── <project>             project room: the project, its steps and dependencies, the
-│   │                     project's own documents and tasks
+├── <project>             project room: the project, its steps, dependencies, parties and
+│   │                     folders
+│   ├── General           the project's content without a folder (documents, mails, tasks)
 │   ├── <step>            step room: what belongs to the step
 │   └── <step>
 ├── archive               archived project rooms lie below it
+├── roles                 the catalog of roles
+├── folders               the folder rooms of every project, side by side
+│   ├── <folder>
+│   └── <folder>
 └── attached              root of the read rooms
     └── <project>         read room of the project: items attached to it
         └── <step>        read room of the step: items attached to it
@@ -90,7 +96,13 @@ projects                  module room
   project room, the manager's write would reach what is only attached. Attached items stay
   readable only ([decision 0002](decisions/0002-attached-items-writable-only-in-the-module-room.md)).
 - An item lies in several rooms at once. Filing an item into a project (`fileItem`) places it in
-  the project or step room in addition to where it lies; attaching it places it in a read room.
+  the project's room "General" or in the step room in addition to where it lies; attaching it
+  places it in a read room.
+- Folder rooms lie below `projects/folders`, not below the project room: rights flow down the room
+  tree and are only ever added, so below the project room every role that reads the project would
+  read the folder too, and no entry could narrow it. The module assigns at each folder room what
+  the roles, the entries and the folder's parties give there
+  ([decision 0019](decisions/0019-folders-have-rooms-beside-the-project-room.md)).
 
 ## Rights
 
