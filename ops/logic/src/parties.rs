@@ -882,10 +882,11 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
             ops.push(
                 json!({ "op": "update", "id": id, "types": { PARTY: { "byDefault": null } } }),
             );
-            ops.extend(legacy);
             if who.as_deref() != Some(to) {
                 ops.push(json!({ "op": "link", "reference": "projects:Party.who", "from": id, "to": to }));
             }
+            // the deprecated manager last: a caller who manages through it keeps that until then
+            ops.extend(legacy);
             id
         }
         None => {

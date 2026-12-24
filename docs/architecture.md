@@ -175,7 +175,8 @@ root room. It acts only inside hooks and inside the three operations that stay f
 after an operation has checked the caller, it places documents and tasks into a project's room
 "General" or a step room (`fileItem`) and a step into the project room it moves to (`moveStep`),
 and takes `Archived` or `OnHold` off an archived project (`reopenProject`, `resumeProject`), the
-things the kernel offers the caller no right for yet
+things the kernel offers the caller no right for yet; the last two run only on a person's own
+request
 ([decision 0009](decisions/0009-check-the-caller-first-then-act-as-the-module.md)). Agents get
 rights by assignment; the kernel keeps invited agents from granting.
 

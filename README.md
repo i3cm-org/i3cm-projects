@@ -64,7 +64,8 @@ German and English (`de`, `en`).
 - Rights come from profiles and rooms alone. The operations write in the caller's identity what
   the caller may write directly, and the hooks check those writes as they check plain orders; the
   module's granting account acts only in hooks and in `removeStep`, `removeFolder` and
-  `repairAccess`, which still run only on a person's own request. A second module account,
+  `repairAccess`, which still run only on a person's own request, as do `reopenProject` and
+  `resumeProject`. A second module account,
   `clerk`, which never grants, places filed items and moved steps and takes a state type off an
   archived project for the operations. Agents in a project's roles use the other operations like
   people; who attached a state type is linked by the module.

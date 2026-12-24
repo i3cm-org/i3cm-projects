@@ -62,9 +62,16 @@ operation's.
    - taking `Archived` or `OnHold` off an archived project (`reopenProject`, `resumeProject`): the
      block of the archive stops the manager from writing, creating and deleting anything there,
      the state types included.
-   `guardState` lets the clerk pass for that reason; no other hook does.
-5. **Agents get rights by assignment.** No operation but the three above asks whether the caller is
-   a person. Who attached a state type (`heldBy`, `cancelledBy`, `archivedBy`) is linked by
+   `guardState` lets the clerk pass for that reason; no other hook does. `reopenProject` and
+   `resumeProject` are `humanOnly`: through the clerk they end the block of an archived project,
+   and the kernel keeps an invited agent only from creating rights, not from ending a block. An
+   invited agent of an administrator of projects would otherwise reopen an archived project with
+   the copied rights.
+5. **Agents get rights by assignment.** No operation but the five marked `humanOnly` (the three
+   above, `reopenProject` and `resumeProject`) asks whether the caller is a person. As a rule,
+   an invited agent fails at every order whose hook creates an assignment or a membership: creating
+   a project, adding or moving a step, naming a step's lead, creating a folder or a folder entry,
+   naming someone in a role with access, handing a project over, archiving (the block). Who attached a state type (`heldBy`, `cancelledBy`, `archivedBy`) is linked by
    `settleAccess` to the account that attached it, for operations and direct attaches alike.
 6. **Rules that only operations held move to hooks:** a step that has its rooms is never linked
    into or out of an archived project (`guardPlan`, for everyone); a party names one `who`, and a
@@ -87,9 +94,14 @@ operation's.
 - An agent account named as a project's manager creates steps, names parties, hands the project
   over and changes its state like a person; an agent account holding `planner` creates projects.
   Tenant administrators assign `planner` and `admin` to agent accounts as deliberately as to people.
-- Invited agents cannot create or archive projects or name someone in a role with access: the
-  kernel refuses the grants the hooks would make for them. They can hold a project, file items and
-  change dates within the rights copied to them.
+- Invited agents fail at every order whose hook creates an assignment or a membership (point 5):
+  the kernel refuses the grants the hooks would make for them. They can hold a project, file items
+  and change dates within the rights copied to them.
+- Not closed by the module: an invited agent holding a copy of `projects:admin` can take
+  `Archived` off directly, and the hook `settleAccess` then ends the block, because ending an
+  assignment is no grant the kernel refuses. The same holds for an administrator's own direct
+  order, so it is no wider than the copied rights; whether the kernel should refuse ending a block
+  for a delegated account is a question to the kernel.
 - The hooks now see the caller of every comfort operation: `createProject`'s parties, for example,
   are checked by `settleAccess` in the caller's identity.
 - The manager no longer hands over an archived project; an administrator of projects does, whom the
@@ -97,5 +109,8 @@ operation's.
   `changed: false` before any check.
 - `operation.grants_without_human` no longer appears for the module.
 - Open: a kernel check on placing into module rooms would turn `fileItem` and `moveStep` into rules;
-  the kernel's deletion concept would let `removeStep` and `removeFolder` go. The runtime checks
-  C99 to C104 confirm on a kernel what the unit tests cannot see.
+  the kernel's deletion concept would let `removeStep` and `removeFolder` go.
+- **Confirmed only after C99 to C104.** The unit tests run against a stand-in of the kernel that
+  models rights coarsely (objects a caller may not write, the clerk's rights), not the profiles
+  and rooms. This decision counts as confirmed only once the runtime checks C99 to C104
+  ([runtime checks](../developer/runtime-checks.md)) have passed on a kernel.

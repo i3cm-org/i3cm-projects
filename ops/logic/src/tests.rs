@@ -700,6 +700,45 @@ fn obj(t: &str, room: &str, attrs: Value) -> Obj {
 }
 
 impl Handle<'_> {
+    /// What the module's account `clerk` holds (its profile in `module.ts`): `place` on documents,
+    /// renditions, tasks, deadlines and steps, taking `OnHold` and `Archived` off, `write` on
+    /// projects, and reading. Anything else is `rights.denied`.
+    fn clerk_may(&self, op: &Value) -> Result<(), String> {
+        const PLACES: [&str; 5] = [
+            "dms:Document",
+            "dms:Rendition",
+            "tasks:Task",
+            "tasks:Deadline",
+            STEP,
+        ];
+        let id = op["id"].as_str().unwrap_or("");
+        let allowed = match op["op"].as_str().unwrap_or("") {
+            "place" => {
+                self.fake.exists(id) && {
+                    let o = self.fake.obj(id);
+                    !o.types.is_empty()
+                        && o.types
+                            .iter()
+                            .filter(|(_, implied)| !implied)
+                            .all(|(t, _)| PLACES.contains(&t.as_str()))
+                }
+            }
+            "detach" => [ON_HOLD, ARCHIVED].contains(&op["type"].as_str().unwrap_or("")),
+            "update" => op["types"]
+                .as_object()
+                .is_some_and(|m| m.keys().all(|k| k == PROJECT)),
+            _ => false,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(kernel_error(
+                "rights.denied",
+                json!({ "id": id, "op": op["op"], "who": CLERK }),
+            ))
+        }
+    }
+
     fn carrier_only(&self, art: &str, id: &str) -> Result<(), String> {
         if self.carrier {
             Ok(())
@@ -728,6 +767,9 @@ impl Handle<'_> {
             r => r.to_string(),
         };
         let s = |k: &str| op[k].as_str().map(String::from);
+        if self.clerk {
+            self.clerk_may(op)?;
+        }
         match op["op"].as_str().unwrap() {
             "create" => {
                 // a local name holds for the whole order (here: for the stand-in's whole life)
@@ -7504,7 +7546,7 @@ fn agent_with_manager_role_may_grant_access() {
         f.members(&f.find(&p, "members").unwrap())
             .contains(&"kim".to_string())
     );
-    // it names a step's lead, puts the project on hold and back, and archives and reopens it
+    // it names a step's lead, puts the project on hold and back, and archives it
     f.put("max", obj("base:PersonAccount", "room-root", json!({})));
     f.caller()
         .order(&json!([
@@ -7515,11 +7557,17 @@ fn agent_with_manager_role_may_grant_access() {
     assert_eq!(f.members(&f.find(&s, LEAD).unwrap()), vec!["max"]);
     op(&f, "holdProject", json!({ "project": p })).unwrap();
     assert_eq!(f.refs(&p, "heldBy"), vec!["bot"], "who put it on hold");
-    op(&f, "resumeProject", json!({ "project": p })).unwrap();
+    // it takes OnHold off directly (resumeProject is for people only: in an archived project it
+    // ends the block through the clerk)
+    f.caller().order(&detach(ON_HOLD, &p)).unwrap();
     op(&f, "archiveProject", json!({ "project": p })).unwrap();
     assert!(blocked(&f, &p));
+    // reopening is for people only; an administrator of projects reopens
+    f.state.borrow_mut().caller_as = None;
+    f.admin();
     op(&f, "reopenProject", json!({ "project": p })).unwrap();
     assert!(!blocked(&f, &p));
+    f.state.borrow_mut().caller_as = Some("bot".into());
     // and hands the project on to a person, in its own order
     op(&f, "handOverProject", json!({ "project": p, "to": "kim" })).unwrap();
     assert_eq!(f.members(&f.find(&p, "manager").unwrap()), vec!["kim"]);
@@ -7680,5 +7728,66 @@ fn operations_ask_only_for_the_carriers_they_declare() {
             .collect();
         let want: BTreeSet<&str> = carriers.iter().copied().collect();
         assert_eq!(asked, want, "{name}");
+    }
+}
+
+#[test]
+fn the_clerk_takes_off_and_updates_only_in_reopen_and_resume() {
+    // every operation the clerk serves, and the state operations around them: outside
+    // reopenProject and resumeProject the clerk only places
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    f.project_named("q", "active");
+    f.put("doc1", obj(DOCUMENT, "room-root", json!({})));
+    let calls: Vec<(&str, Value)> = vec![
+        (
+            "createProject",
+            json!({ "name": "Beta", "projectMembers": ["ann"] }),
+        ),
+        (
+            "addStep",
+            json!({ "project": p, "name": "Two", "start": "2026-12-06", "finish": "2026-12-07" }),
+        ),
+        ("fileItem", json!({ "item": "doc1", "target": p })),
+        ("fileItem", json!({ "item": "doc1", "target": s })),
+        ("holdProject", json!({ "project": p })),
+        ("archiveProject", json!({ "project": p })),
+        ("resumeProject", json!({ "project": p })),
+        ("reopenProject", json!({ "project": p })),
+        ("holdProject", json!({ "project": p })),
+        ("resumeProject", json!({ "project": p })),
+        ("cancelProject", json!({ "project": p })),
+        ("handOverProject", json!({ "project": p, "to": "lee" })),
+    ];
+    for (name, params) in calls {
+        f.forget_writes();
+        op(&f, name, params).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for (who, ops) in f.own_writes() {
+            if who != "clerk" {
+                continue;
+            }
+            for o in ops {
+                let ok = o == "place"
+                    || (["reopenProject", "resumeProject"].contains(&name)
+                        && (o == "detach" || o == "update"));
+                assert!(ok, "{name}: the clerk wrote {o}");
+            }
+        }
+    }
+    // moving a step: the clerk places it, nothing else
+    let t = op(
+        &f,
+        "addStep",
+        json!({ "project": "q", "name": "Three", "start": "2026-12-06", "finish": "2026-12-07" }),
+    );
+    if let Ok(t) = t {
+        let t = t["step"].as_str().unwrap().to_string();
+        f.forget_writes();
+        op(&f, "moveStep", json!({ "step": t, "project": p })).ok();
+        for (who, ops) in f.own_writes() {
+            if who == "clerk" {
+                assert!(ops.iter().all(|o| o == "place"), "moveStep: {ops:?}");
+            }
+        }
     }
 }

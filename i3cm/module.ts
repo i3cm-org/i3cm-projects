@@ -149,7 +149,9 @@ export const placements = [
  * operations that stay for people only (humanOnly), because they act through it on content and
  * rooms in ways no direct right covers yet: removeStep, removeFolder, repairAccess. The account
  * `clerk`, which never grants, does in some operations, after they checked the caller, what the
- * kernel offers the caller no right for (see its profile).
+ * kernel offers the caller no right for (see its profile). reopenProject and resumeProject are
+ * for people only as well: through the clerk they end the block of an archived project, and the
+ * kernel keeps invited agents only from creating rights, not from ending a block.
  * - createProject, addStep, addDependency: as the caller; the hook settleAccess builds the rooms,
  *   groups and assignments of a new project or step in the same order, and the parties a new
  *   project names are written by the caller once it manages the project.
@@ -228,9 +230,9 @@ export const operations: OperationDef[] = [
   { name: "fileItem", impersonates: ["clerk"] },
   { name: "archiveProject" },
   { name: "holdProject" },
-  { name: "resumeProject", impersonates: ["clerk"] },
+  { name: "resumeProject", impersonates: ["clerk"], humanOnly: true },
   { name: "cancelProject" },
-  { name: "reopenProject", impersonates: ["clerk"] },
+  { name: "reopenProject", impersonates: ["clerk"], humanOnly: true },
   { name: "handOverProject", impersonates: ["clerk"] },
   { name: "removeFolder", impersonates: ["system"], humanOnly: true },
   { name: "projectState", dataSource: true },

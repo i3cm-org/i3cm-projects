@@ -110,10 +110,13 @@ test("the granting account acts in hooks and in the three operations for people 
   // and content in ways no direct right covers yet; every other operation writes as the caller,
   // or through the clerk where the kernel offers the caller no right
   const viaSystem = ["removeStep", "removeFolder", "repairAccess"];
+  // through the clerk they end the block of an archived project; the kernel keeps invited agents
+  // only from creating rights, not from ending a block
+  const endingTheBlock = ["reopenProject", "resumeProject"];
   for (const o of operations) {
     const imp = o.impersonates ?? [];
     if (!o.hookOnly) assert.equal(imp.includes("system"), viaSystem.includes(o.name), `${o.name}: impersonates system`);
-    assert.equal(o.humanOnly === true, viaSystem.includes(o.name), `${o.name}: humanOnly`);
+    assert.equal(o.humanOnly === true, [...viaSystem, ...endingTheBlock].includes(o.name), `${o.name}: humanOnly`);
     if (o.humanOnly) assert.ok(!o.hookOnly, `${o.name}: humanOnly and hookOnly`);
     for (const c of imp) assert.ok(carriers.some((x) => x.name === c), `${o.name}: unknown carrier ${c}`);
   }
@@ -124,6 +127,7 @@ test("the granting account acts in hooks and in the three operations for people 
     assert.equal(r.sign, "+", "clerk: plus rights only");
     assert.ok(!r.art.includes("grant") && !r.art.includes("*"), "clerk grants");
     assert.ok(!r.art.includes("create"), "clerk creates");
+    if (r.art.includes("write")) assert.deepEqual(r.types, ["projects:Project"], "clerk writes only projects");
   }
   assert.equal(byName.clerk.includes, undefined, "clerk includes no profile");
 });

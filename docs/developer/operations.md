@@ -35,8 +35,8 @@ check those writes exactly as they check a plain order. The module's two account
 | `moveStep` | the clerk places the step in the new project room; the caller relinks it | the operation (write on both projects, none archived, no dependency), then `guardPlan` and `checkPlan` on the caller's relink |
 | `fileItem` | the caller links `concerns` (or `attachments`); the clerk places the item | the operation (write on the target and on the item's document or task part); `settleAttachments` for a frozen item |
 | `holdProject`, `cancelProject`, `archiveProject` | the caller | `guardState` |
-| `resumeProject` | the caller; on an archived project the clerk | `guardState`; on an archived project the operation first (manager or `projects:admin`) |
-| `reopenProject` | the clerk | the operation (manager or `projects:admin`) |
+| `resumeProject` | the caller; on an archived project the clerk; `humanOnly` | `guardState`; on an archived project the operation first (manager or `projects:admin`) |
+| `reopenProject` | the clerk; `humanOnly` | the operation (manager or `projects:admin`) |
 | `handOverProject` | the caller | the operation (write on the project); `settleAccess` (who may name the manager), `checkParties` |
 | `removeStep`, `removeFolder`, `repairAccess` | `projects:system`, `humanOnly` | the operation |
 | `projectState` | reads only (data source) | the kernel (read on the project) |
@@ -78,16 +78,22 @@ A step that already has its rooms is no longer linked to another project by a pl
 kernel wants `place` in the new project room for it, which only the clerk holds
 ([hooks.md](hooks.md#who-may-appoint)).
 
-**Agents.** No operation asks whether the caller is a person, except the three marked `humanOnly`
-(`removeStep`, `removeFolder`, `repairAccess`; the kernel answers `operation.human_only` for agents,
-drones and carriers). An agent account a tenant administrator made, named in a project's role,
+**Agents.** No operation asks whether the caller is a person, except the five marked `humanOnly`
+(`removeStep`, `removeFolder`, `repairAccess`, `reopenProject`, `resumeProject`; the kernel answers
+`operation.human_only` for agents, drones and carriers). `reopenProject` and `resumeProject` are
+among them because, through the clerk, they end the block of an archived project, and the kernel
+keeps invited agents only from creating rights, not from ending a block. Taking `Archived` off by
+a plain order stays open to whoever holds `delete` on it there, an invited agent with a copy of
+`projects:admin` included; the module does not close that (see decision 0020). An agent account a tenant administrator made, named in a project's role,
 works like a person in that role: as manager it names parties, hands the project over, adds steps
 and changes the project's state. The kernel itself keeps invited agents from granting: it never
 puts a delegated account into a group, never copies the assignments the module made, and refuses
 module code acting for a delegated account to create an assignment or membership
-(`grant.reserved`). So an invited agent cannot create or archive a project or name someone in a
-role with access, whatever profile it holds; it can file items and change dates within the rights
-copied to it. An agent account of another module gets nothing from a profile that places, removes
+(`grant.reserved`). As a rule, an invited agent fails at every order whose hook creates an
+assignment or a membership: creating a project, `addStep`, `moveStep`, naming a step's lead,
+creating a folder or a folder entry, naming someone in a role with access, `handOverProject`,
+archiving (the block), whatever profile it holds. It can file items, hold a project and change
+dates within the rights copied to it. An agent account of another module gets nothing from a profile that places, removes
 or grants, and no membership from this module (`grant.agent_reserved`). Decision 0020 replaces
 [decision 0013](../decisions/0013-granting-operations-only-on-a-persons-request.md).
 
@@ -566,8 +572,9 @@ Every error carries a `hint` in English with the next step.
 `projects.not_permitted` answers with 404, like the kernel does for objects the caller may not
 read, so the answer does not reveal whether the object exists.
 
-An agent or drone calling one of the three operations that run only on a person's own request
-(`removeStep`, `removeFolder`, `repairAccess`) gets the kernel's `operation.human_only`.
+An agent or drone calling one of the five operations that run only on a person's own request
+(`removeStep`, `removeFolder`, `repairAccess`, `reopenProject`, `resumeProject`) gets the kernel's
+`operation.human_only`.
 
 ## Limits
 

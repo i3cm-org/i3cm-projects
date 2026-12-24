@@ -153,8 +153,9 @@ Each case is: action → expected. "Plain order" means not through an operation.
   `addStep`, `moveStep`, `removeStep`, `reopenProject` → `operation.human_only`
   each time. An agent invited by `owner` links `outsider` at `P.projectMembers` in a plain order →
   refused by the hook with `grant.reserved`; `outsider` is no member. `addDependency` and
-  `fileItem` work for an agent with enough rights. From 0.6.0 only `removeStep`, `removeFolder`
-  and `repairAccess` answer `operation.human_only`; see C99 to C104.
+  `fileItem` work for an agent with enough rights. From 0.6.0 only `removeStep`, `removeFolder`,
+  `repairAccess`, `reopenProject` and `resumeProject` answer `operation.human_only`; see C99 to
+  C104.
 - C5. `owner` calls `addStep` with lead `lead1` → step room, read room, group `lead` with `lead1`,
   `lead` in `participants`; the step lies in the project room and the step room. `mem` gets
   `projects.not_permitted`.
@@ -517,6 +518,13 @@ These need a kernel with transaction hooks.
 Two more accounts: `bot`, an agent account the tenant administrator made, without assignments; and
 `helper`, an agent that `owner` invited in mode `own`.
 
+The unit tests model rights only coarsely, so these checks are what confirms the design
+(decision 0020). Where a refusal comes from the kernel's rights before a hook runs, the kernel
+answers `rights.denied` (or `object.not_found` for what the caller cannot read) instead of the
+module's `projects.not_permitted`: for plain orders of `mem` in C99, for the manager's writes in
+an archived project, and for anyone who does not read the project. Report which one came; both
+count as refused.
+
 - C99. Comfort as the caller. `owner` calls `createProject` naming `mem` as member, `addStep`,
   `addDependency`, `holdProject`, `resumeProject`, `archiveProject`, `reopenProject`,
   `handOverProject` to `second` and back (as `second`) → the kernel log shows each order in the
@@ -525,26 +533,35 @@ Two more accounts: `bot`, an agent account the tenant administrator made, withou
   `owner` count within the order (C87). `mem` calls each → refused, nothing written.
 - C100. Agents by assignment. `second` hands P over to `bot` → `bot` adds a step, names `outsider`
   as member by a plain order and by `createProject` (with `projects:planner`), puts P on hold
-  (`heldBy` is `bot`), archives and reopens it, and hands it back to `owner`. `bot` calling
-  `removeStep` → `operation.human_only`.
+  (`heldBy` is `bot`), takes OnHold off by a plain order, archives it, and hands it back to
+  `owner`. `bot` calling `removeStep`, `reopenProject` or `resumeProject` →
+  `operation.human_only`.
 - C101. Invited agents. `helper` (with the copy of `owner`'s rights: `planner`, no manager groups)
   calls `createProject` → refused with `grant.reserved` (the hook creates groups and assignments
-  for it); `holdProject` on P → `projects.not_permitted` (no manager); an invited agent of `padmin`
-  calls `archiveProject` on P → refused with `grant.reserved` (the block), `holdProject` → works.
+  for it); `holdProject` on P → most likely `object.not_found` (the module's assignments are not
+  copied, so `helper` does not read P), else `projects.not_permitted`. An invited agent of
+  `padmin` calls `archiveProject` on P → refused with `grant.reserved` (the block),
+  `holdProject` → works, `addStep` → `grant.reserved` (the step's group). With P archived it
+  calls `reopenProject` → `operation.human_only`; it takes `Archived` off by a plain order → goes
+  through and the block ends (`grant.reserved` concerns only creating; known, reported to the
+  kernel). Report what came.
 - C102. The clerk. `owner` files a document of their own to P (`fileItem`) → the placement in
   "General" is the clerk's; `owner` placing it there by a plain order → `rights.denied`. `owner`
   archives P, then `resumeProject` on P on hold and `reopenProject` → work through the clerk; `mem`
   calling them → `projects.not_permitted`; `owner` taking `Archived` off by a plain order →
-  `rights.denied` (the block). The clerk's account cannot get a token
-  (`token.carrier_account`).
+  `rights.denied` (the block). `padmin` reopens P through `reopenProject` → the clerk takes the
+  type off as well (the operation does not ask whether the caller could do it directly). The
+  clerk's account cannot get a token (`token.carrier_account`).
 - C103. Moving with archived projects. `padmin` calls `moveStep` S1 to Q with Q archived, and
   relinks S1's `stepProject` by plain order with P archived → `projects.not_permitted` both times.
   `padmin` adds a new step to an archived P → works.
 - C104. Handing over in one order. `owner` links `second` at `who` of P's manager party by a plain
   order → `second` manages P, `owner` no longer, one order; the kernel takes the second `who`
   within the order (cardinality counted at its end). `owner` unlinking itself first and then linking
-  `second` → `projects.not_permitted`. `owner` handing over an archived P → `projects.not_permitted`
-  (block); `padmin` → works.
+  `second` → `rights.denied` (`owner` lost write on the party with its membership; the hook's
+  `projects.not_permitted` only if the kernel still lets the write through). `owner` handing over
+  an archived P → `projects.not_permitted` from the operation (no write, the block); by plain order
+  `rights.denied`; `padmin` → works.
 
 ### Package and user interface
 
