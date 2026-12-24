@@ -1529,18 +1529,28 @@ impl Host for Handle<'_> {
                     .collect();
                 return Ok(json!({ "items": items, "next": null }));
             }
-            Some("@projects:repairQueue") => {
+            Some(
+                w @ ("@projects:repairQueue"
+                | "@projects:repairInProgress"
+                | "@projects:repairFindings"),
+            ) => {
                 let s = self.fake.state.borrow();
                 let after = filter["after"].as_str().unwrap_or("");
+                let set = |a: &Map<String, Value>, k: &str| a.get(k).is_some_and(|v| !v.is_null());
                 let items: Vec<Value> = s
                     .objects
                     .iter()
                     .filter(|(id, o)| id.as_str() > after && o.has(PROJECT))
                     .filter(|(_, o)| {
-                        o.attrs.get(NEEDS_REPAIR).is_some_and(|a| {
-                            a.get("failures")
+                        o.attrs.get(NEEDS_REPAIR).is_some_and(|a| match w {
+                            "@projects:repairInProgress" => set(a, "attemptAt"),
+                            "@projects:repairFindings" => {
+                                a.get("findingState") == Some(&json!("pending"))
+                            }
+                            _ => a
+                                .get("failures")
                                 .and_then(Value::as_i64)
-                                .is_none_or(|n| n < FAILURE_LIMIT)
+                                .is_none_or(|n| n < FAILURE_LIMIT),
                         })
                     })
                     .map(|(id, _)| json!({ "id": id }))
@@ -1610,6 +1620,10 @@ impl Host for Handle<'_> {
         }
         if self.carrier {
             return Ok(true);
+        }
+        // rooms in the module's rooms: the module's account creates them, no person
+        if art == "create@base:Room" {
+            return Ok(false);
         }
         let denied = match art.split('@').next().unwrap() {
             "write" => s.read_only.contains(id),
@@ -4641,8 +4655,8 @@ fn a_queue_run_taken_back_and_run_again_ends_in_the_same_state() {
     assert!(runs.last().unwrap().is_err());
     f.state.borrow_mut().broken_writes.clear();
     let runs = drain(&f);
-    // the run taken back counts as one failed attempt, and the next attempt ends the work
-    assert!(runs.iter().any(|r| r["phase"] == "failed"), "{runs:?}");
+    // the run after the one taken back lies within the window of the mark: it works again
+    assert!(runs.iter().all(|r| r["phase"] != "failed"), "{runs:?}");
     assert_upgraded(&f);
     assert!(!f.obj("q").has(NEEDS_REPAIR));
     // the same objects, rooms, links and values as a run without the break
@@ -8629,4 +8643,260 @@ fn hand_over_unlinks_a_deprecated_manager_of_someone_else_first_and_the_callers_
     let who = pos(&|o| o["reference"] == "projects:Party.who");
     assert!(kim < who && who < me, "{list}");
     assert!(f.refs(&p, "projectManager").is_empty());
+}
+
+#[test]
+fn check_plan_lets_the_module_account_repair_a_project_whose_room_drifted() {
+    let f = Fake::new();
+    f.project(&[]);
+    f.put("room-dms", room_obj("room-root"));
+    relink(&f, "p", "projects:Project.room", "room-dms");
+    let only_module = |kinds: Value, attached: Value| {
+        json!({ "phase": "transaction", "type": PROJECT, "changed": [{ "id": "p", "kinds": kinds,
+            "attached": attached, "deleted": false, "by": [CARRIER] }], "page": 0, "pages": 1 })
+    };
+    // NeedsRepair attached, its attempt marked, the conversion: by the module's account alone
+    check(&f, &only_module(json!(["attach"]), json!([NEEDS_REPAIR]))).unwrap();
+    check(&f, &only_module(json!(["update"]), json!([]))).unwrap();
+    check(
+        &f,
+        &only_module(json!(["attach", "update", "link"]), json!([ARCHIVED])),
+    )
+    .unwrap();
+    // anyone else's change, or a new project, is still checked
+    let e = check(&f, &tx(PROJECT, "p", &["update"])).unwrap_err();
+    assert_eq!(error_id(&e), "projects.foreign_room");
+    let e = check(&f, &only_module(json!(["create"]), json!([]))).unwrap_err();
+    assert_eq!(error_id(&e), "projects.foreign_room");
+}
+
+#[test]
+fn a_run_late_by_two_minutes_still_works_on_its_mark() {
+    let f = Fake::new();
+    f.project_named("q", "on_hold");
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    let sys = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+    };
+    assert_eq!(
+        dispatch(&sys, "repairQueue", &json!({})).unwrap()["phase"],
+        json!("marked")
+    );
+    later(&f, 120);
+    assert_eq!(
+        dispatch(&sys, "repairQueue", &json!({})).unwrap()["phase"],
+        json!("done")
+    );
+    assert!(f.obj("q").has(ON_HOLD));
+    // a mark older than the window counts as a failed attempt
+    f.project_named("r", "active");
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    later(&f, ATTEMPT_WINDOW_SECS + 1);
+    let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    assert_eq!(
+        (out["phase"].clone(), out["failures"].clone()),
+        (json!("failed"), json!(1))
+    );
+}
+
+#[test]
+fn a_marked_project_comes_first_so_its_mark_does_not_grow_old() {
+    let f = Fake::new();
+    f.project_named("q", "active");
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    let sys = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+    };
+    dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    // a project with a lower ID joins the queue meanwhile
+    f.project_named("a", "active");
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    later(&f, 60);
+    let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    assert_eq!(
+        (out["project"].clone(), out["phase"].clone()),
+        (json!("q"), json!("done"))
+    );
+}
+
+#[test]
+fn the_count_at_the_limit_stands_and_the_finding_follows_in_runs_of_its_own() {
+    let f = Fake::new();
+    stock_040(&f);
+    upgrade(&f, None);
+    f.state.borrow_mut().broken_writes.insert("dep".into());
+    let runs = drain(&f);
+    let at = runs.iter().position(|r| r["phase"] == "given_up").unwrap();
+    // the run that gave up wrote no finding; the next ones do
+    assert_eq!(runs[at + 1]["phase"], json!("marked"));
+    assert_eq!(runs[at + 2]["phase"], json!("finding"));
+    assert_eq!(f.attr("q", NEEDS_REPAIR, "findingState"), json!("raised"));
+}
+
+#[test]
+fn a_finding_that_cannot_be_written_leaves_the_count_and_says_so() {
+    let f = Fake::new();
+    f.project_named("q", "active");
+    // a task part of someone else
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("q")
+        .unwrap()
+        .types
+        .push((TASK.into(), false));
+    f.set("q", TASK, "subject", json!("Call the client"));
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("q")
+        .unwrap()
+        .types
+        .push((NEEDS_REPAIR.into(), false));
+    for (k, v) in [
+        ("repairReason", json!("upgrade")),
+        ("failures", json!(FAILURE_LIMIT)),
+        ("lastError", json!("projects.out_of_reach")),
+        ("findingState", json!("pending")),
+    ] {
+        f.set("q", NEEDS_REPAIR, k, v);
+    }
+    let sys = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+    };
+    let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    assert_eq!(out["phase"], json!("finding_failed"));
+    assert_eq!(f.attr("q", NEEDS_REPAIR, "failures"), json!(FAILURE_LIMIT));
+    assert_eq!(f.attr("q", NEEDS_REPAIR, "findingState"), json!("failed"));
+    assert!(
+        f.attr("q", NEEDS_REPAIR, "lastError")
+            .as_str()
+            .unwrap()
+            .contains("task part of someone else")
+    );
+    assert_eq!(
+        f.attr("q", TASK, "subject"),
+        json!("Call the client"),
+        "left alone"
+    );
+    // a finding whose run was taken back: its mark grows old, and the module gives it up
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("q")
+        .unwrap()
+        .types
+        .retain(|(t, _)| t != TASK);
+    f.set("q", NEEDS_REPAIR, "findingState", json!("pending"));
+    f.set(
+        "q",
+        NEEDS_REPAIR,
+        "attemptAt",
+        json!("2026-12-24T09:00:00Z"),
+    );
+    let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    assert_eq!(out["phase"], json!("finding_failed"));
+    assert_eq!(f.attr("q", NEEDS_REPAIR, "failures"), json!(FAILURE_LIMIT));
+    assert_eq!(
+        dispatch(&sys, "repairQueue", &json!({})).unwrap()["project"],
+        Value::Null
+    );
+}
+
+#[test]
+fn the_repair_queue_runs_only_as_the_module_account() {
+    let f = Fake::new();
+    f.project_named("q", "active");
+    let n = f.orders().len();
+    let e = dispatch(&f.caller(), "repairQueue", &json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert_eq!(f.orders().len(), n);
+}
+
+#[test]
+fn after_a_failure_the_queue_works_in_smaller_pieces() {
+    let f = Fake::new();
+    let (p, _) = built_legacy(&f);
+    f.state.borrow_mut().hooks = false;
+    for i in 0..12 {
+        let who = format!("m{i:02}");
+        f.put(&who, obj("base:PersonAccount", "room-root", json!({})));
+        f.link("projects:Project.projectMembers", &p, &who);
+    }
+    f.state.borrow_mut().hooks = true;
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    f.set(&p, NEEDS_REPAIR, "failures", json!(2));
+    let sys = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+    };
+    dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    later(&f, 60);
+    let before = f.refs(&p, "parties").len();
+    let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    assert_eq!(out["phase"], json!("section"));
+    // a fifth of the budget: a few single-party units, not the whole list
+    let made = f.refs(&p, "parties").len() - before;
+    assert!((1..12).contains(&made), "{made}");
+    assert_eq!(
+        f.attr(&p, NEEDS_REPAIR, "failures"),
+        Value::Null,
+        "progress clears the count"
+    );
+    drain(&f);
+    assert!(f.refs(&p, "projectMembers").is_empty());
+}
+
+#[test]
+fn repair_access_takes_needs_repair_off_only_when_no_call_of_its_run_left_something_out() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    f.admin();
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(&p)
+        .unwrap()
+        .types
+        .push((NEEDS_REPAIR.into(), false));
+    f.set(&p, NEEDS_REPAIR, "repairReason", json!("by hand"));
+    // the step's read room hangs outside projects: the run leaves the step out
+    let read = f.refs(&s, "attachedRoom")[0].clone();
+    f.put("room-out", room_obj("room-root"));
+    f.rehang(&read, "room-out");
+    until_done(&f, "repairAccess", json!({ "project": p }), 40);
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    // a cursor that carries the mark keeps it to the last call
+    let out = repair(&f, json!({ "project": p, "cursor": "!s:" })).unwrap();
+    assert_eq!(out["done"], json!(true));
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    f.rehang(&read, "room-attached");
+    until_done(&f, "repairAccess", json!({ "project": p }), 40);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+#[test]
+fn repair_access_links_concerns_for_a_project_the_old_upgrade_queued() {
+    let f = Fake::new();
+    stock_040(&f);
+    f.admin();
+    f.put(
+        "minutes",
+        obj(DOCUMENT, "room-dms", json!({ "title": "Minutes" })),
+    );
+    f.concern("minutes", "q");
+    upgrade(&f, None);
+    until_done(&f, "repairAccess", json!({ "project": "q" }), 40);
+    assert_eq!(f.refs("q", "attachments"), vec!["minutes"]);
 }

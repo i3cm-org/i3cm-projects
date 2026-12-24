@@ -174,7 +174,7 @@ rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked
 | `projectState` | `project` | read on the project | data source: computes `progress()` and `state()`, see [below](#projectstate) | `project`, `progress`, `state`, `states`, `needsRepair` |
 | `repairAccess` | optional `project`, `cursor`, `count` | `projects:admin` without a mask at `projects` or a room above it, or at the project's room or a room above it (without `project`: at `projects` or above) | reconciles a project's rooms, groups, memberships, assignments and placements in full, in sections, or only counts; without `project` counts across the tenant, see [below](#repairaccess) | `done`, `cursor`, `created`, `ended`, `moved`, `duplicateGroups`, `duplicateGroupIds`, `keptGroupIds`, `decoyGroups`, `strandedItems`, `orphanRooms`, `failed`, `failedItems` |
 | `retryRepair` | `project` | as `repairAccess` with `project` | puts a project the repair queue gave up on back into it: `failures`, `attemptAt` and `lastError` of `NeedsRepair` cleared, the position kept; the point `repair` of its finding stays until the repair is done | `project`, `queued` (`false` without `NeedsRepair`) |
-| `repairQueue` | none | the schedule runs it every minute as `projects:system` | one project carrying `NeedsRepair` per run: marks an attempt, or converts and reconciles it, or counts a failed attempt, see [hooks.md](hooks.md#deletes-and-the-upgrade) | `project`, `phase`, and `position`, `failures`, `lastError` where they apply |
+| `repairQueue` | none | the schedule runs it every minute as `projects:system`; refused (`projects.not_permitted`) for an account that may not create rooms in `projects` | one project carrying `NeedsRepair` per run: marks an attempt, converts and reconciles it, counts a failed attempt, or writes the finding of a project it gave up on, see [hooks.md](hooks.md#deletes-and-the-upgrade) | `project`, `phase`, and `position`, `failures`, `lastError` where they apply |
 
 All of these are **built**. `createProject` names at most 10 members in its own order, so that the
 order stays small; further members are added as parties afterwards (`projects.bad_params`
@@ -437,7 +437,10 @@ queue does (a removal begun, the deprecated `status`, `projectManager` and `proj
 and is not of the plan into the room "General". Counting mode leaves the conversion out. The call
 that ends a complete run and left nothing out (`failedItems` empty) takes `NeedsRepair` off the
 project and the point `repair` out of its finding: this is how an administrator settles a project
-the queue gave up on.
+the queue gave up on. A run whose earlier call left something out carries that in its cursor (it
+starts with `!`), so its last call does not take `NeedsRepair` off. For a project the upgrade
+from before 0.5.0 queued (`repairReason` `upgrade from before 0.5.0`) it links what `concerns`
+names at `attachments`, as the queue does.
 
 Without `project`, it writes nothing and counts across the tenant in sections along `cursor`:
 `withoutParticipants`, the projects without their group `participants` (the first 50 in `items`;

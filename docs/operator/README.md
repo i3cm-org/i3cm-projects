@@ -73,11 +73,15 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
   carries `NeedsRepair` until then and cannot be closed.
 - A failed attempt counts in `failures` and `lastError`. A refused order takes back everything its
   run wrote, the count included, so the count is written by the run after it: an attempt whose
-  mark is older than 90 s did not finish. The error of such a run is in the kernel's record of the
+  mark is older than 150 s did not finish (within that window the next run simply tries again). The error of such a run is in the kernel's record of the
   schedule's runs, not in `lastError`. A project or step left out (`projects.out_of_reach`, a step
   that breaks a schedule rule) counts as a failure with its error in `lastError`. After 5 failures
-  in a row the queue leaves the project: it keeps `NeedsRepair`, and its finding (a `tasks:Task`
-  part of the project with the role `projects:admin`, see below) names the point `repair`. Mend
+  in a row the queue leaves the project: it keeps `NeedsRepair` (`findingState` `pending`), and
+  the next two runs write its finding (a `tasks:Task` part of the project with the role
+  `projects:admin`, see below) with the point `repair` (`findingState` `raised`). If that cannot be
+  written, `findingState` is `failed` and `lastError` says why; the count stands either way. After
+  a failure the queue works on the project in smaller pieces, so that a large project is not given
+  up for its size. Mend
   the cause, then have an administrator of projects run `retryRepair` (back into the queue) or
   `repairAccess` with that `project` until `done: true`; either ends with `NeedsRepair` taken off
   and the point gone.
@@ -85,7 +89,10 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
   own: the project gets the part `tasks:Task` with the role `projects:admin`, status `open`,
   origin `projects` and one line per point in its description (`- [repair] …`, `- [removal] …`);
   a project carries at most one. Whoever holds the role in `tasks` sees it in the role's views.
-  The module takes a point out when it is settled, and the task off when no point is left.
+  The module takes a point out when it is settled, and the task off when no point is left. A
+  project that carries a task part of someone else gets no finding; the point goes to
+  `NeedsRepair.lastError` instead. The module tells its finding by origin, role and subject, which
+  does not guard against someone writing the same values on purpose.
   Projects the queue gave up on are **not** entered into the kernel's failure list (`GET
   /v1/failures`): module code cannot write there (see the decision).
 - **Closed projects** are frozen and take no type: the upgrade leaves them out before it writes
@@ -93,8 +100,11 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
   closed project still in the form of an earlier build is listed in `closedUnconverted`; neither
   the conversion nor a finding reaches it. `closeProject` refuses such projects, so only data
   frozen by other means can show up there.
-- The hook answers `{projects, queued, alreadyQueued, closed, closedUnconverted, failed,
-  failedItems}`; `failedItems` lists projects it could not read.
+- The hook answers `{projects, queued, alreadyQueued, closed, closedUnconverted,
+  closedUnconvertedCount, failed, failedItems}`; `failedItems` lists projects it could not read.
+  The kernel keeps what the sync reported per module; read the answer of the upgrade hook there
+  (the operator's module sync report, see the kernel's operator guide), in particular
+  `closedUnconvertedCount` (all of them) and `closedUnconverted` (the first 50 IDs).
 
 What the conversion and the reconciliation do, project by project (each step finds what is done,
 so a run taken back or cut short and run again ends in the same state):

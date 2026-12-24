@@ -384,6 +384,10 @@ export const filters: Record<string, FilterDef> = {
   withDoneSteps: { type: "projects:Project", where: "steps.status = 'done'" },
   /** Projects the schedule repairQueue still works on: NeedsRepair attached, fewer than 5 failures. */
   repairQueue: { type: "projects:Project", where: "repairReason.exists() and (failures.empty() or failures < 5)" },
+  /** Projects of the repair queue with an attempt marked; the schedule takes them first. */
+  repairInProgress: { type: "projects:Project", where: "repairReason.exists() and attemptAt.exists()" },
+  /** Projects the repair queue gave up on whose finding is still to be written. */
+  repairFindings: { type: "projects:Project", where: "findingState = 'pending'" },
   /** Roles every project needs at least one filled party of; checkParties asks it. */
   rolesWithMinimum: { type: "projects:RoleKind", where: "minimum > 0" },
 };

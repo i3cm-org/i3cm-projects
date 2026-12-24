@@ -1588,7 +1588,8 @@ fn changed(params: &Value) -> Result<Vec<Changed>, String> {
 ///
 /// - A project: when created, the manager rule for every account that wrote it other than the
 ///   module's own; a new project for which the kernel names no account is refused. Then its rooms
-///   (`check_project_rooms`).
+///   (`check_project_rooms`), unless only the module's own account changed an existing project:
+///   the repair writes to projects whose rooms drifted, and must not fail on what it repairs.
 /// - A step: its schedule rules with every dependency on either side, also when only a part of it
 ///   (a dependency) changed; when created, linked or unlinked, its rooms (`check_step_rooms`).
 /// - A dependency: when created, its room; two different steps, no second dependency between them,
@@ -1614,7 +1615,11 @@ pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                         access::check_manager_rule(sys, account, &c.id)?;
                     }
                 }
-                check_project_rooms(sys, &c.id)?;
+                // the module's account alone wrote it (a repair marking, converting or reconciling
+                // it): the rooms are what the repair is there to set right, so they do not stop it
+                if c.new_as(PROJECT) || c.by.is_empty() || c.by.iter().any(|a| *a != own) {
+                    check_project_rooms(sys, &c.id)?;
+                }
             }
         }
         Some(STEP) => {

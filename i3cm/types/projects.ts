@@ -165,6 +165,11 @@ export class NeedsRepair {
   attemptAt?: DateTime;
   /** Where the repair goes on: set by the schedule when a run did not finish the project. */
   position?: string;
+  /**
+   * The finding of a project the schedule gave up on: `pending` until a run writes it, `raised`
+   * once written, `failed` when it could not be written (`lastError` says why).
+   */
+  findingState?: Enum<"pending" | "raised" | "failed">;
 }
 
 /**

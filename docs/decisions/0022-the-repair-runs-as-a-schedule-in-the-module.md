@@ -34,8 +34,11 @@ Three ways were open:
    steps.
 3. A refused order takes back the whole run, so a failure is counted over two orders: one run
    marks the attempt (`attemptAt`), the next does the work; a run that finds a mark older than
-   90 s counts the attempt as failed (`failures`, `lastError`) and marks the next one. A project
-   or step left out counts the same way, with its error.
+   150 s counts the attempt as failed (`failures`, `lastError`) and marks the next one. A project
+   or step left out counts the same way, with its error. The count is an order of its own that
+   writes only `NeedsRepair`; the finding at the limit follows in runs of its own, so a finding
+   that cannot be written does not take the count back. The module's own writes to a project are
+   not stopped by the room check of `checkPlan`: the repair must not fail on what it repairs.
 4. After 5 failures in a row the queue leaves the project to people: it keeps `NeedsRepair`, and
    its finding names the point. A finding is the project's part `tasks:Task` with the role
    `projects:admin`, one line per point, at most one per project; the module takes its points
@@ -73,5 +76,7 @@ list.
 - An attempt counts its failure one run late, and only one project is in the queue's hands at a
   time; a project that keeps failing holds the others back until it reaches the limit (about ten
   minutes).
-- A request to `repairQueue` from outside the schedule runs in the caller's identity and rights,
-  with the module's checks of every write.
+- `repairQueue` refuses an account that may not create rooms in `projects`, the nearest the
+  module can tell the schedule's account without impersonating it (impersonating the granting
+  account would make the operation one an agent could start). A tenant administrator passes that
+  check and then acts in their own identity, with every write checked.

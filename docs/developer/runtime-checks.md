@@ -603,7 +603,7 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   `repairReason` `upgrade`, P8 none, and the kernel reports no `frozenSkipped` for the module (the
   hook leaves P8 out before writing; if the kernel reports some, record it).
 - C110. The schedule: `GET` the module's schedules lists `repairQueue` (`FREQ=MINUTELY`). Two runs
-  in a row (within 90 s): the first answers `phase: marked` and writes `attemptAt` on P5; the second
+  in a row (within 150 s): the first answers `phase: marked` and writes `attemptAt` on P5; the second
   `phase: done` (or `section`): P5 carries `OnHold` and no `status`, a manager party for `me` and
   three member parties, no `projectManager` or `projectMembers` links, its groups unchanged, the
   document in "General", no `NeedsRepair`. Then P6: `Archived`, no `removal`, and a `tasks:Task`
@@ -614,19 +614,27 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   by `projectMembers` past the module (as `tadmin`), and make one write of its work fail (for
   example a lock held on one of its steps). Run twice: the work run fails and the kernel takes it
   back (P5 unchanged, `attemptAt` still the first mark). Release the lock, run again after more
-  than 90 s → `phase: failed`, `failures: 1`, `lastError` names the mark; then two runs →
+  than 150 s → `phase: failed`, `failures: 1`, `lastError` names the mark; then two runs →
   `section` or `done`; repeat until done. Expected: the same parties, groups and memberships as a
   run without the lock, no party twice.
 - C112. The failure limit: hang the room of P5 (queued again) outside `projects` as `tadmin`. Run
-  the schedule until it answers `given_up` (10 runs): `failures` 5, `lastError`
-  `projects.out_of_reach`, the finding names `- [repair] …`; further runs leave P5 alone; the
+  the schedule until it answers `given_up`: `failures` 5, `lastError` `projects.out_of_reach`,
+  `findingState` `pending`; the next two runs answer `marked` and `finding`, and the finding names
+  `- [repair] …`; further runs leave P5 alone; the
   kernel's failure list (`GET /v1/failures`) holds nothing for P5 (module code cannot write there).
   Hang the room back; `retryRepair` on P5 as `padmin` → `queued: true`; two runs → `done`,
   `NeedsRepair` and the finding gone. Repeat with `repairAccess` instead of `retryRepair` → same
   end.
-- C113. As `ann` (no `projects:admin`): `retryRepair` → `projects.not_permitted`. A request to
-  `POST /v1/modules/projects/ops/repairQueue` by `ann` writes nothing she may not write herself
-  (record the answer; the operation acts in the caller's identity outside the schedule).
+- C113. As `ann` (no `projects:admin`): `retryRepair` → `projects.not_permitted`;
+  `POST /v1/modules/projects/ops/repairQueue` → `projects.not_permitted`, nothing written.
+- C114. Measure a large project: P9 with 300 `projectMembers` (as 0.5.0 left it) queued. Record the
+  time of each work run and the number of runs until `done`; if a run hits the kernel's 10 s, it is
+  taken back, and the next attempts work in smaller pieces (one party per unit, a fifth of the
+  budget): record whether P9 still ends `done` before 5 failures, and the timings, so that the
+  budget and the chunk can be set from them.
+- C115. A project whose room `tadmin` hung outside `projects` (a drifted room) is queued by the
+  upgrade (the attachment of `NeedsRepair` is not refused by `checkPlan`), and the marks and counts
+  of the queue are written; after `given_up` it waits for people (C112).
 
 ### Package and user interface
 

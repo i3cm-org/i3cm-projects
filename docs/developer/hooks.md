@@ -477,37 +477,56 @@ closed, by ID, with `repairReason` `upgrade`, or `upgrade from before 0.5.0` whe
 lifecycle event is older than 0.5.0. A project that carries `NeedsRepair` already keeps it as it is.
 It works in sections, as the kernel provides for lifecycle hooks: at most `BUDGET` (50) attachments
 or 200 projects looked at per section, answering `{"more": true, "state": {after, projects, queued,
-alreadyQueued, closed, closedUnconverted, failed, failedItems}}`; the last section answers the
+alreadyQueued, closed, closedUnconverted, closedUnconvertedCount, failed, failedItems}}`; the last section answers the
 same counts without `more`. A closed project is frozen and takes no type: it is left out before
 anything is written and counted in `closed`; one still in the form of an earlier build (deprecated
 `status`, a removal begun, `projectManager` or `projectMembers`) is listed in `closedUnconverted`
-(at most 50). A project it cannot read is listed in `failedItems` (`{project, errorId}`) and left
+(at most 50) and counted in `closedUnconvertedCount`. A project it cannot read is listed in `failedItems` (`{project, errorId}`) and left
 out. A run that starts over ends in the same state.
 
 **`repairQueue`** (schedule, `FREQ=MINUTELY`, as the module's account `projects:system`) does the
-work, one project per run, in one order. It takes the first project of the named filter
-`repairQueue` (`NeedsRepair` attached, fewer than 5 `failures`). A refused order takes back
-everything a run wrote, so an attempt takes two runs:
+work, one project per run, in one order. It takes, by ID, first a project with an attempt marked
+(filter `repairInProgress`), so that its mark does not grow old while another project is worked
+on; then a project whose finding is still to be written (`repairFindings`); then the queue
+(`repairQueue`: `NeedsRepair` attached, fewer than 5 `failures`). A refused order takes back
+everything a run wrote (the kernel aborts the whole order at its end, also when the code goes
+on), so an attempt takes two runs:
 
 1. A run that finds no `attemptAt` writes it (`phase: marked`).
-2. A run that finds `attemptAt` written at most 90 s before (`ATTEMPT_WINDOW_SECS`, the run before)
-   does the work: the conversion (below) and the full reconciliation of `repairAccess`
-   ([operations.md](operations.md#repairaccess)), with the room "General" and moving what lies of
-   its own in the project room and is not of the plan into it, from `position`, within the budget.
-   Done, it takes `NeedsRepair` off and the point `repair` out of the finding (`phase: done`). Cut
-   short by the budget, it writes the position to `position` and clears `attemptAt`, `failures`
-   and `lastError` (`phase: section`); the next attempt goes on from there.
+2. A run that finds `attemptAt` written at most 150 s before (`ATTEMPT_WINDOW_SECS`: the run
+   before, with room for a late run) does the work: the conversion (below) and the full
+   reconciliation of `repairAccess` ([operations.md](operations.md#repairaccess)), with the room
+   "General" and moving what lies of its own in the project room and is not of the plan into it,
+   from `position`, within the budget. Done, it takes `NeedsRepair` off and the point `repair` out
+   of the finding (`phase: done`). Cut short by the budget, it writes the position to `position`
+   and clears `attemptAt`, `failures` and `lastError` (`phase: section`); the next attempt goes on
+   from there. After a failure (`failures` above 0) it works in smaller pieces, one party per unit
+   and a fifth of the budget, so that a project slow for its size is not given up.
 3. A run that finds an older `attemptAt` counts the attempt as failed, since its run did not
    finish (`failures` + 1, `lastError` names the mark; the error itself is in the kernel's record
-   of the run), and marks the next attempt (`phase: failed`). A work run that left out the project
-   or a step (`projects.out_of_reach`, a step that breaks a schedule rule) or failed with an error
-   of the module or of a read counts the same way, with that error in `lastError`.
-4. At 5 failures in a row (`FAILURE_LIMIT`) the run clears `attemptAt` and puts the point `repair`
-   into the project's finding (`phase: given_up`). The project keeps `NeedsRepair` and leaves the
-   queue until an administrator of projects runs `retryRepair` or a complete `repairAccess`.
+   of the run), and marks the next attempt (`phase: failed`). Within the window a run taken back
+   is simply tried again by the next run, uncounted. A work run that left out the project or a
+   step (`projects.out_of_reach`, a step that breaks a schedule rule) or failed with an error of
+   the module or of a read counts the same way, with that error in `lastError`. Counting writes
+   only `NeedsRepair`, in an order of its own.
+4. At 5 failures in a row (`FAILURE_LIMIT`) the run clears `attemptAt` and sets `findingState`
+   `pending` (`phase: given_up`); nothing else, so the count stands even if the finding cannot be
+   written. The finding follows in two runs of its own: one marks, the next puts the point `repair`
+   into the finding and sets `findingState` `raised` (`phase: finding`). A finding mark older than
+   the window, or a task part of someone else on the project, sets `findingState` `failed` and
+   adds why to `lastError` (`phase: finding_failed`). The project keeps `NeedsRepair` and leaves
+   the queue until an administrator of projects runs `retryRepair` or a complete `repairAccess`.
 
 The answer is `{project, phase}` (with `position`, `failures`, `lastError` where they apply), or
-`{project: null}` when nothing waits.
+`{project: null}` when nothing waits. A call by an account that may not create rooms in
+`projects`, as the module's account may, is refused with `projects.not_permitted` before
+anything is written: a request of a person runs nothing here. (A tenant administrator holds that
+right through `base:admin`; such a call acts in that administrator's identity, and every write is
+checked as usual.)
+
+`checkPlan` checks the rooms of a project (`check_project_rooms`) only when someone other than the
+module's account changed it, or the project is new: the repair writes to projects whose rooms
+drifted, and must not fail on what it is there to set right.
 
 The conversion of a project of an earlier build runs first, at the start of every repair (queue
 and `repairAccess`), each step a unit that first looks whether it is done: (1) a removal begun:
@@ -521,17 +540,22 @@ hooks of the new version treat both forms alike meanwhile. A closed project is n
 Counting mode (`count: true`) leaves the conversion out.
 
 **Findings.** What the repair cannot settle goes to people as a finding: the project's part
-`tasks:Task` with the role `projects:admin`, status `open`, origin `projects` and one line per
-point in its description (`- [<key>] <text>`). A project carries at most one; a further point is a
-further line. The module takes its points out when they are settled and the part off when none is
-left; it leaves a `tasks:Task` part of someone else alone. A frozen project takes no part, so a
-closed project gets no finding (see `closedUnconverted`).
+`tasks:Task` with the role `projects:admin`, status `open`, origin `projects`, the subject
+"Project needs an administrator of projects" and one line per point in its description
+(`- [<key>] <text>`). A project carries at most one; a further point is a further line. The module
+takes its points out when they are settled and the part off when none is left. It counts a task
+part as its finding only by origin, role and subject: that tells it from a task part someone
+attached for another purpose, but does not guard against someone writing the same values on
+purpose. A project that carries a task part of someone else gets no finding: the point goes to
+`NeedsRepair.lastError` instead (for a removal only while the project carries `NeedsRepair`). A
+frozen project takes no part, so a closed project gets no finding (see `closedUnconverted`).
 
 In 0.4.0 the members of a project read the documents and tasks whose `concerns` named the project
 or one of its steps (conditions of the profiles). So that they keep reading them, the repair of a
 project queued by the upgrade from a version before 0.5.0 links each such item, once, at
 `attachments` of that project or step and places it in its read room, a placement of the module's
-own; `created` counts these links. After the upgrade a link at `concerns` alone shares nothing
+own; `created` counts these links. `repairAccess` does the same for such a project (it reads
+`repairReason`). After the upgrade a link at `concerns` alone shares nothing
 ([decision 0015](../decisions/0015-attachments-placed-only-by-the-module.md)). Other repairs never
 link items this way.
 
