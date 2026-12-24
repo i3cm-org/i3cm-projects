@@ -936,7 +936,11 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         phase = Phase::Move(0, String::new());
     }
     let project = sys.get(&project_id)?;
-    let project_room = one_ref(&project, "room").ok_or("project has no project room")?;
+    // content goes to the project's room "General", or for a project of an earlier build without
+    // it to the project room
+    let project_room = one_ref(&project, "generalRoom")
+        .or_else(|| one_ref(&project, "room"))
+        .ok_or("project has no project room")?;
     // what lies only in the step's read room goes where only the carrier reads it: in the
     // project's read room it would become a project attachment that nothing links any more
     let attached_root = module_room(&sys, ROOM_ATTACHED)?;

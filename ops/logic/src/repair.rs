@@ -25,7 +25,7 @@
 
 use super::*;
 use access::{
-    GROUP, MANAGER, MEMBERS, MODULE_PROFILES, PROFILE_ADMIN, PROFILE_ARCHIVED,
+    GENERAL, GROUP, MANAGER, MEMBERS, MODULE_PROFILES, PROFILE_ADMIN, PROFILE_ARCHIVED,
     PROFILE_ATTACHED_READER, PROFILE_LEAD, PROFILE_MANAGER, PROFILE_MEMBER, PROFILE_PLAN_READER,
     assignment_ops, assignments, carriers_of, group_name, holds_at, membership_ops, memberships,
 };
@@ -392,7 +392,7 @@ impl<'a> Rec<'a> {
         }
         let v = self.view(room)?;
         let one = |end: &str| v.as_ref().and_then(|v| one_ref(v, end));
-        let owner = if let Some(p) = one("roomProject") {
+        let owner = if let Some(p) = one("roomProject").or_else(|| one("generalOfProject")) {
             Some((p, false))
         } else if let Some(p) = one("attachedOfProject") {
             Some((p, true))
@@ -480,11 +480,22 @@ fn sync_room(
         }
         return Ok(r);
     }
-    let name = attr_str(view, PROJECT, "name")
-        .or_else(|| attr_str(view, STEP, "name"))
-        .unwrap_or(holder)
-        .to_string();
-    let r = local("room", holder);
+    let name = if end == "generalRoom" {
+        GENERAL
+    } else {
+        attr_str(view, PROJECT, "name")
+            .or_else(|| attr_str(view, STEP, "name"))
+            .unwrap_or(holder)
+    }
+    .to_string();
+    let r = local(
+        if end == "generalRoom" {
+            "general"
+        } else {
+            "room"
+        },
+        holder,
+    );
     let out = rec.write(json!([
         { "op": "create", "ref": r, "room": parent, "types": { "base:Room": { "name": name } } },
         { "op": "link", "reference": "base:Room.parent", "from": r, "to": parent },
@@ -648,6 +659,15 @@ fn sync_assignments(rec: &mut Rec, holder: &str, want: &[(&str, &str)]) -> Resul
             continue;
         }
         let wanted = want.iter().any(|(p, r)| p == profile && r == room);
+        // the assignments at folder rooms are kept in step by the hooks of the folders
+        if !wanted
+            && !dry_id(room)
+            && rec
+                .view(room)?
+                .is_some_and(|v| one_ref(&v, "roomFolder").is_some())
+        {
+            continue;
+        }
         if !wanted || !kept.insert((profile.clone(), room.clone())) {
             rec.write(json!([{ "op": "delete", "id": a }]))?;
             rec.n.ended += 1;
@@ -696,7 +716,12 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
     let room_now = one_ref(&p, "room").unwrap_or_default();
     let need = room_writes(rec, &p, "room", &parent)?
         + room_writes(rec, &p, "attachedRoom", &attached)?
-        + placement_writes(&own, &room_now).max(1);
+        + placement_writes(&own, &room_now).max(1)
+        + if one_ref(&p, "generalRoom").is_none() {
+            3
+        } else {
+            0
+        };
     rec.reserve(need)?;
     let room = sync_room(rec, id, &p, "room", "projects:Project.room", &parent)?;
     let read = sync_room(
@@ -708,6 +733,15 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
         &attached,
     )?;
     sync_own_placement(rec, id, &own, &room)?;
+    // the room "General" for content without a folder, below the project room
+    sync_room(
+        rec,
+        id,
+        &p,
+        "generalRoom",
+        "projects:Project.generalRoom",
+        &room,
+    )?;
     let members = sync_group(rec, id, MEMBERS, &room)?;
     let manager = sync_group(rec, id, MANAGER, &room)?;
     let participants = sync_group(rec, id, PARTICIPANTS, &room)?;
@@ -750,6 +784,11 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
             want.push((PROFILE_ARCHIVED, room.as_str()));
         }
         sync_assignments(rec, g, &want)?;
+    }
+    // the folder rooms: groups, memberships and assignments, the block included. Only when
+    // writing; these writes are outside the budget (one per change, few per project)
+    if !rec.dry {
+        folders::settle_folders(rec.sys, id)?;
     }
     Ok(Some(Ctx {
         room,
@@ -1329,11 +1368,28 @@ fn count_unit(
     let Some(room) = room else {
         return Ok(None);
     };
+    // the upgrade moves what lies of its own in the project room to "General" (content filed into
+    // the project room before folders came)
+    let general = if kind == 'w' && legacy && holder == project {
+        rec.view(project)?.and_then(|v| one_ref(&v, "generalRoom"))
+    } else {
+        None
+    };
     rec.read()?;
     let page = rec.sys.room_children(&room, COUNT_PAGE, at)?;
     for obj in room_ids(&page, "objects") {
         rec.read()?;
         let v = rec.sys.get(&obj)?;
+        if let Some(g) = &general
+            && !is_plan_or_access(&v)
+            && !explicit_types(&v)
+                .iter()
+                .any(|t| t.starts_with("projects:"))
+            && own_rooms(&v).contains(&room)
+        {
+            rec.write(json!([{ "op": "move", "id": obj, "room": g, "from": room }]))?;
+            rec.n.moved += 1;
+        }
         let rooms = rooms_of(&v);
         if rooms.iter().min() != Some(&room) || is_plan_or_access(&v) {
             continue;
@@ -1412,10 +1468,15 @@ fn scan_unit(rec: &mut Rec, stage: usize, at: &str) -> Result<Option<(usize, Str
         let Some(parent) = module_room(rec.sys, names[stage])? else {
             return Ok(Some((stage + 1, String::new())));
         };
-        let module: Vec<String> = [ROOM_ARCHIVE, ROOM_ATTACHED, parties::ROOM_ROLES]
-            .iter()
-            .filter_map(|n| module_room(rec.sys, n).ok().flatten())
-            .collect();
+        let module: Vec<String> = [
+            ROOM_ARCHIVE,
+            ROOM_ATTACHED,
+            parties::ROOM_ROLES,
+            folders::ROOM_FOLDERS,
+        ]
+        .iter()
+        .filter_map(|n| module_room(rec.sys, n).ok().flatten())
+        .collect();
         rec.read()?;
         let children = room_ids(&rec.sys.room_children(&parent, 1, "")?, "rooms");
         let start: usize = at.parse().unwrap_or(0);

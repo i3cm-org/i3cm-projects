@@ -26,6 +26,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod access;
+mod folders;
 mod parties;
 mod remove;
 mod repair;
@@ -35,6 +36,7 @@ mod tests;
 
 use access::{ACCESS_TYPES, LEAD, PARTICIPANTS, own_rooms};
 pub use access::{guard_delete, settle_access};
+pub use folders::{FOLDER, FOLDER_ACCESS, guard_folder, remove_folder};
 pub use parties::{
     KEY_CONTRIBUTOR, KEY_MANAGER, KEY_MEMBER, PARTY, ROLE_KIND, check_parties, guard_party,
     guard_role, hand_over_project, setup_roles,
@@ -141,6 +143,13 @@ fn status_of(id: &str) -> u16 {
         | "projects.role_in_use"
         | "projects.module_role"
         | "projects.party_filled"
+        | "projects.folder_manager"
+        | "projects.folder_foreign"
+        | "projects.folder_moves"
+        | "projects.folder_not_empty"
+        | "projects.entry_linked"
+        | "projects.too_many_folders"
+        | "projects.general_missing"
         | "projects.dependency_exists"
         | "projects.rooms_not_empty"
         | "projects.use_operation"
@@ -206,6 +215,8 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "guardRole" => guard_role(host, params),
         "guardParty" => guard_party(host, params),
         "handOverProject" => hand_over_project(host, params),
+        "removeFolder" => remove_folder(host, params),
+        "guardFolder" => guard_folder(host, params),
         "setupRoles" => setup_roles(host, params),
         other => Err(error(
             "projects.unknown_operation",
@@ -1052,7 +1063,11 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys = host.system()?;
     let item_sys = sys.get(item_id)?;
     let place_into = if placeable(&item_sys) {
-        let room = one_ref(&sys.get(target_id)?, "room").ok_or("the target has no room")?;
+        // a project's content goes to its room "General", a step's to its step room
+        let target = sys.get(target_id)?;
+        let room = one_ref(&target, "generalRoom")
+            .or_else(|| one_ref(&target, "room"))
+            .ok_or("the target has no room")?;
         let here = rooms_of(&item_sys).contains(&room);
         Some((room, !here))
     } else {
@@ -1227,11 +1242,13 @@ fn check_attached_before(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<()
 // not which link.
 
 /// The ends at a room that name what it is the room of.
-const ROOM_ENDS: [&str; 4] = [
+const ROOM_ENDS: [&str; 6] = [
     "roomProject",
     "attachedOfProject",
     "roomStep",
     "attachedOfStep",
+    "generalOfProject",
+    "roomFolder",
 ];
 
 fn foreign_room(holder: &str, room: &str, hint: &str) -> String {

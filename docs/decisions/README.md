@@ -28,3 +28,4 @@ the kernel's [decisions](https://github.com/i3cm-org/i3cm-base/tree/main/docs/de
 | [0016](0016-projects-are-never-deleted-plan-checks-run-as-a-transaction-hook.md) | Projects are never deleted; plan checks run as a transaction hook | accepted |
 | [0017](0017-project-state-is-attached-types-progress-is-computed.md) | A project's state is types attached to it; its progress is computed | accepted |
 | [0018](0018-parties-and-a-catalog-of-roles-replace-the-member-links.md) | Parties and a catalog of roles replace the member links | accepted, partly built |
+| [0019](0019-folders-have-rooms-beside-the-project-room.md) | Folders have rooms beside the project room, with plus rights only | accepted, partly built |

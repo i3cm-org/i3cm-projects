@@ -2,14 +2,16 @@
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
-> **Status:** 0.5.0 is released for kernel 0.13.0 and has not yet run on such a kernel. It needs kernel 0.13.0
+> **Status:** 0.5.0 is released for kernel 0.13.0 and has not yet run on such a kernel; main is
+> 0.6.0 in development (folders), not released. Both need kernel 0.13.0
 > (0.13.0-alpha.1 or later), which brings transaction hooks. Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
 > project's state is types attached to it, its progress is computed from its steps), names who takes part as parties in roles of a
 > catalog (manager, member, contributor and roles of the tenant), and creates,
 > changes, moves and removes steps, keeping their groups and assignments. Projects are archived,
-> never deleted. It is
+> never deleted. 0.6.0 adds folders with access rules of their own and a room "General" for the
+> rest of a project's content. It is
 > unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
@@ -48,10 +50,17 @@ or a step and are shared for reading with the project's members and manager, and
 step also with its lead; mails and other frozen items
 can be attached as well.
 
-Version 0.5.0 for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later), released, not yet run on such a kernel;
+Version 0.5.0 for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later), released, not yet run on such a kernel; main is 0.6.0 in development;
 [docs/](docs/README.md) says per feature what is built. The last release, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).
+
+### Changes in 0.6.0 (in development)
+
+- Folders divide a project, each with a room of its own and access rules per role (plus rights
+  only); content without a folder lies in the project's room "General". `removeFolder` removes
+  an empty folder or moves its content to "General". The upgrade moves what lies of its own in a
+  project room into "General".
 
 ### Changes in 0.5.0
 

@@ -28,6 +28,11 @@ export class Project {
   /** The read room of the project below `projects/attached`; set by the module only. */
   attachedRoom!: Ref<Room, "attachedOfProject", "0..1">;
   /**
+   * The room "General" below the project room, for what belongs to the project but to no folder:
+   * where roles with access `write` file documents and tasks. Set by the module only.
+   */
+  generalRoom!: Ref<Room, "generalOfProject", "0..1">;
+  /**
    * Deprecated: the manager is the party in the role `projects:manager`. Projects of earlier builds
    * keep the link until they are converted; until then it counts as a manager party.
    */
@@ -193,8 +198,43 @@ export class Party {
   until?: LocalDate;
   note?: Text<"MD">;
   /**
+   * A folder of the same project: the party takes its role in this folder and its subfolders
+   * only, not in the project. Never for the manager.
+   */
+  folder?: Ref<Folder, "folderParties">;
+  /**
    * Set by the module on the manager party it gives the creator of a project that names no
    * manager. A manager party added to the project later replaces it, rather than standing beside it.
    */
   byDefault?: boolean;
+}
+
+/**
+ * A folder of a project ("Costs", "Reports"): part of the project, with a room of its own below
+ * `projects/folders`, where the folder lies and where documents, mails and tasks are filed into
+ * it. They do not become parts of the folder or the project. A subfolder names its parent at
+ * `parentFolder`; the rooms of all folders lie side by side. Access in a folder follows the roles
+ * of the project unless an entry (`FolderAccess`) gives a role other access there; the manager
+ * reaches every folder. Deleted through `removeFolder`, empty.
+ */
+@ns("projects")
+export class Folder {
+  @partOf folderProject!: Ref<Project, "folders">;
+  /** The folder this one is a subfolder of, of the same project. Missing: directly in the project. */
+  parentFolder?: Ref<Folder, "subfolders">;
+  @indexed name!: string;
+  /** The folder room below `projects/folders`; set by the module only. */
+  room!: Ref<Room, "roomFolder", "0..1">;
+}
+
+/**
+ * The access a role has in a folder and, unless they have an entry of their own, its subfolders,
+ * instead of the access it has above: narrower (none) or wider. Part of its folder. Only plus
+ * rights: someone in two roles has the wider access.
+ */
+@ns("projects")
+export class FolderAccess {
+  @partOf accessFolder!: Ref<Folder, "accessEntries">;
+  accessRole!: Ref<RoleKind, "folderAccessEntries">;
+  access!: Enum<"none" | "read" | "write">;
 }

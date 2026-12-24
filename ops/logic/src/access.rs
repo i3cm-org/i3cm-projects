@@ -21,6 +21,8 @@ pub(crate) const MEMBERS: &str = "members";
 pub(crate) const MANAGER: &str = "manager";
 pub(crate) const PARTICIPANTS: &str = "participants";
 pub(crate) const LEAD: &str = "lead";
+/// The name of a project's room for content without a folder.
+pub(crate) const GENERAL: &str = "General";
 
 pub(crate) const PROFILE_MEMBER: &str = "projects:member";
 pub(crate) const PROFILE_CONTRIBUTOR: &str = "projects:contributor";
@@ -227,7 +229,7 @@ pub(crate) fn missing_assignments(
 
 /// A room below `parent` named `name`, linked from `holder` at `reference` (a room end only the
 /// carrier links).
-fn new_room(
+pub(crate) fn new_room(
     sys: &dyn Host,
     name: &str,
     parent: &str,
@@ -259,8 +261,8 @@ pub(crate) fn own_rooms(view: &Value) -> Vec<String> {
     }
 }
 
-/// Everything a project needs to be reached: its project room below `projects` and its read room
-/// below `projects/attached`, the groups `members`, `manager` and `participants` in the project
+/// Everything a project needs to be reached: its project room below `projects`, its room "General"
+/// below that, and its read room below `projects/attached`, the groups `members`, `manager` and `participants` in the project
 /// room (the first two members of the third), the memberships of what is linked at
 /// `projectMembers` and `projectManager`, the assignments of `member`, `manager`, `planReader` and
 /// `attachedReader`, and the block `archived` while the project is archived. The project ends up
@@ -288,6 +290,10 @@ pub(crate) fn build_project(sys: &dyn Host, id: &str) -> Result<usize, String> {
             new_room(sys, &name, &parent, "projects:Project.attachedRoom", id)?
         }
     };
+    if one_ref(&p, "generalRoom").is_none() {
+        created += 1;
+        new_room(sys, GENERAL, &room, "projects:Project.generalRoom", id)?;
+    }
     let (members, m_new) = ensure_group(sys, id, MEMBERS, &room)?;
     let (manager, g_new) = ensure_group(sys, id, MANAGER, &room)?;
     let (participants, p_new) = ensure_group(sys, id, PARTICIPANTS, &room)?;
@@ -603,6 +609,16 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             settle_archive_block(sys.as_ref(), id)?;
             settle_archive_room(sys.as_ref(), id)?;
             end_removal(sys.as_ref(), id)?;
+            // the block reaches the folder rooms, which lie outside the project room; an update
+            // too, since a project of an earlier build is archived by its status
+            folders::settle_folders(sys.as_ref(), id)?;
+        }
+        (Some(folders::FOLDER), "link" | "unlink", "folderProject" | "parentFolder", _)
+        | (Some(folders::FOLDER_ACCESS), "link" | "unlink", "accessFolder" | "accessRole", _)
+        | (Some(folders::FOLDER_ACCESS), "update", _, _)
+        | (Some(PARTY), "link" | "unlink", "folder", _) => {
+            let t = params["type"].as_str().unwrap_or("");
+            folders::settle_folder_change(host, sys.as_ref(), t, id, end, other)?;
         }
         (Some(PROJECT), "link" | "unlink", "projectMembers" | "projectManager", Some(_)) => {
             check_appoint(host, sys.as_ref(), id, None, end)?;

@@ -252,15 +252,22 @@ Each role with access has one group in the project room, whose members are exact
 role in the project: the `who` of its filled parties and, for the manager and member roles, what
 the deprecated `projectManager` and `projectMembers` still name.
 
-| Role | Group | Profiles at the project room | At the read room |
-|---|---|---|---|
-| `projects:manager` | `manager` | `manager` | `attachedReader` |
-| `projects:member`, any role with access `read` | `members`, `role-<role id>` | `member` | `attachedReader` |
-| `projects:contributor`, any role with access `write` | `contributors`, `role-<role id>` | `contributor` | `attachedReader` |
+| Role | Group | Profiles at the project room | At "General" | At the read room |
+|---|---|---|---|---|
+| `projects:manager` | `manager` | `manager` | (from the project room) | `attachedReader` |
+| `projects:member`, any role with access `read` | `members`, `role-<role id>` | `member` | (from the project room) | `attachedReader` |
+| `projects:contributor`, any role with access `write` | `contributors`, `role-<role id>` | `member` | `contributor` | `attachedReader` |
+
+Content is written in "General", not in the project room: a contributor reads the project room
+and writes in "General". A group of an earlier build that held `contributor` at the project room
+gets `member` there instead the next time its role is settled.
 
 Each of these groups is a member of `participants`, so the block of an archived project reaches
 it. A person in two roles is in both groups: the rights add up, the widest access wins. A role
-without access has no group, and an unfilled party (`who` empty) gives nobody access.
+without access has no group, unless a folder entry opens a folder to it; then its group holds
+assignments at folder rooms only and is no member of `participants`. An unfilled party (`who`
+empty) gives nobody access. Parties named for a folder (`folder`) are not counted here: they have
+groups of their own ([below](#folders)).
 
 **`settleAccess` on a party** (a link or unlink at `partyProject`, `role` or `who`):
 
@@ -329,6 +336,46 @@ access, cardinality and minimum and are not deleted, except by the module's acco
 **`setupRoles`** (lifecycle `activate`) and `upgradeAccess` put the module's roles into the catalog
 by key, once; a role that exists stays as it is. The module also creates them when it needs one
 that is missing.
+
+### Folders
+
+Folders (`projects:Folder`, [types.md](types.md#folders)) have rooms of their own below
+`projects/folders`. At every folder room of a project the module assigns, from the project's
+parties, the folder entries and the folder parties (every role group lying in the folder room is
+brought in step, so one a party left ends empty):
+
+| Holder | Profile at the folder room |
+|---|---|
+| the project's group `manager` | `manager`, in every folder |
+| the group of every other role of the project | `member` where the role's access there is `read`, `contributor` where it is `write`, nothing for `none`. The access there is the nearest entry for the role up the folders, else the role's own access |
+| a group per folder and role, `projects:<folder id>:role-<role id>` in the folder room, whose members are the parties named for that folder in that role | the same, in that folder and its subfolders only |
+| every holder above, while the project is archived | `archived` as well: the block reaches every folder room |
+
+Only plus rights are given, never a block other than `archived`: a person in two roles has the
+wider access. A party named for a folder joins no group of the project, so someone named only
+there sees the folder and its subfolders, not the project.
+
+**`settleAccess` on folders**, after a link or unlink at `folderProject` or `parentFolder` of a
+folder, at `accessFolder` or `accessRole` of an entry, an update of an entry, and a link or unlink
+at `folder` of a party: a folder linked to its first project gets its room below
+`projects/folders` and is placed there; then the role groups of the project are brought in step
+(a role an entry opens gets its group) and every folder room's assignments are made or ended as
+the table above says. An entry, and naming someone for a folder, needs the right to appoint
+([below](#who-may-appoint)). Archiving and reopening bring the folder rooms in step as well.
+
+**`guardFolder`** (phase `before`) keeps a folder in its project and an entry at its folder
+(`projects.folder_moves`, 409), refuses a plain delete of a folder that has its room
+(`projects.use_operation`, 409: use `removeFolder`), and a delete of an entry still linked to its
+folder (`projects.entry_linked`, 409: unlink `accessFolder` first, in the same order, so that the
+change reaches the rooms; a delete runs no unlink hook). The module's account passes the last two.
+
+**`checkParties`** runs on folders and entries as well, and checks per project: every folder party
+names a folder of the same project (`projects.folder_foreign`, 409), a subfolder's parent is a
+folder of the same project (the same), no folder party is in the manager role
+(`projects.folder_manager`, 409), and a filled folder party where its role has access in the folder
+names an account or a group (`projects.party_needs_account`); a filled party of a role without
+access in the project that an entry opens a folder to needs an account or group as well. Folder
+parties count for no cardinality or minimum.
 
 ### Who may appoint
 
@@ -402,7 +449,13 @@ missing and hung where they belong (a step room still below the room of the proj
 belonged to in 0.4.0 moves below its project's room now; a project without a project room gets one
 first), groups, memberships and assignments, and every project, step and dependency lying of its
 own in its project room only (a step moved to another project in 0.4.0 still lay in the old
-project room). Decoy groups are counted, not fought.
+project room). Decoy groups are counted, not fought. Every project gets its room "General" below
+the project room, and the upgrade moves what lies of its own in the project room and is not of
+the module's types (documents, mails, tasks filed there before folders came) into "General", in
+sections like the rest, counted in `moved`. `repairAccess` creates "General" where it is missing
+but moves nothing. Both bring every folder room's groups, memberships and assignments in step as
+the folder hooks do (outside the write budget), and keep the module's assignments at folder rooms
+out of their own reconciliation of the project's groups.
 
 It works in sections, as the kernel provides for lifecycle hooks: a section stops before a piece of
 work past the budget (weighted as for `repairAccess`, see
