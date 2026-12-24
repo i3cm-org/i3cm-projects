@@ -8157,13 +8157,8 @@ fn hand_over_unlinks_a_deprecated_manager_of_someone_else_first_and_the_callers_
     } else {
         ops
     };
-    let pos = |pred: &dyn Fn(&Value) -> bool| {
-        list.as_array()
-            .unwrap()
-            .iter()
-            .position(pred)
-            .unwrap()
-    };
+    let pos =
+        |pred: &dyn Fn(&Value) -> bool| list.as_array().unwrap().iter().position(pred).unwrap();
     let kim = pos(&|o| o["end"] == "projectManager" && o["target"] == "kim");
     let me = pos(&|o| o["end"] == "projectManager" && o["target"] == "me");
     let who = pos(&|o| o["reference"] == "projects:Party.who");
