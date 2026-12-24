@@ -34,12 +34,15 @@ fn reference(name: &str) -> (&'static str, &'static str, bool) {
         "base:GroupMembership.group" => ("group", "memberships", false),
         "base:GroupMembership.member" => ("member", "groupMemberships", false),
         "base:Assignment.holder" => ("holder", "assignments", false),
+        "projects:OnHold.heldBy" => ("heldBy", "heldProjects", false),
+        "projects:Cancelled.cancelledBy" => ("cancelledBy", "cancelledProjects", false),
+        "projects:Archived.archivedBy" => ("archivedBy", "archivedProjects", false),
         other => panic!("unknown reference {other}"),
     }
 }
 
 /// Every reference the fake knows, by name.
-const REFERENCES: [&str; 19] = [
+const REFERENCES: [&str; 22] = [
     "projects:Project.projectManager",
     "projects:Project.projectMembers",
     "projects:Project.room",
@@ -59,6 +62,9 @@ const REFERENCES: [&str; 19] = [
     "base:GroupMembership.group",
     "base:GroupMembership.member",
     "base:Assignment.holder",
+    "projects:OnHold.heldBy",
+    "projects:Cancelled.cancelledBy",
+    "projects:Archived.archivedBy",
 ];
 
 /// The end at the target of the reference whose end at the holder `o` is `end`.
@@ -752,6 +758,49 @@ impl Handle<'_> {
                     self.fake.end_placement(&id, &from)?;
                 }
             }
+            "attach" | "detach" => {
+                let (id, t) = (s("id").unwrap(), s("type").unwrap());
+                let attach = op["op"] == "attach";
+                if !self.carrier && self.fake.state.borrow().read_only.contains(&id) {
+                    let art = if attach { "create" } else { "delete" };
+                    return Err(kernel_error(
+                        "rights.denied",
+                        json!({ "id": id, "art": art, "type": t }),
+                    ));
+                }
+                let mut st = self.fake.state.borrow_mut();
+                let o = st.objects.get_mut(&id).ok_or_else(|| not_found(&id))?;
+                if o.frozen {
+                    return Err(kernel_error("object.frozen", json!({ "id": id })));
+                }
+                match (attach, o.has(&t)) {
+                    (true, true) => {
+                        return Err(kernel_error("type.already_attached", json!({ "type": t })));
+                    }
+                    (false, false) => {
+                        return Err(kernel_error("type.not_attached", json!({ "type": t })));
+                    }
+                    (true, false) => {
+                        o.types.push((t.clone(), false));
+                        let values = op["values"].as_object().cloned().unwrap_or_default();
+                        o.attrs.insert(t, values);
+                    }
+                    (false, true) => {
+                        o.types.retain(|(x, _)| *x != t);
+                        o.attrs.remove(&t);
+                        // the links held at the detached type's end go with it
+                        let end = match t.as_str() {
+                            ON_HOLD => Some("heldBy"),
+                            CANCELLED => Some("cancelledBy"),
+                            ARCHIVED => Some("archivedBy"),
+                            _ => None,
+                        };
+                        if let Some(end) = end {
+                            o.refs.remove(end);
+                        }
+                    }
+                }
+            }
             "delete" => {
                 let id = s("id").unwrap();
                 if !self.carrier {
@@ -823,15 +872,47 @@ impl Handle<'_> {
         self.fake.state.borrow().hooks
     }
 
-    /// `guardDelete` before deleting a project or step.
-    fn before_hook(&self, op: &Value) -> Option<Value> {
-        if !self.hooks_on() || op["op"] != "delete" {
+    /// `guardDelete` before deleting a project or step; `guardState` before attaching or taking
+    /// off a state type or `NeedsRepair`, and before creating an object with one.
+    fn before_hook(&self, op: &Value) -> Option<(&'static str, Value)> {
+        if !self.hooks_on() {
             return None;
         }
-        let id = op["id"].as_str()?;
-        let o = self.fake.state.borrow().objects.get(id)?.clone();
-        let t = [PROJECT, STEP].into_iter().find(|t| o.has(t))?;
-        Some(json!({ "phase": "before", "on": "delete", "type": t, "id": id }))
+        let guarded = |t: &str| STATE_TYPES_ALL.contains(&t);
+        match op["op"].as_str()? {
+            "delete" => {
+                let id = op["id"].as_str()?;
+                let o = self.fake.state.borrow().objects.get(id)?.clone();
+                let t = [PROJECT, STEP].into_iter().find(|t| o.has(t))?;
+                Some((
+                    "guardDelete",
+                    json!({ "phase": "before", "on": "delete", "type": t, "id": id }),
+                ))
+            }
+            "attach" if guarded(op["type"].as_str()?) => {
+                let t = op["type"].as_str()?;
+                Some((
+                    "guardState",
+                    json!({ "phase": "before", "on": "create", "type": t, "id": op["id"], "op": { "op": "attach", "id": op["id"], "types": { t: op["values"] } } }),
+                ))
+            }
+            "detach" if guarded(op["type"].as_str()?) => Some((
+                "guardState",
+                json!({ "phase": "before", "on": "delete", "type": op["type"], "id": op["id"], "op": op }),
+            )),
+            "create" => {
+                let t = op["types"]
+                    .as_object()?
+                    .keys()
+                    .find(|t| guarded(t))?
+                    .clone();
+                Some((
+                    "guardState",
+                    json!({ "phase": "before", "on": "create", "type": t, "op": op }),
+                ))
+            }
+            _ => None,
+        }
     }
 
     /// `settleAccess` after creating or updating a project, and after a link or unlink at an end
@@ -855,6 +936,17 @@ impl Handle<'_> {
             "update" if op["types"].get(PROJECT).is_some() => Some(
                 json!({ "phase": "after", "on": "update", "type": PROJECT, "id": op["id"], "op": op }),
             ),
+            // attaching runs the type's create hooks, taking off its delete hooks
+            "attach" | "detach" if op["type"] == ARCHIVED => {
+                let on = if op["op"] == "attach" {
+                    "create"
+                } else {
+                    "delete"
+                };
+                Some(
+                    json!({ "phase": "after", "on": on, "type": ARCHIVED, "id": op["id"], "op": op }),
+                )
+            }
             "link" => {
                 let (end, _, _) = reference(op["reference"].as_str()?);
                 let (_, t) = ACCESS_ENDS.iter().find(|(e, _)| *e == end)?;
@@ -1012,8 +1104,8 @@ impl Host for Handle<'_> {
             {
                 return Err(kernel_error("store.refused", json!({ "id": op["id"] })));
             }
-            if let Some(p) = self.before_hook(op) {
-                self.run_hook("guardDelete", p)?;
+            if let Some((hook, p)) = self.before_hook(op) {
+                self.run_hook(hook, p)?;
             }
             self.apply(op, &mut created)?;
             if let Some(p) = self.after_hook(op, &created) {
@@ -1048,6 +1140,8 @@ impl Host for Handle<'_> {
         // the module's named filters over steps, as the catalog declares them
         let named: Option<&[&str]> = match filter["where"].as_str() {
             None | Some("") => None,
+            Some("@projects:withSteps") => Some(&["planned", "active", "done", "cancelled"]),
+            Some("@projects:withStartedSteps") => Some(&["active", "done"]),
             Some("@projects:withOpenSteps") => Some(&["planned", "active"]),
             Some("@projects:withDoneSteps") => Some(&["done"]),
             Some(other) => panic!("the stand-in knows no filter {other}"),
@@ -1162,7 +1256,17 @@ impl Host for Handle<'_> {
             carrier: true,
         }))
     }
+
+    fn now(&self) -> String {
+        NOW.into()
+    }
 }
+
+/// The time the stand-in's clock shows.
+const NOW: &str = "2026-12-24T10:00:00Z";
+
+/// The types `guardState` watches.
+const STATE_TYPES_ALL: [&str; 4] = [ON_HOLD, CANCELLED, ARCHIVED, NEEDS_REPAIR];
 
 /// The cursor of a removal of `id` at `phase`, with the mark of the object as it is now; read as
 /// the carrier, outside the counted reads of a call.
@@ -1258,7 +1362,8 @@ fn create_project_makes_both_rooms_and_moves_the_project_into_its_room() {
     assert_eq!(f.refs(p, "room"), vec![r.to_string()]);
     let read = f.refs(p, "attachedRoom")[0].clone();
     assert_eq!(f.refs(&read, "parent"), vec!["room-attached"]);
-    assert_eq!(f.attr(p, PROJECT, "status"), json!("planned"));
+    // a new project has no status: its progress is computed, its state is the types attached
+    assert_eq!(f.attr(p, PROJECT, "status"), Value::Null);
     let orders = f.orders();
     assert!(
         !orders[0].0,
@@ -2074,18 +2179,6 @@ fn settle_attachments_refuses_items_without_a_document_or_task_part() {
 // ---------- status hooks ----------
 
 #[test]
-fn cancelled_on_hold_and_archived_projects_keep_their_status() {
-    for status in ["cancelled", "on_hold", "archived"] {
-        let f = Fake::new();
-        f.project(&[("s1", "2026-12-01", "2026-12-05", "done")]);
-        f.set("p", PROJECT, "status", json!(status));
-        dispatch(&f.caller(), "onStepDone", &json!({ "id": "s1" })).unwrap();
-        dispatch(&f.caller(), "settleProject", &json!({ "id": "s1" })).unwrap();
-        assert_eq!(f.attr("p", PROJECT, "status"), json!(status));
-    }
-}
-
-#[test]
 fn every_module_error_has_a_hint() {
     let f = Fake::new();
     f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
@@ -2115,7 +2208,7 @@ fn every_module_error_has_a_hint() {
 }
 
 #[test]
-fn create_project_refuses_many_members_and_an_archived_start() {
+fn create_project_refuses_many_members_and_a_status() {
     let f = Fake::new();
     f.put("mgr", Obj::default());
     let members: Vec<String> = (0..11).map(|i| format!("m{i}")).collect();
@@ -2851,21 +2944,6 @@ fn every_operation_that_writes_as_the_carrier_checks_the_caller_first() {
 // ---------- removing, rights, versions, status ----------
 
 #[test]
-fn remove_step_leaves_the_project_status_to_the_hooks() {
-    let f = Fake::new();
-    f.project(&[
-        ("s1", "2026-12-01", "2026-12-05", "done"),
-        ("s2", "2026-12-06", "2026-12-08", "planned"),
-    ]);
-    dispatch(&f.caller(), "removeStep", &json!({ "id": "s2" })).unwrap();
-    assert_eq!(f.attr("p", PROJECT, "status"), json!("active"));
-    // the kernel then calls settleProject for the step that left @openSteps by being deleted
-    let old = json!({ "id": "s2", "references": { "stepProject": ["p"] } });
-    dispatch(&f.caller(), "settleProject", &json!({ "phase": "after", "on": "leave", "filter": "@openSteps", "type": STEP, "id": "s2", "deleted": true, "old": old })).unwrap();
-    assert_eq!(f.attr("p", PROJECT, "status"), json!("done"));
-}
-
-#[test]
 fn remove_refused_without_write_on_the_project() {
     let f = Fake::new();
     f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
@@ -2914,44 +2992,6 @@ fn file_item_needs_write_on_item_and_target() {
 }
 
 #[test]
-fn step_done_sets_progress_and_project_status() {
-    let f = Fake::new();
-    f.project(&[
-        ("s1", "2026-12-01", "2026-12-05", "done"),
-        ("s2", "2026-12-06", "2026-12-08", "cancelled"),
-    ]);
-    dispatch(&f.caller(), "onStepDone", &json!({ "id": "s1" })).unwrap();
-    assert_eq!(f.attr("s1", STEP, "progress"), json!(100));
-    assert_eq!(f.attr("p", PROJECT, "status"), json!("done"));
-    // nothing to do the second time
-    let n = f.orders().len();
-    dispatch(&f.caller(), "onStepDone", &json!({ "id": "s1" })).unwrap();
-    assert_eq!(f.orders().len(), n);
-}
-
-#[test]
-fn reopening_or_cancelling_the_last_done_step_reopens_the_project() {
-    let f = Fake::new();
-    f.project(&[
-        ("s1", "2026-12-01", "2026-12-05", "done"),
-        ("s2", "2026-12-06", "2026-12-08", "cancelled"),
-    ]);
-    dispatch(&f.caller(), "settleProject", &json!({ "id": "s1" })).unwrap();
-    assert_eq!(f.attr("p", PROJECT, "status"), json!("done"));
-    f.state
-        .borrow_mut()
-        .objects
-        .get_mut("s1")
-        .unwrap()
-        .attrs
-        .get_mut(STEP)
-        .unwrap()
-        .insert("status".into(), json!("cancelled"));
-    dispatch(&f.caller(), "settleProject", &json!({ "id": "s1" })).unwrap();
-    assert_eq!(f.attr("p", PROJECT, "status"), json!("active"));
-}
-
-#[test]
 fn expected_versions_go_to_the_callers_order() {
     let f = Fake::new();
     f.project(&[]);
@@ -2990,65 +3030,6 @@ fn expected_versions_of_objects_not_written_are_refused() {
     assert!(hint(&e).contains("writes nothing"), "{e}");
 }
 
-#[test]
-fn moving_a_step_to_another_project_settles_both() {
-    let f = Fake::new();
-    f.project(&[
-        ("s1", "2026-12-01", "2026-12-05", "done"),
-        ("s2", "2026-12-06", "2026-12-08", "planned"),
-    ]);
-    f.put(
-        "q",
-        obj(
-            PROJECT,
-            "room-projects",
-            json!({ "name": "Beta", "status": "done" }),
-        ),
-    );
-    // s2 is linked to q instead of p: p is left with done steps only, q gets an open one
-    f.state
-        .borrow_mut()
-        .objects
-        .get_mut("s2")
-        .unwrap()
-        .refs
-        .insert("stepProject".into(), vec!["q".into()]);
-    f.state
-        .borrow_mut()
-        .objects
-        .get_mut("p")
-        .unwrap()
-        .refs
-        .get_mut("steps")
-        .unwrap()
-        .retain(|x| x != "s2");
-    f.state
-        .borrow_mut()
-        .objects
-        .get_mut("q")
-        .unwrap()
-        .refs
-        .insert("steps".into(), vec!["s2".into()]);
-    dispatch(&f.caller(), "settleProject", &json!({ "phase": "after", "on": "unlink", "type": STEP, "id": "s2", "end": "stepProject", "other": "p" })).unwrap();
-    dispatch(&f.caller(), "settleProject", &json!({ "phase": "after", "on": "link", "type": STEP, "id": "s2", "end": "stepProject", "other": "q" })).unwrap();
-    assert_eq!(f.attr("p", PROJECT, "status"), json!("done"));
-    assert_eq!(f.attr("q", PROJECT, "status"), json!("active"));
-}
-
-#[test]
-fn a_deleted_step_without_a_readable_old_state_settles_nothing() {
-    let f = Fake::new();
-    f.project(&[("s1", "2026-12-01", "2026-12-05", "done")]);
-    dispatch(&f.caller(), "settleProject", &json!({ "on": "leave", "type": STEP, "id": "gone", "deleted": true, "old": { "references": {} } })).unwrap();
-    dispatch(
-        &f.caller(),
-        "settleProject",
-        &json!({ "on": "leave", "type": STEP, "id": "gone", "deleted": true }),
-    )
-    .unwrap();
-    assert!(f.orders().is_empty());
-}
-
 // ---------- access: groups, memberships, assignments, archive ----------
 
 /// A project made by `createProject` with `me` as its manager and `ann` as a member, and a step
@@ -3060,7 +3041,7 @@ fn built(f: &Fake) -> (String, String) {
     let p = dispatch(
         &f.caller(),
         "createProject",
-        &json!({ "name": "Alpha", "projectManager": "me", "projectMembers": ["ann"], "status": "active" }),
+        &json!({ "name": "Alpha", "projectManager": "me", "projectMembers": ["ann"] }),
     )
     .unwrap()["project"]
         .as_str()
@@ -3127,7 +3108,7 @@ fn links_at_members_manager_and_lead_make_and_end_one_membership() {
 }
 
 #[test]
-fn archiving_blocks_participants_and_reopen_lifts_it() {
+fn a_legacy_archived_status_blocks_participants_and_reopen_lifts_it() {
     let f = Fake::new();
     let (p, _) = built(&f);
     let participants = f.find(&p, "participants").unwrap();
@@ -3136,12 +3117,14 @@ fn archiving_blocks_participants_and_reopen_lifts_it() {
         f.assignments(&participants)
             .contains(&("projects:archived".to_string(), room.clone()))
     };
+    // the deprecated status of an earlier build still counts while no state type is attached
     f.caller()
         .order(
             &json!([{ "op": "update", "id": p, "types": { PROJECT: { "status": "archived" } } }]),
         )
         .unwrap();
     assert!(blocked(&f));
+    assert_eq!(f.refs(&room, "parent"), vec!["room-archive"]);
     // a second update keeps one block
     f.caller()
         .order(&json!([{ "op": "update", "id": p, "types": { PROJECT: { "name": "Alpha 2" } } }]))
@@ -3153,22 +3136,26 @@ fn archiving_blocks_participants_and_reopen_lifts_it() {
             .count(),
         1
     );
-    // the manager reopens it even though the block stops its write
+    // the manager reopens it even though the block stops its write; the legacy value goes
     f.state.borrow_mut().read_only.insert(p.clone());
     let out = dispatch(&f.caller(), "reopenProject", &json!({ "project": p })).unwrap();
     assert_eq!(
         out,
-        json!({ "project": p, "status": "active", "reopened": true })
+        json!({ "project": p, "states": [], "changed": true, "reopened": true })
     );
     assert!(!blocked(&f));
-    let again = dispatch(
+    assert_eq!(f.refs(&room, "parent"), vec!["room-projects"]);
+    assert_eq!(f.attr(&p, PROJECT, "status"), Value::Null);
+    let again = dispatch(&f.caller(), "reopenProject", &json!({ "project": p })).unwrap();
+    assert_eq!(again["reopened"], json!(false));
+    // a status is no longer given
+    let e = dispatch(
         &f.caller(),
         "reopenProject",
         &json!({ "project": p, "status": "planned" }),
     )
-    .unwrap();
-    assert_eq!(again["reopened"], json!(false));
-    assert_eq!(f.attr(&p, PROJECT, "status"), json!("active"));
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.bad_params");
 }
 
 #[test]
@@ -3207,7 +3194,7 @@ fn move_step_moves_the_lead_between_the_participants() {
     let q = dispatch(
         &f.caller(),
         "createProject",
-        &json!({ "name": "Beta", "projectManager": "me", "status": "active" }),
+        &json!({ "name": "Beta", "projectManager": "me" }),
     )
     .unwrap()["project"]
         .as_str()
@@ -4503,12 +4490,6 @@ fn add_step_reads(f: &Fake, p: &str, last: &mut Option<String>, n: usize) -> usi
         .as_str()
         .unwrap()
         .to_string();
-    dispatch(
-        &f.caller(),
-        "settleProject",
-        &json!({ "phase": "after", "on": "link", "type": STEP, "id": step, "end": "stepProject", "other": p }),
-    )
-    .unwrap();
     check(f, &tx(STEP, &step, &["create", "link"])).unwrap();
     if let Some(prev) = last.as_deref() {
         let d = dispatch(
@@ -5177,4 +5158,404 @@ fn the_stand_in_refuses_a_later_order_that_expects_a_version_an_earlier_one_wrot
         "expectVersions": { "p": 1 },
     }))
     .unwrap();
+}
+
+// ---------- state: state types and computed progress ----------
+
+/// The state types the project carries, in rank order.
+fn state_types(f: &Fake, id: &str) -> Vec<&'static str> {
+    let o = f.obj(id);
+    [ON_HOLD, CANCELLED, ARCHIVED]
+        .into_iter()
+        .filter(|t| o.has(t))
+        .collect()
+}
+
+fn op(f: &Fake, name: &str, params: Value) -> Result<Value, String> {
+    dispatch(&f.caller(), name, &params)
+}
+
+/// Whether the group `participants` of `p` holds the block at the project room.
+fn blocked(f: &Fake, p: &str) -> bool {
+    let room = f.refs(p, "room")[0].clone();
+    f.assignments(&f.find(p, "participants").unwrap())
+        .contains(&("projects:archived".to_string(), room))
+}
+
+fn attach(t: &str, id: &str) -> Value {
+    let at = match t {
+        ON_HOLD => "heldSince",
+        CANCELLED => "cancelledAt",
+        ARCHIVED => "archivedAt",
+        _ => "repairReason",
+    };
+    json!([{ "op": "attach", "id": id, "type": t, "values": { at: NOW } }])
+}
+
+fn detach(t: &str, id: &str) -> Value {
+    json!([{ "op": "detach", "id": id, "type": t }])
+}
+
+#[test]
+fn hold_attaches_on_hold_and_resume_takes_it_off() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let out = op(
+        &f,
+        "holdProject",
+        json!({ "project": p, "reason": "waiting for the permit" }),
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        json!({ "project": p, "states": ["on_hold"], "changed": true })
+    );
+    assert_eq!(state_types(&f, &p), vec![ON_HOLD]);
+    assert_eq!(f.attr(&p, ON_HOLD, "heldSince"), json!(NOW));
+    assert_eq!(
+        f.attr(&p, ON_HOLD, "holdReason"),
+        json!("waiting for the permit")
+    );
+    assert_eq!(f.refs(&p, "heldBy"), vec!["me"]);
+    // written as the module's account, after the check
+    assert!(f.orders().last().unwrap().0);
+    let n = f.orders().len();
+    let again = op(&f, "holdProject", json!({ "project": p })).unwrap();
+    assert_eq!(again["changed"], json!(false));
+    assert_eq!(f.orders().len(), n);
+    let out = op(&f, "resumeProject", json!({ "project": p })).unwrap();
+    assert_eq!(out, json!({ "project": p, "states": [], "changed": true }));
+    assert!(state_types(&f, &p).is_empty());
+    assert!(f.refs(&p, "heldBy").is_empty());
+    let again = op(&f, "resumeProject", json!({ "project": p })).unwrap();
+    assert_eq!(again["changed"], json!(false));
+}
+
+#[test]
+fn on_hold_only_on_an_open_project() {
+    for (by, present) in [
+        ("cancelProject", "cancelled"),
+        ("archiveProject", "archived"),
+    ] {
+        let f = Fake::new();
+        let (p, _) = built(&f);
+        op(&f, by, json!({ "project": p })).unwrap();
+        let e = op(&f, "holdProject", json!({ "project": p })).unwrap_err();
+        assert_eq!(
+            (error_id(&e), status(&e)),
+            ("projects.state_conflict".into(), 409),
+            "{by}"
+        );
+        assert!(e.contains(present), "{e}");
+        // the direct way is refused alike, by the hook
+        let e = f.caller().order(&attach(ON_HOLD, &p)).unwrap_err();
+        assert_eq!(error_id(&e), "projects.state_conflict", "{by}");
+        assert!(!f.obj(&p).has(ON_HOLD));
+    }
+}
+
+#[test]
+fn cancelled_is_never_taken_off() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    op(
+        &f,
+        "cancelProject",
+        json!({ "project": p, "reason": "no budget" }),
+    )
+    .unwrap();
+    assert_eq!(f.attr(&p, CANCELLED, "cancelReason"), json!("no budget"));
+    assert_eq!(f.refs(&p, "cancelledBy"), vec!["me"]);
+    // not by the manager, an administrator, nor the module's account
+    let e = f.caller().order(&detach(CANCELLED, &p)).unwrap_err();
+    assert_eq!(
+        (error_id(&e), status(&e)),
+        ("projects.cancel_final".into(), 409)
+    );
+    f.admin();
+    let e = f.caller().order(&detach(CANCELLED, &p)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.cancel_final");
+    let e = f
+        .caller()
+        .system()
+        .unwrap()
+        .order(&detach(CANCELLED, &p))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.cancel_final");
+    assert_eq!(state_types(&f, &p), vec![CANCELLED]);
+    // cancelling stops nobody from writing: no block, the room stays below projects
+    assert!(!blocked(&f, &p));
+}
+
+#[test]
+fn cancel_ends_a_hold_and_is_refused_at_an_archived_project() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    let out = op(&f, "cancelProject", json!({ "project": p })).unwrap();
+    assert_eq!(out["states"], json!(["cancelled"]));
+    assert_eq!(state_types(&f, &p), vec![CANCELLED]);
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    let e = op(&f, "cancelProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.state_conflict");
+    let e = f.caller().order(&attach(CANCELLED, &p)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.state_conflict");
+}
+
+#[test]
+fn archive_sets_the_block_and_moves_the_room_below_archive() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let out = op(
+        &f,
+        "archiveProject",
+        json!({ "project": p, "reason": "finished" }),
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        json!({ "project": p, "states": ["archived"], "changed": true })
+    );
+    assert_eq!(state_types(&f, &p), vec![ARCHIVED]);
+    assert_eq!(f.attr(&p, ARCHIVED, "archivedAt"), json!(NOW));
+    assert_eq!(f.refs(&p, "archivedBy"), vec!["me"]);
+    assert!(blocked(&f, &p));
+    assert_eq!(f.refs(&room, "parent"), vec!["room-archive"]);
+    // the deprecated status stays empty
+    assert_eq!(f.attr(&p, PROJECT, "status"), Value::Null);
+    // archiving again changes nothing
+    let again = op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    assert_eq!(again["changed"], json!(false));
+    // the manager may archive directly as well: the hooks do the same
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    f.caller().order(&attach(ARCHIVED, &p)).unwrap();
+    assert!(blocked(&f, &p));
+    assert_eq!(f.refs(&room, "parent"), vec!["room-archive"]);
+}
+
+#[test]
+fn reopen_undoes_both() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    // the block stops the manager's own writes, taking Archived off directly included
+    f.state.borrow_mut().read_only.insert(p.clone());
+    let e = f.caller().order(&detach(ARCHIVED, &p)).unwrap_err();
+    assert_eq!(error_id(&e), "rights.denied");
+    let out = op(&f, "reopenProject", json!({ "project": p })).unwrap();
+    assert_eq!(
+        out,
+        json!({ "project": p, "states": ["on_hold"], "changed": true, "reopened": true })
+    );
+    assert!(!blocked(&f, &p));
+    assert_eq!(f.refs(&room, "parent"), vec!["room-projects"]);
+    // on hold stays
+    assert_eq!(state_types(&f, &p), vec![ON_HOLD]);
+}
+
+#[test]
+fn state_overlays_progress_in_rank_order() {
+    let f = Fake::new();
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "active"),
+        ("s2", "2026-12-06", "2026-12-08", "planned"),
+    ]);
+    let state = |f: &Fake| op(f, "projectState", json!({ "project": "p" })).unwrap();
+    assert_eq!(
+        state(&f),
+        json!({ "project": "p", "progress": "active", "state": "active", "states": [], "needsRepair": false })
+    );
+    let sys = |f: &Fake, ops: Value| f.caller().system().unwrap().order(&ops).unwrap();
+    sys(&f, attach(ON_HOLD, "p"));
+    assert_eq!(state(&f)["state"], json!("on_hold"));
+    sys(&f, attach(CANCELLED, "p"));
+    assert_eq!(state(&f)["state"], json!("cancelled"));
+    sys(&f, attach(ARCHIVED, "p"));
+    let out = state(&f);
+    assert_eq!(out["state"], json!("archived"));
+    assert_eq!(out["states"], json!(["on_hold", "cancelled", "archived"]));
+    // the progress below stays as the steps have it
+    assert_eq!(out["progress"], json!("active"));
+    f.state.borrow_mut().objects.get_mut("p").unwrap().frozen = true;
+    assert_eq!(state(&f)["state"], json!("closed"));
+}
+
+#[test]
+fn progress_is_planned_active_done_or_none_from_the_steps() {
+    // by reading the steps (IDs the filters cannot be asked for)
+    for (steps, want) in [
+        (&[][..], "none"),
+        (&["planned", "cancelled"][..], "planned"),
+        (&["cancelled"][..], "planned"),
+        (&["done", "planned"][..], "active"),
+        (&["active"][..], "active"),
+        (&["done", "cancelled"][..], "done"),
+    ] {
+        let f = Fake::new();
+        let named: Vec<(String, &str)> = steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (format!("s{i}"), *s))
+            .collect();
+        let rows: Vec<(&str, &str, &str, &str)> = named
+            .iter()
+            .map(|(id, s)| (id.as_str(), "2026-12-01", "2026-12-02", *s))
+            .collect();
+        f.project(&rows);
+        let out = op(&f, "projectState", json!({ "project": "p" })).unwrap();
+        assert_eq!(out["progress"], json!(want), "{steps:?}");
+        assert_eq!(out["state"], json!(want), "{steps:?}");
+    }
+    // through the named filters, one query each, whatever the number of steps
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let progress =
+        |f: &Fake| op(f, "projectState", json!({ "project": p })).unwrap()["progress"].clone();
+    assert_eq!(progress(&f), json!("planned"));
+    f.set(&s, STEP, "status", json!("active"));
+    assert_eq!(progress(&f), json!("active"));
+    f.set(&s, STEP, "status", json!("done"));
+    let before = f.reads();
+    assert_eq!(progress(&f), json!("done"));
+    assert!(f.reads() - before <= 4, "{}", f.reads() - before);
+    // nothing is stored
+    assert_eq!(f.attr(&p, PROJECT, "status"), Value::Null);
+}
+
+#[test]
+fn guard_state_lets_manager_and_admin_change_state_at_an_archived_project() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    // the block stops the manager's direct writes; the operations go on, as the module's account
+    f.state.borrow_mut().read_only.insert(p.clone());
+    op(&f, "resumeProject", json!({ "project": p })).unwrap();
+    assert_eq!(state_types(&f, &p), vec![ARCHIVED]);
+    // an administrator of projects who manages nothing does the same
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&json!([{ "op": "unlink", "id": p, "end": "projectManager", "target": "me" }]))
+        .unwrap();
+    let e = op(&f, "reopenProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    f.admin();
+    op(&f, "reopenProject", json!({ "project": p })).unwrap();
+    assert!(state_types(&f, &p).is_empty());
+    assert!(!blocked(&f, &p));
+}
+
+#[test]
+fn a_direct_state_change_needs_the_manager_or_an_admin() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    // ann is a member: they read the project, and where the profiles let them write, the hook refuses
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    for t in [ON_HOLD, CANCELLED, ARCHIVED] {
+        let e = f.caller().order(&attach(t, &p)).unwrap_err();
+        assert_eq!(
+            (error_id(&e), status(&e)),
+            ("projects.not_permitted".into(), 404),
+            "{t}"
+        );
+    }
+    assert!(state_types(&f, &p).is_empty());
+    // the operations ask first and write nothing
+    let n = f.orders().len();
+    for name in [
+        "holdProject",
+        "resumeProject",
+        "cancelProject",
+        "archiveProject",
+        "reopenProject",
+    ] {
+        let e = op(&f, name, json!({ "project": p })).unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{name}");
+    }
+    assert_eq!(f.orders().len(), n);
+    // the manager may
+    f.state.borrow_mut().caller_as = None;
+    f.caller().order(&attach(ON_HOLD, &p)).unwrap();
+    f.caller().order(&detach(ON_HOLD, &p)).unwrap();
+}
+
+#[test]
+fn guard_state_refuses_needs_repair_without_admin() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    // not even the manager
+    let e = f.caller().order(&attach(NEEDS_REPAIR, &p)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert!(e.contains("administrator"), "{e}");
+    f.admin();
+    f.caller().order(&attach(NEEDS_REPAIR, &p)).unwrap();
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    assert_eq!(
+        op(&f, "projectState", json!({ "project": p })).unwrap()["needsRepair"],
+        json!(true)
+    );
+    f.caller().order(&detach(NEEDS_REPAIR, &p)).unwrap();
+    // the module's account (a repair run) may as well
+    let sys = |ops: Value| f.caller().system().unwrap().order(&ops);
+    sys(attach(NEEDS_REPAIR, &p)).unwrap();
+    sys(detach(NEEDS_REPAIR, &p)).unwrap();
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+#[test]
+fn a_state_type_is_never_given_with_a_new_object() {
+    let f = Fake::new();
+    for t in [ON_HOLD, CANCELLED, ARCHIVED, NEEDS_REPAIR] {
+        let e = f
+            .caller()
+            .system()
+            .unwrap()
+            .order(&json!([{ "op": "create", "ref": format!("x-{t}"), "room": "projects", "types": { PROJECT: { "name": "X" }, t: {} } }]))
+            .unwrap_err();
+        assert_eq!(
+            (error_id(&e), status(&e)),
+            ("projects.state_on_create".into(), 409),
+            "{t}"
+        );
+    }
+}
+
+#[test]
+fn a_legacy_status_counts_as_its_state_type_until_an_operation_takes_it_off() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.set(&p, PROJECT, "status", json!("on_hold"));
+    assert_eq!(
+        op(&f, "projectState", json!({ "project": p })).unwrap()["states"],
+        json!(["on_hold"])
+    );
+    assert_eq!(
+        op(&f, "holdProject", json!({ "project": p })).unwrap()["changed"],
+        json!(false)
+    );
+    // cancelling ends the hold, the legacy value included
+    op(&f, "cancelProject", json!({ "project": p })).unwrap();
+    assert_eq!(f.attr(&p, PROJECT, "status"), Value::Null);
+    assert_eq!(state_types(&f, &p), vec![CANCELLED]);
+    // a legacy cancelled project takes no hold, directly neither
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.set(&p, PROJECT, "status", json!("cancelled"));
+    let e = f.caller().order(&attach(ON_HOLD, &p)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.state_conflict");
+    // resuming takes a legacy hold off
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.set(&p, PROJECT, "status", json!("on_hold"));
+    op(&f, "resumeProject", json!({ "project": p })).unwrap();
+    assert_eq!(f.attr(&p, PROJECT, "status"), Value::Null);
+    assert!(state_types(&f, &p).is_empty());
 }

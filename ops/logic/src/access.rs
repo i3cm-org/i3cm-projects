@@ -480,6 +480,30 @@ fn settle_archive_block(sys: &dyn Host, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The project room hangs directly below `projects/archive` while the project is archived and
+/// directly below `projects` otherwise; a project room that hangs elsewhere (moved there by hand)
+/// is left to `repairAccess`. Nothing for a project without its room yet.
+fn settle_archive_room(sys: &dyn Host, id: &str) -> Result<(), String> {
+    let Some(p) = get_live(sys, id)? else {
+        return Ok(());
+    };
+    let Some(room) = one_ref(&p, "room") else {
+        return Ok(());
+    };
+    let projects = need_module_room(sys, ROOM_PROJECTS)?;
+    let archive = need_module_room(sys, ROOM_ARCHIVE)?;
+    let parent = get_live(sys, &room)?.and_then(|r| one_ref(&r, "parent"));
+    let (from, to) = if archived(&p) {
+        (&projects, &archive)
+    } else {
+        (&archive, &projects)
+    };
+    if parent.as_ref() == Some(from) {
+        sys.order(&json!([{ "op": "move", "id": room, "room": to }]))?;
+    }
+    Ok(())
+}
+
 /// A project taken out of the archive in any way (also by a plain order) ends a removal under way:
 /// its `removal` goes, so that no cursor of that removal goes on, also once the project is
 /// archived again.
@@ -539,8 +563,9 @@ fn settle_member(
 /// Hook `settleAccess` (phase `after`, as the carrier), by trigger:
 /// - a project created: it must be created directly in `projects`; then its rooms, groups and
 ///   assignments (`build_project`);
-/// - a project updated: the block `archived` follows its status, and a project out of the archive
-///   loses its `removal`;
+/// - a project updated, or `Archived` attached to or taken off it: the block `archived` and the
+///   place of the project room (below `projects/archive` or `projects`) follow whether it is
+///   archived, and a project out of the archive loses its `removal`;
 /// - a link or unlink at `projectMembers`, `projectManager` or `stepLead`: one membership in
 ///   `members`, `manager` or the step's `lead`;
 /// - a step linked to a project: on its first project the step's rooms, group and assignments
@@ -568,8 +593,9 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             check_attached_before(host, sys.as_ref(), id)?;
             build_project(sys.as_ref(), id)?;
         }
-        (Some(PROJECT), "update", _, _) => {
+        (Some(PROJECT), "update", _, _) | (Some(ARCHIVED), "create" | "delete", _, _) => {
             settle_archive_block(sys.as_ref(), id)?;
+            settle_archive_room(sys.as_ref(), id)?;
             end_removal(sys.as_ref(), id)?;
         }
         (Some(PROJECT), "link" | "unlink", "projectMembers" | "projectManager", Some(other)) => {
@@ -807,6 +833,12 @@ pub(crate) fn manages(sys: &dyn Host, account: &str, project: &str) -> Result<bo
         named.iter().any(|m| carriers.contains(m))
             || holds(sys, &carriers, PROFILE_ADMIN, project)?,
     )
+}
+
+/// Whether `account` holds `projects:admin` so that it acts at the project.
+pub(crate) fn administers(sys: &dyn Host, account: &str, project: &str) -> Result<bool, String> {
+    let carriers = carriers_of(sys, account)?;
+    holds(sys, &carriers, PROFILE_ADMIN, project)
 }
 
 /// Whether `account` belongs to the project's group `manager` (also through groups), or holds

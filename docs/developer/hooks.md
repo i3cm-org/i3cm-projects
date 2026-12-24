@@ -15,14 +15,13 @@ through the file system.
 |---|---|---|---|
 | `projects:Step` created (or its type attached), updated, linked or unlinked, or one of its dependencies (a part) changed (`part`) | transaction | `checkPlan` | built |
 | `projects:Dependency` created (or its type attached), updated, linked or unlinked | transaction | `checkPlan` | built |
-| `projects:Project` created (or its type attached), updated, linked or unlinked | transaction | `checkPlan` | built |
+| `projects:Project` created (or its type attached), a type attached to or detached from it, updated, linked or unlinked | transaction | `checkPlan` | built |
 | `projects:Step` about to be linked to or unlinked from a project (`stepProject`) | before | `guardPlan` | built |
 | `projects:Dependency` about to be updated, or one of its ends (`successor`, `predecessor`) about to be linked | before | `guardPlan` | built |
 | an item linked at or unlinked from `attachments` of a project or step | after | `settleAttachments` | built |
-| `projects:Step` linked to or unlinked from a project | after | `settleProject` | built |
-| a step enters `@doneSteps` | filter | `onStepDone` | built |
-| a step leaves `@doneSteps`, enters or leaves `@openSteps` | filter | `settleProject` | built |
+| `projects:OnHold`, `projects:Cancelled`, `projects:Archived` or `projects:NeedsRepair` about to be attached or detached (their `create` and `delete` hooks) | before | `guardState` | built |
 | `projects:Project` created or updated, linked to or unlinked from `projectMembers` or `projectManager` | after | `settleAccess` | built |
+| `projects:Archived` attached to or detached from a project | after | `settleAccess` | built |
 | `projects:Step` linked to or unlinked from `stepLead` or a project (`stepProject`) | after | `settleAccess` | built |
 | `projects:Project` or `projects:Step` deleted | before | `guardDelete` | built |
 | the module is upgraded | lifecycle | `upgradeAccess` | built |
@@ -44,7 +43,10 @@ end of every order:
 | Rule | Type | Does |
 |---|---|---|
 | `stepInRoom` | `projects:Step` | places the step in its step room (`room`) as well; its fallback `projects` applies only when taking back the rule's placement would leave the step in no room |
-| `archiveProject` | `projects:Project` | hangs the project room below `projects/archive` while the status is `archived`, otherwise below `projects` |
+
+The room of an archived project is hung below `projects/archive` by `settleAccess`, not by a rule: a
+placement rule triggers only on an attribute or a data end of its own type, and `Archived` is a type
+attached to the project ([below](#project-state)).
 
 There is no placement rule for attached items: the kernel has none over the polymorphic end
 `concerns`. Items come into a read room only through the module's own placement
@@ -137,20 +139,42 @@ before anything places them.
 Items linked only at `concerns` are not shared for reading; to share one, link it at
 `attachments` (or file it with `fileItem`, which does so for a frozen item).
 
-## Project status
+## Project state
 
-- A step that becomes `done` gets progress 100 (`onStepDone`).
-- When a step enters or leaves the open or done steps, is deleted, or is linked to or unlinked from
-  a project, `settleProject` settles the project's status: it becomes `done` when every step is
-  done or cancelled and at least one is done; a `done` project for which this no longer holds
-  becomes `active`. A project that is `cancelled`, `on_hold` or `archived` is left alone.
-- The hook asks the named filters `withOpenSteps` and `withDoneSteps` for the one project (two
-  queries of one object each) instead of reading the project's steps, so its cost does not grow
-  with the number of steps. IDs are compared without regard to case. A step's `status` is required,
-  so the filters need no case for a step without one. Only for a project whose ID is no UUID does
-  the hook read the steps; a step without a status then counts as open, as it always did.
-- `planned`, `on_hold`, `cancelled` and `archived` are only set by hand. See
-  [decision 0006](../decisions/0006-project-status-follows-steps-only-to-done.md).
+A project's state is a set of types attached to it, `projects:OnHold`, `projects:Cancelled` and
+`projects:Archived`, over the progress of its steps, which is computed and stored nowhere
+([decision 0017](../decisions/0017-project-state-is-attached-types-progress-is-computed.md)).
+Nothing writes a step's progress or a project's status any more: the hooks `onStepDone` and
+`settleProject` of earlier builds are gone.
+
+**`guardState`** (phase `before`, on the `create` and `delete` hooks of the four types, which run when
+a type is attached or detached) checks every change, also one made directly with an order, in the
+identity of whoever writes it:
+
+- a state type or `NeedsRepair` is attached only to an existing project, never given with a new
+  object (`projects.state_on_create`, 409);
+- `Cancelled` is never taken off, by nobody (`projects.cancel_final`, 409); work goes on in a copy;
+- the state types are attached and taken off by the project's manager (a member of its group
+  `manager`, also through groups) or an administrator of projects, `NeedsRepair` only by an
+  administrator of projects (`projects.not_permitted`). The module's account passes: every
+  operation that changes a state as the module's account has checked its caller first;
+- `OnHold` is not attached to a cancelled or archived project, `Cancelled` not to an archived one
+  (`projects.state_conflict`, 409).
+
+The kernel decides first: attaching needs `create` on the type, taking off `delete`. While a project
+is archived the block stops its manager's own writes, so state changes then go through the
+operations ([operations.md](operations.md#project-state)).
+
+A project of an earlier build may still hold its state in the deprecated attribute `status`. Until it
+is converted, `on_hold`, `cancelled` and `archived` there count as the state type of that name,
+next to the types the project carries; the hooks and the operations read both, the type first.
+
+`progress()` (`none`, `planned`, `active`, `done`) and `state()` are computed by the data source
+`projectState` ([operations.md](operations.md#projectstate)), which asks the named filters
+`withSteps`, `withStartedSteps` and `withOpenSteps` for the one project (one query of one object
+each), so that the cost does not grow with the number of steps. Only for a project whose ID is no
+UUID does it read the steps; a step without a status then counts as open. The Gantt chart shows a
+done step as complete whatever its stored progress.
 
 ## Access
 
@@ -177,11 +201,12 @@ replaces the single target without an unlink:
   target without an unlink.
 - **A step is linked to a later project or unlinked from one:** its group `lead` joins or leaves
   that project's `participants` (this is how `moveStep` moves it).
-- **A project is updated:** the block `archived` at the project room for `participants` follows the
-  status: assigned while the project is archived, ended otherwise.
-
-A plain create of a project with the status `archived` is not refused, unlike `createProject`: the
-hook builds the project as usual and assigns the block at once.
+- **A project is updated, or `Archived` is attached to it or taken off:** the block `archived` at
+  the project room for `participants` and the place of the project room follow whether the project
+  is archived: while it is, the block is assigned and the project room hangs directly below
+  `projects/archive`; otherwise the block is ended and the room hangs directly below `projects`. A
+  project room that hangs anywhere else (moved by hand) is left to `repairAccess`. A project out of
+  the archive loses a `removal` an earlier build left.
 
 Each assignment is created in an order of its own, with its link to the holder, as the kernel
 requires.

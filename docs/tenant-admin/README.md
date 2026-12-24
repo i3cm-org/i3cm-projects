@@ -75,15 +75,16 @@ should name a new one
 on the project, even for the lead of its successor.
 
 `system` belongs to the module's own account and is assigned by activation. It creates, moves and
-deletes the rooms, keeps the groups and assignments, places items in the rooms, and sets a done
-step's progress and the project's status. It reads every type in the root room, so that it sees
+deletes the rooms, keeps the groups and assignments, places items in the rooms, hangs the room of
+an archived project below `projects/archive`, and attaches and takes off the state types in the
+operations that change a project's state. It reads every type in the root room, so that it sees
 every part of an item before placing it. It holds every right of the profiles it assigns,
 including create and write on documents, tasks and deadlines in the project rooms, because the
 kernel lets an account assign only rights it holds itself; it uses them only to place items, never
 to create or write tasks or documents. It is not subject to the block of the archive.
 
 The operations that make or end memberships, assignments or the block through the module's account
-(`createProject`, `addStep`, `moveStep`, `removeStep`, `reopenProject`,
+(`createProject`, `addStep`, `moveStep`, `removeStep`, `archiveProject`, `reopenProject`,
 `repairAccess`) run only on a person's own request; agents and drones cannot create projects or
 steps through these operations. This closes only the operations. A plain order that creates a
 project or links a member still sets off the module's hook, which grants as the module's account;
@@ -97,8 +98,8 @@ the kernel refuses that only for invited agents. A drone or a module's agent acc
   below its project's room. The project, its steps and dependencies lie in the project room.
 - `projects/attached`: each project gets a read room below it, each step a read room below its
   project's read room. Attached items lie there for reading.
-- `projects/archive`: the project room of an archived project lies below it; the placement rule
-  `archiveProject` moves it there and back.
+- `projects/archive`: the project room of an archived project lies below it; the module's account
+  moves it there when `Archived` is attached to the project and back when it is taken off.
 - Whatever lies in a project room or step room is readable for the people of that project or step,
   whatever its type: placing something in such a room shares it, ending that placement ends the
   sharing. Only tasks, deadlines and documents become writable through a room, and only for the
@@ -173,17 +174,17 @@ written: the module's account moves and removes only below `projects`. Hang the 
 ## Partly removed projects
 
 Projects are not deleted. Earlier development builds of 0.5.0 removed projects over several calls;
-such a removal may have stopped halfway. A project left partly removed by such a build shows
-status `archived`, a value in its attribute `removal`, and fewer steps than it had (each step that
+such a removal may have stopped halfway. A project left partly removed by such a build shows the
+deprecated status `archived`, a value in its attribute `removal`, and fewer steps than it had (each step that
 is gone went completely, with its dependencies, its group `lead` and its two rooms); once no step
 was left, the group `members` may hold fewer memberships than the project names at
-`projectMembers`. It cannot be removed further. Reopen it with the status it had before (`active`
-if unknown), which clears `removal` and lifts the archive's write block:
+`projectMembers`. It cannot be removed further. Reopen it, which clears the status `archived` and
+`removal` and lifts the archive's write block:
 
 ```sh
 curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -X POST \
   "$SERVER/v1/modules/projects/ops/reopenProject" \
-  -d '{"project": "<project id>", "status": "<status>"}'
+  -d '{"project": "<project id>"}'
 ```
 
 Then run `repairAccess` for it (a holder of `projects:admin` without a mask at `projects` or above,

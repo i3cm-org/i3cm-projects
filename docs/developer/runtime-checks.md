@@ -58,7 +58,7 @@ are estimates. The kernel allows at most 10 000 sections per lifecycle hook and 
 Steps:
 
 1. Create a project with 500 steps, each with a lead, and 499 dependencies (a chain).
-2. Measure `archive` (set `status = archived`) and `reopenProject`, `addStep` and one change of
+2. Measure `archiveProject` and `reopenProject`, `addStep` and one change of
    `projectMembers`, each on this project.
 3. Call `removeStep` on ten of its steps, each again with the `cursor` of each answer until
    `done: true`.
@@ -167,7 +167,7 @@ Each case is: action → expected. "Plain order" means not through an operation.
 - C9. `lead1` changes `lag` of S1 → S2, changes a dependency whose successor is S1, and deletes
   one → all refused (`projects.not_permitted` or `rights.denied`). `owner` may.
 - C10. In S2's step room lie a task, a document with an image and a sub-room → `lead1` reads and
-  writes in S1's step room; in S2's he reads none of it (404) and creates nothing; he still reads
+  writes in S1's step room; in S2's they read none of it (404) and create nothing; they still read
   S1 → S2.
 - C11. A document without `concerns` in P's project room, a `dms:Image` in a step room → `mem`
   reads both, writes neither.
@@ -188,7 +188,7 @@ Each case is: action → expected. "Plain order" means not through an operation.
   membership in the group `manager`. `outsider` in plain orders links himself at
   `projectMembers`, takes `projectManager` (unlink and link in one order), unlinks `mem`, takes
   `stepLead` of S1 → each time `projects.not_permitted` with `params.art: "appoint"`; no
-  membership starts or ends. `mem` may set a step's lead only where he writes the step. `padmin`
+  membership starts or ends. `mem` may set a step's lead only where they write the step. `padmin`
   may do all of it; an account with `projects:admin` only as a masked copy, or at a room beside
   P, may not. Project R whose group `manager` is empty: `outsider` with write on R makes himself
   manager.
@@ -204,8 +204,8 @@ Each case is: action → expected. "Plain order" means not through an operation.
   (d) `createProject` with `leadMayHandOver: true` sets it; a non-boolean value gives
   `projects.bad_params`.
 - C20. A group G with `outsider` linked at `projectMembers` → `outsider` reads P; removed from G,
-  he no longer reads it, and nothing is written on P.
-- C21. `nodir`, manager of his own project, tries to add `mem` as member and to name a lead; a lead
+  they no longer read it, and nothing is written on P.
+- C21. `nodir`, manager of their own project, tries to add `mem` as member and to name a lead; a lead
   without `projects:directory` in a project with `leadMayHandOver = true` tries to hand over →
   all refused (404 at the carrier); with `projects:directory` they work.
 
@@ -232,17 +232,17 @@ Each case is: action → expected. "Plain order" means not through an operation.
 
 ### Attaching and placing
 
-- C30. `mem` sets `concerns` of his document D in `dms` to S1 → D lies only in `dms`, nobody of P
+- C30. `mem` sets `concerns` of their document D in `dms` to S1 → D lies only in `dms`, nobody of P
   but `mem` reads it. `owner` links D at `S1.attachments` → D also lies in S1's read room; `lead1`,
   `owner` and `second` read D, `lead2` does not; nobody of P except `mem` writes D. The same with a
   task with a deadline.
 - C31. `tadmin` tries `remove` on the module's placement in the read room → refused. Then `owner`
   unlinks D from `attachments` → the placement is gone, `lead1` no longer reads D.
-- C32. `outsider` sets `concerns` of his document to P → 404.
+- C32. `outsider` sets `concerns` of their document to P → 404.
 - C33. `fileItem`: (a) `owner` with D (write from `dms`) to P → D lies in the project room, the
-  read room and still in `dms`; every manager of P writes D; `placed: true`. (b) `lead1` with his
+  read room and still in `dms`; every manager of P writes D; `placed: true`. (b) `lead1` with their
   own document to S1 → placed in the step room. (c) `owner` without write on the item →
-  `projects.not_permitted`. (d) `owner` with a document in Q's room attached to P → she reads it,
+  `projects.not_permitted`. (d) `owner` with a document in Q's room attached to P → they read it,
   does not write it.
 - C34. A mail (a document that also carries the mail type), document part writable by `owner`;
   `fileItem` to P → `placed: false, reason: "subtype"`; the mail is not in the project room; `mem`
@@ -253,7 +253,7 @@ Each case is: action → expected. "Plain order" means not through an operation.
   part, `reason: "frozen"`; read on M is enough for `owner`. `fileItem` D3 →
   `{linked: true, placed: false, reason: "frozen"}`, D3 is linked at `P.attachments` and lies in
   P's read room (its `concerns` alone places nothing). `mem` cannot set `attachments`. `owner` links at `attachments` an object of which
-  she cannot read one of the five readable types → `projects.not_permitted`.
+  they cannot read one of the five readable types → `projects.not_permitted`.
 - C36. Attachments on a step before and after `stepProject` is linked → unit tests, skip. The
   module's own placement and `fileItem` on one item → priority check R2.
 
@@ -317,13 +317,15 @@ Each case is: action → expected. "Plain order" means not through an operation.
 
 ### Archive
 
-- C44. `owner` sets `status = archived` on P (with D3 attached) → the project room hangs below
-  `projects/archive`; exactly one new assignment; `owner`, `mem`, `lead1` read everything as
-  before; the view `activeProjects` no longer lists P.
+- C44. `owner` calls `archiveProject` for P (with D3 attached) → `Archived` is attached with
+  `archivedAt` and `archivedBy` = `owner`; the project room hangs below `projects/archive`; exactly
+  one new assignment; `owner`, `mem`, `lead1` read everything as before; the view `activeProjects`
+  no longer lists P, `archivedProjects` does. The same by a plain order of `owner` that attaches
+  `projects:Archived` to P gives the same result.
 - C45. On archived P: `owner` calls `addStep`, `addDependency`, `removeStep`, `fileItem`,
   `moveStep` of S1 to Q and of a step from Q to P; `lead1` changes S1 and creates a task in its step
-  room; `owner` writes a document in the project room that also lies in `dms`, where she could write
-  it; `mem` sets `concerns` of his own document to P → all refused except `mem`'s `concerns` (which
+  room; `owner` writes a document in the project room that also lies in `dms`, where they could write
+  it; `mem` sets `concerns` of their own document to P → all refused except `mem`'s `concerns` (which
   places nothing). `padmin` may call `addStep`. `owner` calls `reopenProject` → room back below `projects`, block gone, rights as before;
   `mem` gets `projects.not_permitted`.
 - C46. A second account with `projects:admin` that is also a member of archived P → `addStep` and a
@@ -412,6 +414,35 @@ These need a kernel with transaction hooks.
   a document of their own to P → `projects.not_permitted` each time; the kernel log shows no order
   of the module's account for these calls.
 
+### Project state
+
+- C71. The catalog accepts the named filters on `projects:Project` that read attributes of the
+  state types (`cancelledAt.empty()`, `archivedAt.exists()`); a query `@projects:activeProjects`
+  lists a project with none attached, leaves out one with `Cancelled` or `Archived` and one whose
+  steps are all done or cancelled (one done), and lists one on hold.
+- C72. `owner` calls `holdProject` for P with a reason → `OnHold` attached, `heldSince` within a
+  minute of the server's clock (the component reads the runtime's wall clock), `heldBy` = `owner`;
+  `resumeProject` takes it off; P's versions show both changes.
+- C73. `cancelProject` on a project on hold → `Cancelled` attached and `OnHold` gone in one
+  version. Taking `Cancelled` off by plain order as `owner`, as `padmin` and as the tenant
+  administrator → `projects.cancel_final` each time. `holdProject` → `projects.state_conflict`.
+- C74. `guardState` asks the writer: `mem` attaches `projects:OnHold` to P by plain order →
+  refused (the kernel's `rights.denied` if `member` lacks `create` there, else
+  `projects.not_permitted`); `owner` attaches and detaches it → works. `owner` attaches
+  `projects:NeedsRepair` → `projects.not_permitted`; `padmin` → works, and P cannot be frozen
+  while it hangs.
+- C75. Creating a project with `projects:Archived` in the same create → `projects.state_on_create`.
+- C76. On archived P, `owner` detaches `projects:Archived` by plain order → refused by the block;
+  `reopenProject` by `owner` → works, the room hangs below `projects` again and the block is gone.
+  `resumeProject` on archived P that is also on hold → works for `owner` despite the block.
+- C77. A project of 0.5.0 with `status = archived` (stock of the upgrade case) → counts as archived
+  in `projectState`, `archivedProjects` and the block; `reopenProject` clears `status` and the
+  room hangs below `projects`. One with `status = on_hold` → `holdProject` answers `changed: false`;
+  `resumeProject` clears `status`.
+- C78. `projectState` for P with steps planned, then one active, then all done → `planned`,
+  `active`, `done`; with `OnHold` and `Archived` attached → `state` `archived`; a reader of P
+  without rights on its steps: report whether the progress differs.
+
 ### Package and user interface
 
 - C57. `typecat check` against the kernel with `tasks` and `dms` → no errors; no
@@ -426,11 +457,6 @@ These need a kernel with transaction hooks.
 
 The testers can confirm these on the way.
 
-- Open: does `query` in module code see what the open order wrote so far? `settleProject` asks
-  the named filters right after a step's `status` changed in the same order. Test: in one order,
-  set S1 (the last open step) to `done` → P becomes `done` in that order; set it back to `active`
-  in a later order → P becomes `active`. If the query sees only committed data, P lags one order
-  behind; report it.
 - A link on an end with at most one target does not replace the old target. The old one must be
   unlinked in the same order, or the order fails with `cardinality.violated`. No unlink hook runs
   for a replacement, because there is none. This holds for `projectManager`, `stepLead` and

@@ -50,3 +50,8 @@ accounts is the tenant administrator's part.
 
 **Update of 2026-12-24.** `removeProject` is gone ([0016](0016-projects-are-never-deleted-plan-checks-run-as-a-transaction-hook.md)); the person-only operations
 are `createProject`, `addStep`, `moveStep`, `removeStep`, `reopenProject` and `repairAccess`.
+
+**Update of 2026-12-24 (state types).** `archiveProject` sets off the block of the archive and runs
+only on a person's own request as well; `holdProject`, `resumeProject` and `cancelProject` grant
+nothing and are open to agents
+([0017](0017-project-state-is-attached-types-progress-is-computed.md)).

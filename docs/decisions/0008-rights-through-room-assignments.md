@@ -119,3 +119,9 @@ report it (`projects.out_of_reach`).
 **Update of 2026-12-24.** Projects are no longer deleted, and the module's account has no right
 to delete them ([0016](0016-projects-are-never-deleted-plan-checks-run-as-a-transaction-hook.md)). The groups and assignments of a project therefore end only with
 a step's removal, a repair or by hand.
+
+**Update of 2026-12-24 (state types).** A project is archived by attaching `projects:Archived`
+instead of setting the status `archived`. The placement rule `archiveProject` is gone: a rule
+cannot trigger on a type attached to the project, so the hook `settleAccess` hangs the project room
+below `projects/archive` and back, next to the block of point 6
+([0017](0017-project-state-is-attached-types-progress-is-computed.md)).

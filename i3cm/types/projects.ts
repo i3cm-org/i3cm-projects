@@ -1,4 +1,4 @@
-import { ns, indexed, partOf, noFreeze, Ref, Text, LocalDate, Int, Enum, AnyObject } from "@i3cm/lib";
+import { ns, indexed, partOf, noFreeze, requires, Ref, Text, LocalDate, DateTime, Int, Enum, AnyObject } from "@i3cm/lib";
 import { Carrier, Room } from "@i3cm/base";
 
 /**
@@ -7,6 +7,7 @@ import { Carrier, Room } from "@i3cm/base";
  * project's own documents and tasks lie, and a read room below `projects/attached`, where items
  * attached to the project lie for reading. Access comes from groups in the project room (members,
  * manager, participants) that the module keeps in step with `projectMembers` and `projectManager`.
+ * Its state is a set of types attached to it: `OnHold`, `Cancelled`, `Archived`.
  * Not frozen: a plan is a living record; an archived project is kept instead.
  */
 @ns("projects")
@@ -14,8 +15,13 @@ import { Carrier, Room } from "@i3cm/base";
 export class Project {
   @indexed name!: string;
   description?: Text<"MD">;
-  /** `archived`: closed and kept; nobody taking part writes in its rooms any more. */
-  @indexed status!: Enum<"planned" | "active" | "on_hold" | "done" | "cancelled" | "archived">;
+  /**
+   * Deprecated: the state of a project is the state types attached to it (`OnHold`, `Cancelled`,
+   * `Archived`) over the progress of its steps, which is computed. New projects leave this empty;
+   * projects of earlier builds keep it until they are converted, and until then `on_hold`,
+   * `cancelled` and `archived` here count as the state type of that name.
+   */
+  @indexed status?: Enum<"planned" | "active" | "on_hold" | "done" | "cancelled" | "archived">;
   /** The project room; set by the module only. */
   room!: Ref<Room, "roomProject", "0..1">;
   /** The read room of the project below `projects/attached`; set by the module only. */
@@ -83,4 +89,61 @@ export class Dependency {
   predecessor!: Ref<Step, "successorLinks">;
   kind!: Enum<"finish_start">;
   lag?: Int;
+}
+
+/**
+ * A project on hold: attached by holdProject (or directly by its manager or an administrator of
+ * projects), taken off by resumeProject. Only on a project that is neither cancelled nor archived.
+ * While attached it is the record of who put the project on hold, when and why; once taken off,
+ * the project's versions keep it.
+ */
+@ns("projects")
+@requires(Project)
+export class OnHold {
+  heldSince!: DateTime;
+  /** Who put the project on hold; set by the module's operations. */
+  heldBy?: Ref<Carrier, "heldProjects">;
+  holdReason?: Text<"MD">;
+}
+
+/**
+ * A cancelled project: attached by cancelProject (or directly), never taken off; work goes on in a
+ * copy. Cancelling does not stop writing: the project stays readable and writable until it is
+ * archived. Not on an archived project.
+ */
+@ns("projects")
+@requires(Project)
+export class Cancelled {
+  cancelledAt!: DateTime;
+  /** Who cancelled the project; set by the module's operations. */
+  cancelledBy?: Ref<Carrier, "cancelledProjects">;
+  cancelReason?: Text<"MD">;
+}
+
+/**
+ * An archived project: attached by archiveProject (or directly), taken off by reopenProject. While
+ * it is attached, the project room hangs below `projects/archive` and nobody taking part writes,
+ * creates or deletes in the project's rooms, the manager included.
+ */
+@ns("projects")
+@requires(Project)
+export class Archived {
+  archivedAt!: DateTime;
+  /** Who archived the project; set by the module's operations. */
+  archivedBy?: Ref<Carrier, "archivedProjects">;
+  archiveReason?: Text<"MD">;
+}
+
+/**
+ * A project that needs repair, work still to do: attached and taken off by an administrator of
+ * projects or by the module's account. The project is not frozen while it is attached.
+ */
+@ns("projects")
+@requires(Project)
+@noFreeze
+export class NeedsRepair {
+  repairReason!: string;
+  /** Failed attempts so far. */
+  failures?: Int;
+  lastError?: string;
 }

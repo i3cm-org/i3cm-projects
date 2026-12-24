@@ -1,12 +1,14 @@
 # Types
 
-The module declares three types in the namespace `projects:` (`i3cm/types/projects.ts`).
-`i3cm/index.ts` re-exports them, so other modules can declare references to them. How types,
+The module declares seven types in the namespace `projects:` (`i3cm/types/projects.ts`): the
+project, its steps and their dependencies, and four types attached to a project for its state
+(`OnHold`, `Cancelled`, `Archived`) and for work still to do (`NeedsRepair`). `i3cm/index.ts`
+re-exports them, so other modules can declare references to them. How types,
 references and decorators work in general is in the kernel's
 [types.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/developer/types.md).
 
-All three types carry `@noFreeze`: a plan is a living record. A project that is closed and kept
-gets the status `archived` instead of being frozen.
+Project, step and dependency carry `@noFreeze`: a plan is a living record. A project that is closed
+and kept is archived (`Archived` attached) instead of being frozen.
 
 ## `projects:Project`
 
@@ -14,7 +16,7 @@ gets the status `archived` instead of being frozen.
 |---|---|---|
 | `name` | string, indexed | required |
 | `description` | Markdown text | optional |
-| `status` | `planned`, `active`, `on_hold`, `done`, `cancelled`, `archived`, indexed | required; becomes `done` when its steps are finished and `active` again when that no longer holds, see [hooks.md](hooks.md#project-status); `archived`: closed and kept, nobody taking part writes in its rooms any more ([architecture.md](../architecture.md#archive)); `reopenProject` takes it out of the archive |
+| `status` | `planned`, `active`, `on_hold`, `done`, `cancelled`, `archived`, indexed | deprecated, optional: new projects leave it empty, and `createProject` refuses it. Projects of earlier builds keep it until they are converted; until then `on_hold`, `cancelled` and `archived` here count as the state type of that name ([hooks.md](hooks.md#project-state)). `resumeProject`, `cancelProject` (ending a hold) and `reopenProject` clear the value they end |
 | `room` | reference to `base:Room`, end `roomProject`, `0..1` | the project room, below `projects` (below `projects/archive` while archived); set by the module only |
 | `attachedRoom` | reference to `base:Room`, end `attachedOfProject`, `0..1` | the project's read room below `projects/attached`, where attached items lie for reading; set by the module only |
 | `projectManager` | reference to a carrier (account or group), end `managedProjects` | who manages the project; required |
@@ -33,7 +35,7 @@ gets the status `archived` instead of being frozen.
 | `start`, `finish` | calendar days, indexed | required; both inclusive |
 | `milestone` | boolean | a milestone starts and finishes on the same day |
 | `status` | `planned`, `active`, `done`, `cancelled`, indexed | required |
-| `progress` | integer, percent | 0 to 100; set to 100 when the step becomes done |
+| `progress` | integer, percent | 0 to 100, written by hand; the Gantt chart shows a done step as complete |
 | `stepLead` | reference to a carrier, end `ledSteps` | who leads the step |
 | `room` | reference to `base:Room`, end `roomStep`, `0..1` | the step room, directly below the project room; set by the module only |
 | `attachedRoom` | reference to `base:Room`, end `attachedOfStep`, `0..1` | the step's read room, directly below the project's read room; set by the module only |
@@ -58,22 +60,46 @@ project or step to its groups: the module finds them by name, `projects:<id>:<ro
 The successor starts at the earliest on the day after the predecessor finishes, plus the lag. The
 full set of rules is in [hooks.md](hooks.md#schedule-rules).
 
+## State types
+
+Each is attached to a project (`@requires(projects:Project)`) and taken off again; while attached it
+is the record of when, by whom and why, and once taken off the project's versions keep it. The
+operations set the time from the clock and link the caller's account; a direct attach gives the
+time and may leave the account out (the project's versions name it in any case). Attribute names
+differ per type because the named filters on `projects:Project` read them by name.
+
+| Type | Attributes and references | Attached by | Taken off by |
+|---|---|---|---|
+| `projects:OnHold` | `heldSince` (date-time, required), `heldBy` (carrier, end `heldProjects`, optional), `holdReason` (Markdown, optional) | `holdProject`, or directly; only on a project that is neither cancelled nor archived | `resumeProject`, or directly |
+| `projects:Cancelled` | `cancelledAt`, `cancelledBy` (end `cancelledProjects`), `cancelReason` | `cancelProject` (which ends a hold), or directly; not on an archived project | nobody: work goes on in a copy |
+| `projects:Archived` | `archivedAt`, `archivedBy` (end `archivedProjects`), `archiveReason` | `archiveProject`, or directly | `reopenProject` (the block stops the manager's own `delete`) |
+| `projects:NeedsRepair` | `repairReason` (string, required), `failures` (integer), `lastError` (string); `@noFreeze` | an administrator of projects or the module's account | the same |
+
+`state()` is the progress of the steps, overlaid by the state types in this rank: on hold, then
+cancelled, then archived; the last one wins, and a frozen archived project is `closed`. Cancelling
+does not stop anyone from writing; archiving does ([architecture.md](../architecture.md#archive)).
+The rules for attaching and taking off are checked by the hook `guardState`
+([hooks.md](hooks.md#project-state)).
+
 ## Named filters
 
 | Filter | Type | Where |
 |---|---|---|
-| `activeProjects` | `projects:Project` | `status in ('planned', 'active', 'on_hold')` |
+| `activeProjects` | `projects:Project` | open projects: neither `Cancelled` nor `Archived` attached nor the deprecated `status` `cancelled` or `archived`, and not done (a step planned or active, or none done); on hold counts as open. The Gantt chart's project list |
 | `openSteps` | `projects:Step` | `status in ('planned', 'active')` |
 | `doneSteps` | `projects:Step` | `status = 'done'` |
 | `closedSteps` | `projects:Step` | `status in ('done', 'cancelled')`; offered for views, the module does not use it |
-| `archivedProjects` | `projects:Project` | `status = 'archived'`; offered for views |
+| `archivedProjects` | `projects:Project` | `archivedAt.exists() or status = 'archived'`; offered for views |
+| `withSteps` | `projects:Project` | `steps.exists()`: projects with a step |
+| `withStartedSteps` | `projects:Project` | `steps.status in ('active', 'done')`: projects with a step begun or done |
 | `withOpenSteps` | `projects:Project` | `steps.status in ('planned', 'active')`: projects with an open step |
-| `withDoneSteps` | `projects:Project` | `steps.status = 'done'`: projects with a done step |
+| `withDoneSteps` | `projects:Project` | `steps.status = 'done'`: projects with a done step; offered for views |
 
-`openSteps` and `doneSteps` also drive hooks ([hooks.md](hooks.md#project-status)).
-`settleProject` asks `withOpenSteps` and `withDoneSteps` for one project at a time (one object
-each, by ID), so that settling a project's status does not read all its steps. A step's `status`
-is required, so `withOpenSteps` needs no case for a step without one.
+A filter on `projects:Project` reads the attributes of the state types by name; they are absent
+where the type is not attached. `projectState` asks `withSteps`, `withStartedSteps` and
+`withOpenSteps` for one project at a time (one object each, by ID), so that computing the progress
+does not read all its steps. A step's `status` is required, so the filters need no case for a step
+without one. No hook binds a filter any more.
 
 ## Attached tasks and documents
 

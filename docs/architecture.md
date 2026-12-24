@@ -27,7 +27,7 @@ flowchart TB
 
 | Part | Where | What it does |
 |---|---|---|
-| Types | `i3cm/types/projects.ts` | `projects:Project`, `projects:Step`, `projects:Dependency` with their references; see [developer/types.md](developer/types.md) |
+| Types | `i3cm/types/projects.ts` | `projects:Project`, `projects:Step`, `projects:Dependency` with their references, and the types attached to a project for its state (`OnHold`, `Cancelled`, `Archived`) and for work still to do (`NeedsRepair`); see [developer/types.md](developer/types.md) |
 | Manifest | `i3cm/module.ts` | the rooms `projects`, `projects/archive` and `projects/attached`, the profiles, the module's account `projects:system`, the operations, the hooks and the named filters |
 | Views | `i3cm/aspects/projects.ts` | the views *Projects*, *My steps* and *Milestones* |
 | Texts | `i3cm/i18n/{de,en}.ftl` | German and English texts of the views, the chart and its messages |
@@ -42,21 +42,23 @@ flowchart TB
    of the module, or plain object writes through the API.
 2. The kernel checks the caller's rights for every write against the profiles.
 3. Before each write, `guardPlan` (phase `before`) checks that the writer may change the plan
-   there. Before the order commits, the module's transaction hook `checkPlan` runs once per type
+   there, and `guardState` that the writer may change the project's state and that the states go
+   together. Before the order commits, the module's transaction hook `checkPlan` runs once per type
    on its end state, with every project, step and dependency the order changed, and checks the
    schedule rules, the room rules and the manager rule ([developer/hooks.md](developer/hooks.md)).
    One broken rule refuses the whole order.
-4. Hooks of phase `after` and filter hooks settle derived values in the same order: the rooms,
-   groups, memberships and assignments of the project, the progress of a done step, the status of
-   the project and the placement of attached items. At the end of the order the kernel applies the
-   module's placement rules (`stepInRoom`, `archiveProject`).
+4. Hooks of phase `after` settle derived values in the same order: the rooms, groups, memberships
+   and assignments of the project, the block and the place of an archived project's room, and the
+   placement of attached items. At the end of the order the kernel applies the module's placement
+   rule `stepInRoom`. Nothing stores a project's progress: it is computed from the steps when asked
+   (`projectState`).
 5. The order commits as one transaction; every changed object gets a new version.
 
 Because the rules sit in hooks on the end state, they hold for every way of writing: an operation,
 the chart, a direct `PATCH`, a file written through the file system. The operations add what a
 single write cannot do: checking a cycle before the dependency exists, moving a step with its
-rooms to another project, placing items in a project's rooms, taking a project out of the archive,
-and cleaning up rooms and groups when steps or projects go.
+rooms to another project, placing items in a project's rooms, changing a project's state while the
+block of the archive stops its manager, and cleaning up rooms and groups when steps go.
 
 ## Rooms
 
@@ -175,13 +177,20 @@ this does not keep every agent from creating a project
 
 ## Archive
 
-A project with the status `archived` is closed and kept: its room lies below `projects/archive`,
-and the block `archived` at `participants` keeps everyone taking part from writing, creating and
-deleting there. Archiving is setting the status. The placement rule `archiveProject` hangs the
-room below `projects/archive`, and `settleAccess` assigns the block. `reopenProject` sets another
-status as the module's account, for a member of the project's group `manager` or a holder of
-`projects:admin` at the project (an unmasked assignment at the project's room or a room above it);
-the block ends and the room hangs below `projects` again. **Built.**
+A project's state is a set of types attached to it: `OnHold`, `Cancelled`, `Archived`. Its progress
+(planned, active, done) is computed from its steps and stored nowhere
+([decision 0017](decisions/0017-project-state-is-attached-types-progress-is-computed.md)). A project
+with `Archived` attached is closed and kept: its room lies below `projects/archive`, and the block
+`archived` at `participants` keeps everyone taking part from writing, creating and deleting there.
+Archiving is attaching `Archived` (`archiveProject`, or directly by the manager). The hook
+`settleAccess` then hangs the room below `projects/archive` and assigns the block; a placement rule
+cannot do it, because a rule triggers only on an attribute or a data end of its own type, not on a
+type attached to the object. `reopenProject` takes `Archived` off as the module's account, for a
+member of the project's group `manager` or a holder of `projects:admin` at the project (an unmasked
+assignment at the project's room or a room above it); the block ends and the room hangs below
+`projects` again. A cancelled project is not blocked: it stays readable and writable until it is
+archived, and it stays cancelled. Projects of earlier builds hold their state in the deprecated
+attribute `status` until they are converted; it counts as the state type of that name. **Built.**
 
 ## Limits by design
 

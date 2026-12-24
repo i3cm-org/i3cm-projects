@@ -8,8 +8,9 @@
 //! what a check needs. Each call runs in one order: all or nothing. Removing a step or a project and
 //! the full reconciliation (`repairAccess`, the lifecycle hook `upgradeAccess`) work in sections
 //! within a write budget: each call does what fits and answers whether it is done, and every state
-//! between two calls is a valid one. The hooks read as the carrier and write a done step's progress,
-//! the project status and the placements of attached items as the carrier.
+//! between two calls is a valid one. The hooks read as the carrier and write the rooms, groups,
+//! assignments and placements a change needs as the carrier. The state of a project is a set of
+//! types attached to it; its progress is computed from its steps and stored nowhere (`state`).
 //!
 //! Rights are asked with `may` before anything is written; `createProject` asks nothing, there the
 //! kernel decides on the creation in the caller's identity. A failed `order` aborts the whole order
@@ -27,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod access;
 mod remove;
 mod repair;
+mod state;
 #[cfg(test)]
 mod tests;
 
@@ -34,6 +36,11 @@ use access::{ACCESS_TYPES, LEAD, PARTICIPANTS, own_rooms};
 pub use access::{guard_delete, settle_access};
 pub use remove::{READ_BUDGET, remove_step};
 pub use repair::{BUDGET, repair_access, upgrade_access};
+use state::archived;
+pub use state::{
+    ARCHIVED, CANCELLED, NEEDS_REPAIR, ON_HOLD, archive_project, cancel_project, guard_state,
+    hold_project, project_state, reopen_project, resume_project,
+};
 
 pub const CARRIER: &str = "projects:system";
 pub const PROJECT: &str = "projects:Project";
@@ -106,6 +113,11 @@ pub trait Host {
     fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String>;
     /// A handle acting as the module's carrier.
     fn system(&self) -> Result<Box<dyn Host + '_>, String>;
+    /// Now, RFC 3339 in UTC to the second, from the clock of the runtime.
+    fn now(&self) -> String {
+        chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
 }
 
 /// The HTTP status a module error answers with; 400 for `projects.bad_params`,
@@ -114,6 +126,9 @@ fn status_of(id: &str) -> u16 {
     match id {
         "projects.not_permitted" => 404,
         "projects.not_deletable"
+        | "projects.state_conflict"
+        | "projects.cancel_final"
+        | "projects.state_on_create"
         | "projects.dependency_exists"
         | "projects.rooms_not_empty"
         | "projects.use_operation"
@@ -160,7 +175,12 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "moveStep" => move_step(host, params),
         "removeStep" => remove_step(host, params),
         "fileItem" => file_item(host, params),
+        "archiveProject" => archive_project(host, params),
+        "holdProject" => hold_project(host, params),
+        "resumeProject" => resume_project(host, params),
+        "cancelProject" => cancel_project(host, params),
         "reopenProject" => reopen_project(host, params),
+        "projectState" => project_state(host, params),
         "repairAccess" => repair_access(host, params),
         "upgradeAccess" => upgrade_access(host, params),
         "settleAccess" => settle_access(host, params),
@@ -168,8 +188,7 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "settleAttachments" => settle_attachments(host, params),
         "checkPlan" => check_plan(host, params),
         "guardPlan" => guard_plan(host, params),
-        "onStepDone" => on_step_done(host, params),
-        "settleProject" => settle_project_hook(host, params),
+        "guardState" => guard_state(host, params),
         other => Err(error(
             "projects.unknown_operation",
             "no such operation",
@@ -592,7 +611,7 @@ fn check_step(sys: &dyn Host, id: &str) -> Result<(), String> {
 /// Most members `createProject` links in its own order.
 const MAX_NEW_MEMBERS: usize = 10;
 
-/// `createProject`: `name`, `projectManager`, optional `status` (default `planned`, not `archived`),
+/// `createProject`: `name`, `projectManager`, optional
 /// `projectMembers` (one ID or a list of at most 10) and `leadMayHandOver` (a boolean). Creates the project in `projects` and links
 /// manager and members as the caller; the hook `settleAccess` builds its rooms, groups and
 /// assignments in the same order and moves it into its project room, and on the end state the
@@ -606,11 +625,10 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
             "give the account or group that manages the project",
         )
     })?;
-    let status = param_str(params, "status").unwrap_or("planned");
-    if status == "archived" {
+    if params.get("status").is_some_and(|s| !s.is_null()) {
         return Err(bad_params(
             "status",
-            "a new project cannot be archived; create it as planned or active",
+            "a new project has no status: its progress follows from its steps, and holdProject, cancelProject and archiveProject change its state",
         ));
     }
     let members = ids_param(params, "projectMembers")?;
@@ -620,7 +638,7 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
             "name at most 10 members here; link further members through projectMembers afterwards",
         ));
     }
-    let mut attrs = json!({ "name": name, "status": status });
+    let mut attrs = json!({ "name": name });
     match &params["leadMayHandOver"] {
         Value::Null => {}
         Value::Bool(b) => attrs["leadMayHandOver"] = json!(b),
@@ -810,10 +828,6 @@ fn reaches(sys: &dyn Host, from: &str, target: &str) -> Result<bool, String> {
     }
 }
 
-fn archived(project: &Value) -> bool {
-    attr_str(project, PROJECT, "status") == Some("archived")
-}
-
 /// `moveStep`: `step`, `project` (the project it moves to), optional `expectVersions`. The caller
 /// needs write on both projects; neither may be archived, and the step must have no dependency.
 /// As the carrier: the step is placed in the new project room, its `stepProject` is relinked, its
@@ -886,50 +900,6 @@ pub fn move_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     sys.order(&with_versions(Value::Array(ops), expect))?;
     Ok(json!({ "step": step_id, "project": new_id, "room": room }))
-}
-
-/// The statuses `reopenProject` sets.
-const REOPEN_STATUSES: [&str; 5] = ["active", "planned", "on_hold", "done", "cancelled"];
-
-/// `reopenProject`: `project`, optional `status` (`active` by default, or `planned`, `on_hold`,
-/// `done`, `cancelled`) and `expectVersions`. The caller belongs to the project's group `manager`
-/// or holds `projects:admin`; this is asked as the carrier, since in the archive the block stops
-/// the manager's `write`. Sets the status as the carrier; the hook `settleAccess` ends the block and
-/// the placement rule `archiveProject` hangs the project room back below `projects`. A project that
-/// is not archived stays as it is. Returns `{project, status, reopened}`.
-pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let id = param_str(params, "project")
-        .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
-    let status = param_str(params, "status").unwrap_or("active");
-    if !REOPEN_STATUSES.contains(&status) {
-        return Err(bad_params(
-            "status",
-            "give active, planned, on_hold, done or cancelled",
-        ));
-    }
-    get_kind(host, id, PROJECT, "project")?;
-    let sys = host.system()?;
-    if !access::manager_or_admin(sys.as_ref(), &host.me(), id)? {
-        return Err(error(
-            "projects.not_permitted",
-            "only the project's manager or an administrator of projects reopens it",
-            json!({ "id": id, "art": "reopen" }),
-            "ask the project's manager or an administrator to reopen the project",
-        ));
-    }
-    let project = sys.get(id)?;
-    if !archived(&project) {
-        expected(params, &[])?;
-        let current = attr_str(&project, PROJECT, "status").unwrap_or("planned");
-        return Ok(json!({ "project": id, "status": current, "reopened": false }));
-    }
-    let expect = expected(params, &[id])?;
-    sys.order(&with_versions(
-        // reopening ends a removal under way: `removal` goes, so its cursor is refused
-        json!([{ "op": "update", "id": id, "types": { PROJECT: { "status": status, "removal": null } } }]),
-        expect,
-    ))?;
-    Ok(json!({ "project": id, "status": status, "reopened": true }))
 }
 
 /// Most entries a list in the parameters of an error names.
@@ -1572,87 +1542,14 @@ pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({}))
 }
 
-/// A step entered the done steps: progress 100 unless it is already, then the project's status.
-pub fn on_step_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let id = hook_id(params)?;
-    let sys = host.system()?;
-    let Some(step) = get_live(sys.as_ref(), id)? else {
-        return Ok(json!({}));
-    };
-    if attr_str(&step, STEP, "status") == Some("done")
-        && attr(&step, STEP, "progress").and_then(Value::as_i64) != Some(100)
-    {
-        sys.order(&json!([{ "op": "update", "id": id, "types": { STEP: { "progress": 100 } } }]))?;
-    }
-    if let Some(p) = one_ref(&step, "stepProject") {
-        settle(sys.as_ref(), &p)?;
-    }
-    Ok(json!({}))
-}
-
-/// A step entered or left the open or the done steps, was deleted, or was linked to or unlinked
-/// from a project: recompute the status of the project concerned.
-pub fn settle_project_hook(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let id = hook_id(params)?;
-    let sys = host.system()?;
-    let project = if params["on"] == "link" || params["on"] == "unlink" {
-        param_str(params, "other").map(String::from)
-    } else if params["deleted"] == true {
-        // as the deleting identity could read it; without it there is nothing to settle
-        one_ref(&params["old"], "stepProject")
-    } else {
-        get_live(sys.as_ref(), id)?.and_then(|step| one_ref(&step, "stepProject"))
-    };
-    if let Some(p) = project {
-        settle(sys.as_ref(), &p)?;
-    }
-    Ok(json!({}))
-}
-
-/// Recompute a project's status from its steps; writes only on a change. A project that is
-/// cancelled, on hold or archived stays. It becomes `done` when every step is done or cancelled and
-/// at least one is done; a `done` project for which that no longer holds becomes `active`. Asks the
-/// named filters `withOpenSteps` and `withDoneSteps` for this one project (two queries of one
-/// object each), so that the cost does not grow with the number of steps.
-pub fn settle(sys: &dyn Host, project_id: &str) -> Result<(), String> {
-    let Some(project) = get_live(sys, project_id)? else {
-        return Ok(());
-    };
-    let current = attr_str(&project, PROJECT, "status")
-        .unwrap_or("planned")
-        .to_string();
-    if ["cancelled", "on_hold", "archived"].contains(&current.as_str()) {
-        return Ok(());
-    }
-    let (any_open, any_done) = match in_filter(sys, "withOpenSteps", project_id)? {
-        Some(true) => (true, false),
-        Some(false) => (
-            false,
-            in_filter(sys, "withDoneSteps", project_id)?.unwrap_or(false),
-        ),
-        None => steps_by_reading(sys, project_id)?,
-    };
-    let next = if !any_open && any_done {
-        "done"
-    } else if current == "done" {
-        "active"
-    } else {
-        return Ok(());
-    };
-    if next != current {
-        sys.order(&json!([{ "op": "update", "id": project_id, "types": { PROJECT: { "status": next } } }]))?;
-    }
-    Ok(())
-}
-
 /// Whether the project `id` is among the projects of the module's named filter `filter`: the
 /// query pages by ID, so asking for one object after the ID just below the project's answers the
 /// project itself exactly when it matches. `None` for an ID that is no UUID.
-fn in_filter(sys: &dyn Host, filter: &str, id: &str) -> Result<Option<bool>, String> {
+fn in_filter(host: &dyn Host, filter: &str, id: &str) -> Result<Option<bool>, String> {
     let Some(before) = uuid_before(id) else {
         return Ok(None);
     };
-    let found = sys.query(
+    let found = host.query(
         PROJECT,
         &json!({ "where": format!("@projects:{filter}"), "after": before, "limit": 1 }),
     )?;
@@ -1691,20 +1588,25 @@ fn uuid_before(id: &str) -> Option<String> {
     ))
 }
 
-/// Whether the project has an open step and a done one, by reading its steps; only for an ID the
-/// filters cannot be asked for. Stops at the first open step.
-fn steps_by_reading(sys: &dyn Host, project_id: &str) -> Result<(bool, bool), String> {
-    let mut any_done = false;
-    for step in all_ends(sys, project_id, "steps")? {
-        match get_live(sys, &step)?
-            .as_ref()
-            .and_then(|s| attr_str(s, STEP, "status"))
-        {
-            Some("done") => any_done = true,
+/// Whether the project has a step, one that is active or done, and one that is planned or active,
+/// by reading its steps; only for an ID the filters cannot be asked for.
+fn steps_by_reading(host: &dyn Host, project_id: &str) -> Result<(bool, bool, bool), String> {
+    let (mut any, mut started, mut open) = (false, false, false);
+    for step in all_ends(host, project_id, "steps")? {
+        let Some(view) = get_live(host, &step)? else {
+            continue;
+        };
+        any = true;
+        match attr_str(&view, STEP, "status") {
+            Some("done") => started = true,
             Some("cancelled") => {}
-            // planned, active, and a step without a status, as the status rule always counted it
-            _ => return Ok((true, any_done)),
+            Some("active") => {
+                started = true;
+                open = true;
+            }
+            // planned, and a step without a status, as the status rule always counted it
+            _ => open = true,
         }
     }
-    Ok((false, any_done))
+    Ok((any, started, open))
 }

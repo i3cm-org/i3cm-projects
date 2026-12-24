@@ -75,7 +75,8 @@ export function stepOf(o: ObjectJson): Step {
     finish: String(a.finish ?? ""),
     milestone: a.milestone === true,
     status: String(a.status ?? ""),
-    progress: typeof a.progress === "number" ? a.progress : 0,
+    // a done step counts as complete; nothing writes its progress any more
+    progress: a.status === "done" ? 100 : typeof a.progress === "number" ? a.progress : 0,
   };
 }
 

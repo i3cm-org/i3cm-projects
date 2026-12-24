@@ -15,7 +15,7 @@ the kernel's [decisions](https://github.com/i3cm-org/i3cm-base/tree/main/docs/de
 | [0003](0003-a-room-per-project-and-per-step.md) | Every project and every step has a room of its own | accepted |
 | [0004](0004-room-links-checked-by-the-module.md) | Links between projects, steps and rooms are checked by the module | accepted |
 | [0005](0005-chart-saves-one-order-and-never-retries.md) | The Gantt chart saves a draft as one order and never retries by itself | accepted |
-| [0006](0006-project-status-follows-steps-only-to-done.md) | The project status follows its steps only towards done and back to active | accepted |
+| [0006](0006-project-status-follows-steps-only-to-done.md) | The project status follows its steps only towards done and back to active | superseded by 0017 |
 | [0007](0007-calendar-days-and-finish-to-start.md) | Dates are calendar days, dependencies are finish to start | accepted |
 | [0008](0008-rights-through-room-assignments.md) | On the kernel 0.12 line, rights come from groups and assignments at the project's rooms | accepted |
 | [0009](0009-check-the-caller-first-then-act-as-the-module.md) | Operations check the caller's rights first, then act as the module, and refuse with 404 | accepted |
@@ -26,3 +26,4 @@ the kernel's [decisions](https://github.com/i3cm-org/i3cm-base/tree/main/docs/de
 | [0014](0014-long-work-runs-in-sections-within-a-write-budget.md) | Long work runs in sections within a write budget | accepted |
 | [0015](0015-attachments-placed-only-by-the-module.md) | Attached items are placed in read rooms only by the module itself | accepted |
 | [0016](0016-projects-are-never-deleted-plan-checks-run-as-a-transaction-hook.md) | Projects are never deleted; plan checks run as a transaction hook | accepted |
+| [0017](0017-project-state-is-attached-types-progress-is-computed.md) | A project's state is types attached to it; its progress is computed | accepted |

@@ -15,7 +15,8 @@ archived.
 ## Rights
 
 All operations except `createProject` first check whether the caller may do what the operation
-does on the objects concerned. Most ask the kernel. `reopenProject` instead
+does on the objects concerned. Most ask the kernel. The operations that change a project's state
+(`holdProject`, `resumeProject`, `cancelProject`, `archiveProject`, `reopenProject`) instead
 read, as the module's account, whether the caller belongs to the project's group `manager` (also
 through groups) or holds `projects:admin` at the project, because in an archived project the
 block stops the manager's own write. `projects:admin` counts only as an assignment without a mask at the project's room or a room
@@ -33,7 +34,7 @@ caller or one of its groups as manager, unless the caller holds `projects:admin`
 Changing who is named at `projectMembers`, `projectManager` or `stepLead` grants rights through
 the module's account, so write on the project or step is not enough for it. The hook
 `settleAccess` checks it for every order a person, an agent or a drone starts, but not for the
-module's own orders (`moveStep`, `removeStep`, `reopenProject`, `repairAccess`).
+module's own orders (`moveStep`, `removeStep`, `archiveProject`, `reopenProject`, `repairAccess`).
 Not checked yet:
 linking a step that already has its rooms to another project by a plain order adds the step's
 `lead` to that project's `participants` with write on both projects alone. See
@@ -41,12 +42,13 @@ linking a step that already has its rooms to another project by a plain order ad
 
 The operations that make or end memberships, assignments or the block through the module's
 account run only on a person's own request (`humanOnly`): `createProject`, `addStep`, `moveStep`,
-`removeStep`, `reopenProject` and `repairAccess`. The kernel refuses these
+`removeStep`, `archiveProject`, `reopenProject` and `repairAccess`. The kernel refuses these
 operations for agents and drones (`operation.human_only`). This closes only the operations: a plain
 order that sets off `settleAccess` still grants through the module's account, see
 [decision 0013](../decisions/0013-granting-operations-only-on-a-persons-request.md).
-`addDependency` and `fileItem` are open to agents
-([decision 0013](../decisions/0013-granting-operations-only-on-a-persons-request.md)).
+`addDependency`, `fileItem`, `holdProject`, `resumeProject` and `cancelProject` are open to agents
+([decision 0013](../decisions/0013-granting-operations-only-on-a-persons-request.md)); the last three
+grant nothing.
 
 ## Versions
 
@@ -102,20 +104,25 @@ rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked
 
 | Operation | Parameters | Needs | Does | Returns |
 |---|---|---|---|---|
-| `createProject` | `name`, `projectManager`; optional `status` (default `planned`, not `archived`), `projectMembers` (an ID or a list of at most 10), `leadMayHandOver` (a boolean) | the right to create a project in `projects`; the caller or one of its groups as manager, or `projects:admin` | creates the project in `projects` and links manager and members; in the same order the hook `settleAccess` creates its rooms, groups and assignments and moves the project into its project room | `project`, `room` |
+| `createProject` | `name`, `projectManager`; optional `projectMembers` (an ID or a list of at most 10), `leadMayHandOver` (a boolean) | the right to create a project in `projects`; the caller or one of its groups as manager, or `projects:admin` | creates the project in `projects` and links manager and members; in the same order the hook `settleAccess` creates its rooms, groups and assignments and moves the project into its project room | `project`, `room` |
 | `addStep` | `project`, `name`, `start`, `finish`; optional `status` (default `planned`), `milestone`, `stepLead` | write on the project | creates the step in the project room and links it to the project; in the same order `settleAccess` creates its step room, read room, group and assignments | `step`, `room` |
 | `addDependency` | `predecessor`, `successor`; optional `kind` (default `finish_start`), `lag` (default 0) | write on the successor's project | checks same project, duplicates, cycles and dates, then creates the dependency in the project room | `dependency` |
 | `moveStep` | `step`, `project` (the project it moves to) | write on both projects | moves the step with its step room and read room to the other project, see [below](#movestep); refused with `projects.group_missing` while that project lacks its group `participants` | `step`, `project`, `room` |
 | `removeStep` | `id`; optional `cursor` | write on the project | refuses while frozen items are attached to the step; otherwise, in sections, keeps what lies only in the step's rooms, deletes its dependencies, then its group `lead`, the step and both its rooms, see [below](#removestep) | `done`, `cursor`, `deletedRoom`, `moved`, `removedDependencies` |
 | `fileItem` | `item` (a document or task), `target` (a project or step) | write on the target; write on the item, or for a frozen item read | attaches the item and places it in the target's room, see [below](#fileitem) | `linked`, `placed`, and `room` or `reason` |
-| `reopenProject` | `project`; optional `status` (default `active`; also `planned`, `on_hold`, `done`, `cancelled`) | membership in the project's group `manager` (also through groups) or `projects:admin`, also while the project is archived | takes an archived project out of the archive, see [below](#reopenproject) | `project`, `status`, `reopened` |
+| `holdProject` | `project`; optional `reason` | membership in the project's group `manager` (also through groups) or `projects:admin`, also while the project is archived | attaches `OnHold`; refused for a cancelled or archived project, see [below](#project-state) | `project`, `states`, `changed` |
+| `resumeProject` | `project` | as `holdProject` | takes `OnHold` off | `project`, `states`, `changed` |
+| `cancelProject` | `project`; optional `reason` | as `holdProject` | attaches `Cancelled` and ends a hold; refused for an archived project | `project`, `states`, `changed` |
+| `archiveProject` | `project`; optional `reason` | as `holdProject` | attaches `Archived`; `settleAccess` sets the block and hangs the project room below `projects/archive` | `project`, `states`, `changed` |
+| `reopenProject` | `project` | as `holdProject` | takes an archived project out of the archive, see [below](#reopenproject) | `project`, `states`, `changed`, `reopened` |
+| `projectState` | `project` | read on the project | data source: computes `progress()` and `state()`, see [below](#projectstate) | `project`, `progress`, `state`, `states`, `needsRepair` |
 | `repairAccess` | optional `project`, `cursor`, `count` | `projects:admin` without a mask at `projects` or a room above it, or at the project's room or a room above it (without `project`: at `projects` or above) | reconciles a project's rooms, groups, memberships, assignments and placements in full, in sections, or only counts; without `project` counts across the tenant, see [below](#repairaccess) | `done`, `cursor`, `created`, `ended`, `moved`, `duplicateGroups`, `duplicateGroupIds`, `keptGroupIds`, `decoyGroups`, `strandedItems`, `orphanRooms`, `failed`, `failedItems` |
 
 All of these are **built**. `createProject` links at most 10 members in its own order, so that the
 order stays small; further members are linked through `projectMembers` afterwards
 (`projects.bad_params` otherwise).
 
-`settleAccess`, `settleAttachments`, `checkPlan`, `guardPlan`, `onStepDone`, `settleProject`,
+`settleAccess`, `settleAttachments`, `checkPlan`, `guardPlan`, `guardState`,
 `guardDelete` and `upgradeAccess` are declared as operations too, because hooks call them. They are hook-only:
 a direct call is refused. See [hooks.md](hooks.md).
 
@@ -349,17 +356,54 @@ rooms, as many as the kernel lists), and `strandedItems`, items lying directly i
 `projects/attached`, where only the module's account reads them. The counts are per call; add them
 up.
 
+## Project state
+
+A project's state is a set of types attached to it: `projects:OnHold`, `projects:Cancelled`,
+`projects:Archived` ([types.md](types.md#state-types)). The five operations check the caller first,
+as the module's account: a member of the project's group `manager` (also through groups) or a
+holder of `projects:admin` at the project, also while the project is archived and the block stops
+the manager's own writes. Then they attach or take off the type as the module's account, with the
+time from the clock and a link to the caller's account; `reason` (text) goes into the type. Each
+answers `states`, the state types that count afterwards (`on_hold`, `cancelled`, `archived`), and
+`changed`. A call that would change nothing (holding a project on hold, archiving an archived one)
+writes nothing and answers `changed: false`. `expectVersions` may name the project.
+
+- `holdProject` is refused with `projects.state_conflict` (409) for a cancelled or archived project.
+- `cancelProject` is refused for an archived project; it takes `OnHold` off in the same order.
+  Nothing takes `Cancelled` off again.
+- `archiveProject` leaves on hold and cancelled as they are. In the same order `settleAccess`
+  assigns the block `archived` and hangs the project room below `projects/archive`.
+
+A manager may attach and take off the state types directly as well; the hook `guardState` applies
+the same rules ([hooks.md](hooks.md#project-state)).
+
+A project of an earlier build may hold its state in the deprecated `status` (`on_hold`,
+`cancelled`, `archived`). It counts as the state type of that name; `resumeProject`, `cancelProject`
+(ending a hold) and `reopenProject` clear the value they end, in the same order.
+
 ## `reopenProject`
 
-Takes an archived project out of the archive. The caller belongs to the project's group `manager`
-(also through groups) or holds `projects:admin` at the project; this is read as the module's
-account, because the block of the archive also stops the manager's own write. As the module's
-account it sets the status to `status` (default `active`) and clears `removal`, which ends a
-removal under way ([Versions](#versions)). In the same order `settleAccess` ends the block
-`archived` (and clears `removal` as well when the project leaves the archive by a plain order),
-and the placement rule `archiveProject` hangs the project room below `projects` again. A project
-that is not archived stays as it is: the answer has `reopened: false` and its current status.
-`expectVersions` may name the project.
+Takes an archived project out of the archive: as the module's account it takes `Archived` off,
+clears a deprecated `status` `archived` and clears `removal` ([Versions](#versions)). In the same
+order `settleAccess` ends the block `archived` and hangs the project room below `projects` again.
+On hold and cancelled stay. A project that is not archived stays as it is: the answer has
+`reopened: false`. A `status`, which earlier builds took, is refused with `projects.bad_params`:
+the progress follows from the steps.
+
+## `projectState`
+
+A data source (it writes nothing, whoever calls it): computes, in the caller's identity, for one
+project the caller reads:
+
+- `progress`: `none` without steps; `planned` while no step is active or done; `active` once one is
+  and another one is still planned or active; `done` when none is planned or active any more;
+- `state`: the progress, overlaid by on hold, cancelled and archived in this rank (the last one
+  wins); `closed` for a frozen archived project;
+- `states`: the state types that count, `needsRepair`: whether `NeedsRepair` is attached.
+
+It asks three named filters for the one project instead of reading its steps, so the cost does not
+grow with the number of steps ([hooks.md](hooks.md#project-state)). Nothing stores the progress: a
+list of projects cannot be grouped by it, and a client asks `projectState` per project.
 
 ## `fileItem`
 
@@ -420,7 +464,7 @@ Every error carries a `hint` in English with the next step.
 | `projects.bad_params` | 400 | a parameter is missing or has the wrong form, or `expectVersions` names an object the operation does not write |
 | `projects.wrong_type` | 400 | an object is not of the expected type: a step or project where one is required, a target that is neither project nor step, an item that is neither document nor task |
 | `projects.unknown_operation` | 400 | no such operation |
-| `projects.not_permitted` | 404 | the caller may not do this; also for a project that is archived in `moveStep`, a change of a dependency without write on its project, moving a step between projects without write on both, attaching an item the caller cannot read in full, a new project that does not name the caller or one of its groups as manager (the manager rule), `reopenProject` by someone outside the project's group `manager` without `projects:admin` at the project, and a link or unlink at `projectMembers`, `projectManager` or `stepLead` by someone who may not appoint there (`params.art` is `appoint`, `params.end` names the end) |
+| `projects.not_permitted` | 404 | the caller may not do this; also for a project that is archived in `moveStep`, a change of a dependency without write on its project, moving a step between projects without write on both, attaching an item the caller cannot read in full, a new project that does not name the caller or one of its groups as manager (the manager rule), a change of a project's state (by operation or directly) by someone outside the project's group `manager` without `projects:admin` at the project, `NeedsRepair` attached or taken off without `projects:admin`, and a link or unlink at `projectMembers`, `projectManager` or `stepLead` by someone who may not appoint there (`params.art` is `appoint`, `params.end` names the end) |
 | `projects.dependency_exists` | 409 | the two steps are already linked |
 | `projects.rooms_not_empty` | 409 | `removeStep`: something that is not part of the plan lies only in the rooms the removal deletes, or a room to delete holds a child room or more than one listing; `params.items` (at most 50), `params.total`, `params.complete`, and `params.room` when found just before deleting a room. With `complete: false`, `total` counts only what was found so far. For `removeStep`: call it again without `cursor`, which moves out what came into the step's rooms |
 | `projects.no_read_room` | 409 | an item is linked at `attachments` of a step or project that has no read room yet. A new step: link it to its project first (an earlier operation of the same order is enough). A project, or a step from before read rooms: an administrator runs `repairAccess` for the project |
@@ -430,13 +474,16 @@ Every error carries a `hint` in English with the next step.
 | `projects.has_frozen_items` | 409 | `removeStep`: frozen items are attached through `concerns` to the step; `params.items` (at most 50, each `{id, holder}`), `params.total`, `params.complete` (whether every holder was checked; with `false`, `total` counts only what was found so far) |
 | `projects.group_missing` | 409 | a new step, or a step moved there, cannot join its project's group `participants`, because the group is missing; `params.project`, `params.group` (its name). An administrator runs `repairAccess` for the project; if that reports a decoy group of the same name, the tenant administrator removes or renames the decoy first, which `repairAccess` cannot do |
 | `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are archived, not deleted |
+| `projects.state_conflict` | 409 | `OnHold` for a cancelled or archived project, `Cancelled` for an archived one; `params.state` names the state present, `params.wanted` the change |
+| `projects.cancel_final` | 409 | `Cancelled` taken off, by anyone: a cancelled project goes on in a copy |
+| `projects.state_on_create` | 409 | a new object given a state type or `NeedsRepair` at once: create the project, then attach |
 | `projects.use_operation` | 409 | a plain delete of a step while its group `lead` exists; `params.operation` names `projects:removeStep` |
 | `projects.schedule_violated` | 422 | a schedule rule is broken; `params` name the `step`, the `rule` (`order`, `milestone`, `progress`, `project`, `dependency`) and, for a dependency, `dependency` and `earliestStart` |
 | `projects.dependency_cycle` | 422 | a step depends on itself, or the dependency closes a cycle |
 | `projects.too_many_dependencies` | 422 | a step has more than 500 dependencies on one side |
 | `projects.too_many_steps` | 422 | the cycle check would visit more than 1000 steps |
 | `projects.foreign_room` | 422 | a room of a project or step is not where it belongs, a project, step or new dependency lies of its own in a room where it does not belong, or a project was not created directly in `projects`; `params` name the `holder` and the `room` |
-| `projects.too_many_groups` | 422 | the caller belongs to more than 500 groups, more than the module looks through for the manager rule or `reopenProject` |
+| `projects.too_many_groups` | 422 | the caller belongs to more than 500 groups, more than the module looks through for the manager rule or a change of a project's state |
 
 `projects.not_permitted` answers with 404, like the kernel does for objects the caller may not
 read, so the answer does not reveal whether the object exists.

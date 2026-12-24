@@ -42,6 +42,23 @@ test("only the module account deletes steps; nobody is granted deleting projects
   }
 });
 
+test("nobody is granted taking Cancelled off; only administrators and the module account attach NeedsRepair", () => {
+  for (const p of profiles) for (const r of grants(p)) {
+    if (r.art.includes("delete") || r.art.includes("*")) assert.ok(!r.types.includes("projects:Cancelled"), `${p.name} may take Cancelled off`);
+    if (!["admin", "system"].includes(p.name) && (r.art.includes("create") || r.art.includes("delete"))) {
+      assert.ok(!r.types.includes("projects:NeedsRepair"), `${p.name} may change NeedsRepair`);
+    }
+  }
+});
+
+test("guardState watches every state type, and no placement rule reads the deprecated status", () => {
+  for (const r of placements) assert.notEqual(r.on, "status", `${r.name}: a rule on the deprecated status`);
+  const guarded = new Set(hooks.filter((h) => h.op === "guardState").map((h) => `${h.type} ${h.on}`));
+  for (const t of ["projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"]) {
+    for (const on of ["create", "delete"]) assert.ok(guarded.has(`${t} ${on}`), `guardState lacks ${t} ${on}`);
+  }
+});
+
 test("no user profile places or removes", () => {
   for (const p of profiles) {
     if (p.name === "system") continue;
@@ -76,7 +93,7 @@ test("hook handlers are hook-only and each has a hook; requests reach only the o
 
 test("operations that grant through the module account run only on a person's own request", () => {
   // they make or end memberships, assignments or the block (directly or through the hooks they set off)
-  const granting = ["createProject", "addStep", "moveStep", "removeStep", "reopenProject", "repairAccess"];
+  const granting = ["createProject", "addStep", "moveStep", "removeStep", "archiveProject", "reopenProject", "repairAccess"];
   for (const o of operations) {
     assert.equal(o.humanOnly === true, granting.includes(o.name), `${o.name}: humanOnly`);
     if (o.humanOnly) assert.ok(!o.hookOnly, `${o.name}: humanOnly and hookOnly`);

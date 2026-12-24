@@ -1111,7 +1111,6 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             only_written(&expect, &written),
         ))?;
     }
-    // the project's status follows from the filter hooks of the deleted step
     Ok(answer(
         (!last).then_some(Phase::Delete),
         moved,

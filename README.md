@@ -7,8 +7,10 @@ Due to limitations in my Claude plan, work on the next milestone is paused: this
 > 0.12.9, so that the module installs on development builds of the 0.13 line; it then moves to
 > 0.13.0. Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
-> creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
-> steps, keeping their groups and assignments. Projects are archived, never deleted. It is
+> creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
+> project's state is types attached to it, its progress is computed from its steps), and creates,
+> changes, moves and removes steps, keeping their groups and assignments. Projects are archived,
+> never deleted. It is
 > unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.

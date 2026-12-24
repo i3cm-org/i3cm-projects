@@ -56,3 +56,6 @@ nothing places them any more. The upgrade from a version before 0.5.0 keeps that
 linking them at `attachments` once, as the module's account. A link at `concerns` made after the upgrade shares nothing; to share
 such an item, link it at `attachments` or file it with `fileItem`. This holds for subtype or part
 items (a mail with a document part, for example) as well.
+
+**Update of 2026-12-24.** The rule `archiveProject` is gone; the module keeps only `stepInRoom`
+([0017](0017-project-state-is-attached-types-progress-is-computed.md)).

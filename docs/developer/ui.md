@@ -7,10 +7,12 @@ the kernel's [ui.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/develo
 
 ## Views
 
-- **Projects** (`projects`): projects grouped by status, archived projects included. A project node has the attributes name,
-  status, number of steps and whether a lead may hand over its step, its steps as sub nodes, and tabs for steps (name, start, finish,
-  status, progress), members, manager, tasks and documents. Its snippet shows status, number of
-  steps and the Gantt chart. A step node has the attributes name, start, finish, milestone, status
+- **Projects** (`projects`): all projects, archived ones included, not grouped: a project's state
+  is the types attached to it over the computed progress of its steps, and a view groups only by an
+  attribute of the entry type; the operation `projectState` computes it per project. A project node
+  has the attributes name, number of steps and whether a lead may hand over its step, its steps as
+  sub nodes, and tabs for steps (name, start, finish, status, progress), members, manager, tasks and
+  documents. Its snippet shows the number of steps and the Gantt chart. A step node has the attributes name, start, finish, milestone, status
   and progress, and tabs for predecessors, successors, lead, tasks and documents. Its snippet
   shows start, finish, status and progress.
 - **My steps** (`mySteps`): open steps you lead, grouped by status; same step node and snippet.
@@ -21,10 +23,11 @@ the kernel's [ui.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/develo
 
 `<projects-gantt>` appears in the view **Projects** above the tabs of a project, and on the tool
 page **Gantt**, where you choose the project from a list. The list offers up to 100 projects: the
-planned, active and on-hold ones, or all projects if that filter cannot be read.
+open ones (named filter `activeProjects`: neither cancelled, archived nor done; on hold included),
+or all projects if that filter cannot be read.
 
 Each step is a row, sorted by start and then by name, with its name and status. A step is a bar
-with its progress filled in, a milestone is a diamond, a dependency is an arrow from the end of the
+with its progress filled in (a done step as complete), a milestone is a diamond, a dependency is an arrow from the end of the
 predecessor to the start of the successor. Done and cancelled steps are faded. A dashed line marks
 today. The button **Weeks** / **Days** switches the scale; the browser remembers the choice.
 
