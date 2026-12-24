@@ -609,10 +609,9 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             settle_archive_block(sys.as_ref(), id)?;
             settle_archive_room(sys.as_ref(), id)?;
             end_removal(sys.as_ref(), id)?;
-            // the block reaches the folder rooms, which lie outside the project room
-            if params["type"].as_str() == Some(ARCHIVED) {
-                folders::settle_folders(sys.as_ref(), id)?;
-            }
+            // the block reaches the folder rooms, which lie outside the project room; an update
+            // too, since a project of an earlier build is archived by its status
+            folders::settle_folders(sys.as_ref(), id)?;
         }
         (Some(folders::FOLDER), "link" | "unlink", "folderProject" | "parentFolder", _)
         | (Some(folders::FOLDER_ACCESS), "link" | "unlink", "accessFolder" | "accessRole", _)

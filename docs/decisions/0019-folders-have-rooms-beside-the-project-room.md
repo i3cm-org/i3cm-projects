@@ -36,11 +36,14 @@ project room, which reaches every room below it.
 
 ## Alternatives considered
 
-- **Folder rooms below the project room:** what the folder concept first sketched. Every role
-  group's profile at the project room would reach the folder rooms, so an entry could widen but
-  never narrow. Narrowing would need every role group to leave the project room for "General" and
-  every step room, which changes the rights of every existing project and doubles the assignments
-  per step.
+- **Folder rooms below the project room:** what the folder concept first sketched. It would work
+  with a profile at the project room that reads only the project (its parts with it) and the
+  roles' access moved to "General" and to every step room. It was not chosen because that rebuilds
+  the rights of every existing project and doubles the assignments per step, not because it could
+  not be done. Today every role group's profile at the project room reaches the rooms below it, so
+  below the project room an entry could widen but never narrow.
+- **Limiting the inheritance of rights down the room tree:** the kernel does not offer it yet; it
+  is planned for a later kernel. Until then rooms beside the project room are the way.
 - **Blocks for narrowing:** a block acts on the person through any group, so a person in two
   roles would lose what the other role gives.
 - **Folder content as parts of the folder:** parts take the rights on their whole, and the folder
@@ -48,12 +51,14 @@ project room, which reaches every room below it.
 
 ## Consequences
 
-- Listing "General" shows only content without a folder; the project room lists "General" and the
-  step rooms with it, as the kernel lists a room with the rooms below it.
+- Listing "General" shows only content without a folder. The kernel lists a room without the
+  rooms below it through `GET /v1/rooms/{id}/objects`, and a filter names the room an object lies
+  in directly with `_room` (`_room.name = 'General'`); search and lists by type still take the
+  rooms below a room along.
 - The folder rooms are not moved with an archived project; the block reaches them through their
   own assignments.
-- `repairAccess` does not yet rebuild folder rooms and their assignments; the folder hooks keep
-  them, and repair leaves the module's assignments at folder rooms alone.
+- `repairAccess` brings the folder rooms' groups, memberships and assignments in step, the block
+  included; it does not count orphaned rooms below `projects/folders`.
 - The upgrade moves what lies of its own in a project room into "General".
 - Not built yet: a reference number of the project copied to the folder for those who see only
   the folder, and views of folders in the aspect.

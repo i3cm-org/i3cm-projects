@@ -341,7 +341,8 @@ that is missing.
 
 Folders (`projects:Folder`, [types.md](types.md#folders)) have rooms of their own below
 `projects/folders`. At every folder room of a project the module assigns, from the project's
-parties, the folder entries and the folder parties:
+parties, the folder entries and the folder parties (every role group lying in the folder room is
+brought in step, so one a party left ends empty):
 
 | Holder | Profile at the folder room |
 |---|---|
@@ -452,8 +453,9 @@ project room). Decoy groups are counted, not fought. Every project gets its room
 the project room, and the upgrade moves what lies of its own in the project room and is not of
 the module's types (documents, mails, tasks filed there before folders came) into "General", in
 sections like the rest, counted in `moved`. `repairAccess` creates "General" where it is missing
-but moves nothing. Neither builds folder rooms or their assignments: the folder hooks keep them,
-and both leave the module's assignments at folder rooms alone.
+but moves nothing. Both bring every folder room's groups, memberships and assignments in step as
+the folder hooks do (outside the write budget), and keep the module's assignments at folder rooms
+out of their own reconciliation of the project's groups.
 
 It works in sections, as the kernel provides for lifecycle hooks: a section stops before a piece of
 work past the budget (weighted as for `repairAccess`, see

@@ -241,10 +241,11 @@ add them again with `addStep` if they are needed. Archive the project again if i
 - Nobody but a tenant administrator takes an item out of a project room again once `fileItem` has
   placed it there.
 - Room names follow the name of the project, step or folder at its creation, not later renamings.
-- A list of "General" shows only what lies there; the project room lists "General" and the step
-  rooms with it, because the kernel lists a room with the rooms below it.
-- `repairAccess` does not rebuild folder rooms or their assignments, and does not count orphaned
-  rooms below `projects/folders`.
+- A room's object list (`GET /v1/rooms/{id}/objects`) shows only what lies directly there, and a
+  filter on `_room` (`_room.name = 'General'`) does the same; search and lists by type take the
+  rooms below a room along (a search in the project room finds what lies in "General" and in the
+  step rooms).
+- `repairAccess` does not count orphaned rooms below `projects/folders`.
 - Upgrading moves what lies of its own in a project room (documents, mails and tasks filed there
   before) into "General".
 - A tenant administrator who moves a step room or read room elsewhere in the room tree triggers no

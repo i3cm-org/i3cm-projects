@@ -67,6 +67,9 @@ German and English (`de`, `en`).
 - Who takes part is a set of parties in roles from a catalog (manager, member, contributor and
   roles of the tenant); `handOverProject` names the next manager. `projectManager` and
   `projectMembers` are deprecated and still count.
+- Folders divide a project, each with a room of its own and access rules per role (plus rights
+  only); content without a folder lies in the project's room "General". `removeFolder` removes
+  an empty folder or moves its content to "General".
 - Projects are archived, never deleted; steps are removed in sections within a write budget.
 - `repairAccess` reconciles drifted access; `upgradeAccess` brings projects of 0.4.0 over.
 

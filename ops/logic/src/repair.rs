@@ -392,7 +392,7 @@ impl<'a> Rec<'a> {
         }
         let v = self.view(room)?;
         let one = |end: &str| v.as_ref().and_then(|v| one_ref(v, end));
-        let owner = if let Some(p) = one("roomProject") {
+        let owner = if let Some(p) = one("roomProject").or_else(|| one("generalOfProject")) {
             Some((p, false))
         } else if let Some(p) = one("attachedOfProject") {
             Some((p, true))
@@ -784,6 +784,11 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
             want.push((PROFILE_ARCHIVED, room.as_str()));
         }
         sync_assignments(rec, g, &want)?;
+    }
+    // the folder rooms: groups, memberships and assignments, the block included. Only when
+    // writing; these writes are outside the budget (one per change, few per project)
+    if !rec.dry {
+        folders::settle_folders(rec.sys, id)?;
     }
     Ok(Some(Ctx {
         room,

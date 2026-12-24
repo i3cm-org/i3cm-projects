@@ -6926,11 +6926,7 @@ fn remove_folder_refuses_content_unless_moved_to_general() {
     f.caller()
         .order(&folder_party(&f, &p, &costs, &auditor, "kim"))
         .unwrap();
-    f.put(
-        "bill",
-        obj(DOCUMENT, "room-root", json!({ "title": "Bill" })),
-    );
-    f.place("bill", &r);
+    f.put("bill", obj(DOCUMENT, &r, json!({ "title": "Bill" })));
     // a plain delete skips the room and the groups
     let e = f
         .caller()
@@ -7006,4 +7002,163 @@ fn upgrade_moves_project_room_content_to_general() {
     let (out, _) = upgrade(&f, None);
     assert!(out["moved"].as_u64().unwrap() >= 1);
     assert_eq!(f.obj("old").placements(), vec![general]);
+}
+
+/// The party of `p` named for `folder`.
+fn folder_party_id(f: &Fake, p: &str, folder: &str) -> String {
+    f.refs(p, "parties")
+        .into_iter()
+        .find(|x| f.refs(x, "folder") == vec![folder.to_string()])
+        .unwrap()
+}
+
+#[test]
+fn folder_party_unlinked_from_its_folder_leaves_the_folder_group() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let auditor = tenant_role(&f, "tenant:auditor", "none", json!({}));
+    person(&f, "kim");
+    f.caller()
+        .order(&folder_party(&f, &p, &costs, &auditor, "kim"))
+        .unwrap();
+    let g = f.find(&costs, &format!("role-{auditor}")).unwrap();
+    assert_eq!(f.members(&g), vec!["kim"]);
+    let x = folder_party_id(&f, &p, &costs);
+    f.caller()
+        .order(&json!([{ "op": "unlink", "id": x, "end": "folder", "target": costs }]))
+        .unwrap();
+    assert!(f.members(&g).is_empty());
+}
+
+#[test]
+fn folder_party_moved_to_another_folder_leaves_the_old_group() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let other = folder(&f, &p, "Other", None);
+    let auditor = tenant_role(&f, "tenant:auditor", "read", json!({}));
+    person(&f, "kim");
+    f.caller()
+        .order(&folder_party(&f, &p, &costs, &auditor, "kim"))
+        .unwrap();
+    let old = f.find(&costs, &format!("role-{auditor}")).unwrap();
+    let x = folder_party_id(&f, &p, &costs);
+    f.caller()
+        .order(&json!([
+            { "op": "link", "reference": "projects:Party.folder", "from": x, "to": other },
+            { "op": "unlink", "id": x, "end": "folder", "target": costs },
+        ]))
+        .unwrap();
+    assert!(f.members(&old).is_empty());
+    let new = f.find(&other, &format!("role-{auditor}")).unwrap();
+    assert_eq!(f.members(&new), vec!["kim"]);
+    // archived, the block reaches the new group in its room
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    let r = f.refs(&other, "room")[0].clone();
+    assert!(profiles_at(&f, &new, &r).contains(&"projects:archived".to_string()));
+}
+
+#[test]
+fn folder_party_given_another_role_leaves_the_old_group() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let auditor = tenant_role(&f, "tenant:auditor", "read", json!({}));
+    let clerk = tenant_role(&f, "tenant:clerk", "write", json!({}));
+    person(&f, "kim");
+    f.caller()
+        .order(&folder_party(&f, &p, &costs, &auditor, "kim"))
+        .unwrap();
+    let old = f.find(&costs, &format!("role-{auditor}")).unwrap();
+    let x = folder_party_id(&f, &p, &costs);
+    f.caller()
+        .order(&json!([
+            { "op": "link", "reference": "projects:Party.role", "from": x, "to": clerk },
+            { "op": "unlink", "id": x, "end": "role", "target": auditor },
+        ]))
+        .unwrap();
+    assert!(f.members(&old).is_empty());
+    let new = f.find(&costs, &format!("role-{clerk}")).unwrap();
+    assert_eq!(f.members(&new), vec!["kim"]);
+    let r = f.refs(&costs, "room")[0].clone();
+    assert_eq!(profiles_at(&f, &new, &r), vec!["projects:contributor"]);
+}
+
+#[test]
+fn legacy_archived_status_reaches_and_leaves_the_folder_rooms() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let r = f.refs(&costs, "room")[0].clone();
+    let members = f.find(&p, "members").unwrap();
+    let update = json!({ "phase": "after", "on": "update", "type": PROJECT, "id": p });
+    f.set(&p, PROJECT, "status", json!("archived"));
+    dispatch(&f.caller(), "settleAccess", &update).unwrap();
+    assert!(profiles_at(&f, &members, &r).contains(&"projects:archived".to_string()));
+    f.set(&p, PROJECT, "status", Value::Null);
+    dispatch(&f.caller(), "settleAccess", &update).unwrap();
+    assert!(!profiles_at(&f, &members, &r).contains(&"projects:archived".to_string()));
+}
+
+#[test]
+fn repair_counts_no_orphan_for_general_and_rebuilds_folder_rooms() {
+    let f = Fake::new();
+    f.admin();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let general = f.refs(&p, "generalRoom")[0].clone();
+    f.put("doc", obj(DOCUMENT, &general, json!({ "title": "Offer" })));
+    let out = repair(&f, json!({ "project": p, "count": true })).unwrap();
+    assert_eq!(out["orphanRooms"], json!(0), "{out}");
+    // an assignment at a folder room taken away by hand comes back with a repair
+    let r = f.refs(&costs, "room")[0].clone();
+    let manager = f.find(&p, "manager").unwrap();
+    let a = f
+        .refs(&manager, "assignments")
+        .into_iter()
+        .find(|a| f.obj(a).room == r)
+        .unwrap();
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&json!([{ "op": "delete", "id": a }]))
+        .unwrap();
+    assert!(profiles_at(&f, &manager, &r).is_empty());
+    repair(&f, json!({ "project": p })).unwrap();
+    assert_eq!(profiles_at(&f, &manager, &r), vec!["projects:manager"]);
+}
+
+#[test]
+fn remove_step_moves_step_content_to_general() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let step_room = f.refs(&s, "room")[0].clone();
+    let general = f.refs(&p, "generalRoom")[0].clone();
+    f.put(
+        "note",
+        obj(DOCUMENT, &step_room, json!({ "title": "Note" })),
+    );
+    dispatch(&f.caller(), "removeStep", &json!({ "id": s })).unwrap();
+    assert_eq!(f.obj("note").placements(), vec![general]);
+}
+
+#[test]
+fn remove_folder_only_ends_the_placement_of_what_lies_elsewhere_too() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let r = f.refs(&costs, "room")[0].clone();
+    let general = f.refs(&p, "generalRoom")[0].clone();
+    shared_in(&f, "shared", &r, 1);
+    let out = op(
+        &f,
+        "removeFolder",
+        json!({ "id": costs, "moveContent": true }),
+    )
+    .unwrap();
+    assert_eq!(out["moved"], json!(0));
+    let rooms = f.obj("shared000").placements();
+    assert!(rooms.contains(&"room-dms".to_string()));
+    assert!(!rooms.contains(&general) && !rooms.contains(&r));
 }

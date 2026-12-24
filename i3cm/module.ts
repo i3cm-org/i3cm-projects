@@ -43,6 +43,7 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["write"], types: ["projects:Project"] },
     { sign: "+", art: ["create", "write", "delete"], types: ["projects:Party"] },
     { sign: "+", art: ["create"], types: ["projects:Folder", "projects:FolderAccess"] },
+    { sign: "+", art: ["delete"], types: ["projects:FolderAccess"] },
     { sign: "+", art: ["create", "write"], types: ["projects:Step", "projects:Dependency"] },
     { sign: "+", art: ["delete"], types: ["projects:Dependency"] },
     { sign: "+", art: ["create"], types: ["projects:OnHold", "projects:Cancelled", "projects:Archived"] },

@@ -492,16 +492,16 @@ These need a kernel with transaction hooks.
 - C93. `owner` adds an entry for `projects:member` with access `none` on "Costs" → `mem` reads the
   folder (as a part of P) but not the document in its room, and still reads "General". A tenant
   role without access with an entry `read`, filled with `outsider` → `outsider` reads the document
-  in "Costs", not P. Report whether a part with a room of its own is readable through that room
-  alone.
+  in "Costs", not P (the kernel confirms that a part with a room of its own is readable through
+  that room alone; a block on its type still holds).
 - C94. A party in a read role for "Costs" only, naming `outsider` → `outsider` reads "Costs" and
   its subfolders, not P and not "General". The same party in `projects:manager` →
   `projects.folder_manager`.
 - C95. Archive P → nobody writes in "Costs", the folder party included; reopen → they write again.
 - C96. `removeFolder` on "Costs" with a document in it → `projects.folder_not_empty`; with
   `moveContent: true` → the document lies in "General", the folder, its groups and its room are
-  gone in one order. Report whether deleting the room with module assignments still at it, and
-  the groups with their memberships, works in one order.
+  gone in one order (the kernel ends assignments, groups and memberships with the room; they do
+  not count for `room.not_empty`).
 - C97. Upgrade a tenant with a document lying of its own in a project room → it lies in "General"
   afterwards; `moved` counts it.
 

@@ -196,13 +196,25 @@ pub(crate) fn settle_folders(sys: &dyn Host, project: &str) -> Result<(), String
         }
     }
     let manager = find_group(sys, project, MANAGER)?;
-    // the groups of the folder parties, one per folder and role, with their members
-    let mut party_groups: Vec<(String, Role, String)> = vec![];
+    // the groups of the folder parties, one per folder and role, with their members: those the
+    // parties name and those already in the folder room (a party unlinked from the folder, moved
+    // to another folder or given another role leaves its old group behind, which ends empty)
+    let mut party_groups: Vec<(String, Option<Role>, String)> = vec![];
     for f in &all {
         let Some(room) = &f.room else {
             continue;
         };
         let mut roles: Vec<String> = vec![];
+        let prefix = format!("projects:{}:role-", f.id);
+        for (oid, types) in room_objects(sys, room)? {
+            if types.iter().any(|t| t == GROUP)
+                && let Some(v) = get_live(sys, &oid)?
+                && let Some(r) = attr_str(&v, GROUP, "name").and_then(|n| n.strip_prefix(&prefix))
+                && !roles.contains(&r.to_string())
+            {
+                roles.push(r.to_string());
+            }
+        }
         for (_, r, _, pf) in &named {
             if *pf == f.id
                 && let Some(r) = r
@@ -212,9 +224,7 @@ pub(crate) fn settle_folders(sys: &dyn Host, project: &str) -> Result<(), String
             }
         }
         for r in roles {
-            let Some(role) = read_role(sys, &r)? else {
-                continue;
-            };
+            let role = read_role(sys, &r)?;
             let want: Vec<String> = named
                 .iter()
                 .filter(|(_, pr, _, pf)| *pf == f.id && pr.as_deref() == Some(r.as_str()))
@@ -283,6 +293,7 @@ pub(crate) fn settle_folders(sys: &dyn Host, project: &str) -> Result<(), String
         let above: Vec<String> = chain(&all, &f.id).iter().map(|x| x.id.clone()).collect();
         for (pf, role, g) in &party_groups {
             if above.contains(pf)
+                && let Some(role) = role
                 && let Some(profile) = profile_for(&access_in(&all, &f.id, role))
             {
                 here.push((g.clone(), profile));
@@ -593,7 +604,14 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
             )
         })?;
         for c in &content {
-            ops.push(json!({ "op": "move", "id": c, "room": general, "from": room }));
+            // what lies elsewhere as well only leaves the folder; what lies only here moves
+            let elsewhere = get_live(sys, c)?
+                .is_some_and(|v| own_rooms(&v).iter().any(|r| Some(r) != room.as_ref()));
+            if elsewhere {
+                ops.push(json!({ "op": "remove", "id": c, "room": room }));
+            } else {
+                ops.push(json!({ "op": "move", "id": c, "room": general, "from": room }));
+            }
         }
     }
     // the parties named for the folder go with it, emptied first
@@ -616,6 +634,7 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if let Some(r) = &room {
         ops.push(json!({ "op": "delete", "id": r }));
     }
+    let moved = ops.iter().filter(|o| o["op"] == "move").count();
     sys.order(&with_versions(Value::Array(ops), expect))?;
-    Ok(json!({ "folder": id, "project": project, "moved": content.len() }))
+    Ok(json!({ "folder": id, "project": project, "moved": moved }))
 }

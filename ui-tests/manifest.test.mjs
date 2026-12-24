@@ -148,6 +148,9 @@ test("folders: settleAccess follows folders and entries, guardFolder keeps them 
     assert.ok(hooks.some((h) => h.op === "checkParties" && h.type === t && h.phase === "transaction"), `checkParties on ${t}`);
   }
   assert.ok(rooms.includes("projects/folders"));
+  // the manager deletes entries (unlinked first); folders only through removeFolder
+  assert.ok(grants(byName.manager).some((r) => r.art.includes("delete") && r.types.includes("projects:FolderAccess")), "manager deletes entries");
+  assert.ok(grants(byName.system).some((r) => r.art.includes("delete") && r.types.includes("projects:FolderAccess")), "system deletes entries");
   for (const p of profiles) for (const r of grants(p)) {
     if (!["manager", "admin", "system"].includes(p.name) && (r.art.includes("create") || r.art.includes("delete"))) {
       for (const t of ["projects:Folder", "projects:FolderAccess"]) assert.ok(!r.types.includes(t), `${p.name} may change ${t}`);
