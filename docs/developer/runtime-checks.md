@@ -661,7 +661,13 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   kernel's failure list (`GET /v1/failures`) holds nothing for P5 (module code cannot write there).
   Hang the room back; `retryRepair` on P5 as `padmin` → `queued: true`; two runs → `done`,
   `NeedsRepair` and the finding gone. Repeat with `repairAccess` instead of `retryRepair` → same
-  end.
+  end. A settled finding, then closing: give P3 (archived, as in C108) a finding through a
+  conversion with a removal begun; `closeProject` → `projects.open_finding` naming
+  `settleFinding`; setting the task to `done` as `padmin` → `tasks.status_reserved`;
+  `settleFinding` on P3 as `padmin` → `removed: true`, `points: ["removal"]`, and the hooks of
+  `tasks` let the module's account take the part off the archived project (record any refusal,
+  in particular `tasks.part_reserved`); then `closeProject` → closed. As `ann`, `settleFinding` →
+  `projects.not_permitted`.
 - C113. As `ann` (no `projects:admin`): `retryRepair` → `projects.not_permitted`;
   `POST /v1/modules/projects/ops/repairQueue` → `projects.not_permitted`, nothing written.
 - C114. Measure a large project: P9 with 300 `projectMembers` (as 0.5.0 left it) queued. Record the

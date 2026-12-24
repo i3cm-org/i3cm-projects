@@ -44,19 +44,25 @@ Three ways were open:
    its finding names the point. A finding is the project's part `tasks:Task` with the role
    `projects:admin`, one line per point, at most one per project; the module takes its points
    out when settled. It is not a failure list of its own. `retryRepair` puts the project back into
-   the queue; a complete `repairAccess` settles it. A point the module cannot settle itself (an
-   earlier build had begun to remove the project, which is archived instead) is settled by a
-   person: setting the task to `done` (or `cancelled`) settles every point, and the next complete
-   repair, `retryRepair` or `closeProject` takes the finding off the project. `closeProject`
-   refuses a project whose finding is open (`projects.open_finding`); for one settled it lets the
-   clerk take the finding off before the freeze (`delete` on `tasks:Task` in `projects`; no profile
-   holds `freeze` on tasks, and a frozen finding could not be closed any more).
-6. Administrators of projects read and settle findings through their profile: `projects:admin`
-   holds `read` and `write` on every `tasks:Task` in `projects`, not only on findings. That is
-   wider than the finding needs. The `tasks` module gives the holders of a task's role no rights
-   of its own (its profiles give them; its view by role reads through them), and profiles take no
-   conditions on attributes, so this kernel offers nothing narrower. Tenant administrators should
-   know that the profile reaches the tasks of every project.
+   the queue; a complete `repairAccess` settles it. The `tasks` module lets nobody set a task
+   with a role to `done` or `cancelled` (`tasks.status_reserved`, the module's carrier included):
+   the module that attached it ends it by detaching it. A point the module cannot settle itself
+   (an earlier build had begun to remove the project, which is archived instead) is therefore
+   settled by the operation `settleFinding`: with the right of `retryRepair`, it takes the finding
+   off as the module's account, with all its points, also from an archived project (the block of
+   an archived project binds its people, not the module's account). `closeProject` refuses a
+   project that still carries a finding (`projects.open_finding`) and names `settleFinding`:
+   frozen with the project, a finding could never be settled. The project's versions keep the
+   finding. A manager can neither close a finding (the status is reserved, and the manager holds
+   no `delete` on tasks) nor pass a task part of their project off as one (only the module sets
+   the role `projects:admin`).
+6. Administrators of projects hold no right on `tasks:Task` (the agent's decision, to be
+   confirmed). They see a finding at the project through this module (the task part of the
+   project, `lastError` and `findingState` of `NeedsRepair`, the answers of `repairAccess`,
+   `retryRepair` and `settleFinding`) and settle it with `settleFinding`. Whoever holds a profile
+   of `tasks` at the root room sees the finding in their task list anyway. A right on every task
+   in `projects` would have been wider than the finding needs: the `tasks` module gives the holders
+   of a task's role no rights of its own, and profiles take no conditions on attributes.
 7. A new version of the module puts the projects the queue gave up on back into it: the upgrade
    clears `failures`, `findingState` and `attemptAt` (answer `requeued`), as the new version may
    mend the cause.
@@ -86,7 +92,9 @@ list.
   refused, the kernel takes back the run, so the same run cannot go on with the next project;
   that project stays first. The count writes only `NeedsRepair`, which makes this rare; a person
   then takes `NeedsRepair` off or calls `retryRepair`.
-- **A narrower right on findings.** See point 6 of the decision.
+- **Closing a finding.** A task with a role cannot be closed by anybody; the module offers
+  `settleFinding` instead (point 4). A right of the kernel to accept a state by role would let
+  people settle findings in their task list.
 - **Earlier states.** Earlier builds do not store which state an archived project had before. The
   module interface reads no earlier versions, so the conversion cannot attach both types for a
   project archived while it was on hold or cancelled, unless it carries the other type already.

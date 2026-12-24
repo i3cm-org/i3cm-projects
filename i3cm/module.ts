@@ -96,12 +96,11 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:Step", "projects:Dependency"], room: "projects" },
     { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived"], room: "projects" },
-    { sign: "+", art: ["read", "write"], types: ["tasks:Task"], room: "projects" },
     { sign: "+", art: ["read"], types: ["base:Room"], room: "projects" } ] },
   /**
    * Only for the module's account `system`, which acts in hooks, in the schedule repairQueue and
    * in the operations that act on rooms, groups and content in ways no direct right covers
-   * (removeStep, removeFolder, repairAccess, retryRepair, each after checking the caller's right):
+   * (removeStep, removeFolder, repairAccess, retryRepair, settleFinding, each after checking the caller's right):
    * builds and removes rooms, groups, memberships and assignments, places items in read rooms,
    * hangs the room of an archived project below `projects/archive`. Holds every right of the
    * profiles it assigns, except the block, so also `freeze` on projects (the manager's); the hook
@@ -130,14 +129,13 @@ export const profiles: ProfileDef[] = [
    * the project room it moves to (moveStep), and taking Archived or OnHold off an archived
    * project, whose block stops its manager (reopenProject, resumeProject), and freezing an
    * archived project (closeProject, after checking that the caller holds `freeze` on it; the hook
-   * guardFreeze lets only the clerk freeze a project, so there is one way for everyone), taking a
-   * finding a person settled (its task done or cancelled) off the project before it freezes. It reads
+   * guardFreeze lets only the clerk freeze a project, so there is one way for everyone). It reads
    * everything in the module's rooms and every type in the root room, for the checks.
    */
   { name: "clerk", rights: [
     { sign: "+", art: ["read"], types: ["*"], room: "projects" },
     { sign: "+", art: ["place"], types: ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline", "projects:Step"], room: "projects" },
-    { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived", "tasks:Task"], room: "projects" },
+    { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived"], room: "projects" },
     { sign: "+", art: ["write"], types: ["projects:Project"], room: "projects" },
     { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
@@ -224,6 +222,8 @@ export const placements = [
  *   the role projects:admin) names the point, until repairAccess or retryRepair.
  * - retryRepair (projects:admin, the same right as repairAccess for one project): puts a project
  *   the queue gave up on back into it.
+ * - settleFinding (the same right): takes the finding off the project as `system`, with all its
+ *   points; tasks lets nobody close a task with a role, so this is how a person settles one.
  * Hook handlers (hookOnly):
  * - settleAccess: the rooms, groups, memberships and assignments a single change needs; with
  *   Archived attached or taken off, the block and the place of the project room; with a state type
@@ -290,6 +290,7 @@ export const operations: OperationDef[] = [
   { name: "projectState", dataSource: true },
   { name: "repairAccess", impersonates: ["system"] },
   { name: "retryRepair", impersonates: ["system"] },
+  { name: "settleFinding", impersonates: ["system"] },
   { name: "repairQueue" },
   { name: "settleAccess", impersonates: ["system", "clerk"], hookOnly: true },
   { name: "settleAttachments", impersonates: ["system"], hookOnly: true },

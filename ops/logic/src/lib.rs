@@ -229,6 +229,7 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "upgradeAccess" => upgrade_access(host, params),
         "repairQueue" => repair_queue(host, params),
         "retryRepair" => retry_repair(host, params),
+        "settleFinding" => repair::settle_finding(host, params),
         "settleAccess" => settle_access(host, params),
         "guardDelete" => guard_delete(host, params),
         "settleAttachments" => settle_attachments(host, params),

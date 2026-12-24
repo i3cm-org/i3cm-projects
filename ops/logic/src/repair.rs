@@ -1998,10 +1998,6 @@ fn clear_point(view: &Value, id: &str, key: &str) -> Vec<Value> {
     if !is_finding(view) {
         return vec![];
     }
-    // a person closed the finding: every point counts as settled
-    if finding_settled(view) {
-        return vec![json!({ "op": "detach", "id": id, "type": TASK })];
-    }
     let mut points = finding_points(view);
     let n = points.len();
     points.retain(|(k, _)| k != key);
@@ -2014,16 +2010,6 @@ fn clear_point(view: &Value, id: &str, key: &str) -> Vec<Value> {
     vec![
         json!({ "op": "update", "id": id, "types": { TASK: { "description": finding_text(&points) } } }),
     ]
-}
-
-/// Whether the project's finding was closed by a person: its task is `done` or `cancelled`.
-pub(crate) fn finding_settled(view: &Value) -> bool {
-    is_finding(view) && matches!(attr_str(view, TASK, "status"), Some("done" | "cancelled"))
-}
-
-/// Whether the project carries the module's finding and it is still open.
-pub(crate) fn open_finding(view: &Value) -> bool {
-    is_finding(view) && !finding_settled(view)
 }
 
 /// Whether the project still has the form of an earlier build: a deprecated `status`, a removal
@@ -2107,13 +2093,9 @@ fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
         if let Some(t) = t
             && !carries(&v, t)
         {
-            // a stronger state the project carries already wins: OnHold not beside Cancelled or
-            // Archived, Cancelled not beside Archived (guardState refuses both)
-            let stronger = match t {
-                ON_HOLD => [CANCELLED, ARCHIVED].iter().any(|x| carries(&v, x)),
-                CANCELLED => carries(&v, ARCHIVED),
-                _ => false,
-            };
+            // a stronger state the project carries already wins over OnHold; a cancellation is
+            // never lost: Cancelled goes beside Archived too (guardState lets the module's account)
+            let stronger = t == ON_HOLD && [CANCELLED, ARCHIVED].iter().any(|x| carries(&v, x));
             if !stronger {
                 if t == CANCELLED && carries(&v, ON_HOLD) {
                     ops.push(json!({ "op": "detach", "id": id, "type": ON_HOLD }));
@@ -2434,21 +2416,44 @@ pub fn retry_repair(host: &dyn Host, params: &Value) -> Result<Value, String> {
         .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
     may_repair(host, sys.as_ref(), project)?;
     let view = sys.get(project)?;
-    // a finding a person closed goes now: its points count as settled
-    let settled = finding_settled(&view) && !state::closed(&view);
-    let mut ops = vec![];
-    if settled {
-        ops.push(json!({ "op": "detach", "id": project, "type": TASK }));
+    if !carries(&view, NEEDS_REPAIR) {
+        return Ok(json!({ "project": project, "queued": false }));
     }
-    let queued = carries(&view, NEEDS_REPAIR);
-    if queued {
-        ops.push(
-            json!({ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
-            "attemptAt": null, "failures": null, "lastError": null, "findingState": null } } }),
-        );
+    sys.order(
+        &json!([{ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
+        "attemptAt": null, "failures": null, "lastError": null, "findingState": null } } }]),
+    )?;
+    Ok(json!({ "project": project, "queued": true }))
+}
+
+/// `settleFinding`: `project`. For an administrator of projects, with the same right as
+/// `repairAccess` for one project (`may_repair`, `projects.not_permitted` without it): takes the
+/// project's finding off as the module's account, with every point it names. The `tasks` module
+/// lets no one close a task with a role (`tasks.status_reserved`): the module that attached it
+/// ends it by detaching it, and this is how a person tells the module the points are settled. It
+/// works on an archived project too (the block of an archived project binds its people, not the
+/// module's account); a closed project is frozen and keeps its finding (`projects.closed`). A task
+/// part of someone else is left alone. Answers `{project, removed, points}`: the keys of the
+/// points taken off; `removed` is `false` when the project has no finding.
+pub fn settle_finding(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let sys = host.system()?;
+    let project = params["project"]
+        .as_str()
+        .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
+    may_repair(host, sys.as_ref(), project)?;
+    let view = sys.get(project)?;
+    if !is_finding(&view) {
+        return Ok(json!({ "project": project, "removed": false, "points": [] }));
     }
-    if !ops.is_empty() {
-        sys.order(&Value::Array(ops))?;
+    if state::closed(&view) {
+        return Err(error(
+            "projects.closed",
+            "a closed project is frozen and keeps its finding",
+            json!({ "id": project }),
+            "the versions keep the finding; nothing is left to settle",
+        ));
     }
-    Ok(json!({ "project": project, "queued": queued, "findingRemoved": settled }))
+    let points: Vec<String> = finding_points(&view).into_iter().map(|(k, _)| k).collect();
+    sys.order(&json!([{ "op": "detach", "id": project, "type": TASK }]))?;
+    Ok(json!({ "project": project, "removed": true, "points": points }))
 }
