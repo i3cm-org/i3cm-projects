@@ -155,10 +155,16 @@ export class Archived {
 @requires(Project)
 @noFreeze
 export class NeedsRepair {
+  /** Why: `upgrade` (and `upgrade from before 0.5.0`) from the upgrade, or what an administrator wrote. */
   repairReason!: string;
-  /** Failed attempts so far. */
+  /** Failed attempts in a row; the schedule repairQueue leaves the project to people at 5. */
   failures?: Int;
+  /** The error of the last failed attempt, as far as it is known. */
   lastError?: string;
+  /** When the schedule marked the attempt in progress; the next run works on it. */
+  attemptAt?: DateTime;
+  /** Where the repair goes on: set by the schedule when a run did not finish the project. */
+  position?: string;
 }
 
 /**

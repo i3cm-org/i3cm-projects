@@ -1,7 +1,7 @@
 // Invariants of the module manifest (i3cm/module.ts) that the rights design rests on.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { profiles, operations, hooks, rooms, placements, carriers } from "../i3cm/module.ts";
+import { profiles, operations, hooks, rooms, placements, carriers, schedules } from "../i3cm/module.ts";
 
 const byName = Object.fromEntries(profiles.map((p) => [p.name, p]));
 const assigned = ["member", "contributor", "manager", "lead", "planReader", "attachedReader"];
@@ -105,11 +105,12 @@ test("hook handlers are hook-only and each has a hook; requests reach only the o
   for (const h of hooks) assert.ok(operations.some((o) => o.name === h.op), `hook op ${h.op} is not an operation`);
 });
 
-test("the granting account acts in hooks and in the three operations for people only; the clerk never grants", () => {
+test("the granting account acts in hooks and in the operations for people only; the clerk never grants", () => {
   // removeStep, removeFolder and repairAccess act through `system` on rooms, groups, assignments
-  // and content in ways no direct right covers yet; every other operation writes as the caller,
-  // or through the clerk where the kernel offers the caller no right
-  const viaSystem = ["removeStep", "removeFolder", "repairAccess"];
+  // and content in ways no direct right covers yet, retryRepair on NeedsRepair; every other
+  // operation writes as the caller, or through the clerk where the kernel offers the caller no
+  // right
+  const viaSystem = ["removeStep", "removeFolder", "repairAccess", "retryRepair"];
   // through the clerk they end the block of an archived project; the kernel keeps invited agents
   // only from creating rights, not from ending a block
   // closeProject freezes for good
@@ -203,4 +204,16 @@ test("guardFreeze sees every freeze of the project, its parts and the roles; onl
   assert.deepEqual(close.impersonates, ["clerk"]);
   assert.equal(close.humanOnly, true);
   assert.deepEqual(operations.find((o) => o.name === "guardFreeze").impersonates, ["clerk"]);
+});
+
+test("the repair queue is the one schedule: every minute, an operation that neither impersonates nor is hook-only or for people only", () => {
+  assert.deepEqual(schedules, [{ op: "repairQueue", rrule: "FREQ=MINUTELY" }]);
+  const op = operations.find((o) => o.name === "repairQueue");
+  assert.ok(op, "repairQueue is an operation");
+  assert.ok(!op.hookOnly && !op.humanOnly && !op.directOnly && !op.dataSource, "a schedule can run it");
+  assert.equal(op.impersonates, undefined, "it runs as the schedule's carrier, impersonating nobody");
+  // the finding: the module account attaches, writes and takes off the task part
+  const sys = grants(byName.system);
+  for (const art of ["create", "write", "delete"])
+    assert.ok(sys.some((r) => r.art.includes(art) && r.types.includes("tasks:Task") && r.room === "projects"), `system ${art} tasks:Task`);
 });

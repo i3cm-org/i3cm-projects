@@ -5,8 +5,8 @@
 //! Rights come from the profiles and rooms. The operations are comfort: they write in the caller's
 //! identity what the caller may write directly, and the hooks check those writes as they check any
 //! order. The module's carrier `projects:system`, which grants, writes only in hooks (rooms,
-//! groups, memberships, assignments, placements in read rooms) and in the three operations for
-//! people only (`removeStep`, `removeFolder`, `repairAccess`). The carrier `projects:clerk`, which
+//! groups, memberships, assignments, placements in read rooms), in the operations for people only
+//! (`removeStep`, `removeFolder`, `repairAccess`, `retryRepair`) and in the schedule `repairQueue`. The carrier `projects:clerk`, which
 //! never grants, does in some operations, after they checked the caller, what the kernel offers
 //! the caller no right for: placing filed items and moved steps, taking a state type off an
 //! archived project, freezing an archived project for good (`closeProject`), and reading what a
@@ -47,7 +47,10 @@ pub use parties::{
     guard_role, hand_over_project, setup_roles,
 };
 pub use remove::{READ_BUDGET, remove_step};
-pub use repair::{BUDGET, repair_access, upgrade_access};
+pub use repair::{
+    ATTEMPT_WINDOW_SECS, BUDGET, FAILURE_LIMIT, repair_access, repair_queue, retry_repair,
+    upgrade_access,
+};
 use state::archived;
 pub use state::{
     ARCHIVED, CANCELLED, NEEDS_REPAIR, ON_HOLD, archive_project, cancel_project, close_project,
@@ -222,6 +225,8 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "projectState" => project_state(host, params),
         "repairAccess" => repair_access(host, params),
         "upgradeAccess" => upgrade_access(host, params),
+        "repairQueue" => repair_queue(host, params),
+        "retryRepair" => retry_repair(host, params),
         "settleAccess" => settle_access(host, params),
         "guardDelete" => guard_delete(host, params),
         "settleAttachments" => settle_attachments(host, params),
