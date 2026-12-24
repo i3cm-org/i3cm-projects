@@ -160,7 +160,7 @@ rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked
 | `addStep` | `project`, `name`, `start`, `finish`; optional `status` (default `planned`), `milestone`, `stepLead` | write on the project | creates the step in the project room and links it to the project; in the same order `settleAccess` creates its step room, read room, group and assignments | `step`, `room` |
 | `addDependency` | `predecessor`, `successor`; optional `kind` (default `finish_start`), `lag` (default 0) | write on the successor's project | checks same project, duplicates, cycles and dates, then creates the dependency in the project room | `dependency` |
 | `moveStep` | `step`, `project` (the project it moves to) | write on both projects; neither archived | moves the step with its step room and read room to the other project, see [below](#movestep); refused with `projects.group_missing` while that project lacks its group `participants` | `step`, `project`, `room` |
-| `removeStep` | `id`; optional `cursor` | write on the project | refuses while frozen items are attached to the step; otherwise, in sections, keeps what lies only in the step's rooms, deletes its dependencies, then its group `lead`, the step and both its rooms, see [below](#removestep) | `done`, `cursor`, `deletedRoom`, `moved`, `removedDependencies` |
+| `removeStep` | `id`; optional `cursor` | write on the project | refuses on a closed project and while frozen items are attached to the step; otherwise, in sections, keeps what lies only in the step's rooms, deletes its dependencies, then its group `lead`, the step and both its rooms, see [below](#removestep) | `done`, `cursor`, `deletedRoom`, `moved`, `removedDependencies` |
 | `fileItem` | `item` (a document or task), `target` (a project or step) | write on the target; write on the item, or for a frozen item read | attaches the item and places it in the project's room "General" or the step room, see [below](#fileitem) | `linked`, `placed`, and `room` or `reason` |
 | `holdProject` | `project`; optional `reason` | membership in the project's group `manager` (also through groups) or `projects:admin` (`guardState`) | attaches `OnHold` as the caller; refused for a cancelled or archived project, see [below](#project-state) | `project`, `states`, `changed` |
 | `resumeProject` | `project` | as `holdProject`, also while the project is archived (then checked by the operation) | takes `OnHold` off | `project`, `states`, `changed` |
@@ -309,6 +309,14 @@ checks this at the start of every call, before the call writes.
 
 ## `removeStep`
 
+On a closed project (and so on a step of one, frozen with it) every call refuses with
+`projects.closed` before it reads further or writes anything, the first call and every call with
+`cursor` alike: placing and moving are open at frozen objects, so without that check the removal
+would move content out of the step's rooms and only its deletion would meet `object.frozen`. An
+archived project that is not closed is no exception: the block of the archive stops everyone taking
+part from writing it, so there only an administrator of projects who takes no part in it removes a
+step.
+
 Refuses with `projects.has_frozen_items` while a frozen item is attached to the step through its
 `concerns` (at the step's `documents` or `relatedTasks`); `params.items` lists up to 50 as `{id,
 holder}`, `params.total` their number, `params.complete` whether every page was checked. Set the
@@ -413,6 +421,12 @@ its steps links any more, and `orphanRooms`, rooms below the project room or rea
 to no project or step (step rooms of steps deleted in 0.4.0, or rooms moved there by `removeStep`);
 of each of the two rooms the first 500 child rooms are looked at, as many as the kernel lists.
 
+On a closed project the access ends only through the groups an administrator keeps, so the
+reconciliation (and the upgrade hook alike) creates nothing there that gives access: no group, no
+membership and no assignment, except the block `archived`, which takes rights away. A membership or
+assignment ended by hand, or a group deleted, stays so; what is too much still ends, and `count`
+counts the same way. The same holds at the folder rooms of a closed project.
+
 Without `project`, it writes nothing and counts across the tenant in sections along `cursor`:
 `withoutParticipants`, the projects without their group `participants` (the first 50 in `items`;
 run `repairAccess` on each), and `decoyGroups` for the project groups; a project whose counting
@@ -471,24 +485,45 @@ dependencies, folders and their entries) at the end of the order. Then:
   attached a state type) show the state of that moment; the kernel lists them pinned to the
   version that froze the project;
 - nothing attaches a type to the project or takes one off: it stays archived, and takes no
-  `NeedsRepair`. `reopenProject`, `resumeProject` (on a closed project on hold) and `fileItem` (to
-  the project or one of its steps) answer `projects.closed`; every other change to the project or
-  a part the kernel refuses with `object.frozen`;
+  `NeedsRepair`. `reopenProject`, `resumeProject` (on a closed project on hold), `fileItem` (to
+  the project or one of its steps) and `removeStep` (of one of its steps, in every call) answer
+  `projects.closed`; every other change to the project or a part the kernel refuses with
+  `object.frozen`;
+- a link at an item's own `concerns` to the project or a step stays open all the same: that end is
+  a datum of the item, not of the frozen project, and the kernel lets such links through. Made
+  directly, past `fileItem`, it places nothing;
 - placements and rooms stay free: the project can be filed elsewhere, and its rooms, groups and
-  memberships stay as they are (access ends through the groups);
+  memberships stay as they are (access ends through the groups, which an administrator keeps;
+  `repairAccess` creates no access there again, see [below](#repairaccess));
 - work goes on in a copy.
 
 Refused with `projects.state_conflict` for a project that is not archived, and with
 `projects.not_converted` for a project an earlier build left in its old form (a deprecated
 `status`, `projectManager` or `projectMembers`, or a removal begun): frozen, it would keep that form.
 While `NeedsRepair` or another type marking work still to do hangs at the project or a part, the
-kernel refuses with `object.no_freeze`; finish the work, then close. A type of another module
+kernel refuses with `object.no_freeze`; finish the work, then close. (The clerk holds `freeze` on
+`NeedsRepair` as well, so that the kernel gets as far as that check: the right is needed on every
+explicit type of the object.) A type of another module
 attached to the project that the clerk holds no `freeze` on makes the kernel refuse with
 `rights.denied`. A closed project stays as it is: the answer has `changed: false`.
 
-Known limits on this kernel: an account, group or item a closed project points to at a data end
-(a party's `who`, an `attachments` entry) cannot be deleted any more (`object.frozen`), and
-`repairAccess` cannot rebuild links of the project itself (a missing room) once it is closed.
+Known limits on this kernel: nothing a closed project or one of its parts points to at a data end
+can be deleted any more (`object.frozen`). These are:
+
+- the accounts and groups (or other objects) at its parties' `who`;
+- the roles of the catalog at `Party.role` and `FolderAccess.accessRole`: a role that a closed
+  project uses can never be deleted;
+- the step leads at `stepLead`;
+- the accounts that put the project on hold, cancelled or archived it (`heldBy`, `cancelledBy`,
+  `archivedBy`);
+- the items at the `attachments` of the project and its steps;
+- the rooms of the project and its parts: the project room, its read room and its room "General"
+  (`room`, `attachedRoom`, `generalRoom`), each step's room and read room, and each folder's room.
+
+The parts point at each other as well (`stepProject`, `partyProject`, `folderProject`,
+`parentFolder`, `accessFolder`, `folder` of a party, the two steps of a dependency), but they are
+frozen with the project anyway. And `repairAccess` cannot rebuild links of the project itself (a
+missing room) once it is closed.
 
 ## `projectState`
 
@@ -539,6 +574,10 @@ view lists only the types its identity may read. The clerk reads every type in t
 sees every part of the item; it places only documents, renditions, tasks and deadlines, so the
 kernel refuses any other explicit type as well.
 
+To a closed project or a step of one, `fileItem` refuses with `projects.closed`. A link at the
+item's `concerns` made directly stays open, since that end is a datum of the item, not of the frozen
+target; it places nothing ([`closeProject`](#closeproject)).
+
 ## Attaching
 
 Besides `fileItem`, items are attached to a project or step for reading only through
@@ -579,7 +618,7 @@ Every error carries a `hint` in English with the next step.
 | `projects.group_missing` | 409 | a new step, or a step moved there, cannot join its project's group `participants`, because the group is missing; `params.project`, `params.group` (its name). An administrator runs `repairAccess` for the project; if that reports a decoy group of the same name, the tenant administrator removes or renames the decoy first, which `repairAccess` cannot do |
 | `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are archived, not deleted |
 | `projects.state_conflict` | 409 | `OnHold` for a cancelled or archived project, `Cancelled` for an archived one or (attached directly) one on hold, `closeProject` for a project that is not archived; `params.state` names the state present, `params.wanted` the change |
-| `projects.closed` | 409 | `reopenProject`, `resumeProject` or `fileItem` on a closed (frozen) project or a step of one: work goes on in a copy |
+| `projects.closed` | 409 | `reopenProject`, `resumeProject`, `fileItem` or `removeStep` on a closed (frozen) project or a step of one, before anything is written: work goes on in a copy |
 | `projects.not_converted` | 409 | `closeProject` for a project an earlier build left in its old form (deprecated `status`, `projectManager`, `projectMembers` or a removal begun) |
 | `projects.freeze_with_project` | 409 | a freeze of a party, step, dependency, folder or entry on its own: they freeze only with their project (`closeProject`) |
 | `projects.role_frozen` | 409 | a freeze of a role of the catalog |

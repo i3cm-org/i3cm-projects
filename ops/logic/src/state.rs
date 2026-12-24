@@ -437,6 +437,9 @@ pub fn close_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let clerk = clerk_for(host, &id, "closes")?;
     // the clerk reads every part, also a removal or a deprecated end the caller may not see
     let p = clerk.get(&id)?;
+    // as `archived(&p)`. The deprecated `status` is redundant here, since the check below refuses
+    // any project that still carries one; it is kept so that a project archived only by its
+    // `status` hears that it is not converted, rather than that it is not archived
     if !carries(&p, ARCHIVED) && attr_str(&p, PROJECT, "status") != Some("archived") {
         return Err(conflict(
             &id,

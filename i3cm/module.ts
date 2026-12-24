@@ -124,7 +124,7 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["place"], types: ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline", "projects:Step"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived"], room: "projects" },
     { sign: "+", art: ["write"], types: ["projects:Project"], room: "projects" },
-    { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived"], room: "projects" },
+    { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
 ];
 

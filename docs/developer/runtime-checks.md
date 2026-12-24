@@ -580,14 +580,21 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   `handOverProject` → `object.frozen`; taking `Archived` off by a plain order (`tadmin`) →
   `object.frozen`; attaching `NeedsRepair` → `object.frozen`. Moving P2's room or placing P2 in
   another room of `projects` → works (placements stay free). Deleting `ann`'s account → refused
-  (`object.frozen`: a party points to it; known limit).
+  (`object.frozen`: a party points to it; known limit). `padmin` calls `removeStep` on a step of P2,
+  without and with a `cursor` of an earlier call (`move:…`, `continue`) → `projects.closed` each
+  time; nothing is moved out of the step's rooms and the project's versions stay as they were.
+  `tadmin` deletes a role of the tenant that P2 uses only at a folder entry (`accessRole`, no party
+  has it; add the entry before C105) → `object.frozen`; deleting a role a party of P2 has →
+  refused (`projects.role_in_use`, or `object.frozen` if the kernel checks that first).
 - C107. A freeze by plain order: `tadmin` (holding `*` through `base:admin`) freezes P (archived, not
   closed) → `projects.use_operation`; a step of P → `projects.freeze_with_project`; the role
   `projects:member` → `projects.role_frozen`. Nothing is frozen afterwards.
 - C108. Work still to do: P3 archived with `NeedsRepair` attached; `closeProject` →
   `object.no_freeze` (`params.type` `projects:NeedsRepair`); after detaching it → works. A 0.5.0
   project with a deprecated `status`, archived → `projects.not_converted`. `repairAccess` on P2 →
-  works and changes no link of P2 (report what it counts).
+  works and changes no link of P2 (report what it counts). After `tadmin` ended `ann`'s membership
+  in P2's group `members` by hand, `repairAccess` on P2 → `created: 0`, and the membership stays
+  ended.
 
 ### Package and user interface
 

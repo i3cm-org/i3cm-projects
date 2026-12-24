@@ -129,7 +129,10 @@ projects. Assign `planner` and `admin` to agent accounts as deliberately as to p
 `removeStep`, `removeFolder`, `repairAccess`, `reopenProject`, `resumeProject` and `closeProject`
 still run only on a person's own request. `closeProject` closes an archived project for good: it is
 frozen with its parts and shows the state of that moment; work goes on in a copy. Nothing else
-freezes a project; while it needs repair it is not closed. The kernel keeps agents a person invited from granting: they fail at every
+freezes a project; while it needs repair it is not closed. Access to a closed project ends
+through its groups, which you keep: a membership or assignment you end there stays ended, since
+`repairAccess` creates no access at a closed project again. A role a closed project uses, an
+account it names and the items attached to it can no longer be deleted. The kernel keeps agents a person invited from granting: they fail at every
 order that would create an assignment or membership (creating projects and steps, naming someone
 in a role with access, archiving), whatever rights were copied to them. An invited agent of a
 holder of `projects:admin` can still take `Archived` off a project by a plain order, which ends the

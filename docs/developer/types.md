@@ -16,6 +16,13 @@ and the kernel freezes its parts with it ([operations.md](operations.md#closepro
 frozen. Up to 0.5.x project, step and dependency carried `@noFreeze`; from 0.6.0 only
 `NeedsRepair` does, as work still to do: a project is not closed while it hangs there.
 
+A closed project keeps from deletion whatever it or a part points to at a data end: the targets of
+`Party.who`, the roles at `Party.role` and `FolderAccess.accessRole` (a role a closed project uses
+is never deletable again), `stepLead`, the accounts at `heldBy`, `cancelledBy` and `archivedBy`,
+the items at `attachments` of the project and its steps, and the rooms at `room`, `attachedRoom`
+and `generalRoom` of the project, `room` and `attachedRoom` of its steps and `room` of its folders
+([operations.md](operations.md#closeproject)).
+
 ## `projects:Project`
 
 | Attribute or reference | Type | Meaning |

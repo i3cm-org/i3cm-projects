@@ -749,6 +749,19 @@ impl Fake {
     }
 }
 
+/// The types the clerk holds `freeze` on (its profile in `module.ts`).
+const CLERK_FREEZES: [&str; 5] = [PROJECT, ON_HOLD, CANCELLED, ARCHIVED, NEEDS_REPAIR];
+
+/// As the kernel: `freeze` needs the right on each explicit type of the object (the parts go with
+/// the whole), so a type of another module the clerk holds no `freeze` on stops it.
+fn clerk_freezes(o: &Obj) -> bool {
+    o.has(PROJECT)
+        && o.types
+            .iter()
+            .filter(|(_, implied)| !implied)
+            .all(|(t, _)| CLERK_FREEZES.contains(&t.as_str()))
+}
+
 fn obj(t: &str, room: &str, attrs: Value) -> Obj {
     let mut o = Obj {
         room: room.into(),
@@ -784,7 +797,7 @@ impl Handle<'_> {
                 }
             }
             "detach" => [ON_HOLD, ARCHIVED].contains(&op["type"].as_str().unwrap_or("")),
-            "freeze" => self.fake.exists(id) && self.fake.obj(id).has(PROJECT),
+            "freeze" => self.fake.exists(id) && clerk_freezes(&self.fake.obj(id)),
             "update" => op["types"]
                 .as_object()
                 .is_some_and(|m| m.keys().all(|k| k == PROJECT)),
@@ -1126,7 +1139,7 @@ impl Handle<'_> {
                 let id = op["id"].as_str()?;
                 let o = self.fake.state.borrow().objects.get(id)?.clone();
                 let may = if self.clerk {
-                    o.has(PROJECT)
+                    clerk_freezes(&o)
                 } else {
                     !self.carrier && self.fake.state.borrow().may_freeze
                 };
@@ -7858,7 +7871,7 @@ fn operations_ask_only_for_the_carriers_they_declare() {
 #[test]
 fn the_clerk_takes_off_and_updates_only_in_reopen_and_resume() {
     // every operation the clerk serves, and the state operations around them: outside
-    // reopenProject and resumeProject the clerk only places
+    // reopenProject and resumeProject the clerk only places, and it freezes only in closeProject
     let f = Fake::new();
     let (p, s) = built(&f);
     f.project_named("q", "active");
@@ -7914,6 +7927,18 @@ fn the_clerk_takes_off_and_updates_only_in_reopen_and_resume() {
             }
         }
     }
+    // closing: the clerk freezes the project, and nothing else
+    f.admin();
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    f.forget_writes();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    let clerk: Vec<String> = f
+        .own_writes()
+        .into_iter()
+        .filter(|(who, _)| *who == "clerk")
+        .flat_map(|(_, ops)| ops)
+        .collect();
+    assert_eq!(clerk, vec!["freeze".to_string()]);
 }
 
 // ---------- closing: an archived project frozen for good ----------
@@ -8096,6 +8121,121 @@ fn a_closed_project_on_hold_is_not_resumed() {
     let e = op(&f, "resumeProject", json!({ "project": p })).unwrap_err();
     assert_eq!(error_id(&e), "projects.closed");
     assert_eq!(state_types(&f, &p), vec![ON_HOLD, ARCHIVED]);
+}
+
+#[test]
+fn remove_step_refuses_a_closed_project_in_every_call_before_it_writes() {
+    let f = Fake::new();
+    let (p, parts) = closable(&f);
+    let s = parts[0].clone();
+    // something that lies only in the step's room: the moving would place it elsewhere
+    let room = f.refs(&s, "room")[0].clone();
+    f.put("doc1", obj(DOCUMENT, &room, json!({})));
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    f.admin();
+    let before = f.orders().len();
+    let phases = [
+        None,
+        Some(format!("check:{s}:0:")),
+        Some("move:0:".to_string()),
+        Some("continue".to_string()),
+    ];
+    for phase in phases {
+        let mut params = json!({ "id": s });
+        if let Some(ph) = &phase {
+            params["cursor"] = json!(cursor(&f, &s, ph));
+        }
+        let e = op(&f, "removeStep", params).unwrap_err();
+        assert_eq!(error_id(&e), "projects.closed", "{phase:?}");
+    }
+    assert_eq!(f.orders().len(), before, "nothing written, nothing tried");
+    assert_eq!(f.placed("doc1"), vec![room]);
+    assert!(f.exists(&s) && f.obj(&s).frozen);
+    // an archived project that is not closed: an administrator of projects outside it removes a
+    // step (the block of the archive stops only those taking part)
+    let f = Fake::new();
+    let (_, parts) = closable(&f);
+    f.admin();
+    until_done(&f, "removeStep", json!({ "id": parts[1] }), 0);
+    assert!(!f.exists(&parts[1]) && !f.exists(&parts[2]));
+}
+
+#[test]
+fn repair_at_a_closed_project_creates_no_access_again_and_ends_what_is_too_much() {
+    let f = Fake::new();
+    let (p, parts) = closable(&f);
+    let (s, costs) = (parts[0].clone(), parts[3].clone());
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    f.admin();
+    f.put("eve", obj("base:PersonAccount", "room-root", json!({})));
+    let room = f.refs(&p, "room")[0].clone();
+    let folder_room = f.refs(&costs, "room")[0].clone();
+    let members = f.find(&p, "members").unwrap();
+    let manager = f.find(&p, "manager").unwrap();
+    let participants = f.find(&p, "participants").unwrap();
+    // access ended by hand: ann's membership, the members' assignment at the project room, the
+    // manager's at the folder room, the step's group `lead` with its membership in `participants`
+    let ann = f
+        .refs(&members, "memberships")
+        .into_iter()
+        .find(|m| f.refs(m, "member") == vec!["ann".to_string()])
+        .unwrap();
+    f.delete(&ann);
+    let held_at = |holder: &str, profile: &str, at: &str| {
+        f.refs(holder, "assignments").into_iter().find(|a| {
+            let o = f.obj(a);
+            o.room == at && o.attrs["base:Assignment"]["profile"] == json!(profile)
+        })
+    };
+    f.delete(&held_at(&members, "projects:member", &room).unwrap());
+    f.delete(&held_at(&manager, "projects:manager", &folder_room).unwrap());
+    f.delete(&f.find(&s, "lead").unwrap());
+    // and someone nobody named
+    f.member_of("eve", &members);
+    let counted = repair(&f, json!({ "project": p, "count": true })).unwrap();
+    let out = repair(&f, json!({ "project": p })).unwrap();
+    for k in ["created", "ended"] {
+        assert_eq!(counted[k], out[k], "{k}");
+    }
+    assert_eq!(out["done"], json!(true));
+    assert_eq!(
+        (out["created"].clone(), out["ended"].clone()),
+        (json!(0), json!(1)),
+        "{out}"
+    );
+    assert!(f.members(&members).is_empty());
+    assert!(held_at(&members, "projects:member", &room).is_none());
+    assert!(held_at(&manager, "projects:manager", &folder_room).is_none());
+    assert!(f.find(&s, "lead").is_none());
+    // the block stays: it takes rights away
+    assert!(held_at(&participants, "projects:archived", &room).is_some());
+    // the upgrade alike
+    let (up, _) = upgrade(&f, None);
+    assert_eq!(up["created"], json!(0), "{up}");
+    assert!(f.members(&members).is_empty() && f.find(&s, "lead").is_none());
+    assert!(held_at(&manager, "projects:manager", &folder_room).is_none());
+}
+
+#[test]
+fn a_type_of_another_module_the_clerk_cannot_freeze_keeps_the_project_open() {
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    let foreign = |f: &Fake, on: bool| {
+        let mut st = f.state.borrow_mut();
+        let types = &mut st.objects.get_mut(&p).unwrap().types;
+        types.retain(|(t, _)| t != "other:Label");
+        if on {
+            types.push(("other:Label".into(), false));
+        }
+    };
+    foreign(&f, true);
+    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "rights.denied");
+    assert!(!f.obj(&p).frozen);
+    // taken off again, the project closes
+    foreign(&f, false);
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    assert!(f.obj(&p).frozen);
 }
 
 #[test]

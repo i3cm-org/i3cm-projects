@@ -129,7 +129,7 @@ test("the granting account acts in hooks and in the three operations for people 
     assert.ok(!r.art.includes("grant") && !r.art.includes("*"), "clerk grants");
     assert.ok(!r.art.includes("create"), "clerk creates");
     if (r.art.includes("write")) assert.deepEqual(r.types, ["projects:Project"], "clerk writes only projects");
-    if (r.art.includes("freeze")) assert.deepEqual(r.types, ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived"], "clerk freezes only projects");
+    if (r.art.includes("freeze")) assert.deepEqual(r.types, ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], "clerk freezes only projects");
   }
   // no profile of people freezes: only the clerk closes a project
   for (const p of profiles.filter((x) => x.name !== "clerk"))

@@ -168,6 +168,10 @@ struct Rec<'a> {
     room_owner: BTreeMap<String, Option<(String, bool)>>,
     /// Per call: whether a room lies below the module room `projects` (or is it).
     reach: BTreeMap<String, bool>,
+    /// The project in progress is closed: access to it ends through the groups the administrator
+    /// keeps, so nothing that gives access is created again (no group, membership or assignment
+    /// but the block); what is too much still ends, and counting counts the same.
+    closed: bool,
 }
 
 impl<'a> Rec<'a> {
@@ -194,6 +198,7 @@ impl<'a> Rec<'a> {
             step_project: BTreeMap::new(),
             room_owner: BTreeMap::new(),
             reach: BTreeMap::new(),
+            closed: false,
         }
     }
 
@@ -598,7 +603,8 @@ fn sync_group(
         }
         return Ok(Some(g));
     }
-    if decoys > 0 {
+    // a closed project gets no group again: one deleted by hand stands for access ended
+    if decoys > 0 || rec.closed {
         return Ok(None);
     }
     let g = local("group", owner);
@@ -624,7 +630,8 @@ fn sync_members(rec: &mut Rec, group: &str, room: &str, want: &[String]) -> Resu
     Ok(())
 }
 
-/// Memberships of `want` in the group, created where missing.
+/// Memberships of `want` in the group, created where missing; none at a closed project, where one
+/// ended by hand stays ended.
 fn add_members(
     rec: &mut Rec,
     group: &str,
@@ -632,6 +639,9 @@ fn add_members(
     want: &[String],
     current: &[(String, String)],
 ) -> Result<(), String> {
+    if rec.closed {
+        return Ok(());
+    }
     let mut done = BTreeSet::new();
     for w in want {
         if done.insert(w.clone()) && !current.iter().any(|(_, m)| m == w) {
@@ -644,10 +654,14 @@ fn add_members(
 
 /// The group holds exactly the module's assignments `want` (profile, room): missing ones are
 /// created, each alone in its order; other assignments of the module's profiles and second ones
-/// end. Assignments of other profiles stay.
+/// end. Assignments of other profiles stay. At a closed project only the block is created again,
+/// which takes rights away: an assignment ended by hand stays ended.
 fn sync_assignments(rec: &mut Rec, holder: &str, want: &[(&str, &str)]) -> Result<(), String> {
     let current = rec.assignments(holder)?;
     for (profile, room) in want {
+        if rec.closed && *profile != PROFILE_ARCHIVED {
+            continue;
+        }
         if !current.iter().any(|(_, p, r)| p == profile && r == room) {
             rec.write(Value::Array(assignment_ops(profile, room, holder)))?;
             rec.n.created += 1;
@@ -692,6 +706,7 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
     let Some(p) = rec.view(id)? else {
         return Ok(None);
     };
+    rec.closed = state::closed(&p);
     let parent = need_module_room(
         rec.sys,
         if archived(&p) {
@@ -826,6 +841,7 @@ fn project_ctx(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
     let Some(p) = rec.view(id)? else {
         return Ok(None);
     };
+    rec.closed = state::closed(&p);
     let (room, read) = match (one_ref(&p, "room"), one_ref(&p, "attachedRoom")) {
         (Some(r), Some(a)) => (r, a),
         (r, a) if rec.dry => (
@@ -921,6 +937,7 @@ fn sync_step(rec: &mut Rec, ctx: &Ctx, project: &str, id: &str) -> Result<bool, 
         let want = rec.ends(id, "stepLead")?;
         sync_members(rec, &lead, &room, &want)?;
         if let Some(pg) = &ctx.participants
+            && !rec.closed
             && !in_group(rec, &lead, pg)?
         {
             rec.write(Value::Array(membership_ops(pg, &lead, &ctx.room)))?;
