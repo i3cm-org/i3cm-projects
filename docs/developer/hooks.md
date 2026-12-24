@@ -24,6 +24,8 @@ through the file system.
 | `projects:Party` linked to or unlinked from its project (`partyProject`), its role (`role`) or who fills it (`who`) | after | `settleAccess` | built |
 | `projects:Project` created, linked or unlinked, or one of its parties (a part) changed (`part`) | transaction | `checkParties` | built |
 | `projects:Party` about to be deleted | before | `guardDelete` | built |
+| `projects:Party` about to be linked to or unlinked from a project (`partyProject`) | before | `guardParty` | built |
+| `projects:Party` created, updated, linked, unlinked or deleted | transaction | `checkParties` | built |
 | `projects:RoleKind` about to be updated or deleted | before | `guardRole` | built |
 | `projects:Archived` attached to or detached from a project | after | `settleAccess` | built |
 | `projects:Step` linked to or unlinked from `stepLead` or a project (`stepProject`) | after | `settleAccess` | built |
@@ -269,20 +271,33 @@ without access has no group, and an unfilled party (`who` empty) gives nobody ac
 2. A manager party that is not a default party replaces the project's default manager party: the
    hook unlinks its `who` and deletes it.
 3. The group of the party's role in its project is brought in step: missing memberships are made,
-   those of anyone the role no longer names end. On an unlink or a relink of `partyProject` or
-   `role`, the group of the project or role named before is brought in step as well. The group of
-   a role other than manager and member is created when someone first fills the role in the
+   those of anyone the role no longer names end, and the group holds the profile of its role
+   (another of `manager`, `member`, `contributor` at the project room ends). On an unlink at
+   `partyProject` or `role`, the group of the project or role named before is brought in step as
+   well. A link at `role` may replace the old role without an unlink of its own, so after it every
+   role group of the project is brought in step: the groups of the manager and member roles, of
+   every party's role, and every role group that is a member of `participants`. The group of a
+   role other than manager and member is created when someone first fills the role in the
    project, with its assignments and its membership in `participants`.
+
+**`guardParty`** (phase `before`, a link or unlink at `partyProject`) keeps a filled party of a role
+with access in its project: unlinking it from its project or linking it to another one is refused
+(`projects.party_filled`, 409). Unlink `who` first, in the same order; then the party moves and
+takes no access along. Linking a new party to its first project is free.
 
 **The creator becomes the manager.** A project created by a person (not by the module's own
 account) that names no manager yet gets a manager party for its creator, marked `byDefault`, in the
 same order. A manager party added to the project later, or a manager linked at the deprecated
 `projectManager`, replaces it; `createProject` relies on this when it names another manager. A
 hook cannot see the rest of the order, so the default party is made at once and removed again,
-rather than made only where the order names no one else.
+rather than made only where the order names no one else. A transaction hook sees the whole order,
+but it only reads (`module.read_only`), so it cannot add the party.
 
-**`checkParties`** (phase `transaction`, as the module's account) checks every project the order
-created, linked or changed a party of, on the end state:
+**`checkParties`** (phase `transaction`, as the module's account) runs on `projects:Project` and on
+`projects:Party` (create, update, link, unlink, delete), so a project is checked even where a link
+at a party's `who` or `role` does not reach it as `part`. It checks every project the order
+created, linked or changed a party of, on the end state, and only reads: where the catalog lacks
+the manager role, only the deprecated `projectManager` counts, and it must name exactly one.
 
 - exactly one manager, filled: one party in `projects:manager` (counting `projectManager` as one
   where no party names the same), and it names someone (`projects.manager_count`, 409);
@@ -292,8 +307,13 @@ created, linked or changed a party of, on the end state:
 - an account or a group at every filled party of a role with access
   (`projects.party_needs_account`, 422).
 
-A change of the manager is one order: unlink `who` of the old manager party, delete it, add the new
-one. The state between, without a manager, does not count.
+The manager hands the project over with `handOverProject`
+([operations.md](operations.md#overview)): it checks that the caller manages the project or
+administers projects, and the module's account relinks `who` of the manager party in one order. The
+manager cannot do the same by a plain order: once it unlinks itself it no longer manages the
+project, so naming the next one is no longer its right. An administrator may also change the
+manager by a plain order (unlink `who` of the old party, delete it, add a new one, or relink `who`).
+The state between, without a manager, does not count.
 
 **`guardDelete` on a party** refuses deleting a party that still names someone in a role with access
 (`projects.party_filled`, 409): unlink `who` first, in the same order. Unlinking ends the
@@ -301,7 +321,8 @@ membership at once; a delete runs no unlink hook the module could rely on.
 
 **`guardRole`** (phase `before`) keeps the access of a role once a party has it
 (`projects.role_in_use`, 409): a different access would change the rights in every project at
-once; add a new role and move the parties to it instead. The module's own roles keep their key,
+once; add a new role and move the parties to it instead. A role that parties have is not deleted
+either (`projects.role_in_use`). The module's own roles keep their key,
 access, cardinality and minimum and are not deleted, except by the module's account
 (`projects.module_role`, 409); their label may change.
 

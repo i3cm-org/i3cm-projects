@@ -103,9 +103,9 @@ role. The roles come from a catalog, `projects:RoleKind`, kept in the module roo
 
 | Attribute | Type | Meaning |
 |---|---|---|
-| `key` | string, indexed, unique in the tenant | with a namespace: `projects:manager`, `tenant:surveyor`, so that roles of modules and of the tenant do not collide |
+| `key` | string, indexed, unique in the tenant (a second role with the same key: `value.not_unique`) | with a namespace: `projects:manager`, `tenant:surveyor`, so that roles of modules and of the tenant do not collide |
 | `label` | string, indexed | the name people see |
-| `access` | `none`, `read`, `write` | what a filled party of the role reaches in its project: nothing; reading everything in the project room and its step rooms (profile `member`); reading everything and creating and writing documents and tasks there (profile `contributor`). The project, its plan, its parties and its state are written by the manager and administrators of projects only, whatever the role. Fixed once a party has the role (`projects.role_in_use`) |
+| `access` | `none`, `read`, `write` | what a filled party of the role reaches in its project: nothing; reading everything in the project room and its step rooms (profile `member`); reading everything and creating and writing documents and tasks there (profile `contributor`). The project, its plan, its parties and its state are written by the manager and administrators of projects only, whatever the role. Fixed once a party has the role, and a role parties have is not deleted (`projects.role_in_use`) |
 | `cardinality` | `one`, `many`, optional | `one`: at most one party of the role per project (filled or not). Missing means many |
 | `minimum` | integer, optional | filled parties of the role every project needs. Missing means none. It applies to every project of the tenant, so a tenant role with a minimum makes every project name someone in it |
 
@@ -137,7 +137,8 @@ with access gets a group `role-<role id>` in a project once someone fills it the
 A party lies in the project room. The manager creates, writes and deletes parties (profile
 `manager`), administrators of projects in every project (profile `admin`), the archived one
 included. Naming someone in a role with access needs the right to grant at the project; a filled
-party of a role with access is emptied (`who` unlinked) before it is deleted, in the same order.
+party of a role with access is emptied (`who` unlinked) before it is deleted or moved to another
+project, in the same order. The manager hands the project over with `handOverProject`.
 How access follows the parties is in [hooks.md](hooks.md#parties).
 
 ## Named filters

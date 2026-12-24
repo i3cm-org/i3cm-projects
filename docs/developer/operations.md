@@ -44,7 +44,7 @@ linking a step that already has its rooms to another project by a plain order ad
 
 The operations that make or end memberships, assignments or the block through the module's
 account run only on a person's own request (`humanOnly`): `createProject`, `addStep`, `moveStep`,
-`removeStep`, `archiveProject`, `reopenProject` and `repairAccess`. The kernel refuses these
+`removeStep`, `archiveProject`, `reopenProject`, `handOverProject` and `repairAccess`. The kernel refuses these
 operations for agents and drones (`operation.human_only`). This closes only the operations: a plain
 order that sets off `settleAccess` still grants through the module's account, see
 [decision 0013](../decisions/0013-granting-operations-only-on-a-persons-request.md).
@@ -117,13 +117,16 @@ rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked
 | `cancelProject` | `project`; optional `reason` | as `holdProject` | attaches `Cancelled` and ends a hold; refused for an archived project | `project`, `states`, `changed` |
 | `archiveProject` | `project`; optional `reason` | as `holdProject` | attaches `Archived`; `settleAccess` sets the block and hangs the project room below `projects/archive` | `project`, `states`, `changed` |
 | `reopenProject` | `project` | as `holdProject` | takes an archived project out of the archive, see [below](#reopenproject) | `project`, `states`, `changed`, `reopened` |
+| `handOverProject` | `project`, `to` (an account or group the caller reads) | membership in the project's group `manager` (also through groups) or `projects:admin`, also while the project is archived | the manager party names `to` instead (relinked as the module's account, in one order; created where the project has none); the deprecated `projectManager` is unlinked and the party's default mark ends. Refused with `projects.party_needs_account` for anything but an account or group | `project`, `manager`, `party` |
 | `projectState` | `project` | read on the project | data source: computes `progress()` and `state()`, see [below](#projectstate) | `project`, `progress`, `state`, `states`, `needsRepair` |
 | `repairAccess` | optional `project`, `cursor`, `count` | `projects:admin` without a mask at `projects` or a room above it, or at the project's room or a room above it (without `project`: at `projects` or above) | reconciles a project's rooms, groups, memberships, assignments and placements in full, in sections, or only counts; without `project` counts across the tenant, see [below](#repairaccess) | `done`, `cursor`, `created`, `ended`, `moved`, `duplicateGroups`, `duplicateGroupIds`, `keptGroupIds`, `decoyGroups`, `strandedItems`, `orphanRooms`, `failed`, `failedItems` |
 
 All of these are **built**. `createProject` names at most 10 members in its own order, so that the
 order stays small; further members are added as parties afterwards (`projects.bad_params`
-otherwise). There is no operation for parties: the manager and administrators of projects create,
-change and delete them directly ([types.md](types.md#parties-and-roles)).
+otherwise); the caller must read every account or group it names (`projects.bad_params`
+otherwise). Apart from `handOverProject` there is no operation for parties: the manager and
+administrators of projects create, change and delete them directly
+([types.md](types.md#parties-and-roles)).
 
 `settleAccess`, `settleAttachments`, `checkPlan`, `guardPlan`, `guardState`,
 `guardDelete` and `upgradeAccess` are declared as operations too, because hooks call them. They are hook-only:
@@ -485,8 +488,8 @@ Every error carries a `hint` in English with the next step.
 | `projects.manager_count` | 409 | a project does not have exactly one manager, filled, on the end state of the order; `params.managers`, `params.parties` |
 | `projects.role_cardinality` | 409 | more than one party of a role with cardinality `one` in a project |
 | `projects.role_minimum` | 409 | fewer filled parties of a role than its `minimum`; `params.filled`, `params.minimum` |
-| `projects.party_filled` | 409 | a delete of a party that still names someone in a role with access: unlink `who` first, in the same order |
-| `projects.role_in_use` | 409 | the access of a role changed while a party has the role |
+| `projects.party_filled` | 409 | a delete of a party that still names someone in a role with access, or such a party unlinked from its project or linked to another one: unlink `who` first, in the same order |
+| `projects.role_in_use` | 409 | the access of a role changed, or the role deleted, while a party has the role |
 | `projects.module_role` | 409 | the key, access, cardinality or minimum of one of the module's roles changed, or such a role deleted, by anyone but the module's account |
 | `projects.use_operation` | 409 | a plain delete of a step while its group `lead` exists; `params.operation` names `projects:removeStep` |
 | `projects.schedule_violated` | 422 | a schedule rule is broken; `params` name the `step`, the `rule` (`order`, `milestone`, `progress`, `project`, `dependency`) and, for a dependency, `dependency` and `earliestStart` |

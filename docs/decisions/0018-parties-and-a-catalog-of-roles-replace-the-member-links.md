@@ -32,14 +32,22 @@ add its own. Durable assignments of this kind are objects with references, not a
    filled; the cardinality and minimum of every role; an account or group where access is given.
    A change of the manager is one order, and the state between does not count.
 6. Whoever creates a project without naming a manager becomes its manager, as a party marked
-   `byDefault`; a manager party added later replaces it. A hook cannot see the rest of its order,
-   so the party is made at once and taken back when the order names another manager.
+   `byDefault`; a manager party added later replaces it. An after hook cannot see the rest of its
+   order, so the party is made at once and taken back when the order names another manager. A
+   transaction hook sees the whole order, but it only reads (`module.read_only`) and so cannot add
+   the party; the after hook stays until module code can answer the end state with a write in the
+   same order.
 7. `projectManager` and `projectMembers` stay as deprecated references until every project is
    converted; until then they count as parties of the manager and member roles when the module
    reads who takes part.
-8. A filled party of a role with access is emptied (`who` unlinked) before it is deleted, in the
-   same order: unlinking ends the membership at once, while a delete runs no hook that still sees
-   the party's references.
+8. A filled party of a role with access is emptied (`who` unlinked) before it is deleted or moved
+   to another project, in the same order: unlinking ends the membership at once, while a delete
+   runs no hook that still sees the party's references. Once the kernel hands the old references
+   to the delete hook, this rule can go.
+9. The manager hands the project over through the operation `handOverProject`, which checks the
+   caller and relinks `who` of the manager party as the module's account. By a plain order the
+   manager would lose the right to name the next one the moment it unlinks itself; an operation
+   that checks first and then writes keeps the party, its history and one clear way.
 
 ## Alternatives considered
 
@@ -47,6 +55,9 @@ add its own. Durable assignments of this kind are objects with references, not a
   project are to be granted per role, which needs a group per role.
 - **The creator as manager only at the end of the order:** the transaction hook that sees the end
   state may not write.
+- **Handing over by a link that replaces `who`:** the kernel does not replace the single target of
+  an end on a link, and linking the next manager before unlinking oneself leaves two names on the
+  party between, which the module reads as one.
 - **Refusing new links at the deprecated references:** stricter, but it breaks clients of earlier
   builds for no gain while the references still count.
 

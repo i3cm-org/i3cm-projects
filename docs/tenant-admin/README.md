@@ -74,7 +74,8 @@ tenant's own roles there, each with a key with a namespace (`tenant:surveyor`), 
 access (`none`, `read`, `write`), optionally a cardinality (`one`) and a minimum of filled parties
 every project needs. A role with access needs an account or a group to fill it; a person or
 company without an account takes a role without access. The access of a role is fixed once a
-party has it; add a new role instead. The module's own roles keep their rules; only their label
+party has it, and a role parties have is not deleted; add a new role instead. The manager hands a
+project over with the operation `handOverProject`. The module's own roles keep their rules; only their label
 may change. Projects of earlier builds keep the deprecated links `projectManager` and
 `projectMembers`; they count as parties until the project is converted.
 

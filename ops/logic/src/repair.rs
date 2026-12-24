@@ -1603,6 +1603,10 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !check_cursor(sys.as_ref(), project, &pos)? {
         return Err(bad_cursor());
     }
+    // a tenant that runs this build without its setup gets the module's roles here, once
+    if !count && cursor.is_none() {
+        parties::ensure_roles(sys.as_ref())?;
+    }
     let mut rec = Rec::new(sys.as_ref(), count);
     let next = reconcile_project(&mut rec, project, pos, false, false)?;
     let mut out = answer(&rec, &REPAIR_KEYS);

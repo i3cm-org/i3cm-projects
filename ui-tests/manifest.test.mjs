@@ -93,7 +93,7 @@ test("hook handlers are hook-only and each has a hook; requests reach only the o
 
 test("operations that grant through the module account run only on a person's own request", () => {
   // they make or end memberships, assignments or the block (directly or through the hooks they set off)
-  const granting = ["createProject", "addStep", "moveStep", "removeStep", "archiveProject", "reopenProject", "repairAccess"];
+  const granting = ["createProject", "addStep", "moveStep", "removeStep", "archiveProject", "reopenProject", "handOverProject", "repairAccess"];
   for (const o of operations) {
     assert.equal(o.humanOnly === true, granting.includes(o.name), `${o.name}: humanOnly`);
     if (o.humanOnly) assert.ok(!o.hookOnly, `${o.name}: humanOnly and hookOnly`);
@@ -125,6 +125,8 @@ test("parties: settleAccess follows every end of a party, checkParties runs once
   assert.ok(check.on.includes("part"), "checkParties must see a changed party as a part of its project");
   assert.ok(hooks.some((h) => h.op === "guardDelete" && h.type === "projects:Party" && h.on === "delete" && h.phase === "before"));
   assert.ok(hooks.some((h) => h.op === "guardRole" && h.type === "projects:RoleKind" && h.on === "update"));
+  assert.ok(hooks.some((h) => h.op === "checkParties" && h.type === "projects:Party" && h.phase === "transaction"), "checkParties on parties");
+  for (const on of ["link", "unlink"]) assert.ok(hooks.some((h) => h.op === "guardParty" && h.on === on && h.end === "partyProject" && h.phase === "before"), `guardParty ${on}`);
   assert.ok(hooks.some((h) => h.on === "activate" && h.op === "setupRoles"));
   // only the manager, administrators and the module account create or delete parties
   for (const p of profiles) for (const r of grants(p)) {

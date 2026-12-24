@@ -133,6 +133,8 @@ export const placements = [
  * - archiveProject, holdProject, resumeProject, cancelProject, reopenProject change a project's
  *   state: they attach or take off Archived, OnHold or Cancelled as the module's account after
  *   checking that the caller manages the project or administers projects (also while archived).
+ * - handOverProject: the project's manager or an administrator of projects names the next manager;
+ *   the module's account relinks `who` of the manager party in one order.
  * - setupRoles (lifecycle activate; upgradeAccess does it too): puts the module's roles
  *   projects:manager, projects:member and projects:contributor into the catalog, by key, once.
  * - projectState (data source): progress() and state() of a project, computed from its steps and
@@ -147,7 +149,9 @@ export const placements = [
  *   later replaces. A party linked or unlinked brings the group of its role in step with the
  *   project's parties of that role; naming someone in a role with access needs the right to grant
  *   at the project (its manager, an administrator of projects).
- * - checkParties (phase transaction): exactly one manager, the cardinality and minimum of every
+ * - guardParty (phase before): a party that names someone in a role with access does not leave
+ *   its project or move to another one.
+ * - checkParties (phase transaction, on projects and on parties): exactly one manager, the cardinality and minimum of every
  *   role, and an account or group at every filled party of a role with access.
  * - guardRole (phase before): the access of a role is fixed once a party has it; the module's own
  *   roles are changed and deleted by the module's account only.
@@ -180,6 +184,7 @@ export const operations: OperationDef[] = [
   { name: "resumeProject", impersonates: ["system"] },
   { name: "cancelProject", impersonates: ["system"] },
   { name: "reopenProject", impersonates: ["system"], humanOnly: true },
+  { name: "handOverProject", impersonates: ["system"], humanOnly: true },
   { name: "projectState", dataSource: true },
   { name: "repairAccess", impersonates: ["system"], humanOnly: true },
   { name: "settleAccess", impersonates: ["system"], hookOnly: true },
@@ -190,6 +195,7 @@ export const operations: OperationDef[] = [
   { name: "guardDelete", impersonates: ["system"], hookOnly: true },
   { name: "checkParties", hookOnly: true },
   { name: "guardRole", impersonates: ["system"], hookOnly: true },
+  { name: "guardParty", impersonates: ["system"], hookOnly: true },
   { name: "setupRoles", impersonates: ["system"], hookOnly: true },
   { name: "upgradeAccess", impersonates: ["system"], hookOnly: true },
 ];
@@ -217,6 +223,8 @@ export const hooks: HookDef[] = [
   { type: "projects:Project", on: "delete", phase: "before", op: "guardDelete" },
   { type: "projects:Step", on: "delete", phase: "before", op: "guardDelete" },
   { type: "projects:Party", on: "delete", phase: "before", op: "guardDelete" },
+  { type: "projects:Party", on: "link", end: "partyProject", phase: "before", op: "guardParty" },
+  { type: "projects:Party", on: "unlink", end: "partyProject", phase: "before", op: "guardParty" },
   { type: "projects:RoleKind", on: "update", phase: "before", op: "guardRole" },
   { type: "projects:RoleKind", on: "delete", phase: "before", op: "guardRole" },
   { type: "projects:Step", on: "link", end: "stepProject", phase: "before", op: "guardPlan" },
@@ -228,6 +236,7 @@ export const hooks: HookDef[] = [
   { type: "projects:Step", phase: "transaction", on: ["create", "attach", "update", "link", "unlink", "part"], op: "checkPlan" },
   { type: "projects:Dependency", phase: "transaction", on: ["create", "attach", "update", "link", "unlink"], op: "checkPlan" },
   { type: "projects:Project", phase: "transaction", on: ["create", "link", "unlink", "part"], op: "checkParties" },
+  { type: "projects:Party", phase: "transaction", on: ["create", "update", "link", "unlink", "delete"], op: "checkParties" },
   { type: "projects:Project", on: "create", phase: "before", op: "guardState" },
   { type: "projects:Project", on: "update", phase: "before", op: "guardState" },
   { type: "projects:OnHold", on: "create", phase: "before", op: "guardState" },

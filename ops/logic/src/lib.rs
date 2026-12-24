@@ -36,8 +36,8 @@ mod tests;
 use access::{ACCESS_TYPES, LEAD, PARTICIPANTS, own_rooms};
 pub use access::{guard_delete, settle_access};
 pub use parties::{
-    KEY_CONTRIBUTOR, KEY_MANAGER, KEY_MEMBER, PARTY, ROLE_KIND, check_parties, guard_role,
-    setup_roles,
+    KEY_CONTRIBUTOR, KEY_MANAGER, KEY_MEMBER, PARTY, ROLE_KIND, check_parties, guard_party,
+    guard_role, hand_over_project, setup_roles,
 };
 pub use remove::{READ_BUDGET, remove_step};
 pub use repair::{BUDGET, repair_access, upgrade_access};
@@ -204,6 +204,8 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "guardState" => guard_state(host, params),
         "checkParties" => check_parties(host, params),
         "guardRole" => guard_role(host, params),
+        "guardParty" => guard_party(host, params),
+        "handOverProject" => hand_over_project(host, params),
         "setupRoles" => setup_roles(host, params),
         other => Err(error(
             "projects.unknown_operation",
@@ -670,6 +672,16 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
                 "leadMayHandOver",
                 "give true to let a step's lead hand the step over, or false",
             ));
+        }
+    }
+    // the caller names only accounts and groups it reads; the module's account writes the parties
+    for (param, id) in manager
+        .iter()
+        .map(|m| ("projectManager", m))
+        .chain(members.iter().map(|m| ("projectMembers", m)))
+    {
+        if get_live(host, id)?.is_none() {
+            return Err(bad_params(param, "name accounts or groups you can read"));
         }
     }
     let p = local("project", "new");

@@ -117,14 +117,8 @@ pub(crate) fn module_role(sys: &dyn Host, key: &str) -> Result<String, String> {
 
 /// Lifecycle hook `setupRoles` (activate): the module's roles in the catalog.
 pub fn setup_roles(host: &dyn Host, _params: &Value) -> Result<Value, String> {
-    let boxed;
-    let sys: &dyn Host = if host.me() == CARRIER {
-        host
-    } else {
-        boxed = host.system()?;
-        boxed.as_ref()
-    };
-    let created = ensure_roles(sys)?;
+    let sys = host.system()?;
+    let created = ensure_roles(sys.as_ref())?;
     Ok(json!({ "created": created }))
 }
 
@@ -221,7 +215,10 @@ pub(crate) fn settle_role(sys: &dyn Host, project: &str, role: &Role) -> Result<
         vec![]
     };
     let group = match find_group(sys, project, &name)? {
-        Some(g) => g,
+        Some(g) => {
+            settle_profile(sys, &g, role, &room, &read)?;
+            g
+        }
         None if want.is_empty() => return Ok(()),
         None => {
             let (g, fresh) = ensure_group(sys, project, &name, &room)?;
@@ -254,6 +251,92 @@ pub(crate) fn settle_role(sys: &dyn Host, project: &str, role: &Role) -> Result<
         if !current.iter().any(|(_, m)| m == w) {
             sys.order(&Value::Array(membership_ops(&group, w, &room)))?;
         }
+    }
+    Ok(())
+}
+
+/// The profiles of an existing role group: the one of its role (`role_profile`) at the project room
+/// and `attachedReader` at the read room are there; another of the role profiles at the project
+/// room ends.
+fn settle_profile(
+    sys: &dyn Host,
+    group: &str,
+    role: &Role,
+    room: &str,
+    read: &str,
+) -> Result<(), String> {
+    let want = role_profile(role);
+    for o in missing_assignments(
+        sys,
+        &[
+            (want, room, group, false),
+            (PROFILE_ATTACHED_READER, read, group, false),
+        ],
+    )? {
+        sys.order(&o)?;
+    }
+    let wrong: Vec<Value> = access::assignments(sys, group)?
+        .into_iter()
+        .filter(|(_, p, r)| {
+            r == room
+                && p != want
+                && [PROFILE_MANAGER, PROFILE_MEMBER, PROFILE_CONTRIBUTOR].contains(&p.as_str())
+        })
+        .map(|(a, _, _)| json!({ "op": "delete", "id": a }))
+        .collect();
+    if !wrong.is_empty() {
+        sys.order(&Value::Array(wrong))?;
+    }
+    Ok(())
+}
+
+/// The roles whose groups a project has or should have: the manager and member roles, the role of
+/// every party, and the role of every group of the project that is a member of its
+/// `participants` (`manager`, `members`, `contributors`, `role-<id>`).
+fn project_roles(sys: &dyn Host, project: &str) -> Result<Vec<Role>, String> {
+    let mut ids: Vec<String> = vec![];
+    let mut push = |id: Option<String>| {
+        if let Some(id) = id
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    };
+    push(find_role(sys, KEY_MANAGER)?);
+    push(find_role(sys, KEY_MEMBER)?);
+    for (_, r, _) in parties(sys, project)? {
+        push(r);
+    }
+    if let Some(participants) = find_group(sys, project, PARTICIPANTS)? {
+        let prefix = format!("projects:{project}:");
+        for (_, g) in memberships(sys, &participants)? {
+            let Some(name) =
+                get_live(sys, &g)?.and_then(|v| attr_str(&v, GROUP, "name").map(String::from))
+            else {
+                continue;
+            };
+            let Some(part) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            match part {
+                CONTRIBUTORS => push(find_role(sys, KEY_CONTRIBUTOR)?),
+                _ => push(part.strip_prefix("role-").map(String::from)),
+            }
+        }
+    }
+    let mut out = vec![];
+    for id in ids {
+        if let Some(role) = read_role(sys, &id)? {
+            out.push(role);
+        }
+    }
+    Ok(out)
+}
+
+/// The groups of every role of the project (`project_roles`) brought in step.
+pub(crate) fn settle_project_roles(sys: &dyn Host, project: &str) -> Result<(), String> {
+    for role in project_roles(sys, project)? {
+        settle_role(sys, project, &role)?;
     }
     Ok(())
 }
@@ -360,6 +443,14 @@ pub(crate) fn settle_party(
         "role" => add(project.as_ref(), Some(&other)),
         _ => {}
     }
+    // a link at `role` may replace the old role without an unlink: every role group of the
+    // project is brought in step, so the old one loses whom the party named
+    if end == "role"
+        && on == "link"
+        && let Some(p) = &project
+    {
+        return settle_project_roles(sys, p);
+    }
     for (p, r) in touched {
         if let Some(role) = read_role(sys, &r)? {
             settle_role(sys, &p, &role)?;
@@ -429,7 +520,15 @@ pub(crate) fn check_project_parties(
     required: &[String],
 ) -> Result<(), String> {
     let rows = parties(sys, project)?;
-    let manager = module_role(sys, KEY_MANAGER)?;
+    // a transaction hook only reads: without the role in the catalog (a tenant that has not run
+    // the module's setup since), only the deprecated end names the manager
+    let Some(manager) = find_role(sys, KEY_MANAGER)? else {
+        let named = all_ends(sys, project, "projectManager")?;
+        if named.len() != 1 {
+            return Err(manager_count(project, named.len(), named.len()));
+        }
+        return Ok(());
+    };
     let mut roles: Vec<String> = vec![manager.clone()];
     for r in required
         .iter()
@@ -470,12 +569,7 @@ pub(crate) fn check_project_parties(
             }
         }
         if r == manager && (count != 1 || filled.len() != 1) {
-            return Err(error(
-                "projects.manager_count",
-                "a project has exactly one manager",
-                json!({ "project": project, "managers": filled.len(), "parties": count }),
-                "change the manager in one order: unlink who of the old manager party, delete it and add the new one",
-            ));
+            return Err(manager_count(project, filled.len(), count));
         }
         if role.one && count > 1 {
             return Err(error(
@@ -497,8 +591,19 @@ pub(crate) fn check_project_parties(
     Ok(())
 }
 
+fn manager_count(project: &str, managers: usize, parties: usize) -> String {
+    error(
+        "projects.manager_count",
+        "a project has exactly one manager",
+        json!({ "project": project, "managers": managers, "parties": parties }),
+        "hand the project over with handOverProject, or change the manager in one order: link who of the manager party to the new manager and unlink the old one",
+    )
+}
+
 /// Hook `checkParties` (phase `transaction`, as the module's first carrier): the parties of every
-/// project the order created, linked or changed a part of, on the end state.
+/// project the order created, linked or changed a party of, on the end state. Called for
+/// `projects:Project` (the project) and for `projects:Party` (the project of each live party; a
+/// deleted party reaches its project as `part`).
 pub fn check_parties(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let list = params["changed"].as_array().ok_or_else(|| {
         bad_params(
@@ -506,7 +611,8 @@ pub fn check_parties(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "transaction hooks are called by the kernel with the changed objects",
         )
     })?;
-    let required = required_roles(host)?;
+    let of_parties = params["type"].as_str() == Some(PARTY);
+    let mut projects: Vec<String> = vec![];
     for c in list {
         if c["deleted"] == true {
             continue;
@@ -514,8 +620,24 @@ pub fn check_parties(host: &dyn Host, params: &Value) -> Result<Value, String> {
         let Some(id) = c["id"].as_str() else {
             continue;
         };
-        if get_live(host, id)?.is_some() {
-            check_project_parties(host, id, &required)?;
+        let project = if of_parties {
+            get_live(host, id)?.and_then(|v| one_ref(&v, "partyProject"))
+        } else {
+            Some(id.to_string())
+        };
+        if let Some(p) = project
+            && !projects.contains(&p)
+        {
+            projects.push(p);
+        }
+    }
+    if projects.is_empty() {
+        return Ok(json!({}));
+    }
+    let required = required_roles(host)?;
+    for p in projects {
+        if get_live(host, &p)?.is_some() {
+            check_project_parties(host, &p, &required)?;
         }
     }
     Ok(json!({}))
@@ -555,13 +677,47 @@ pub fn guard_role(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "change the label only, or add a role of your own",
         ));
     }
-    if on == "update" && changes("access") && !all_ends(sys.as_ref(), id, "roleParties")?.is_empty()
-    {
+    let in_use = !all_ends(sys.as_ref(), id, "roleParties")?.is_empty();
+    if on == "update" && changes("access") && in_use {
         return Err(error(
             "projects.role_in_use",
             "the access of a role is fixed once a party has it",
             json!({ "id": id, "key": key }),
             "add a new role with the other access and move the parties to it",
+        ));
+    }
+    if on == "delete" && in_use {
+        return Err(error(
+            "projects.role_in_use",
+            "a role that parties have is not deleted",
+            json!({ "id": id, "key": key }),
+            "give the parties another role, or delete them, first",
+        ));
+    }
+    Ok(json!({}))
+}
+
+/// Hook `guardParty` (phase `before`, a link or unlink at `partyProject` of a party): a party that
+/// names someone in a role with access does not leave its project, nor move to another one
+/// (`projects.party_filled`); unlink `who` first. Linking a party to its first project is free.
+pub fn guard_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = hook_id(params)?;
+    let sys = host.system()?;
+    let Some(v) = get_live(sys.as_ref(), id)? else {
+        return Ok(json!({}));
+    };
+    if params["on"] == "link" && one_ref(&v, "partyProject").is_none() {
+        return Ok(json!({}));
+    }
+    let (Some(r), Some(who)) = (one_ref(&v, "role"), one_ref(&v, "who")) else {
+        return Ok(json!({}));
+    };
+    if read_role(sys.as_ref(), &r)?.is_some_and(|role| role.gives_access()) {
+        return Err(error(
+            "projects.party_filled",
+            "a party that gives access stays in its project",
+            json!({ "id": id, "who": who }),
+            "unlink who of the party first, in the same order, or add a new party in the other project",
         ));
     }
     Ok(json!({}))
@@ -585,4 +741,86 @@ pub(crate) fn guard_party_delete(sys: &dyn Host, id: &str) -> Result<(), String>
         ));
     }
     Ok(())
+}
+
+/// `handOverProject`: `project`, `to` (an account or group the caller reads). The project's
+/// manager or an administrator of projects hands the project over: as the module's account, in one
+/// order, the manager party names `to` instead (its `who` unlinked and linked again, so the party
+/// and its history stay), or gets created where the project has none; the deprecated
+/// `projectManager` is unlinked. The default mark of the party ends. Works on an archived project
+/// too. Returns `{project, manager, party}`.
+pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let project = param_str(params, "project")
+        .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
+    let to = param_str(params, "to").ok_or_else(|| {
+        bad_params(
+            "to",
+            "give the account or group that takes the project over",
+        )
+    })?;
+    get_kind(host, project, PROJECT, "project")?;
+    if get_live(host, to)?.is_none() {
+        return Err(bad_params("to", "name an account or group you can read"));
+    }
+    let sys = host.system()?;
+    let sys = sys.as_ref();
+    if !access::manager_or_admin(sys, &host.me(), project)? {
+        return Err(error(
+            "projects.not_permitted",
+            "only the project's manager or an administrator of projects hands it over",
+            json!({ "id": project, "art": "handOver" }),
+            "ask the project's manager or an administrator of projects",
+        ));
+    }
+    if !get_live(sys, to)?.is_some_and(|v| is_carrier(&v)) {
+        return Err(error(
+            "projects.party_needs_account",
+            "a role with access is filled by an account or a group",
+            json!({ "project": project, "who": to }),
+            "name an account or a group",
+        ));
+    }
+    let role = module_role(sys, KEY_MANAGER)?;
+    let mut ops = vec![];
+    let party = match parties(sys, project)?
+        .into_iter()
+        .find(|(_, r, _)| r.as_deref() == Some(role.as_str()))
+    {
+        Some((id, _, who)) => {
+            if who.as_deref() != Some(to) {
+                if let Some(w) = who {
+                    ops.push(json!({ "op": "unlink", "id": id, "end": "who", "target": w }));
+                }
+                ops.push(json!({ "op": "link", "reference": "projects:Party.who", "from": id, "to": to }));
+            }
+            ops.push(
+                json!({ "op": "update", "id": id, "types": { PARTY: { "byDefault": null } } }),
+            );
+            id
+        }
+        None => {
+            let room = get_live(sys, project)?
+                .and_then(|p| one_ref(&p, "room"))
+                .ok_or_else(|| access::group_missing(project))?;
+            let x = local("party", project);
+            ops.push(json!({ "op": "create", "ref": x, "room": room, "types": { PARTY: {} } }));
+            ops.push(json!({ "op": "link", "reference": "projects:Party.partyProject", "from": x, "to": project }));
+            ops.push(
+                json!({ "op": "link", "reference": "projects:Party.role", "from": x, "to": role }),
+            );
+            ops.push(
+                json!({ "op": "link", "reference": "projects:Party.who", "from": x, "to": to }),
+            );
+            x
+        }
+    };
+    for w in all_ends(sys, project, "projectManager")? {
+        ops.push(json!({ "op": "unlink", "id": project, "end": "projectManager", "target": w }));
+    }
+    let out = sys.order(&Value::Array(ops))?;
+    let party = out[party.as_str()]
+        .as_str()
+        .map(String::from)
+        .unwrap_or(party);
+    Ok(json!({ "project": project, "manager": to, "party": party }))
 }

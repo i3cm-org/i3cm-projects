@@ -41,7 +41,7 @@ and the kernel log for that order.
 
 ## Priority checks
 
-These four feed open questions about the kernel. Run them first.
+These feed open questions about the kernel. Run them first, C89 (below) before all of them.
 
 ### R1. Write budget, weights and the kernel's section cap
 
@@ -449,7 +449,7 @@ These need a kernel with transaction hooks.
   `holdProject`); the browser's network log shows one `projectState` request per load.
 - C81. After activating the module, `projects/roles` holds `projects:manager`, `projects:member` and
   `projects:contributor` once; activating or upgrading again adds none. The catalog accepts
-  `@unique` on `RoleKind.key` (a second role with the same key → `integrity.not_unique`).
+  `@unique` on `RoleKind.key` (a second role with the same key → `value.not_unique`).
 - C82. `planner` creates a project by plain order in `projects`, naming no manager → in the same
   order a party in `projects:manager` with `who = planner` and `byDefault = true`; `planner` is
   in the group `manager`. `createProject` with `projectManager = second` by `admin` → one manager
@@ -461,19 +461,28 @@ These need a kernel with transaction hooks.
 - C84. `owner` adds a party in `projects:contributor` for `mem` → group `contributors` in the project
   room with `contributor` and `attachedReader`, a member of `participants`; `mem` creates a
   document in the project room; once P is archived, `mem` no longer writes there.
-- C85. Two manager parties at the end of an order → `projects.manager_count`; the change of the
+- C85. Two manager parties at the end of an order → `projects.manager_count`; `admin` changes the
   manager as one order (unlink `who` of the old party, delete it, add the new one) → works, and
-  the old manager loses the group `manager` when the order ends. Deleting a filled party directly
-  → `projects.party_filled`.
+  the old manager loses the group `manager` when the order ends. Deleting a filled party directly,
+  or unlinking it from P → `projects.party_filled`.
 - C86. A change of a party gives P a new version (kind `part`), and `checkParties` runs once per
   order with P in `changed`; a party of P is read by everyone who reads P and written only by whom
   writes P or holds `projects:Party` rights at its room.
-- C87. Rights an after hook grants within an order (the creator's default manager party and its
-  assignments) count for the creator's later operations in the same order: `planner` creates P and
-  then, in the same order, a party in P's project room (`sameRoomsAs: P`) → works, or the kernel
-  answers which right is missing.
+- C87. Rights an after hook grants within an order count for the later operations of the same
+  order (the kernel keeps no cache): `planner` creates P and then, in the same order, a party in
+  P's project room (`sameRoomsAs: P`) → works. A refusal here is a fault of the kernel; report it
+  with the order.
 - C88. `admin` changes the access of a tenant role a party has → `projects.role_in_use`; changes
-  the label of `projects:member` → works, its access → `projects.module_role`.
+  the label of `projects:member` → works, its access → `projects.module_role`; deletes a tenant role
+  a party has → `projects.role_in_use`.
+- C89. (Run first.) The module tells accounts and groups from other objects by the types `get`
+  shows: a party in `projects:member` naming a person account, an agent account, a group and a
+  `base:Person` → the first three pass `checkParties`, the person is refused with
+  `projects.party_needs_account`. If an account is refused, note the types `get` shows for it.
+- C90. `owner` hands P over to `second` with `handOverProject` → the same manager party now names
+  `second`, `second` is in `manager` and `owner` is not once the order ends; `owner` calls it
+  again → `projects.not_permitted`. On archived P the same works. `mem` calls it →
+  `projects.not_permitted`.
 
 ### Package and user interface
 

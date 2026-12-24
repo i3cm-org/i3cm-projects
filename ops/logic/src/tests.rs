@@ -885,10 +885,21 @@ impl Handle<'_> {
 
     /// `guardDelete` before deleting a project or step; `guardState` before attaching or taking
     /// off a state type or `NeedsRepair`, and before creating an object with one.
-    fn before_hook(&self, op: &Value) -> Option<(&'static str, Value)> {
+    fn before_hook(
+        &self,
+        op: &Value,
+        created: &Map<String, Value>,
+    ) -> Option<(&'static str, Value)> {
         if !self.hooks_on() {
             return None;
         }
+        let local = |x: &str| {
+            created
+                .get(x)
+                .and_then(Value::as_str)
+                .unwrap_or(x)
+                .to_string()
+        };
         let guarded = |t: &str| STATE_TYPES_ALL.contains(&t);
         match op["op"].as_str()? {
             "delete" => {
@@ -929,6 +940,14 @@ impl Handle<'_> {
                     json!({ "phase": "before", "on": "create", "type": t, "op": op }),
                 ))
             }
+            "link" if op["reference"] == "projects:Party.partyProject" => Some((
+                "guardParty",
+                json!({ "phase": "before", "on": "link", "type": PARTY, "id": local(op["from"].as_str()?), "end": "partyProject", "other": local(op["to"].as_str()?) }),
+            )),
+            "unlink" if op["end"] == "partyProject" => Some((
+                "guardParty",
+                json!({ "phase": "before", "on": "unlink", "type": PARTY, "id": op["id"], "end": "partyProject", "other": op["target"] }),
+            )),
             "update" if op["types"].get(ROLE_KIND).is_some() => Some((
                 "guardRole",
                 json!({ "phase": "before", "on": "update", "type": ROLE_KIND, "id": op["id"], "op": op }),
@@ -1130,7 +1149,7 @@ impl Host for Handle<'_> {
             {
                 return Err(kernel_error("store.refused", json!({ "id": op["id"] })));
             }
-            if let Some((hook, p)) = self.before_hook(op) {
+            if let Some((hook, p)) = self.before_hook(op, &created) {
                 self.run_hook(hook, p)?;
             }
             self.apply(op, &mut created)?;
@@ -6152,6 +6171,8 @@ fn manager_change_is_delete_old_create_new_in_one_order() {
         .order(&json!([{ "op": "delete", "id": old }]))
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.party_filled");
+    // an administrator changes the manager in one order: empty and delete the old party, add a new one
+    f.admin();
     let manager = role_of(&f, KEY_MANAGER);
     let mut ops = vec![
         json!({ "op": "unlink", "id": old, "end": "who", "target": "me" }),
@@ -6168,8 +6189,198 @@ fn manager_change_is_delete_old_create_new_in_one_order() {
     assert_eq!(f.members(&f.find(&p, "manager").unwrap()), vec!["lee"]);
     let caller = f.caller();
     let sys = caller.system().unwrap();
-    assert!(!access::manages(sys.as_ref(), "me", &p).unwrap());
     assert!(access::manages(sys.as_ref(), "lee", &p).unwrap());
+    assert!(
+        f.refs(&p, "parties")
+            .iter()
+            .all(|x| f.refs(x, "who") != vec!["me".to_string()])
+    );
+}
+
+#[test]
+fn the_manager_hands_the_project_over_with_hand_over_project() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    // the default party of the creator is kept, its who relinked and its default mark ended
+    let x = f
+        .refs(&p, "parties")
+        .into_iter()
+        .find(|x| f.attr(x, PARTY, "byDefault") == json!(true))
+        .unwrap();
+    // a member may not hand over
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = op(&f, "handOverProject", json!({ "project": p, "to": "ann" })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    f.state.borrow_mut().caller_as = None;
+    // only to an account or group
+    f.put("pat", obj("base:Person", "room-root", json!({})));
+    let e = op(&f, "handOverProject", json!({ "project": p, "to": "pat" })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.party_needs_account");
+    let out = op(&f, "handOverProject", json!({ "project": p, "to": "lee" })).unwrap();
+    assert_eq!(out["party"], json!(x));
+    assert_eq!(f.refs(&x, "who"), vec!["lee"]);
+    assert_eq!(f.attr(&x, PARTY, "byDefault"), Value::Null);
+    assert_eq!(f.members(&f.find(&p, "manager").unwrap()), vec!["lee"]);
+    check_parties_of(&f, &p).unwrap();
+    // the old manager no longer may
+    let e = op(&f, "handOverProject", json!({ "project": p, "to": "me" })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    // a project of an earlier build: a manager party replaces the deprecated link
+    let f = Fake::new();
+    let (p, _) = built_legacy(&f);
+    op(&f, "handOverProject", json!({ "project": p, "to": "lee" })).unwrap();
+    assert!(f.refs(&p, "projectManager").is_empty());
+    assert_eq!(
+        party_list(&f, &p),
+        vec![(KEY_MANAGER.to_string(), Some("lee".to_string()))]
+    );
+    assert_eq!(f.members(&f.find(&p, "manager").unwrap()), vec!["lee"]);
+    check_parties_of(&f, &p).unwrap();
+}
+
+#[test]
+fn a_link_that_replaces_the_role_moves_the_membership() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let contributor = role_of(&f, KEY_CONTRIBUTOR);
+    let member = role_of(&f, KEY_MEMBER);
+    f.caller()
+        .order(&party(&f, &p, &contributor, Some("lee")))
+        .unwrap();
+    let contributors = f.find(&p, "contributors").unwrap();
+    assert_eq!(f.members(&contributors), vec!["lee"]);
+    let x = party_id(&f, &p, KEY_CONTRIBUTOR, "lee");
+    // the kernel replaces the single target without an unlink hook
+    relink(&f, &x, "projects:Party.role", &member);
+    dispatch(
+        &f.caller(),
+        "settleAccess",
+        &json!({ "phase": "after", "on": "link", "type": PARTY, "id": x, "end": "role", "other": member }),
+    )
+    .unwrap();
+    assert!(f.members(&contributors).is_empty());
+    assert_eq!(
+        f.members(&f.find(&p, "members").unwrap()),
+        vec!["ann", "lee"]
+    );
+}
+
+#[test]
+fn a_filled_party_does_not_move_to_another_project() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let (q, _) = built(&f);
+    let x = party_id(&f, &p, KEY_MEMBER, "ann");
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "unlink", "id": x, "end": "partyProject", "target": p }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.party_filled");
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "link", "reference": "projects:Party.partyProject", "from": x, "to": q }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.party_filled");
+    // emptied first, it moves
+    let caller = f.caller();
+    caller
+        .order(&json!([
+            { "op": "unlink", "id": x, "end": "who", "target": "ann" },
+            { "op": "unlink", "id": x, "end": "partyProject", "target": p },
+            { "op": "link", "reference": "projects:Party.partyProject", "from": x, "to": q },
+        ]))
+        .unwrap();
+    assert!(f.members(&f.find(&p, "members").unwrap()).is_empty());
+}
+
+#[test]
+fn check_parties_on_a_party_checks_its_project_and_reads_only() {
+    let f = Fake::new();
+    let (p, _) = built_named(&f);
+    let manager = role_of(&f, KEY_MANAGER);
+    f.caller()
+        .order(&party(&f, &p, &manager, Some("ann")))
+        .unwrap();
+    let x = party_id(&f, &p, KEY_MANAGER, "ann");
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    let e = dispatch(sys.as_ref(), "checkParties", &tx(PARTY, &x, &["link"])).unwrap_err();
+    assert_eq!(error_id(&e), "projects.manager_count");
+    // without the catalog the check writes nothing: only the deprecated end names a manager
+    let f = Fake::new();
+    let (p, _) = built_legacy(&f);
+    for r in [KEY_MANAGER, KEY_MEMBER, KEY_CONTRIBUTOR] {
+        let id = role_of(&f, r);
+        f.delete(&id);
+    }
+    let before = f.orders().len();
+    check_parties_of(&f, &p).unwrap();
+    assert_eq!(f.orders().len(), before);
+}
+
+#[test]
+fn a_role_group_keeps_the_profile_of_its_role() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let members = f.find(&p, "members").unwrap();
+    // a wrong profile on the group (by hand) is ended, the right one made again
+    let a = f
+        .refs(&members, "assignments")
+        .into_iter()
+        .find(|a| f.attr(a, "base:Assignment", "profile") == json!("projects:member"))
+        .unwrap();
+    f.delete(&a);
+    let caller = f.caller();
+    caller
+        .system()
+        .unwrap()
+        .order(&Value::Array(access::assignment_ops(
+            "projects:contributor",
+            &room,
+            &members,
+        )))
+        .unwrap();
+    let member = role_of(&f, KEY_MEMBER);
+    f.caller()
+        .order(&party(&f, &p, &member, Some("lee")))
+        .unwrap();
+    let got: Vec<String> = f
+        .assignments(&members)
+        .into_iter()
+        .filter(|(_, r)| *r == room)
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(got, vec!["projects:member".to_string()]);
+}
+
+#[test]
+fn a_role_that_parties_have_is_not_deleted() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let site = tenant_role(&f, "tenant:site", "read", json!({}));
+    f.caller()
+        .order(&party(&f, &p, &site, Some("lee")))
+        .unwrap();
+    f.admin();
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "delete", "id": site }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.role_in_use");
+}
+
+#[test]
+fn create_project_names_only_accounts_the_caller_reads() {
+    let f = Fake::new();
+    let e = op(
+        &f,
+        "createProject",
+        json!({ "name": "A", "projectMembers": ["ghost"] }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.bad_params");
+    assert!(f.orders().is_empty());
 }
 
 #[test]
