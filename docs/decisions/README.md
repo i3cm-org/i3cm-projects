@@ -22,10 +22,11 @@ the kernel's [decisions](https://github.com/i3cm-org/i3cm-base/tree/main/docs/de
 | [0010](0010-attaching-shares-only-what-the-caller-reads.md) | Attaching shares only what the caller reads | accepted |
 | [0011](0011-strays-from-a-deleted-steps-read-room-go-to-projects-attached.md) | Strays from a deleted step's read room go to projects/attached | accepted |
 | [0012](0012-group-names-carry-the-project-or-step-id.md) | Group names carry the ID of their project or step | accepted |
-| [0013](0013-granting-operations-only-on-a-persons-request.md) | Operations that grant through the module's account run only on a person's own request | accepted |
+| [0013](0013-granting-operations-only-on-a-persons-request.md) | Operations that grant through the module's account run only on a person's own request | superseded by 0020 |
 | [0014](0014-long-work-runs-in-sections-within-a-write-budget.md) | Long work runs in sections within a write budget | accepted |
 | [0015](0015-attachments-placed-only-by-the-module.md) | Attached items are placed in read rooms only by the module itself | accepted |
 | [0016](0016-projects-are-never-deleted-plan-checks-run-as-a-transaction-hook.md) | Projects are never deleted; plan checks run as a transaction hook | accepted |
 | [0017](0017-project-state-is-attached-types-progress-is-computed.md) | A project's state is types attached to it; its progress is computed | accepted |
 | [0018](0018-parties-and-a-catalog-of-roles-replace-the-member-links.md) | Parties and a catalog of roles replace the member links | accepted, partly built |
 | [0019](0019-folders-have-rooms-beside-the-project-room.md) | Folders have rooms beside the project room, with plus rights only | accepted, partly built |
+| [0020](0020-rights-from-profiles-and-rooms-operations-are-comfort.md) | Rights come from profiles and rooms; operations are comfort | accepted, partly built |

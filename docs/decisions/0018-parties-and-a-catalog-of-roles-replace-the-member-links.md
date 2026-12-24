@@ -70,3 +70,8 @@ add its own. Durable assignments of this kind are objects with references, not a
 - Not built yet: converting the deprecated links of existing projects into parties, views of the
   parties in the aspect, and `repairAccess` for the groups of roles other than manager and member
   (it keeps `manager` and `members` in step with the parties already).
+
+**Update of 2026-12-24.** From 0.6.0 `handOverProject` writes in the caller's identity: it links
+the next manager at `who`, and `settleAccess` unlinks the earlier one after checking the caller
+([0020](0020-rights-from-profiles-and-rooms-operations-are-comfort.md)). A manager may write the same
+order directly.

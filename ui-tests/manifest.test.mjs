@@ -1,7 +1,7 @@
 // Invariants of the module manifest (i3cm/module.ts) that the rights design rests on.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { profiles, operations, hooks, rooms, placements } from "../i3cm/module.ts";
+import { profiles, operations, hooks, rooms, placements, carriers } from "../i3cm/module.ts";
 
 const byName = Object.fromEntries(profiles.map((p) => [p.name, p]));
 const assigned = ["member", "contributor", "manager", "lead", "planReader", "attachedReader"];
@@ -59,10 +59,24 @@ test("guardState watches every state type, and no placement rule reads the depre
   }
 });
 
-test("no user profile places or removes", () => {
+test("settleAccess links who attached a state type", () => {
+  for (const t of ["projects:OnHold", "projects:Cancelled", "projects:Archived"]) {
+    assert.ok(hooks.some((h) => h.op === "settleAccess" && h.type === t && h.on === "create" && h.phase === "after"), `settleAccess on attaching ${t}`);
+  }
+  for (const op of ["settleAccess", "guardState"]) {
+    assert.ok(operations.find((o) => o.name === op).impersonates.includes("clerk"), `${op} knows the clerk`);
+  }
+});
+
+test("no user profile places or removes; the clerk places only documents, tasks and steps", () => {
   for (const p of profiles) {
-    if (p.name === "system") continue;
+    if (["system", "clerk"].includes(p.name)) continue;
     for (const r of grants(p)) for (const a of ["place", "remove", "*"]) assert.ok(!r.art.includes(a), `${p.name} has ${a}`);
+  }
+  const placeable = ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline", "projects:Step"];
+  for (const r of grants(byName.clerk)) {
+    assert.ok(!r.art.includes("remove") && !r.art.includes("*"), "clerk removes");
+    if (r.art.includes("place")) for (const t of r.types) assert.ok(placeable.includes(t), `clerk places ${t}`);
   }
 });
 
@@ -91,13 +105,27 @@ test("hook handlers are hook-only and each has a hook; requests reach only the o
   for (const h of hooks) assert.ok(operations.some((o) => o.name === h.op), `hook op ${h.op} is not an operation`);
 });
 
-test("operations that grant through the module account run only on a person's own request", () => {
-  // they make or end memberships, assignments or the block (directly or through the hooks they set off)
-  const granting = ["createProject", "addStep", "moveStep", "removeStep", "archiveProject", "reopenProject", "handOverProject", "removeFolder", "repairAccess"];
+test("the granting account acts in hooks and in the three operations for people only; the clerk never grants", () => {
+  // removeStep, removeFolder and repairAccess act through `system` on rooms, groups, assignments
+  // and content in ways no direct right covers yet; every other operation writes as the caller,
+  // or through the clerk where the kernel offers the caller no right
+  const viaSystem = ["removeStep", "removeFolder", "repairAccess"];
   for (const o of operations) {
-    assert.equal(o.humanOnly === true, granting.includes(o.name), `${o.name}: humanOnly`);
+    const imp = o.impersonates ?? [];
+    if (!o.hookOnly) assert.equal(imp.includes("system"), viaSystem.includes(o.name), `${o.name}: impersonates system`);
+    assert.equal(o.humanOnly === true, viaSystem.includes(o.name), `${o.name}: humanOnly`);
     if (o.humanOnly) assert.ok(!o.hookOnly, `${o.name}: humanOnly and hookOnly`);
+    for (const c of imp) assert.ok(carriers.some((x) => x.name === c), `${o.name}: unknown carrier ${c}`);
   }
+  // `system` first: the kernel applies the placement rules as the first carrier
+  assert.deepEqual(carriers.map((c) => c.name), ["system", "clerk"]);
+  assert.deepEqual(carriers.find((c) => c.name === "clerk").profiles, ["clerk"]);
+  for (const r of byName.clerk.rights) {
+    assert.equal(r.sign, "+", "clerk: plus rights only");
+    assert.ok(!r.art.includes("grant") && !r.art.includes("*"), "clerk grants");
+    assert.ok(!r.art.includes("create"), "clerk creates");
+  }
+  assert.equal(byName.clerk.includes, undefined, "clerk includes no profile");
 });
 
 test("placement rules have unique names and aim at the module's rooms or at room ends", () => {

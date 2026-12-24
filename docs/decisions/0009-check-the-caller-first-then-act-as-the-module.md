@@ -32,3 +32,9 @@ would leave versions and trigger hooks.
 The module's account is used only behind a check. Callers see the same answer for an object they
 may not change and one that does not exist, which is safer and sometimes less helpful; the hint
 names what to check.
+
+**Update of 2026-12-24.** From 0.6.0 the operations write in the caller's identity wherever the
+caller may write directly ([0020](0020-rights-from-profiles-and-rooms-operations-are-comfort.md)).
+Checking the caller first still holds where an operation acts through a module account: through
+`projects:clerk` (placing in `fileItem` and `moveStep`, taking a state type off an archived
+project) and through `projects:system` in `removeStep`, `removeFolder` and `repairAccess`.

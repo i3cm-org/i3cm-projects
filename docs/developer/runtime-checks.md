@@ -149,11 +149,12 @@ Each case is: action → expected. "Plain order" means not through an operation.
   `projects.not_permitted` and nothing is left; (c) works. `padmin` may do all three.
 - C3. `second` creates a project by plain order inside P's project room → `projects.foreign_room`,
   nothing is left.
-- C4. Person only: `agent` and `drone` call `createProject`; an agent with write on P calls
+- C4. Person only (0.5.0): `agent` and `drone` call `createProject`; an agent with write on P calls
   `addStep`, `moveStep`, `removeStep`, `reopenProject` → `operation.human_only`
   each time. An agent invited by `owner` links `outsider` at `P.projectMembers` in a plain order →
   refused by the hook with `grant.reserved`; `outsider` is no member. `addDependency` and
-  `fileItem` work for an agent with enough rights.
+  `fileItem` work for an agent with enough rights. From 0.6.0 only `removeStep`, `removeFolder`
+  and `repairAccess` answer `operation.human_only`; see C99 to C104.
 - C5. `owner` calls `addStep` with lead `lead1` → step room, read room, group `lead` with `lead1`,
   `lead` in `participants`; the step lies in the project room and the step room. `mem` gets
   `projects.not_permitted`.
@@ -403,13 +404,16 @@ These need a kernel with transaction hooks.
   plain order → `projects.not_permitted`; changes the lag of S1 → S2 → `projects.not_permitted`.
   `owner` does both → the relink fails on the room rules (use `moveStep`), the lag change works
   when the dates allow it. `second` (writes P and Q) calls `moveStep` S1 to Q → works; the kernel
-  log shows `guardPlan` running as the module's account for the relink inside `moveStep`.
+  log shows `guardPlan` running as the module's account for the relink inside `moveStep` (from
+  0.6.0: as `second`, and the plain relink by `owner` fails with `rights.denied` for `place` in Q's
+  project room).
 - C69. `guardPlan` on links made with a create. `lead1` creates a dependency S1 → S2 by plain
   order with its ends set in the create itself (as `sameWholeAs` or as required links, as far as
   the kernel takes them in a create) → refused with `projects.not_permitted`. If the order goes
   through, the kernel does not run the link hooks for ends set by a create: report it as a
   finding, and note whether `checkPlan` still saw the dependency.
-- C70. Operations check the caller before they act as the module's account. `lead1` calls
+- C70. Operations check the caller before they act as the module's account (from 0.6.0 they write
+  as the caller, and the hooks refuse; the answers stay `projects.not_permitted`). `lead1` calls
   `addStep` for P, `addDependency` S1 → S2, `moveStep` S1 to Q, `removeStep` S1 and `fileItem` of
   a document of their own to P → `projects.not_permitted` each time; the kernel log shows no order
   of the module's account for these calls.
@@ -508,11 +512,46 @@ These need a kernel with transaction hooks.
   upgrade and in `repairAccess` → each section stays within the kernel's time limit for hooks;
   report the duration of the longest section and the number of writes the folder rooms added.
 
+### Rights from profiles and rooms (0.6.0)
+
+Two more accounts: `bot`, an agent account the tenant administrator made, without assignments; and
+`helper`, an agent that `owner` invited in mode `own`.
+
+- C99. Comfort as the caller. `owner` calls `createProject` naming `mem` as member, `addStep`,
+  `addDependency`, `holdProject`, `resumeProject`, `archiveProject`, `reopenProject`,
+  `handOverProject` to `second` and back (as `second`) → the kernel log shows each order in the
+  caller's identity, and only hooks (and the clerk in `reopenProject`) acting as module accounts.
+  `createProject`'s second order (the parties) goes through only because the rights the hook gave
+  `owner` count within the order (C87). `mem` calls each → refused, nothing written.
+- C100. Agents by assignment. `second` hands P over to `bot` → `bot` adds a step, names `outsider`
+  as member by a plain order and by `createProject` (with `projects:planner`), puts P on hold
+  (`heldBy` is `bot`), archives and reopens it, and hands it back to `owner`. `bot` calling
+  `removeStep` → `operation.human_only`.
+- C101. Invited agents. `helper` (with the copy of `owner`'s rights: `planner`, no manager groups)
+  calls `createProject` → refused with `grant.reserved` (the hook creates groups and assignments
+  for it); `holdProject` on P → `projects.not_permitted` (no manager); an invited agent of `padmin`
+  calls `archiveProject` on P → refused with `grant.reserved` (the block), `holdProject` → works.
+- C102. The clerk. `owner` files a document of their own to P (`fileItem`) → the placement in
+  "General" is the clerk's; `owner` placing it there by a plain order → `rights.denied`. `owner`
+  archives P, then `resumeProject` on P on hold and `reopenProject` → work through the clerk; `mem`
+  calling them → `projects.not_permitted`; `owner` taking `Archived` off by a plain order →
+  `rights.denied` (the block). The clerk's account cannot get a token
+  (`token.carrier_account`).
+- C103. Moving with archived projects. `padmin` calls `moveStep` S1 to Q with Q archived, and
+  relinks S1's `stepProject` by plain order with P archived → `projects.not_permitted` both times.
+  `padmin` adds a new step to an archived P → works.
+- C104. Handing over in one order. `owner` links `second` at `who` of P's manager party by a plain
+  order → `second` manages P, `owner` no longer, one order; the kernel takes the second `who`
+  within the order (cardinality counted at its end). `owner` unlinking itself first and then linking
+  `second` → `projects.not_permitted`. `owner` handing over an archived P → `projects.not_permitted`
+  (block); `padmin` → works.
+
 ### Package and user interface
 
 - C57. `typecat check` against the kernel with `tasks` and `dms` → no errors; no
   `profile.user_moves`, `placement.no_carrier_right`, `placement.into_block`. The warning
-  `operation.grants_without_human` is expected (see [building.md](building.md)). The 0.4.0
+  `operation.grants_without_human` is expected for 0.5.0 and gone from 0.6.0 (see
+  [building.md](building.md)). The 0.4.0
   package is refused by the kernel with `module.conditions_unsupported`. No right in
   `i3cm/module.ts` carries `when`.
 - C58. Pages per level, zoom as a personal setting, type icons and colours from the kernel's

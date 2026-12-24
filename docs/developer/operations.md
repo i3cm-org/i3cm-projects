@@ -7,50 +7,89 @@ parameters. Each call runs in one order: all or nothing. `removeStep` and
 schedule rules, the room rules) run as hooks and are described in [hooks.md](hooks.md); this page
 covers what the operations add.
 
-Each section says whether a feature is **built** in 0.5.0 or **not built yet**. Projects are not
+Each section says whether a feature is **built** in 0.5.0 (or in 0.6.0, in development) or **not built yet**. Projects are not
 deleted: the hook `guardDelete` refuses deleting a project for everyone
 ([hooks.md](hooks.md#deletes-and-the-upgrade)); a project that is done or was created by mistake is
 archived.
 
 ## Rights
 
-All operations except `createProject` first check whether the caller may do what the operation
-does on the objects concerned. Most ask the kernel. The operations that change a project's state
-(`holdProject`, `resumeProject`, `cancelProject`, `archiveProject`, `reopenProject`) instead
-read, as the module's account, whether the caller belongs to the project's group `manager` (also
-through groups) or holds `projects:admin` at the project, because in an archived project the
-block stops the manager's own write. `projects:admin` counts only as an assignment without a mask at the project's room or a room
-above it; an agent's masked, read-only copy does not count. Only then does the module's account `projects:system` create, move or delete
-rooms and groups and place or remove items, which the caller could not do alone. A refusal answers
-like a missing object (see
+Rights come from the profiles and rooms (see
+[decision 0020](../decisions/0020-rights-from-profiles-and-rooms-operations-are-comfort.md)).
+Whoever holds the right writes directly, a person or an agent alike, and the hooks hold the
+module's rules for every writer ([hooks.md](hooks.md)). The operations are **comfort**: they write
+in the caller's identity what the caller may write directly, bundled in one call, and the hooks
+check those writes exactly as they check a plain order. The module's two accounts:
+
+- `projects:system` holds `grant`. It writes only in hooks (rooms, groups, memberships,
+  assignments, placements in read rooms) and in the three operations that stay for people only.
+- `projects:clerk` holds no `grant`, creates nothing, places only documents, tasks and steps, takes
+  `OnHold` and `Archived` off and clears the deprecated `status`. Operations use it, after they
+  checked the caller, only where the kernel offers the caller no right yet (table below).
+
+| Operation | Writes as | Checked by |
+|---|---|---|
+| `createProject` | the caller: the project, then the parties it names | the kernel (`create` in `projects`: `planner` or `admin`); `settleAccess` (who may name), `checkPlan` (manager rule), `checkParties` |
+| `addStep` | the caller | `guardPlan` (write on the project), `checkPlan` |
+| `addDependency` | the caller | `guardPlan` (write on the successor's project), `checkPlan` |
+| `moveStep` | the clerk places the step in the new project room; the caller relinks it | the operation (write on both projects, none archived, no dependency), then `guardPlan` and `checkPlan` on the caller's relink |
+| `fileItem` | the caller links `concerns` (or `attachments`); the clerk places the item | the operation (write on the target and on the item's document or task part); `settleAttachments` for a frozen item |
+| `holdProject`, `cancelProject`, `archiveProject` | the caller | `guardState` |
+| `resumeProject` | the caller; on an archived project the clerk | `guardState`; on an archived project the operation first (manager or `projects:admin`) |
+| `reopenProject` | the clerk | the operation (manager or `projects:admin`) |
+| `handOverProject` | the caller | the operation (write on the project); `settleAccess` (who may name the manager), `checkParties` |
+| `removeStep`, `removeFolder`, `repairAccess` | `projects:system`, `humanOnly` | the operation |
+| `projectState` | reads only (data source) | the kernel (read on the project) |
+
+The clerk acts in three places, each for a reason the kernel sets:
+
+- **Placing** (`fileItem`, `moveStep`). The kernel has no check on placing into a module's rooms
+  yet, and placing runs no hooks. A `place` right in "General" would let anyone who writes there put
+  any item they only read into it, where every contributor then writes it; a `place` right on steps
+  would let a manager put a step of one project into another project's room. So `fileItem` stays
+  the rule for filing, and `moveStep` places the step before the caller relinks it (linking a part
+  to a whole it does not lie with yet needs `place` there).
+- **Archived projects** (`reopenProject`, `resumeProject`). The block of an archived project stops
+  every participant, its manager included, from writing, creating and deleting, the state types
+  included. The operations check that the caller manages the project (a member of its group
+  `manager`, also through groups) or holds `projects:admin` at the project, without a mask, and
+  then take the type off as the clerk. `guardState` lets the clerk pass for that reason.
+- **Reading** (`handOverProject`, `moveStep`, `fileItem`, the state operations): the catalog of
+  roles, the parties, the rooms and every type of an item, where the caller may not read them in
+  full.
+
+A refusal by an operation answers like a missing object (see
 [decision 0009](../decisions/0009-check-the-caller-first-then-act-as-the-module.md)).
 
-`createProject` checks nothing itself: it creates the project in the caller's identity, and the
-kernel decides by the caller's right to create it in `projects` (`planner` or `admin`). The caller
-becomes its manager (a default party, [hooks.md](hooks.md#parties)); the parties for another
-manager and for members are written by the module's account. On the end state of the order, the
-manager rule in `checkPlan` refuses a project that does not name the caller or one of its groups
-as manager, unless the caller holds `projects:admin` at the project, and `checkParties` checks the
-parties ([hooks.md](hooks.md#access)).
+`createProject` creates the project in the caller's identity, and the kernel decides by the
+caller's right to create it in `projects` (`planner` or `admin`). The hook `settleAccess` makes the
+caller its manager (a default party, [hooks.md](hooks.md#parties)); rights a hook grants count
+within the same order, so the caller, now the manager, writes the parties for another manager and
+for members in the project room. On the end state of the order, the manager rule in `checkPlan`
+refuses a project that does not name the caller or one of its groups as manager, unless the
+caller holds `projects:admin` at the project, and `checkParties` checks the parties
+([hooks.md](hooks.md#access)). A planner may write the same orders directly.
 
-Changing who is named at `projectMembers`, `projectManager` or `stepLead` grants rights through
-the module's account, so write on the project or step is not enough for it. The hook
-`settleAccess` checks it for every order a person, an agent or a drone starts, but not for the
-module's own orders (`moveStep`, `removeStep`, `archiveProject`, `reopenProject`, `repairAccess`).
-Not checked yet:
-linking a step that already has its rooms to another project by a plain order adds the step's
-`lead` to that project's `participants` with write on both projects alone. See
-[hooks.md](hooks.md#who-may-appoint).
+Changing who is named at a party's `who`, at `projectMembers`, `projectManager` or `stepLead`
+grants rights through the module's account, so write on the project or step is not enough for it.
+The hook `settleAccess` checks it for every order a person, an agent or a drone starts, the
+comfort operations included, but not for the module's own orders (`removeStep`, `repairAccess`).
+A step that already has its rooms is no longer linked to another project by a plain order: the
+kernel wants `place` in the new project room for it, which only the clerk holds
+([hooks.md](hooks.md#who-may-appoint)).
 
-The operations that make or end memberships, assignments or the block through the module's
-account run only on a person's own request (`humanOnly`): `createProject`, `addStep`, `moveStep`,
-`removeStep`, `archiveProject`, `reopenProject`, `handOverProject` and `repairAccess`. The kernel refuses these
-operations for agents and drones (`operation.human_only`). This closes only the operations: a plain
-order that sets off `settleAccess` still grants through the module's account, see
+**Agents.** No operation asks whether the caller is a person, except the three marked `humanOnly`
+(`removeStep`, `removeFolder`, `repairAccess`; the kernel answers `operation.human_only` for agents,
+drones and carriers). An agent account a tenant administrator made, named in a project's role,
+works like a person in that role: as manager it names parties, hands the project over, adds steps
+and changes the project's state. The kernel itself keeps invited agents from granting: it never
+puts a delegated account into a group, never copies the assignments the module made, and refuses
+module code acting for a delegated account to create an assignment or membership
+(`grant.reserved`). So an invited agent cannot create or archive a project or name someone in a
+role with access, whatever profile it holds; it can file items and change dates within the rights
+copied to it. An agent account of another module gets nothing from a profile that places, removes
+or grants, and no membership from this module (`grant.agent_reserved`). Decision 0020 replaces
 [decision 0013](../decisions/0013-granting-operations-only-on-a-persons-request.md).
-`addDependency`, `fileItem`, `holdProject`, `resumeProject` and `cancelProject` are open to agents
-([decision 0013](../decisions/0013-granting-operations-only-on-a-persons-request.md)); the last three
-grant nothing.
 
 ## Versions
 
@@ -109,15 +148,15 @@ rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked
 | `createProject` | `name`; optional `projectManager` (an ID; missing: the caller), `projectMembers` (an ID or a list of at most 10), `leadMayHandOver` (a boolean) | the right to create a project in `projects`; the caller or one of its groups as manager, or `projects:admin` | creates the project in `projects`; in the same order the hook `settleAccess` creates its rooms, groups and assignments, moves the project into its project room and makes the caller its manager; a different manager and the members become parties (roles `projects:manager`, `projects:member`) in the project room | `project`, `room` |
 | `addStep` | `project`, `name`, `start`, `finish`; optional `status` (default `planned`), `milestone`, `stepLead` | write on the project | creates the step in the project room and links it to the project; in the same order `settleAccess` creates its step room, read room, group and assignments | `step`, `room` |
 | `addDependency` | `predecessor`, `successor`; optional `kind` (default `finish_start`), `lag` (default 0) | write on the successor's project | checks same project, duplicates, cycles and dates, then creates the dependency in the project room | `dependency` |
-| `moveStep` | `step`, `project` (the project it moves to) | write on both projects | moves the step with its step room and read room to the other project, see [below](#movestep); refused with `projects.group_missing` while that project lacks its group `participants` | `step`, `project`, `room` |
+| `moveStep` | `step`, `project` (the project it moves to) | write on both projects; neither archived | moves the step with its step room and read room to the other project, see [below](#movestep); refused with `projects.group_missing` while that project lacks its group `participants` | `step`, `project`, `room` |
 | `removeStep` | `id`; optional `cursor` | write on the project | refuses while frozen items are attached to the step; otherwise, in sections, keeps what lies only in the step's rooms, deletes its dependencies, then its group `lead`, the step and both its rooms, see [below](#removestep) | `done`, `cursor`, `deletedRoom`, `moved`, `removedDependencies` |
 | `fileItem` | `item` (a document or task), `target` (a project or step) | write on the target; write on the item, or for a frozen item read | attaches the item and places it in the project's room "General" or the step room, see [below](#fileitem) | `linked`, `placed`, and `room` or `reason` |
-| `holdProject` | `project`; optional `reason` | membership in the project's group `manager` (also through groups) or `projects:admin`, also while the project is archived | attaches `OnHold`; refused for a cancelled or archived project, see [below](#project-state) | `project`, `states`, `changed` |
-| `resumeProject` | `project` | as `holdProject` | takes `OnHold` off | `project`, `states`, `changed` |
+| `holdProject` | `project`; optional `reason` | membership in the project's group `manager` (also through groups) or `projects:admin` (`guardState`) | attaches `OnHold` as the caller; refused for a cancelled or archived project, see [below](#project-state) | `project`, `states`, `changed` |
+| `resumeProject` | `project` | as `holdProject`, also while the project is archived (then checked by the operation) | takes `OnHold` off | `project`, `states`, `changed` |
 | `cancelProject` | `project`; optional `reason` | as `holdProject` | attaches `Cancelled` and ends a hold; refused for an archived project | `project`, `states`, `changed` |
 | `archiveProject` | `project`; optional `reason` | as `holdProject` | attaches `Archived`; `settleAccess` sets the block and hangs the project room below `projects/archive` | `project`, `states`, `changed` |
-| `reopenProject` | `project` | as `holdProject` | takes an archived project out of the archive, see [below](#reopenproject) | `project`, `states`, `changed`, `reopened` |
-| `handOverProject` | `project`, `to` (an account or group the caller reads); optional `expectVersions` (the project) | membership in the project's group `manager` (also through groups) or `projects:admin`, also while the project is archived | the manager party names `to` instead (relinked as the module's account, in one order; created where the project has none); the deprecated `projectManager` is unlinked and the party's default mark ends. Refused with `projects.party_needs_account` for anything but an account or group | `project`, `manager`, `party` |
+| `reopenProject` | `project` | as `holdProject`, checked by the operation | takes an archived project out of the archive, see [below](#reopenproject) | `project`, `states`, `changed`, `reopened` |
+| `handOverProject` | `project`, `to` (an account or group the caller reads); optional `expectVersions` (the project) | write on the project; `settleAccess` checks who may name the manager (membership in the project's group `manager`, also through groups, or `projects:admin`). An archived project only an administrator of projects hands over: the block stops its manager | the manager party names `to` instead (linked in the caller's own order; `settleAccess` then ends the earlier `who`; created where the project has none); the deprecated `projectManager` is unlinked and the party's default mark ends. Refused with `projects.party_needs_account` for anything but an account or group | `project`, `manager`, `party` |
 | `removeFolder` | `id`; optional `moveContent` (boolean), `expectVersions` (the folder) | membership in the project's group `manager` (also through groups) or `projects:admin`; not while the project is archived | refuses a folder with subfolders or with content in its room (`projects.folder_not_empty`); with `moveContent` what lies only in the folder moves to the project's room "General" in the same order, where more roles may see it, and what lies elsewhere too only leaves the folder. Then, in one order, the folder's parties are emptied and deleted, the groups in its room deleted, the folder (with its entries) and its room deleted | `folder`, `project`, `moved` |
 | `projectState` | `project` | read on the project | data source: computes `progress()` and `state()`, see [below](#projectstate) | `project`, `progress`, `state`, `states`, `needsRepair` |
 | `repairAccess` | optional `project`, `cursor`, `count` | `projects:admin` without a mask at `projects` or a room above it, or at the project's room or a room above it (without `project`: at `projects` or above) | reconciles a project's rooms, groups, memberships, assignments and placements in full, in sections, or only counts; without `project` counts across the tenant, see [below](#repairaccess) | `done`, `cursor`, `created`, `ended`, `moved`, `duplicateGroups`, `duplicateGroupIds`, `keptGroupIds`, `decoyGroups`, `strandedItems`, `orphanRooms`, `failed`, `failedItems` |
@@ -138,16 +177,19 @@ a direct call is refused. See [hooks.md](hooks.md).
 
 Moves a step to another project. Neither project may be archived (`projects.not_permitted`), and
 the step must have no dependency (`projects.schedule_violated` with `rule: "project"`); remove its
-dependencies first. As the module's account, in one order, it places the step in the new project
-room, relinks `stepProject`, ends the step's own placement in the old project room if it has one
-(otherwise the old project's manager would still write it), and hangs the step room and the read
-room below the new project's rooms, with everything that lies in them. In the same order the hook
-`settleAccess` moves the step's group `lead` from the old project's `participants` to the new
-one's. Moving a step to the project it belongs to changes nothing.
+dependencies first. In one order, the clerk places the step in the new project room (a step is a
+part of its project, and linking a part to a whole it does not lie with yet needs `place` there,
+which no profile hands out), and the caller unlinks `stepProject` from the old project and links
+it to the new one in its own identity, which `guardPlan` checks. The hook `settleAccess` then ends
+the step's own placement in the old project room (otherwise the old project's manager would still
+write it), hangs the step room and the read room below the new project's rooms, with everything
+that lies in them, and moves the step's group `lead` from the old project's `participants` to the
+new one's. Moving a step to the project it belongs to changes nothing.
 
-Relinking `stepProject` directly, without `moveStep`, is refused by `guardPlan` unless the
-caller writes both projects; it also fails the room rules, because the step's rooms stay below the
-old project.
+Relinking `stepProject` directly, without `moveStep`, needs write on both projects (`guardPlan`)
+and is refused for a step that has its rooms while either project is archived (`guardPlan`, also
+for an administrator of projects); the kernel refuses it without `place` in the new project room,
+which only the clerk holds.
 
 ## Sections and the write budget
 
@@ -372,11 +414,13 @@ up.
 ## Project state
 
 A project's state is a set of types attached to it: `projects:OnHold`, `projects:Cancelled`,
-`projects:Archived` ([types.md](types.md#state-types)). The five operations check the caller first,
-as the module's account: a member of the project's group `manager` (also through groups) or a
-holder of `projects:admin` at the project, also while the project is archived and the block stops
-the manager's own writes. Then they attach or take off the type as the module's account, with the
-time from the clock and a link to the caller's account; `reason` (text) goes into the type. Each
+`projects:Archived` ([types.md](types.md#state-types)). The operations attach or take off the type
+in the caller's identity, with the time from the clock; `reason` (text) goes into the type. The hook
+`guardState` checks the caller (a member of the project's group `manager`, also through groups, or
+a holder of `projects:admin` at the project) and the hook `settleAccess` links who attached it
+(`heldBy`, `cancelledBy`, `archivedBy`). On an archived project the block stops the manager's own
+writes: there `reopenProject` and `resumeProject` check the caller themselves and take the type off
+as the clerk ([Rights](#rights)). Each
 answers `states`, the state types that count afterwards (`on_hold`, `cancelled`, `archived`), and
 `changed`. A call that would change nothing (holding a project on hold, archiving an archived one)
 writes nothing and answers `changed: false`. `expectVersions` may name the project.
@@ -388,8 +432,9 @@ writes nothing and answers `changed: false`. `expectVersions` may name the proje
 - `archiveProject` leaves on hold and cancelled as they are. In the same order `settleAccess`
   assigns the block `archived` and hangs the project room below `projects/archive`.
 
-A manager may attach and take off the state types directly as well; the hook `guardState` applies
-the same rules ([hooks.md](hooks.md#project-state)).
+A manager may attach and take off the state types directly as well, by the same orders; the hook
+`guardState` applies the same rules ([hooks.md](hooks.md#project-state)). A call with nothing to
+change answers `changed: false` before any check, also to a caller who only reads the project.
 
 A project of an earlier build may hold its state in the deprecated `status` (`on_hold`,
 `cancelled`, `archived`). It counts as the state type of that name; `resumeProject`, `cancelProject`
@@ -397,8 +442,8 @@ A project of an earlier build may hold its state in the deprecated `status` (`on
 
 ## `reopenProject`
 
-Takes an archived project out of the archive: as the module's account it takes `Archived` off,
-clears a deprecated `status` `archived` and clears `removal` ([Versions](#versions)). In the same
+Takes an archived project out of the archive: after checking that the caller manages the project
+or administers projects, as the clerk it takes `Archived` off, clears a deprecated `status` `archived` and clears `removal` ([Versions](#versions)). In the same
 order `settleAccess` ends the block `archived` and hangs the project room below `projects` again.
 On hold and cancelled stay. A project that is not archived stays as it is: the answer has
 `reopened: false`. A `status`, which earlier builds took, is refused with `projects.bad_params`:
@@ -421,8 +466,8 @@ list of projects cannot be grouped by it, and a client asks `projectState` per p
 
 ## `fileItem`
 
-`fileItem` links the item's `concerns` to the target, unless it is linked already, and then, as the
-module's account, places the item in the target's room (the project's room "General", or the
+`fileItem` links the item's `concerns` to the target in the caller's identity, unless it is linked
+already, and then, as the clerk, places the item in the target's room (the project's room "General", or the
 step room). The item stays
 in the rooms it lies in; it is placed, not moved. The answer says what happened: `linked` tells
 whether this call made the link, `placed` whether it placed the item in the project or step room
@@ -444,11 +489,14 @@ places items in read rooms ([decision 0015](../decisions/0015-attachments-placed
 To share one, link it at the target's `attachments`.
 
 The caller needs write on the target and, except for a frozen item, write on the item's document or
-task part: filing makes the item writable for the project's people.
+task part: filing makes the item writable for the project's people. Placing directly is not open:
+no profile of the module places, and the kernel has no check on placing into a module's rooms yet
+([Rights](#rights)), so `fileItem` stays the rule for filing.
 
-Whether an item carries other types is judged on the view of the module's account, not on the
-caller's, because a view lists only the types its identity may read. The module's account reads
-every type in the root room, so it sees every part of the item.
+Whether an item carries other types is judged on the clerk's view, not on the caller's, because a
+view lists only the types its identity may read. The clerk reads every type in the root room, so it
+sees every part of the item; it places only documents, renditions, tasks and deadlines, so the
+kernel refuses any other explicit type as well.
 
 ## Attaching
 
@@ -518,8 +566,8 @@ Every error carries a `hint` in English with the next step.
 `projects.not_permitted` answers with 404, like the kernel does for objects the caller may not
 read, so the answer does not reveal whether the object exists.
 
-An agent or drone calling one of the operations that run only on a person's own request gets the
-kernel's `operation.human_only`.
+An agent or drone calling one of the three operations that run only on a person's own request
+(`removeStep`, `removeFolder`, `repairAccess`) gets the kernel's `operation.human_only`.
 
 ## Limits
 

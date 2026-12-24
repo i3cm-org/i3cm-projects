@@ -46,9 +46,10 @@ The kernel's own documentation explains objects, rooms, profiles, orders and the
 
 With a token of a person's account that holds the profile `planner` (see
 [tenant-admin/README.md](tenant-admin/README.md)) and `H="Authorization: Bearer $TOKEN"`; as the
-project's manager, the caller then writes the project through the groups the module keeps. Agents
-and drones cannot call these operations
-([decision 0013](decisions/0013-granting-operations-only-on-a-persons-request.md)):
+project's manager, the caller then writes the project through the groups the module keeps. From
+0.6.0 the operations write in the caller's identity, so an agent account in the same roles calls
+them as well
+([decision 0020](decisions/0020-rights-from-profiles-and-rooms-operations-are-comfort.md)):
 
 ```sh
 # create a project managed by yourself; the answer names the project and its room

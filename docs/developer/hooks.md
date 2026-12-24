@@ -28,6 +28,7 @@ through the file system.
 | `projects:Party` created, updated, linked, unlinked or deleted | transaction | `checkParties` | built |
 | `projects:RoleKind` about to be updated or deleted | before | `guardRole` | built |
 | `projects:Archived` attached to or detached from a project | after | `settleAccess` | built |
+| `projects:OnHold` or `projects:Cancelled` attached to a project | after | `settleAccess` (links who attached it) | built (0.6.0) |
 | `projects:Step` linked to or unlinked from `stepLead` or a project (`stepProject`) | after | `settleAccess` | built |
 | `projects:Project` or `projects:Step` deleted | before | `guardDelete` | built |
 | the module is activated in a tenant | lifecycle | `setupRoles` | built |
@@ -38,9 +39,11 @@ carrier), so the rules hold even where the caller cannot read every step concern
 per order and type: a drag in the chart that moves ten steps is one order and one check, at the
 end. Attaching one of the module's types to an object that existed already counts as creating it.
 A transaction hook cannot ask the rights of the account that wrote: the rules about the writer's
-rights run in `guardPlan` before each write, in the identity of the frame that writes. Where an
-operation writes through the module's account, that is the module's account, so every such
-operation checks the caller's rights itself before it acts as the module's account. The manager
+rights run in `guardPlan` before each write, in the identity of the frame that writes. The
+operations write in the caller's identity
+([operations.md](operations.md#rights)), so these hooks see the caller for them as for a plain
+order. Where an operation writes through the clerk (placing in `fileItem` and `moveStep`, taking a
+state type off an archived project), the operation checks the caller itself first. The manager
 rule reads the groups and assignments of each account the kernel names as a writer of the new
 project (`by`); a new project for which the kernel names no account is refused.
 
@@ -81,7 +84,10 @@ Two rules are about who changes the plan (`guardPlan`, `projects.not_permitted` 
   step's lead writes the step, and with it the dependencies that are parts of it, but must not
   free the step from its predecessors by changing the lag.
 - Linking an existing step to another project, or unlinking it, needs write on both projects; use
-  `moveStep` ([operations.md](operations.md#movestep)).
+  `moveStep` ([operations.md](operations.md#movestep)). A step that has its rooms already never
+  moves into or out of an archived project, also not for an administrator of projects, whom the
+  block does not stop (0.6.0). A new step, without rooms, is still linked to an archived project by
+  whoever writes it.
 
 ## Room rules
 
@@ -163,14 +169,20 @@ identity of whoever writes it:
 - `Cancelled` is never taken off, by nobody (`projects.cancel_final`, 409); work goes on in a copy;
 - the state types are attached and taken off by the project's manager (a member of its group
   `manager`, also through groups) or an administrator of projects, `NeedsRepair` only by an
-  administrator of projects (`projects.not_permitted`). The module's account passes: every
-  operation that changes a state as the module's account has checked its caller first;
+  administrator of projects (`projects.not_permitted`). The module's account passes, and so does
+  the clerk: the two operations that take a state type off an archived project as the clerk
+  (`reopenProject`, `resumeProject`) check their caller first, and nothing else attaches or takes
+  off a state type as the clerk;
 - `OnHold` is not attached to a cancelled or archived project, `Cancelled` not to an archived one
   nor to one on hold (`projects.state_conflict`, 409); `cancelProject` takes `OnHold` off first.
 
 The kernel decides first: attaching needs `create` on the type, taking off `delete`. While a project
-is archived the block stops its manager's own writes, so state changes then go through the
-operations ([operations.md](operations.md#project-state)).
+is archived the block stops its manager's own writes, so taking a state type off then goes through
+the operations ([operations.md](operations.md#project-state)).
+
+After a state type is attached, `settleAccess` links who attached it (`heldBy`, `cancelledBy`,
+`archivedBy`) to the account that wrote the attach, as the module's account; the caller does not
+link it. Attaches by the module's accounts name nobody (0.6.0).
 
 A project of an earlier build may still hold its state in the deprecated attribute `status`. Until it
 is converted, `on_hold`, `cancelled` and `archived` there count as the state type of that name,
@@ -179,7 +191,8 @@ next to the types the project carries; the hooks and the operations read both, t
 the module's account writes a value (`projects.status_deprecated`, 409, for anyone else, the manager
 included), `cancelled` is never cleared (`projects.cancel_final`) except by the module's account
 once `Cancelled` is attached (converting a project), and `archived` or `on_hold` is cleared only by
-the project's manager or an administrator of projects. Writing the value stored again passes, so a
+the project's manager, an administrator of projects or the clerk in `reopenProject` and
+`resumeProject`. Writing the value stored again passes, so a
 client may send a project back as it read it.
 
 `progress()` (`none`, `planned`, `active`, `done`) and `state()` are computed by the data source
@@ -218,7 +231,9 @@ replaces the single target without an unlink:
   membership in the step's `lead` is made or ended; a link also ends the membership of anyone the
   end no longer names, in case the kernel replaces the single target without an unlink.
 - **A step is linked to a later project or unlinked from one:** its group `lead` joins or leaves
-  that project's `participants` (this is how `moveStep` moves it).
+  that project's `participants`. On the link, the step's own placements in other project rooms
+  end, and its step room and read room hang below the new project's rooms with everything in them
+  (this is how `moveStep` moves it, 0.6.0).
 - **A project is updated, or `Archived` is attached to it or taken off:** the block `archived` at
   the project room for `participants` and the place of the project room follow whether the project
   is archived: while it is, the block is assigned and the project room hangs directly below
@@ -274,7 +289,9 @@ groups of their own ([below](#folders)).
 1. Once the party has a project and a role with access and names someone, the caller's right to
    appoint is checked ([below](#who-may-appoint)): naming someone in a role with access grants
    rights through the module's account. An unfilled party, or one in a role without access, needs
-   no such right.
+   no such right. A party names one `who`: a link at `who` while it names someone already replaces
+   that one. The check runs first, in the caller's identity; then the module's account unlinks the
+   earlier `who` (0.6.0).
 2. A manager party that is not a default party replaces the project's default manager party: the
    hook unlinks its `who` and deletes it.
 3. The group of the party's role in its project is brought in step: missing memberships are made,
@@ -315,12 +332,14 @@ the manager role, only the deprecated `projectManager` counts, and it must name 
   (`projects.party_needs_account`, 422).
 
 The manager hands the project over with `handOverProject`
-([operations.md](operations.md#overview)): it checks that the caller manages the project or
-administers projects, and the module's account relinks `who` of the manager party in one order. The
-manager cannot do the same by a plain order: once it unlinks itself it no longer manages the
-project, so naming the next one is no longer its right. An administrator may also change the
-manager by a plain order (unlink `who` of the old party, delete it, add a new one, or relink `who`).
-The state between, without a manager, does not count.
+([operations.md](operations.md#overview)), or by the same plain order: link the next manager at
+`who` of the manager party. The link is checked while the caller still manages the project, and
+then the module's account unlinks the earlier `who`, which ends the caller's membership of
+`manager` (0.6.0). Unlinking oneself first does not work: it ends that membership, and with it the
+right to name the next one, at once. An administrator may also change the manager by any plain
+order (unlink `who` of the old party, delete it, add a new one, or relink `who`). The state between,
+without a manager, does not count. On an archived project the block stops the manager; an
+administrator of projects hands it over.
 
 **`guardDelete` on a party** refuses deleting a party that still names someone in a role with access
 (`projects.party_filled`, 409): unlink `who` first, in the same order. Unlinking ends the

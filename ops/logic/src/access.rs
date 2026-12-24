@@ -605,7 +605,18 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             build_project(sys.as_ref(), id)?;
             parties::give_creator(host, sys.as_ref(), id)?;
         }
+        (Some(ON_HOLD | CANCELLED), "create", _, _) => {
+            state::settle_by(
+                host,
+                sys.as_ref(),
+                params["type"].as_str().unwrap_or(""),
+                id,
+            )?;
+        }
         (Some(PROJECT), "update", _, _) | (Some(ARCHIVED), "create" | "delete", _, _) => {
+            if on == "create" {
+                state::settle_by(host, sys.as_ref(), ARCHIVED, id)?;
+            }
             settle_archive_block(sys.as_ref(), id)?;
             settle_archive_room(sys.as_ref(), id)?;
             end_removal(sys.as_ref(), id)?;
@@ -655,6 +666,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 if let Some(lead) = find_group(sys.as_ref(), id, LEAD)? {
                     settle_member(sys.as_ref(), project, PARTICIPANTS, &lead, true)?;
                 }
+                settle_moved_step(sys.as_ref(), id, &s, project)?;
             }
         }
         (Some(STEP), "unlink", "stepProject", Some(project)) => {
@@ -665,6 +677,51 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         _ => {}
     }
     Ok(json!({}))
+}
+
+/// A step that was linked to another project (`moveStep`): its own placements in other project
+/// rooms end, and its step room and read room hang below the new project's rooms, with everything
+/// in them. Its own placement in the new project room was made before the link (linking a part to
+/// a whole needs it there); a room that hangs in its place already stays.
+fn settle_moved_step(sys: &dyn Host, id: &str, step: &Value, project: &str) -> Result<(), String> {
+    let p = sys.get(project)?;
+    let new_room = one_ref(&p, "room").ok_or_else(|| group_missing(project))?;
+    let new_read = one_ref(&p, "attachedRoom");
+    let mut ops = vec![];
+    for r in own_rooms(step) {
+        if r == new_room {
+            continue;
+        }
+        let other_project = get_live(sys, &r)?.is_some_and(|v| {
+            v["references"]["roomProject"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        });
+        if other_project {
+            ops.push(json!({ "op": "remove", "id": id, "room": r }));
+        }
+    }
+    // room operations last
+    if let Some(r) = one_ref(step, "room")
+        && get_live(sys, &r)?
+            .and_then(|v| one_ref(&v, "parent"))
+            .as_deref()
+            != Some(new_room.as_str())
+    {
+        ops.push(json!({ "op": "move", "id": r, "room": new_room }));
+    }
+    if let (Some(r), Some(read)) = (one_ref(step, "attachedRoom"), new_read)
+        && get_live(sys, &r)?
+            .and_then(|v| one_ref(&v, "parent"))
+            .as_deref()
+            != Some(read.as_str())
+    {
+        ops.push(json!({ "op": "move", "id": r, "room": read }));
+    }
+    if !ops.is_empty() {
+        sys.order(&Value::Array(ops))?;
+    }
+    Ok(())
 }
 
 /// Whether the caller may change who is named at `end` of the project (or, with `step`, at

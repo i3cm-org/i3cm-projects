@@ -98,6 +98,9 @@ impl Host for Counted<'_> {
     fn system(&self) -> Result<Box<dyn Host + '_>, String> {
         self.inner.system()
     }
+    fn clerk(&self) -> Result<Box<dyn Host + '_>, String> {
+        self.inner.clerk()
+    }
 }
 
 /// What one call spends: writes against `BUDGET`, reads against `READ_BUDGET`. Until the call has

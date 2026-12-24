@@ -89,14 +89,14 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["delete"], types: ["projects:Dependency"], room: "projects" },
     { sign: "+", art: ["read"], types: ["base:Room"], room: "projects" } ] },
   /**
-   * Only for the module's account: builds and removes rooms, groups, memberships and assignments,
-   * places items, hangs the room of an archived project below `projects/archive`, and attaches and
-   * takes off the state types in the operations that change a project's state. Holds every
-   * right of the profiles it assigns, except the block. Reads every type in the root room, so that
-   * it sees every part of an item before placing it. Operations check the caller first.
+   * Only for the module's account `system`, which acts in hooks (and in the three operations that
+   * stay for people only: removeStep, removeFolder, repairAccess): builds and removes rooms,
+   * groups, memberships and assignments, places items in read rooms, hangs the room of an archived
+   * project below `projects/archive`. Holds every right of the profiles it assigns, except the
+   * block. Reads every type in the root room, so that it sees every part of an item.
    */
   { name: "system",
-    selfService: "module account: keeps rooms, groups and assignments in step with the project data inside operations and hooks that check the caller first",
+    selfService: "module account: keeps rooms, groups and assignments in step with the project data inside hooks, which check the writer first",
     rights: [
     { sign: "+", art: ["read", "place", "remove"], types: ["*"], room: "projects" },
     { sign: "+", art: ["create", "write", "delete", "place", "remove"], types: ["base:Room"], room: "projects" },
@@ -108,10 +108,27 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects" },
     { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
+  /**
+   * Only for the module's account `clerk`, which never grants. Operations use it, after checking
+   * the caller, for the few things the kernel offers the caller no right or check for: placing a
+   * document or task into a project's room "General" or a step room (fileItem) and a step into
+   * the project room it moves to (moveStep), and taking Archived or OnHold off an archived
+   * project, whose block stops its manager (reopenProject, resumeProject). It reads everything in
+   * the module's rooms and every type in the root room, for the checks.
+   */
+  { name: "clerk", rights: [
+    { sign: "+", art: ["read"], types: ["*"], room: "projects" },
+    { sign: "+", art: ["place"], types: ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline", "projects:Step"], room: "projects" },
+    { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived"], room: "projects" },
+    { sign: "+", art: ["write"], types: ["projects:Project"], room: "projects" },
+    { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
 ];
 
-/** The module's own account. */
-export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] } ];
+/**
+ * The module's accounts: `system` grants and acts in hooks; `clerk` never grants and acts in
+ * operations. `system` comes first: the kernel applies the placement rules as the first carrier.
+ */
+export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] }, { name: "clerk", profiles: ["clerk"] } ];
 
 /**
  * Placement rules, applied by the kernel as the module's account at the end of every order:
@@ -125,35 +142,48 @@ export const placements = [
 ];
 
 /**
- * Code in ops/. Operations ask the caller's rights first and act as the module's account only for
- * what the caller may not do directly (rooms, groups, assignments, placements). Those that make or
- * end memberships, assignments or the block through the module's account run only on a person's
- * own request (humanOnly).
- * - createProject, addStep, addDependency, moveStep: build the plan; the hook settleAccess builds the
- *   rooms, groups and assignments of a new project or step in the same order.
- * - removeStep: refuses while frozen items are attached through concerns; this check and then the
- *   deletion run in sections within a budget of reads and writes (`done: false` asks the caller to
- *   call again). Projects are not deleted: they are archived.
- * - fileItem: attaches a document or task to a project or step and places it in its room; a
- *   frozen item it links at `attachments` instead. A link at `concerns` alone places nothing.
- * - archiveProject, holdProject, resumeProject, cancelProject, reopenProject change a project's
- *   state: they attach or take off Archived, OnHold or Cancelled as the module's account after
- *   checking that the caller manages the project or administers projects (also while archived).
- * - handOverProject: the project's manager or an administrator of projects names the next manager;
- *   the module's account relinks `who` of the manager party in one order.
- * - removeFolder: the project's manager or an administrator of projects removes a folder without
- *   subfolders; its content is refused, or with moveContent moved to the project's room "General"
- *   in the same order; its parties, groups and room go with it.
+ * Code in ops/. Rights come from the profiles and rooms: whoever holds the right writes directly,
+ * and the hooks hold the rules of the module for every writer, a person or an agent alike. The
+ * operations are comfort: they write in the caller's identity what the caller may write directly,
+ * bundled in one call. The account `system`, which grants, writes only in hooks and in the three
+ * operations that stay for people only (humanOnly), because they act through it on content and
+ * rooms in ways no direct right covers yet: removeStep, removeFolder, repairAccess. The account
+ * `clerk`, which never grants, does in some operations, after they checked the caller, what the
+ * kernel offers the caller no right for (see its profile).
+ * - createProject, addStep, addDependency: as the caller; the hook settleAccess builds the rooms,
+ *   groups and assignments of a new project or step in the same order, and the parties a new
+ *   project names are written by the caller once it manages the project.
+ * - moveStep: the clerk places the step in the new project room; the caller relinks it (guardPlan);
+ *   the hook settleAccess moves its placements, rooms and group.
+ * - removeStep (humanOnly): refuses while frozen items are attached through concerns; this check
+ *   and then the deletion run in sections within a budget of reads and writes (`done: false` asks
+ *   the caller to call again), and the step's content moves to the project's room "General", where
+ *   more roles write it than in the step room. Projects are not deleted: they are archived.
+ * - fileItem: links a document or task to a project or step as the caller; the clerk places it in
+ *   the room "General" or the step room; a frozen item it links at `attachments` instead. A link
+ *   at `concerns` alone places nothing.
+ * - archiveProject, holdProject, resumeProject, cancelProject: attach or take off Archived, OnHold
+ *   or Cancelled as the caller (guardState); reopenProject, and resumeProject on an archived
+ *   project, take the type off as the clerk after checking that the caller manages the project or
+ *   administers projects, since the block of the archived project stops its manager.
+ * - handOverProject: the project's manager or an administrator of projects names the next manager
+ *   in its own order; the hook settleAccess checks it and ends the earlier `who`.
+ * - removeFolder (humanOnly): the project's manager or an administrator of projects removes a
+ *   folder without subfolders; its content is refused, or with moveContent moved to the project's
+ *   room "General" in the same order, where more roles read it; its parties, groups and room go
+ *   with it.
  * - setupRoles (lifecycle activate; upgradeAccess does it too): puts the module's roles
  *   projects:manager, projects:member and projects:contributor into the catalog, by key, once.
  * - projectState (data source): progress() and state() of a project, computed from its steps and
  *   its state types; nothing stores them.
- * - repairAccess (projects:admin): full reconciliation of a project's rooms, groups, memberships,
- *   assignments and placements in sections, or counts what it would change; without a project it
- *   counts across the tenant.
+ * - repairAccess (projects:admin, humanOnly): full reconciliation of a project's rooms, groups,
+ *   memberships, assignments and placements in sections, or counts what it would change; without a
+ *   project it counts across the tenant. It creates assignments and memberships through `system`.
  * Hook handlers (hookOnly):
  * - settleAccess: the rooms, groups, memberships and assignments a single change needs; with
- *   Archived attached or taken off, the block and the place of the project room. A project created
+ *   Archived attached or taken off, the block and the place of the project room; with a state type
+ *   attached, who attached it (`heldBy`, `cancelledBy`, `archivedBy`); with a step linked to
+ *   another project, its placement in the old project room ends and its rooms move along. A project created
  *   by a person gets a manager party for its creator (byDefault), which a manager party added
  *   later replaces. A party linked or unlinked brings the group of its role in step with the
  *   project's parties of that role; naming someone in a role with access needs the right to grant
@@ -190,26 +220,26 @@ export const placements = [
  * - upgradeAccess (lifecycle upgrade): full reconciliation of every project, in sections.
  */
 export const operations: OperationDef[] = [
-  { name: "createProject", impersonates: ["system"], humanOnly: true },
-  { name: "addStep", impersonates: ["system"], humanOnly: true },
-  { name: "addDependency", impersonates: ["system"] },
-  { name: "moveStep", impersonates: ["system"], humanOnly: true },
+  { name: "createProject" },
+  { name: "addStep" },
+  { name: "addDependency" },
+  { name: "moveStep", impersonates: ["clerk"] },
   { name: "removeStep", impersonates: ["system"], humanOnly: true },
-  { name: "fileItem", impersonates: ["system"] },
-  { name: "archiveProject", impersonates: ["system"], humanOnly: true },
-  { name: "holdProject", impersonates: ["system"] },
-  { name: "resumeProject", impersonates: ["system"] },
-  { name: "cancelProject", impersonates: ["system"] },
-  { name: "reopenProject", impersonates: ["system"], humanOnly: true },
-  { name: "handOverProject", impersonates: ["system"], humanOnly: true },
+  { name: "fileItem", impersonates: ["clerk"] },
+  { name: "archiveProject" },
+  { name: "holdProject" },
+  { name: "resumeProject", impersonates: ["clerk"] },
+  { name: "cancelProject" },
+  { name: "reopenProject", impersonates: ["clerk"] },
+  { name: "handOverProject", impersonates: ["clerk"] },
   { name: "removeFolder", impersonates: ["system"], humanOnly: true },
   { name: "projectState", dataSource: true },
   { name: "repairAccess", impersonates: ["system"], humanOnly: true },
-  { name: "settleAccess", impersonates: ["system"], hookOnly: true },
+  { name: "settleAccess", impersonates: ["system", "clerk"], hookOnly: true },
   { name: "settleAttachments", impersonates: ["system"], hookOnly: true },
   { name: "checkPlan", hookOnly: true },
   { name: "guardPlan", impersonates: ["system"], hookOnly: true },
-  { name: "guardState", impersonates: ["system"], hookOnly: true },
+  { name: "guardState", impersonates: ["system", "clerk"], hookOnly: true },
   { name: "guardDelete", impersonates: ["system"], hookOnly: true },
   { name: "checkParties", hookOnly: true },
   { name: "guardRole", impersonates: ["system"], hookOnly: true },
@@ -284,6 +314,8 @@ export const hooks: HookDef[] = [
   { type: "projects:Archived", on: "delete", phase: "before", op: "guardState" },
   { type: "projects:NeedsRepair", on: "create", phase: "before", op: "guardState" },
   { type: "projects:NeedsRepair", on: "delete", phase: "before", op: "guardState" },
+  { type: "projects:OnHold", on: "create", phase: "after", op: "settleAccess" },
+  { type: "projects:Cancelled", on: "create", phase: "after", op: "settleAccess" },
   { type: "projects:Archived", on: "create", phase: "after", op: "settleAccess" },
   { type: "projects:Archived", on: "delete", phase: "after", op: "settleAccess" },
   { on: "activate", op: "setupRoles" },
