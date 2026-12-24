@@ -159,7 +159,7 @@ identity of whoever writes it:
   administrator of projects (`projects.not_permitted`). The module's account passes: every
   operation that changes a state as the module's account has checked its caller first;
 - `OnHold` is not attached to a cancelled or archived project, `Cancelled` not to an archived one
-  (`projects.state_conflict`, 409).
+  nor to one on hold (`projects.state_conflict`, 409); `cancelProject` takes `OnHold` off first.
 
 The kernel decides first: attaching needs `create` on the type, taking off `delete`. While a project
 is archived the block stops its manager's own writes, so state changes then go through the
@@ -168,6 +168,10 @@ operations ([operations.md](operations.md#project-state)).
 A project of an earlier build may still hold its state in the deprecated attribute `status`. Until it
 is converted, `on_hold`, `cancelled` and `archived` there count as the state type of that name,
 next to the types the project carries; the hooks and the operations read both, the type first.
+`guardState` also runs before every create and update of a project and guards that value: only
+the module's account writes a value (`projects.status_deprecated`, 409, for anyone else, the manager
+included), `cancelled` is never cleared (`projects.cancel_final`), and `archived` or `on_hold` is
+cleared only by the project's manager or an administrator of projects.
 
 `progress()` (`none`, `planned`, `active`, `done`) and `state()` are computed by the data source
 `projectState` ([operations.md](operations.md#projectstate)), which asks the named filters

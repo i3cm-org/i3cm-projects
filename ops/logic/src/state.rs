@@ -264,13 +264,15 @@ pub fn cancel_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         expected(params, &[])?;
         return Ok(answer(&id, &st, false));
     }
-    let mut ops = attach_ops(CANCELLED, &id, &host.now(), &host.me(), why);
+    // the hold ends first: `guardState` refuses `Cancelled` on a project on hold
+    let mut ops = vec![];
     if carries(&p, ON_HOLD) {
         ops.push(json!({ "op": "detach", "id": id, "type": ON_HOLD }));
     }
     if attr_str(&p, PROJECT, "status") == Some("on_hold") {
         ops.push(json!({ "op": "update", "id": id, "types": { PROJECT: { "status": null } } }));
     }
+    ops.extend(attach_ops(CANCELLED, &id, &host.now(), &host.me(), why));
     apply(sys.as_ref(), params, &id, ops)?;
     st.remove(ON_HOLD);
     st.insert(CANCELLED);
@@ -346,13 +348,18 @@ pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
 ///   account; the state types by the project's manager, an administrator of projects or the
 ///   module's account (whose operations checked the caller first) (`projects.not_permitted`);
 /// - `OnHold` is not attached to a cancelled or archived project, `Cancelled` not to an archived
-///   one (`projects.state_conflict`).
+///   one nor to one on hold (`projects.state_conflict`; `cancelProject` ends the hold first).
 ///
-/// Deleting the object itself runs the `delete` hooks too; that is left to `guardDelete`.
+/// On `create` and `update` of `projects:Project` it guards the deprecated `status`
+/// (`guard_status`). Deleting the object itself runs the `delete` hooks too; that is left to
+/// `guardDelete`.
 pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let t = params["type"].as_str().unwrap_or("");
     let on = params["on"].as_str().unwrap_or("");
     let kind = params["op"]["op"].as_str().unwrap_or("");
+    if t == PROJECT {
+        return guard_status(host, params, on);
+    }
     if !STATE_TYPES.contains(&t) && t != NEEDS_REPAIR {
         return Ok(json!({}));
     }
@@ -405,7 +412,7 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
         let st = states(&p);
         let refused = match t {
             ON_HOLD => [ARCHIVED, CANCELLED].into_iter().find(|x| st.contains(x)),
-            CANCELLED => st.contains(ARCHIVED).then_some(ARCHIVED),
+            CANCELLED => [ARCHIVED, ON_HOLD].into_iter().find(|x| st.contains(x)),
             _ => None,
         };
         if let Some(present) = refused {
@@ -418,13 +425,70 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 id,
                 wanted,
                 state_name(present),
-                if present == ARCHIVED {
-                    "reopen the project first"
-                } else {
-                    "a cancelled project goes on in a copy"
+                match (t, present) {
+                    (_, ARCHIVED) => "reopen the project first",
+                    (CANCELLED, ON_HOLD) => {
+                        "use cancelProject, which takes OnHold off in the same order, or take OnHold off first"
+                    }
+                    _ => "a cancelled project goes on in a copy",
                 },
             ));
         }
     }
     Ok(json!({}))
+}
+
+/// The deprecated `status` of a project, on `create` and `update` (phase `before`), in the
+/// identity of whoever writes:
+/// - a new value other than empty is written only by the module's account; the state is the types
+///   attached (`projects.status_deprecated`);
+/// - `cancelled` is never cleared (`projects.cancel_final`);
+/// - `archived` and `on_hold` are cleared only by the project's manager, an administrator of
+///   projects or the module's account (`projects.not_permitted`).
+fn guard_status(host: &dyn Host, params: &Value, on: &str) -> Result<Value, String> {
+    let values = &params["op"]["types"][PROJECT];
+    let Some(new) = values.get("status") else {
+        return Ok(json!({}));
+    };
+    let sys = host.system()?;
+    let writer = host.me();
+    let carrier = writer == sys.me();
+    let empty = new.is_null() || new.as_str() == Some("");
+    if !empty {
+        if carrier {
+            return Ok(json!({}));
+        }
+        return Err(error(
+            "projects.status_deprecated",
+            "the status of a project is no longer written",
+            json!({ "status": new }),
+            "attach OnHold, Cancelled or Archived, or use holdProject, cancelProject or archiveProject; the progress follows from the steps",
+        ));
+    }
+    if on != "update" {
+        return Ok(json!({}));
+    }
+    let id = hook_id(params)?;
+    let Some(p) = get_live(sys.as_ref(), id)? else {
+        return Ok(json!({}));
+    };
+    match attr_str(&p, PROJECT, "status") {
+        Some("cancelled") => Err(error(
+            "projects.cancel_final",
+            "a cancelled project stays cancelled",
+            json!({ "id": id }),
+            "go on in a copy of the project",
+        )),
+        Some("archived" | "on_hold")
+            if !carrier && !access::manager_or_admin(sys.as_ref(), &writer, id)? =>
+        {
+            Err(error(
+                "projects.not_permitted",
+                "only the project's manager or an administrator of projects changes this state of a project",
+                json!({ "id": id, "art": "detach", "type": "status" }),
+                "ask the project's manager or an administrator of projects, or use resumeProject or reopenProject",
+            ))
+        }
+        _ => Ok(json!({})),
+    }
 }

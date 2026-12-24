@@ -901,16 +901,21 @@ impl Handle<'_> {
                 json!({ "phase": "before", "on": "delete", "type": op["type"], "id": op["id"], "op": op }),
             )),
             "create" => {
-                let t = op["types"]
-                    .as_object()?
+                let types = op["types"].as_object()?;
+                let t = types
                     .keys()
-                    .find(|t| guarded(t))?
-                    .clone();
+                    .find(|t| guarded(t))
+                    .cloned()
+                    .or_else(|| types.contains_key(PROJECT).then(|| PROJECT.to_string()))?;
                 Some((
                     "guardState",
                     json!({ "phase": "before", "on": "create", "type": t, "op": op }),
                 ))
             }
+            "update" if op["types"].get(PROJECT).is_some() => Some((
+                "guardState",
+                json!({ "phase": "before", "on": "update", "type": PROJECT, "id": op["id"], "op": op }),
+            )),
             _ => None,
         }
     }
@@ -1476,7 +1481,7 @@ fn a_project_created_outside_projects_is_refused() {
     f.room("room-x", "room-projects");
     let e = f
         .caller()
-        .order(&json!([{ "op": "create", "ref": "p", "room": "room-x", "types": { PROJECT: { "name": "X", "status": "planned" } } }]))
+        .order(&json!([{ "op": "create", "ref": "p", "room": "room-x", "types": { PROJECT: { "name": "X" } } }]))
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.foreign_room");
 }
@@ -3118,7 +3123,10 @@ fn a_legacy_archived_status_blocks_participants_and_reopen_lifts_it() {
             .contains(&("projects:archived".to_string(), room.clone()))
     };
     // the deprecated status of an earlier build still counts while no state type is attached
+    // (only the module's account still writes it)
     f.caller()
+        .system()
+        .unwrap()
         .order(
             &json!([{ "op": "update", "id": p, "types": { PROJECT: { "status": "archived" } } }]),
         )
@@ -3163,6 +3171,8 @@ fn reopen_project_only_for_the_manager_group_or_an_admin() {
     let f = Fake::new();
     let (p, _) = built(&f);
     f.caller()
+        .system()
+        .unwrap()
         .order(
             &json!([{ "op": "update", "id": p, "types": { PROJECT: { "status": "archived" } } }]),
         )
@@ -5375,7 +5385,8 @@ fn state_overlays_progress_in_rank_order() {
     let sys = |f: &Fake, ops: Value| f.caller().system().unwrap().order(&ops).unwrap();
     sys(&f, attach(ON_HOLD, "p"));
     assert_eq!(state(&f)["state"], json!("on_hold"));
-    sys(&f, attach(CANCELLED, "p"));
+    // on hold and cancelled together only from the deprecated status of an earlier build
+    f.set("p", PROJECT, "status", json!("cancelled"));
     assert_eq!(state(&f)["state"], json!("cancelled"));
     sys(&f, attach(ARCHIVED, "p"));
     let out = state(&f);
@@ -5558,4 +5569,78 @@ fn a_legacy_status_counts_as_its_state_type_until_an_operation_takes_it_off() {
     op(&f, "resumeProject", json!({ "project": p })).unwrap();
     assert_eq!(f.attr(&p, PROJECT, "status"), Value::Null);
     assert!(state_types(&f, &p).is_empty());
+}
+
+#[test]
+fn the_deprecated_status_is_not_written_past_the_state_rules() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let write = |f: &Fake, v: Value| {
+        f.caller()
+            .order(&json!([{ "op": "update", "id": p, "types": { PROJECT: { "status": v } } }]))
+    };
+    // no new value, by anyone but the module's account; the manager neither
+    for v in ["archived", "on_hold", "cancelled", "active"] {
+        let e = write(&f, json!(v)).unwrap_err();
+        assert_eq!(
+            (error_id(&e), status(&e)),
+            ("projects.status_deprecated".into(), 409),
+            "{v}"
+        );
+    }
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "create", "ref": "n", "room": "projects", "types": { PROJECT: { "name": "N", "status": "planned" } } }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.status_deprecated");
+    // clearing: cancelled never, archived and on hold by the manager or an admin only
+    f.set(&p, PROJECT, "status", json!("cancelled"));
+    let e = write(&f, Value::Null).unwrap_err();
+    assert_eq!(error_id(&e), "projects.cancel_final");
+    let e = f
+        .caller()
+        .system()
+        .unwrap()
+        .order(&json!([{ "op": "update", "id": p, "types": { PROJECT: { "status": null } } }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.cancel_final");
+    for v in ["archived", "on_hold"] {
+        f.set(&p, PROJECT, "status", json!(v));
+        f.state.borrow_mut().caller_as = Some("ann".into());
+        let e = write(&f, Value::Null).unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{v}");
+        f.state.borrow_mut().caller_as = None;
+        write(&f, Value::Null).unwrap();
+        assert_eq!(f.attr(&p, PROJECT, "status"), Value::Null);
+    }
+    // other attributes are written as before
+    f.caller()
+        .order(&json!([{ "op": "update", "id": p, "types": { PROJECT: { "name": "Renamed" } } }]))
+        .unwrap();
+}
+
+#[test]
+fn cancelled_is_not_attached_directly_to_a_project_on_hold() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    let e = f.caller().order(&attach(CANCELLED, &p)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.state_conflict");
+    assert!(e.contains("cancelProject"), "{e}");
+    // the operation ends the hold first and then cancels, in one order
+    let n = f.orders().len();
+    op(&f, "cancelProject", json!({ "project": p })).unwrap();
+    assert_eq!(state_types(&f, &p), vec![CANCELLED]);
+    assert_eq!(f.orders().len(), n + 1);
+}
+
+#[test]
+fn a_project_whose_steps_are_all_cancelled_counts_as_planned() {
+    // through the named filters (the project's ID is a UUID)
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    f.set(&s, STEP, "status", json!("cancelled"));
+    let out = op(&f, "projectState", json!({ "project": p })).unwrap();
+    assert_eq!(out["progress"], json!("planned"));
+    assert_eq!(out["state"], json!("planned"));
 }

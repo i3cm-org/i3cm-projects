@@ -369,7 +369,8 @@ answers `states`, the state types that count afterwards (`on_hold`, `cancelled`,
 writes nothing and answers `changed: false`. `expectVersions` may name the project.
 
 - `holdProject` is refused with `projects.state_conflict` (409) for a cancelled or archived project.
-- `cancelProject` is refused for an archived project; it takes `OnHold` off in the same order.
+- `cancelProject` is refused for an archived project; it takes `OnHold` off in the same order,
+  before it attaches `Cancelled` (attached directly, `Cancelled` is refused on a project on hold).
   Nothing takes `Cancelled` off again.
 - `archiveProject` leaves on hold and cancelled as they are. In the same order `settleAccess`
   assigns the block `archived` and hangs the project room below `projects/archive`.
@@ -474,8 +475,9 @@ Every error carries a `hint` in English with the next step.
 | `projects.has_frozen_items` | 409 | `removeStep`: frozen items are attached through `concerns` to the step; `params.items` (at most 50, each `{id, holder}`), `params.total`, `params.complete` (whether every holder was checked; with `false`, `total` counts only what was found so far) |
 | `projects.group_missing` | 409 | a new step, or a step moved there, cannot join its project's group `participants`, because the group is missing; `params.project`, `params.group` (its name). An administrator runs `repairAccess` for the project; if that reports a decoy group of the same name, the tenant administrator removes or renames the decoy first, which `repairAccess` cannot do |
 | `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are archived, not deleted |
-| `projects.state_conflict` | 409 | `OnHold` for a cancelled or archived project, `Cancelled` for an archived one; `params.state` names the state present, `params.wanted` the change |
-| `projects.cancel_final` | 409 | `Cancelled` taken off, by anyone: a cancelled project goes on in a copy |
+| `projects.state_conflict` | 409 | `OnHold` for a cancelled or archived project, `Cancelled` for an archived one or (attached directly) one on hold; `params.state` names the state present, `params.wanted` the change |
+| `projects.cancel_final` | 409 | `Cancelled` taken off, or a deprecated `status` `cancelled` cleared, by anyone: a cancelled project goes on in a copy |
+| `projects.status_deprecated` | 409 | a value written to the deprecated `status` of a project by anyone but the module's account: attach a state type or use the operations |
 | `projects.state_on_create` | 409 | a new object given a state type or `NeedsRepair` at once: create the project, then attach |
 | `projects.use_operation` | 409 | a plain delete of a step while its group `lead` exists; `params.operation` names `projects:removeStep` |
 | `projects.schedule_violated` | 422 | a schedule rule is broken; `params` name the `step`, the `rule` (`order`, `milestone`, `progress`, `project`, `dependency`) and, for a dependency, `dependency` and `earliestStart` |

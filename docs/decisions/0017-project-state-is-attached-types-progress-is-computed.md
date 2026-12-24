@@ -25,12 +25,15 @@ hooks, and named filters on the host type read the attached type's attributes by
    work still to do; for now it is only declared.
 2. The progress is computed and stored nowhere: `none` without steps, `planned` while no step is
    active or done, `active` once one is and another one is still open, `done` when none is open
-   any more. `state()` is the progress overlaid by on hold, cancelled and archived, in this rank.
+   any more. A project whose steps are all cancelled counts as `planned`: no step was begun or
+   done, and cancelling the project is a decision of its own. `state()` is the progress overlaid
+   by on hold, cancelled and archived, in this rank.
    Until the kernel computes such values inside views, the data source `projectState` computes
    both per project; the hooks that wrote a done step's progress and the project status are gone,
    and the chart shows a done step as complete.
 3. On hold only on a project that is neither cancelled nor archived; cancelled never taken off
-   (work goes on in a copy) and not on an archived project; archiving sets the block and hangs the
+   (work goes on in a copy) and not on an archived project nor on one on hold (`cancelProject`
+   ends the hold first); archiving sets the block and hangs the
    project room below `projects/archive`, as before. The hook `guardState` (phase `before`) checks
    these rules and who may change a state (the manager or an administrator of projects, for
    `NeedsRepair` only an administrator) for every way of writing. The operations `holdProject`,
@@ -43,7 +46,9 @@ hooks, and named filters on the host type read the attached type's attributes by
 5. The attribute `status` stays, deprecated and optional, until the projects of earlier builds are
    converted. New projects leave it empty. Until then `on_hold`, `cancelled` and `archived` in it
    count as the type of that name, next to the types attached; the operations that end such a state
-   clear the value.
+   clear the value. `guardState` keeps it from bypassing the rules: only the module's account
+   writes a value, `cancelled` is never cleared, `archived` and `on_hold` only by the manager or an
+   administrator of projects.
 
 ## Alternatives considered
 
@@ -56,7 +61,7 @@ hooks, and named filters on the host type read the attached type's attributes by
 ## Consequences
 
 The view **Projects** is no longer grouped by status: a grouping rule needs an attribute of the
-entry type. Clients ask `projectState` per project. The named filters `activeProjects` and
+entry type. Clients ask `projectState` per project; the Gantt chart shows the state in its toolbar. The named filters `activeProjects` and
 `archivedProjects` read the attached types and, for old projects, the deprecated value; whether a
 project is done they compute from its steps. A tenant's projects of earlier builds keep working
 unconverted.

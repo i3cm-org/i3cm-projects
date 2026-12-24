@@ -129,6 +129,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.state_conflict"
         | "projects.cancel_final"
         | "projects.state_on_create"
+        | "projects.status_deprecated"
         | "projects.dependency_exists"
         | "projects.rooms_not_empty"
         | "projects.use_operation"

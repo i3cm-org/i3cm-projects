@@ -442,6 +442,11 @@ These need a kernel with transaction hooks.
 - C78. `projectState` for P with steps planned, then one active, then all done → `planned`,
   `active`, `done`; with `OnHold` and `Archived` attached → `state` `archived`; a reader of P
   without rights on its steps: report whether the progress differs.
+- C79. `owner` writes `status = archived` on P by plain order → `projects.status_deprecated`; on a
+  0.5.0 project with `status = cancelled`, clearing it → `projects.cancel_final`; with
+  `status = on_hold`, `mem` clearing it → refused, `owner` → works.
+- C80. The Gantt chart of P shows the state in its toolbar (for example "On hold" after
+  `holdProject`); the browser's network log shows one `projectState` request per load.
 
 ### Package and user interface
 

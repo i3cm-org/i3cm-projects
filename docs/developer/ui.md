@@ -12,7 +12,8 @@ the kernel's [ui.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/develo
   attribute of the entry type; the operation `projectState` computes it per project. A project node
   has the attributes name, number of steps and whether a lead may hand over its step, its steps as
   sub nodes, and tabs for steps (name, start, finish, status, progress), members, manager, tasks and
-  documents. Its snippet shows the number of steps and the Gantt chart. A step node has the attributes name, start, finish, milestone, status
+  documents. Its snippet shows the number of steps and the Gantt chart, whose toolbar shows the
+  state. A step node has the attributes name, start, finish, milestone, status
   and progress, and tabs for predecessors, successors, lead, tasks and documents. Its snippet
   shows start, finish, status and progress.
 - **My steps** (`mySteps`): open steps you lead, grouped by status; same step node and snippet.
@@ -25,6 +26,14 @@ the kernel's [ui.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/develo
 page **Gantt**, where you choose the project from a list. The list offers up to 100 projects: the
 open ones (named filter `activeProjects`: neither cancelled, archived nor done; on hold included),
 or all projects if that filter cannot be read.
+
+The toolbar shows the project's state (`state()`: planned, active, done, on hold, cancelled,
+archived, closed, or no steps), which the chart asks from the data source `projectState` through the
+frame's `api` each time it loads the project. If that cannot be asked, the chart works without it.
+
+Progress: the tabs and snippets of the views show a step's stored `progress`, as it was written by
+hand; the chart draws a done step as complete (100 %) whatever is stored, since nothing writes the
+progress of a done step any more.
 
 Each step is a row, sorted by start and then by name, with its name and status. A step is a bar
 with its progress filled in (a done step as complete), a milestone is a diamond, a dependency is an arrow from the end of the

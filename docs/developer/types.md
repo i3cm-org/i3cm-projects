@@ -65,13 +65,23 @@ full set of rules is in [hooks.md](hooks.md#schedule-rules).
 Each is attached to a project (`@requires(projects:Project)`) and taken off again; while attached it
 is the record of when, by whom and why, and once taken off the project's versions keep it. The
 operations set the time from the clock and link the caller's account; a direct attach gives the
-time and may leave the account out (the project's versions name it in any case). Attribute names
-differ per type because the named filters on `projects:Project` read them by name.
+time and may leave the account out (the project's versions name it in any case). Why so:
+
+- The times are `DateTime` (a point in time, stored in UTC): the kernel has no local date-time,
+  and when something was decided is an instant.
+- The names differ per type (`heldSince`, `cancelledAt`, `archivedAt`, …): a name may occur only
+  once within a module, and the named filters on `projects:Project` read them by name.
+- Who (`…By`) is optional: a required reference must be linked in the same order as the attach,
+  and the hook `guardState`, which runs before the attach, cannot check it. The operations link it
+  in the same order as the attach, as the module's account. This matters for `archivedBy`: once
+  `Archived` hangs, the block stops the manager's own writes, so nobody taking part can set it
+  afterwards; a manager who archives directly links it in the same order or leaves it to the
+  versions.
 
 | Type | Attributes and references | Attached by | Taken off by |
 |---|---|---|---|
 | `projects:OnHold` | `heldSince` (date-time, required), `heldBy` (carrier, end `heldProjects`, optional), `holdReason` (Markdown, optional) | `holdProject`, or directly; only on a project that is neither cancelled nor archived | `resumeProject`, or directly |
-| `projects:Cancelled` | `cancelledAt`, `cancelledBy` (end `cancelledProjects`), `cancelReason` | `cancelProject` (which ends a hold), or directly; not on an archived project | nobody: work goes on in a copy |
+| `projects:Cancelled` | `cancelledAt`, `cancelledBy` (end `cancelledProjects`), `cancelReason` | `cancelProject` (which ends a hold), or directly; not on an archived project, directly not on one on hold | nobody: work goes on in a copy |
 | `projects:Archived` | `archivedAt`, `archivedBy` (end `archivedProjects`), `archiveReason` | `archiveProject`, or directly | `reopenProject` (the block stops the manager's own `delete`) |
 | `projects:NeedsRepair` | `repairReason` (string, required), `failures` (integer), `lastError` (string); `@noFreeze` | an administrator of projects or the module's account | the same |
 

@@ -132,8 +132,11 @@ export const placements = [
  * - guardPlan (phase before, in the writer's identity): linking a step to a project or unlinking it
  *   needs write on that project; changing a dependency needs write on its successor's project.
  * - guardState (phase before): attaching or taking off a state type or NeedsRepair; who may, and
- *   which states go together (OnHold not on a cancelled or archived project, Cancelled never taken
- *   off, NeedsRepair only by an administrator of projects or the module's account).
+ *   which states go together (OnHold not on a cancelled or archived project, Cancelled not on an
+ *   archived one or one on hold and never taken off, NeedsRepair only by an administrator of
+ *   projects or the module's account). On a project it guards the deprecated status: only the
+ *   module's account writes a value, cancelled is never cleared, archived and on_hold only by the
+ *   manager or an administrator.
  * - guardDelete refuses deleting a project, for everyone, and a step past removeStep.
  * - upgradeAccess (lifecycle upgrade): full reconciliation of every project, in sections.
  */
@@ -184,6 +187,8 @@ export const hooks: HookDef[] = [
   { type: "projects:Project", phase: "transaction", on: ["create", "attach", "detach", "update", "link", "unlink"], op: "checkPlan" },
   { type: "projects:Step", phase: "transaction", on: ["create", "attach", "update", "link", "unlink", "part"], op: "checkPlan" },
   { type: "projects:Dependency", phase: "transaction", on: ["create", "attach", "update", "link", "unlink"], op: "checkPlan" },
+  { type: "projects:Project", on: "create", phase: "before", op: "guardState" },
+  { type: "projects:Project", on: "update", phase: "before", op: "guardState" },
   { type: "projects:OnHold", on: "create", phase: "before", op: "guardState" },
   { type: "projects:OnHold", on: "delete", phase: "before", op: "guardState" },
   { type: "projects:Cancelled", on: "create", phase: "before", op: "guardState" },

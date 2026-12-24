@@ -77,6 +77,8 @@ export class GanttElement extends I3cmElement {
   projects: Array<{ id: string; displayName: string }> | null = null;
   chosen: string | null = null;
   saving = false;
+  /** progress() and state() of the project, from the data source projectState; null while unknown. */
+  projectState: { progress: string; state: string } | null = null;
   #loadedFor: string | null = null;
   #loading: Promise<void> | null = null;
   #key: string | null = null;
@@ -113,6 +115,7 @@ export class GanttElement extends I3cmElement {
     const run = (async () => {
       try {
         this.schedule = await loadSchedule(this.api, id);
+        this.projectState = await this.loadState(id);
         this.draft = new Map();
         this.refused = new Set();
         this.#key = null;
@@ -126,6 +129,21 @@ export class GanttElement extends I3cmElement {
     await run;
     if (this.#loading === run) this.#loading = null;
     this.render();
+  }
+
+  /** The state of the project as the module computes it; null if it cannot be asked (the chart works without). */
+  async loadState(id: string): Promise<{ progress: string; state: string } | null> {
+    try {
+      const r = await this.api("/v1/modules/projects/ops/projectState", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project: id }),
+      });
+      const a = (await r.json()) as { progress?: unknown; state?: unknown };
+      return typeof a.state === "string" ? { progress: String(a.progress ?? ""), state: a.state } : null;
+    } catch {
+      return null;
+    }
   }
 
   recheck(): void {
@@ -242,6 +260,10 @@ export class GanttElement extends I3cmElement {
       el("button", { type: "button", "aria-pressed": String(this.zoom === "week"), onclick: () => { this.zoom = this.zoom === "day" ? "week" : "day"; writeZoom(this.zoom); this.render(); } },
         this.t(this.zoom === "day" ? "projects-ui-week" : "projects-ui-day")),
     );
+    if (this.projectState) {
+      items.push(el("span", { class: "projects-gantt-state", "data-state": this.projectState.state },
+        this.t("projects-ui-state", { state: this.t(`projects-ui-state-${this.projectState.state}`) })));
+    }
     return el("div", { class: "projects-gantt-toolbar" }, ...items);
   }
 
