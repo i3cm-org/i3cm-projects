@@ -15,7 +15,7 @@ and `ui/`.
   (`minKernel` "0.13.0" in the manifest, which takes only MAJOR.MINOR.PATCH; a pre-release
   kernel counts as its release; CI checks out the kernel at the tag
   v0.13.0-alpha.1, `kernel-ref` in `.github/workflows/ci.yml`, for its tools typecat and
-  `pack.mjs`). Version 0.5.0 is not released ([operator/README.md](../operator/README.md#requirements)).
+  `pack.mjs`). Version 0.5.0 has not yet run on a 0.13 kernel ([operator/README.md](../operator/README.md#requirements)).
   Earlier kernels kept the local names of an order (`ref` of `create`) for the whole order instead
   of one `order` call, which the module still works around (see
   [Local names](#local-names-in-orders)), and did not let a unique name (such as a group name) be
