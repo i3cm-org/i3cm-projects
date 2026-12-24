@@ -121,7 +121,6 @@ fn status_of(id: &str) -> u16 {
         | "projects.group_missing"
         | "projects.no_read_room"
         | "projects.out_of_reach"
-        | "projects.removal_interrupted"
         | "version.changed" => 409,
         "projects.schedule_violated"
         | "projects.dependency_cycle"
@@ -1447,11 +1446,12 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({}))
 }
 
-/// One entry of `changed` of a transaction hook: the object, what happened to it in the order, and
-/// the accounts that wrote it.
+/// One entry of `changed` of a transaction hook: the object, what happened to it in the order, the
+/// types attached to it, and the accounts that wrote it.
 struct Changed {
     id: String,
     kinds: Vec<String>,
+    attached: Vec<String>,
     deleted: bool,
     by: Vec<String>,
 }
@@ -1459,6 +1459,12 @@ struct Changed {
 impl Changed {
     fn has(&self, kind: &str) -> bool {
         self.kinds.iter().any(|k| k == kind)
+    }
+
+    /// Whether the object became one of type `t` in the order: created, or `t` attached to an
+    /// object that existed already.
+    fn new_as(&self, t: &str) -> bool {
+        self.has("create") || (self.has("attach") && self.attached.iter().any(|a| a == t))
     }
 }
 
@@ -1486,6 +1492,7 @@ fn changed(params: &Value) -> Result<Vec<Changed>, String> {
                     .ok_or_else(|| bad_params("changed", hint))?
                     .to_string(),
                 kinds: strings(&c["kinds"]),
+                attached: strings(&c["attached"]),
                 deleted: c["deleted"].as_bool() == Some(true),
                 by: strings(&c["by"]),
             })
@@ -1498,24 +1505,32 @@ fn changed(params: &Value) -> Result<Vec<Changed>, String> {
 /// carrier (`host`), only reads, and refuses the whole order with the first broken rule. Objects
 /// deleted in the order pass.
 ///
-/// - A project: when created, the manager rule for every account that wrote it other than the
-///   module's own; then its rooms (`check_project_rooms`).
-/// - A step: its schedule rules with every dependency on either side, also when only a part of it
-///   (a dependency) changed; when created or linked, its rooms (`check_step_rooms`).
-/// - A dependency: when created, its room; two different steps, no second dependency between them,
-///   no cycle; then the schedule rules of its successor.
+/// "Created" below also means that the type was attached to an object that existed already.
 ///
-/// Each step is checked once per call, however many of the changes reach it.
+/// - A project: when created, the manager rule for every account that wrote it other than the
+///   module's own; a new project for which the kernel names no account is refused. Then its rooms
+///   (`check_project_rooms`).
+/// - A step: its schedule rules with every dependency on either side, also when only a part of it
+///   (a dependency) changed; when created, linked or unlinked, its rooms (`check_step_rooms`).
+/// - A dependency: when created, its room; two different steps, no second dependency between them,
+///   no cycle; then the schedule rules of its successor, once per successor and call.
 pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys = host;
     let own = sys.me();
     let entries = changed(params)?;
     let live = entries.iter().filter(|c| !c.deleted);
-    let mut checked: BTreeSet<String> = BTreeSet::new();
     match params["type"].as_str() {
         Some(PROJECT) => {
             for c in live {
-                if c.has("create") {
+                if c.new_as(PROJECT) {
+                    if c.by.is_empty() {
+                        return Err(error(
+                            "projects.not_permitted",
+                            "the kernel named no account that wrote the new project",
+                            json!({ "id": c.id, "art": "manage" }),
+                            "create the project through createProject or an order of your own account",
+                        ));
+                    }
                     for account in c.by.iter().filter(|a| **a != own) {
                         access::check_manager_rule(sys, account, &c.id)?;
                     }
@@ -1525,15 +1540,15 @@ pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         Some(STEP) => {
             for c in live {
-                if checked.insert(c.id.clone()) {
-                    check_step(sys, &c.id)?;
-                }
-                if c.has("create") || c.has("link") || c.has("unlink") {
+                check_step(sys, &c.id)?;
+                if c.new_as(STEP) || c.has("link") || c.has("unlink") {
                     check_step_rooms(sys, &c.id)?;
                 }
             }
         }
         Some(DEPENDENCY) => {
+            // several dependencies of one order may share their successor
+            let mut successors: BTreeSet<String> = BTreeSet::new();
             for c in live {
                 let Some(dep) = get_live(sys, &c.id)? else {
                     continue;
@@ -1543,11 +1558,11 @@ pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 else {
                     continue;
                 };
-                if c.has("create") {
+                if c.new_as(DEPENDENCY) {
                     check_dependency_room(sys, &c.id, &dep, &succ)?;
                 }
                 check_dependency(sys, &pred, &succ, Some(&c.id))?;
-                if checked.insert(succ.clone()) {
+                if successors.insert(succ.clone()) {
                     check_step(sys, &succ)?;
                 }
             }

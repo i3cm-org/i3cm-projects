@@ -2,10 +2,12 @@
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
-> **Status:** 0.5.0 is in development and not released. It needs kernel 0.13.0 or later, for
-> its transaction hook. Its access hooks, the removal of steps in sections, the repair of drifted
-> access (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel
-> it creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
+> **Status:** 0.5.0 is in development and not released. It needs a kernel with transaction
+> hooks, which come with 0.13.0. Until that kernel is tagged, the manifest declares `minKernel`
+> 0.12.9, so that the module installs on development builds of the 0.13 line; it then moves to
+> 0.13.0. Its access hooks, the removal of steps in sections, the repair of drifted access
+> (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
+> creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
 > steps, keeping their groups and assignments. Projects are archived, never deleted. It is
 > unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
@@ -45,7 +47,7 @@ or a step and are shared for reading with the project's members and manager, and
 step also with its lead; mails and other frozen items
 can be attached as well.
 
-Version 0.5.0 for kernel 0.13.0 or later, under development and not released yet;
+Version 0.5.0 for a kernel with transaction hooks (0.13.0; until it is tagged, a development build of the 0.13 line, `minKernel` 0.12.9), under development and not released yet;
 [docs/](docs/README.md) says per feature what is built. The last release, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).

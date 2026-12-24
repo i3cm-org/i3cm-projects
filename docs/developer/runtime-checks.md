@@ -6,15 +6,9 @@ This is the test plan for running `projects` 0.5.0 on a real kernel. The unit te
 cascades cost, how its placements, locks and lifecycle sections behave, and whether the rights
 come out as planned.
 
-Projects are no longer deleted and `removeProject` is gone: the checks below that call it no
-longer apply. In their place, deleting a project must be refused with `projects.not_deletable` for
-everyone, also a tenant administrator and an administrator of projects. The schedule and room
-checks now run once per order in the transaction hook `checkPlan` (kernel 0.13.0 or later); a
-drag in the chart that moves several steps is one order and one check.
-
 ## Setup
 
-- Kernel v0.12.8 with its embedded PostgreSQL.
+- A kernel build of the 0.13 line (transaction hooks) with its embedded PostgreSQL.
 - The bundled modules `tasks` 0.6.0 and `dms` 0.5.4.
 - `projects` 0.5.0: a package built and packed from the branch `build-0.5.0` as described in
   [building.md](building.md). It is unsigned; the kernel must accept unsigned packages.
@@ -54,9 +48,9 @@ These four feed open questions about the kernel. Run them first.
 The budgets are the module's own; the kernel counts no writes. Its limits are 10 s per order and
 per lifecycle section, 1 000 000 filter events, a call depth of 16, and 10 000 sections per
 lifecycle hook and run. The module stops each call or section before a budget of 50 writes, and the
-removals start no further unit once 150 reads are spent. It estimates the cost of its
+removal of a step starts no further unit once 150 reads are spent. It estimates the cost of its
 writes with fixed weights: deleting a step counts 10 plus 3 for its lead, a dependency 1, a moved
-placement or room 1, the last call of `removeProject` 16 plus 3 per manager; each membership of `members` 1. The repair
+placement or room 1. The repair
 and the upgrade count each operation 1, each read 0.1 and each piece of work looked at 0.2. These
 are estimates. The kernel allows at most 10 000 sections per lifecycle hook and run
 (`module.too_many_sections`).
@@ -66,16 +60,15 @@ Steps:
 1. Create a project with 500 steps, each with a lead, and 499 dependencies (a chain).
 2. Measure `archive` (set `status = archived`) and `reopenProject`, `addStep` and one change of
    `projectMembers`, each on this project.
-3. Call `removeProject` on it, then again with the `cursor` of each answer (`<mark>:check:…` while
-   the checks run, `<mark>:continue` once it is archived) until `done: true`.
+3. Call `removeStep` on ten of its steps, each again with the `cursor` of each answer until
+   `done: true`.
 4. Build a second tenant with 60 projects, one of them with 500 steps, and make the project
    access need work (for example delete the group `lead` of many steps by hand). Upgrade the module
    so that the lifecycle hook `upgradeAccess` runs (install a repack of the same build with a higher
    version, or use the harness's own way to trigger the upgrade hook).
 5. While the upgrade runs, call any operation of the module, and an operation of `tasks`.
 
-Record for each call or section: the number of calls or sections, `removedSteps`,
-`removedDependencies`, the writes the kernel counted for the order (including cascades), and the
+Record for each call or section: the number of calls or sections, `removedDependencies`, the writes the kernel counted for the order (including cascades), and the
 time.
 
 Expected:
@@ -83,10 +76,8 @@ Expected:
 - Archive and `reopenProject` each make one assignment change in the module and take less than
   2 s, including the move of the room subtree. `addStep` and the member change take less than 2 s,
   and `addStep` takes as long on the 500th step as on the 10th.
-- `removeProject` takes several calls. No call takes more than 5 s. Nothing is written while the
-  answers carry a cursor in the `check:` phase. Every state between two calls is readable and valid
-  (an archived project with fewer steps). The last call writes a small order, however many members
-  the project has.
+- No call of `removeStep` takes more than 5 s. Every state between two calls is readable and
+  valid (a step with fewer dependencies).
 - The upgrade runs in sections, none longer than 10 s; the large project spreads over several
   sections; the number of sections stays well below 10 000.
 - During the upgrade the whole tenant is unavailable: every route answers `503 tenant.syncing`,
@@ -159,7 +150,7 @@ Each case is: action → expected. "Plain order" means not through an operation.
 - C3. `second` creates a project by plain order inside P's project room → `projects.foreign_room`,
   nothing is left.
 - C4. Person only: `agent` and `drone` call `createProject`; an agent with write on P calls
-  `addStep`, `moveStep`, `removeStep`, `removeProject`, `reopenProject` → `operation.human_only`
+  `addStep`, `moveStep`, `removeStep`, `reopenProject` → `operation.human_only`
   each time. An agent invited by `owner` links `outsider` at `P.projectMembers` in a plain order →
   refused by the hook with `grant.reserved`; `outsider` is no member. `addDependency` and
   `fileItem` work for an agent with enough rights.
@@ -282,52 +273,25 @@ Each case is: action → expected. "Plain order" means not through an operation.
   `<mark>:continue` (50 dependencies deleted); then `tadmin` places a document into S3's step
   room, lying only there; the next call with that cursor reaches the rooms and answers
   `projects.rooms_not_empty` naming it, nothing written (the remaining 20 dependencies still
-  exist). A project Q2 with 400 steps: its first `removeProject` call answers
-  `<mark>:check:…`; the same call with the part after the mark replaced by `check:<Q's ID>:0:`
-  (a project's ID instead of a step of Q2) → `projects.bad_params`.
+  exist).
 - C38c. The kernel's refusal for frozen items, not yet run: a step S4 with 70 dependencies; the
   first `removeStep` call answers `<mark>:continue`; then `tadmin` links a frozen document to S4
   through `concerns`; the next call with that cursor → refused (`object.frozen`), nothing written
-  by that call (the remaining dependencies of S4 still exist). The same for `removeProject`: call
-  it until it answers `archived: true`, then `tadmin` links a frozen document to one of its steps
-  through `concerns`; the call that would delete that step → refused, nothing written by that
-  call.
+  by that call (the remaining dependencies of S4 still exist).
 - C38d. A step room holding 600 documents filed there that also lie in their own rooms:
   `removeStep` takes several calls; the documents lose only their placement in the step room;
   the step goes in the last call. Then `upgradeAccess` run again from 0.5.0 (or `repairAccess`)
   for a project with a document linked only through `concerns` → it is not linked at
   `attachments`.
-- C39. D3 attached to P through `concerns`, a frozen document attached to S1. `removeProject` P,
-  `removeStep` S1 → both `projects.has_frozen_items` with the list; nothing written. A frozen
+- C39. A frozen document attached to S1 through `concerns`. `removeStep` S1 →
+  `projects.has_frozen_items` with the list; nothing written. A frozen
   item attached only through `attachments` does not hinder.
-- C40. `mem` holds a delete lock on S1, then a write lock on S1 → S2. `owner` calls `removeStep`,
-  `removeProject` → the kernel's `lock.held`. (There is no pre-check for locks and no
+- C40. `mem` holds a delete lock on S1, then a write lock on S1 → S2. `owner` calls `removeStep` →
+  the kernel's `lock.held`. (There is no pre-check for locks and no
   `breakLocks`; skip that part.)
-- C41. A project without frozen attachments, (a) with a document lying only in the project room,
-  (b) with one lying only in the read room, (c) with neither → (a), (b)
-  `projects.rooms_not_empty`, the project is not archived; (c) the first call answers `{done: false, archived: true,
-  cursor: "<mark>:continue", previousStatus: "active"}` and deletes nothing; after the last call
-  project, steps, all rooms, groups and assignments are gone; attached documents of other rooms
-  remain without a placement in the module.
-- C42. `owner`, `padmin` and `tadmin` delete P and S1 by plain order → `owner` and `padmin`
-  `rights.denied`; `tadmin` `projects.use_operation` naming the operation; nothing written, all
-  rights as before. `owner` deletes a dependency by plain order → allowed.
-- C43. `removeProject` on a project with 60 steps; after the second call `mem` takes a delete lock
-  on a remaining step → the third call gives `lock.held`; the project is archived, readable, with
-  fewer steps; nobody taking part writes; after the lock is released the removal runs to `done`.
-  Reopened: after the second call `owner` calls `reopenProject` with `status: previousStatus` →
-  the next call with the `<mark>:continue` cursor gives `projects.removal_interrupted` and
-  changes nothing; the project is open with fewer steps. A call without `cursor` starts over and
-  archives again.
-- C43b. `removeProject` on a project with 60 steps; after the first `continue` call `tadmin`
-  places a document into the room of a remaining step, lying only there → the next call that
-  reaches that step answers `projects.rooms_not_empty` naming it (with `room`), nothing written by
-  that call; the document is still there. The same in the project's own rooms: once the answer is
-  `archived: true`, `tadmin` places such a document into the project's read room; the calls with
-  the cursor delete the steps, and the call that would delete the project's rooms answers
-  `projects.rooms_not_empty`, nothing written by that call. A project with 120 members: the
-  last call's order holds only a few operations (the memberships of `members` ended in the calls
-  before).
+- C42. `owner`, `padmin` and `tadmin` delete S1 by plain order → `owner` and `padmin`
+  `rights.denied`; `tadmin` `projects.use_operation` naming `removeStep`; nothing written, all
+  rights as before (deleting a project: C63). `owner` deletes a dependency by plain order → allowed.
 - C59. A step changed between two calls of its removal. Four steps S5 to S8, each with 120
   dependencies; `owner` calls `removeStep` on each → `done: false`, `<mark>:continue`. Then
   `owner` (a) renames S5, (b) moves the finish date of S6 one day earlier, (c) sets S7 to
@@ -341,37 +305,15 @@ Each case is: action → expected. "Plain order" means not through an operation.
   A step with 150 documents at `attachments` (more than a view lists), attached, so they lie in
   its read room as well; the removal takes several calls, and every answer carries the same mark;
   unlinking one of them between two calls → `version.changed`.
-- C60. A project changed between two calls of its removal. A project P with 60 steps; `owner`
-  calls `removeProject` P until it answers `archived: true`; then `padmin` renames P (writing in
-  the archived project as an administrator of projects) → the next call with the cursor gives
-  `version.changed` and writes nothing: P is archived with all its remaining steps, rooms and
-  memberships. A call without `cursor` starts again and runs to `done`. The same with a project of
-  400 steps whose checks take several calls: `owner` sets P to `on_hold` after the first call →
-  the next call gives `version.changed` and P is not archived.
-- C60b. A reopen ends a removal for good. A project R with 60 steps; `owner` calls `removeProject`
-  R until it answers `archived: true` (R now carries a value in `removal`), and once more. Then
-  (a) `owner` calls `reopenProject` R (`removal` is cleared) and archives R again by setting its
-  status; (b) on a second such project, `padmin` sets the status to `active` by a plain order
-  (`removal` is cleared by the hook) and then back to `archived`. The next call with the
-  `<mark>:continue` cursor of the earlier answer → `version.changed`, nothing written: R keeps its
-  remaining steps. A call without `cursor` begins a new removal (a new value in `removal`, a new
-  mark) and runs to `done`. Without the second archive, the old cursor gives
-  `projects.removal_interrupted`. On a project archived before `removeProject` began, the first
-  deleting call writes `removal` and the same holds.
 - C61. Placements that end with deleted rooms. A step whose step room and read room hold 300
   documents each that also lie in their own rooms: `removeStep` takes several calls; each
-  answer's `moved` is at most 50; afterwards the documents lie only in their own rooms. The same
-  for a project whose read room holds 300 such documents: after each call at most 50 fewer
-  documents lie in the read room, and the project goes once the rest fits.
+  answer's `moved` is at most 50; afterwards the documents lie only in their own rooms.
 - C62. What the version guard relies on (answered by the kernel team from the v0.12.8 code; to
   be seen once on a kernel). (a) `get` in module code returns `_version` for a step and a
   project. (b) An `expectVersions` entry for an object the order does not write is accepted but
-  not checked; the removals send none (the move orders of `removeStep` expect nothing). (c) The
-  last `removeProject` call, which deletes the last steps and the project, goes through although
-  the hooks of the deleted steps write the project in the same order (`settleProject`): its order
-  expects the project at the version read before, and the kernel compares when it first locks the
-  project. (d) A change to the step between a call's checks and the order that deletes it (or to
-  the project before the order that archives or deletes it) → `version.changed`, nothing written.
+  not checked; the removals send none (the move orders of `removeStep` expect nothing). (c) A
+  change to the step between a call's checks and the order that deletes it → `version.changed`,
+  nothing written.
 
 ### Archive
 
@@ -382,9 +324,7 @@ Each case is: action → expected. "Plain order" means not through an operation.
   `moveStep` of S1 to Q and of a step from Q to P; `lead1` changes S1 and creates a task in its step
   room; `owner` writes a document in the project room that also lies in `dms`, where she could write
   it; `mem` sets `concerns` of his own document to P → all refused except `mem`'s `concerns` (which
-  places nothing). `padmin` may call `addStep`. `removeProject` gives `projects.has_frozen_items`
-  (D3) for `padmin` and `owner`; on a second archived project without frozen items it works for
-  both. `owner` calls `reopenProject` → room back below `projects`, block gone, rights as before;
+  places nothing). `padmin` may call `addStep`. `owner` calls `reopenProject` → room back below `projects`, block gone, rights as before;
   `mem` gets `projects.not_permitted`.
 - C46. A second account with `projects:admin` that is also a member of archived P → `addStep` and a
   plain `update` fail; `reopenProject` works, and afterwards everything as for `padmin`.
@@ -404,14 +344,12 @@ Each case is: action → expected. "Plain order" means not through an operation.
   the upgrade runs, and `padmin` calls `repairAccess` for P → neither fails with `rights.denied`;
   `failedItems` names P (or P and S1) with `projects.out_of_reach`, nothing of it is written, the
   other projects are reconciled; a document at S1's `attachments` is not placed. `owner` calls
-  `removeStep` S1 and `removeProject` P → `projects.out_of_reach` (409), nothing written, P not
-  archived. After `tadmin` hangs the room back, `repairAccess` for P ends with `done: true`.
+  `removeStep` S1 → `projects.out_of_reach` (409), nothing written. After `tadmin` hangs the room back, `repairAccess` for P ends with `done: true`.
 - C50. Upgrade from 0.4.0: a stock from `projects` 0.4.0 on a kernel of the 0.11 line (a step moved
   in 0.4.0, a leftover step room, a project from 0.3 without step rooms, attached documents in
   `dms`, a document moved by `fileItem`, a project with status `done`), upgraded once with an abort
   in the hook and a restart → afterwards the stock passes C8 to C12 and C30; the old manager does
-  not write the moved step; the moved document is counted in `legacyFiled` and makes
-  `removeProject` answer `projects.rooms_not_empty`; the planner assignments lost are in the
+  not write the moved step; the moved document is counted in `legacyFiled`; the planner assignments lost are in the
   kernel's report. A document whose `concerns` named P in 0.4.0, which `mem` read, is linked at
   `P.attachments` after the upgrade, lies in P's read room, and `mem` still reads it. Runs only if the harness can bring a stock from a 0.11 kernel; otherwise skip.
 - C51. `repairAccess` after C50 on each project → `created: 0, ended: 0`; with `count: true` the
@@ -433,6 +371,46 @@ Each case is: action → expected. "Plain order" means not through an operation.
   broken schedule rule, an attachment without its own placement → unit tests, skip.
 - C56. A step without read room, the module's account as a superset of what it assigns → unit
   tests, skip.
+
+### Plan checks and deletion
+
+These need a kernel with transaction hooks.
+
+- C63. Projects are never deleted. `owner`, `padmin` and `tadmin` delete P by plain order, P open
+  and P archived → refused each time (`tadmin`, who holds the right to delete, and `padmin` get
+  `projects.not_deletable`, 409; `owner` `rights.denied` or `projects.not_deletable`); P, its
+  steps, rooms, groups and assignments are unchanged. `POST …/ops/removeProject` →
+  `module.unknown_operation` (or the kernel's answer for an operation that does not exist).
+- C64. `checkPlan` runs once per order. `owner` moves S1 and S2 and eight further steps of a chain
+  in one order (a drag in the chart) → the kernel log shows one call of `checkPlan` for
+  `projects:Step` with all ten in `changed`; the order goes through. The same order with one step
+  starting before its predecessor ends → the whole order is refused with
+  `projects.schedule_violated` (`rule: "dependency"`), nothing written.
+- C65. A change of a part reaches the whole. `owner` raises the lag of S1 → S2 by plain order so
+  that S2 starts too early → refused with `projects.schedule_violated`; the kernel log shows
+  `checkPlan` for `projects:Step` with S2 and the kind `part`.
+- C66. The manager rule at the end of the order. `owner` (a planner) creates a project naming `mem`
+  as manager, (a) with `createProject`, (b) by plain order → `projects.not_permitted` each time,
+  nothing left. `padmin` may do both. The kernel log shows `by` of the new project with `owner`'s
+  account UUID (and in (a) also the module's account).
+- C67. Attaching the project type to an existing object, if the kernel allows it for
+  `projects:Project`: `owner` attaches it to an object of their own naming `mem` as manager →
+  `projects.not_permitted`; naming themselves → works. A dependency type attached to an object in a
+  room outside P's project room → `projects.foreign_room`.
+- C68. `guardPlan` asks the writer. `lead1` (writes S1, not P) relinks S1's `stepProject` to Q by
+  plain order → `projects.not_permitted`; changes the lag of S1 → S2 → `projects.not_permitted`.
+  `owner` does both → the relink fails on the room rules (use `moveStep`), the lag change works
+  when the dates allow it. `second` (writes P and Q) calls `moveStep` S1 to Q → works; the kernel
+  log shows `guardPlan` running as the module's account for the relink inside `moveStep`.
+- C69. `guardPlan` on links made with a create. `lead1` creates a dependency S1 → S2 by plain
+  order with its ends set in the create itself (as `sameWholeAs` or as required links, as far as
+  the kernel takes them in a create) → refused with `projects.not_permitted`. If the order goes
+  through, the kernel does not run the link hooks for ends set by a create: report it as a
+  finding, and note whether `checkPlan` still saw the dependency.
+- C70. Operations check the caller before they act as the module's account. `lead1` calls
+  `addStep` for P, `addDependency` S1 → S2, `moveStep` S1 to Q, `removeStep` S1 and `fileItem` of
+  a document of their own to P → `projects.not_permitted` each time; the kernel log shows no order
+  of the module's account for these calls.
 
 ### Package and user interface
 

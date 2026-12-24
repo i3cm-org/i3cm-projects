@@ -8,10 +8,9 @@ schedule rules, the room rules) run as hooks and are described in [hooks.md](hoo
 covers what the operations add.
 
 Each section says whether a feature is **built** in 0.5.0 or **not built yet**. Projects are not
-deleted: there is no `removeProject` any more, and the hook `guardDelete` refuses deleting a
-project for everyone ([hooks.md](hooks.md#deletes-and-the-upgrade)); a project that is done or was
-created by mistake is archived. The sections below that describe the removal of a project remain
-as a record of how removals in sections work; they no longer apply.
+deleted: the hook `guardDelete` refuses deleting a project for everyone
+([hooks.md](hooks.md#deletes-and-the-upgrade)); a project that is done or was created by mistake is
+archived.
 
 ## Rights
 
@@ -57,47 +56,27 @@ order is refused with the kernel's `version.changed`. An entry for an object the
 write is refused with `projects.bad_params`, and its `params.checked` names the objects that may be
 given. Without `expectVersions` and without a lock, the last writer wins.
 
-The removals in sections check `expectVersions` in their first call, the call without `cursor`.
-`removeStep` takes the step and its dependencies, `removeProject` the project. The first call
-compares every entry with the object's `_version` before it writes anything, and refuses a
-mismatch with `version.changed` (409, `params.id`, `expected`, `current`), as the kernel would. This
-holds also where the first call writes none of these objects (it only moves items, or finds the
-project archived already, or only checks, as it does for a large project). When the first call
-writes these objects itself, it also hands their entries to the kernel.
+The removal of a step checks `expectVersions` in its first call, the call without `cursor`, for
+the step and its dependencies. The first call compares every entry with the object's `_version`
+before it writes anything, and refuses a mismatch with `version.changed` (409, `params.id`,
+`expected`, `current`), as the kernel would. This holds also where the first call writes none of
+these objects (it only moves items, or only checks). When the first call writes these objects
+itself, it also hands their entries to the kernel. Every call with a `cursor` leaves
+`expectVersions` out. The removal's own writes change these versions (deleting a dependency
+changes the step's). The version an order gives an object is its transaction number, which the
+kernel takes when the order commits, after the call has answered, so no call can hand the next one
+a version to compare.
 
-`removeProject` checks `expectVersions` once more in the call that archives the project, if the
-caller sends it there too: when the checks took several calls, that call compares the entries
-again before it archives and hands them to the kernel with the archiving order. A caller who
-repeats the same parameters with each `cursor` is therefore protected up to the first write. The
-other calls with a `cursor` leave `expectVersions` out; in `removeStep` every call with a `cursor`
-does. The removal's own writes change these versions (deleting a dependency changes the step's,
-archiving changes the project's, deleting a step changes the project's as well). The version an
-order gives an object is its transaction number, which the kernel takes when the order commits,
-after the call has answered, so no call can hand the next one a version to compare.
-
-Instead, each `cursor` carries a mark of the step or the project as the call left it: the
-attributes of its part of this module's type and the targets of its own references, for example
-the step's `stepProject`, `stepLead` and `attachments` or the project's `projectManager`,
-`projectMembers` and `attachments`, but not those the removal itself deletes (the step's
-dependencies, the project's steps). The order in which the kernel lists the targets does not
-count, and an end of more than 100 targets is read in full. Every call with a `cursor` compares
-the mark with the object before it writes, and refuses a mismatch with `version.changed` (409):
-someone renamed the step, moved its dates, changed its status, progress or lead, or renamed the
-project or changed its manager or members, or reopened it. Read the object again, decide anew,
-and start again without `cursor`. The removal's own writes leave the mark as it is (the call in
-which the checks pass answers the mark of the project as it leaves it). The mark guards against
-changes between calls; it is no check of rights. A mark of the caller's own making makes the call
-refuse, or matches the object as the caller could read it anyway.
-
-Reopening ends a removal for good, also when the project is archived again with nothing else
-changed. The call of `removeProject` in which the checks pass writes a fresh value into the
-project's attribute `removal` (with the archiving, or into a project archived already), and the
-mark covers it. Taking the project out of the archive in any way (`reopenProject`, or a plain
-order that changes its status) clears `removal`. A cursor of the removal before the reopen then no
-longer matches, whether or not the project is archived again (by hand or otherwise), and is
-refused with `version.changed` (with `projects.removal_interrupted` while the project is not
-archived and the cursor is `continue`). Starting again without `cursor` begins a new removal with
-a new value. Projects of earlier versions have no `removal` until a removal begins.
+Instead, each `cursor` carries a mark of the step as the call left it: the attributes of its part
+of this module's type and the targets of its own references (`stepProject`, `stepLead`,
+`attachments`, its rooms), but not its dependencies, which the removal itself deletes. The order in
+which the kernel lists the targets does not count, and an end of more than 100 targets is read in
+full. Every call with a `cursor` compares the mark with the step before it writes, and refuses a
+mismatch with `version.changed` (409): someone renamed the step, moved its dates, changed its
+status, progress or lead. Read the step again, decide anew, and start again without `cursor`. The
+removal's own writes leave the mark as it is. The mark guards against changes between calls; it is
+no check of rights. A mark of the caller's own making makes the call refuse, or matches the step as
+the caller could read it anyway.
 
 The refusal has the kernel's shape. `params.id`, `expected` and `current` are always strings.
 `params.objects` holds one entry for the object. Where a version of `expectVersions` differs, the
@@ -107,27 +86,17 @@ them. Where the mark differs, it is `{id, expected, current, version, object}`: 
 the object's `_version`. `object` is the object as the caller reads it, `null` where the caller
 does not read it.
 
-Within a call, the orders that write the step or the project expect it at the `_version` the call
-read at its start: in `removeStep` the order that deletes the step, in `removeProject` the order in
-which the checks pass (it archives the project or writes `removal`) and the order that deletes the
-project. The kernel compares an expected version only where the order writes the object, against
-its last committed version, so a change between the call's checks and such an order is refused
-with `version.changed`, and nothing is written; after that refusal, call again with the same
-cursor, and the call compares the mark. The other orders carry no expected version of the step or
-project: a change before them is met by the mark of the next call, and neither is deleted except
-in an order that expects it. Each call sends at most one order of its own, so no order expects a
-version that an earlier order of the same call wrote. Hooks that write the project in the same
-order (`settleProject` for a deleted step) do not interfere: the kernel checks when it first locks
-the object.
+Within a call, the order that deletes the step expects it at the `_version` the call read at its
+start. The kernel compares an expected version only where the order writes the object, against its
+last committed version, so a change between the call's checks and that order is refused with
+`version.changed`, and nothing is written; after that refusal, call again with the same cursor,
+and the call compares the mark. The other orders carry no expected version of the step: a change
+before them is met by the mark of the next call. Each call sends at most one order of its own, so
+no order expects a version that an earlier order of the same call wrote.
 
 Changes to other objects are not in the mark: an item placed into a room is met by reading the
 rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked through
-`concerns` by the kernel's refusal to delete. A `continue` cursor of `removeProject` on a project
-taken out of the archive meanwhile is refused with `projects.removal_interrupted` before the mark
-is compared; any cursor after a reopen meets a changed mark (`version.changed`). While the
-checks of `removeProject` run over several calls, the project's status may still change by itself
-(the hook `settleProject` sets it when its steps are all done); the next call then refuses with
-`version.changed`, and the caller starts again. `repairAccess` takes no `expectVersions`.
+`concerns` by the kernel's refusal to delete. `repairAccess` takes no `expectVersions`.
 
 ## Overview
 
@@ -167,7 +136,7 @@ old project.
 
 ## Sections and the write budget
 
-`removeStep`, `removeProject`, `repairAccess` and the upgrade hook `upgradeAccess` split their
+`removeStep`, `repairAccess` and the upgrade hook `upgradeAccess` split their
 work into pieces and stop before a call would go past a budget of 50 writes (a starting value until
 it is measured on a kernel); the removals also start no further unit once 150 reads are spent. The
 budgets are the module's own: the kernel counts no writes, but gives each order, and each section
@@ -178,15 +147,12 @@ with the same parameters and the `cursor` of the answer until `done` is `true`. 
 progress: in the removals the first piece of work of a call is always done, however large; in
 `repairAccess` and `upgradeAccess` the first write of a call always goes through, and a piece cut
 short after it runs again in the next call and finds what is done. Every state between two calls
-is a valid one: a step with fewer dependencies, an archived project with fewer steps, a
-project with part of its access repaired.
+is a valid one: a step with fewer dependencies, a project with part of its access repaired.
 
-The removals estimate what a write sets off besides itself, since the kernel ends it with what is
+The removal of a step estimates what a write sets off besides itself, since the kernel ends it with what is
 deleted: deleting a step counts 10 (the step, its group `lead` with its membership in
 `participants` and its assignments, its two rooms and the placements that end with them) and 3 for
-each carrier named at `stepLead`; each dependency 1; each placement or room moved 1; the last call
-of `removeProject` counts 16 and 3 for each carrier named at `projectMembers` or `projectManager`;
-each placement that ends with a deleted room, of an item that also lies elsewhere, 1.
+each carrier named at `stepLead`; each dependency 1; each placement or room moved 1; each placement that ends with a deleted room, of an item that also lies elsewhere, 1.
 
 `repairAccess` and `upgradeAccess` count each operation of their orders as a write, each read as a
 tenth of a write, and each piece of work they look at as a fifth of a write, so a project or step
@@ -195,20 +161,16 @@ project's own part (rooms, groups, the memberships of `members` and `manager`, a
 item at its `attachments`; each step's own part; each item at the step's `attachments`; a page of
 20 memberships of `participants`; a page of 20 objects or child rooms when counting.
 
-The removals read in units as well: each unit of checking or moving looks at one page of 40
-objects (of a reference end, or of a room), each unit of deleting at one step. A unit starts only
-while reads are left, and the first unit of a call always runs. A unit that checks the objects of
-a room stops within its page once it has read 80 times (an object that lies in many rooms costs a
-read per room); the next unit goes on at the object after the last one it checked.
+The removal of a step reads in units as well: each unit of checking or moving looks at one page of
+40 objects (of a reference end, or of a room). A unit starts only while reads are left, and the
+first unit of a call always runs.
 
 What still grows with the data, and may meet the kernel's time limit for one order:
 
 - the piece that cannot be split: the last call of `removeStep` ends the group `lead` with its
   memberships, and the own part of a project in `repairAccess` reads all memberships of `members`
-  and `manager` in every call that works on it (its writes are cut by the budget). `removeProject`
-  ends the memberships of `members` in calls of their own, up to 40 per call, before its last
-  call, so that the last order stays small however many take part;
-- the list of a project's steps or attachments, which `repairAccess` and the removals read once
+  and `manager` in every call that works on it (its writes are cut by the budget);
+- the list of a project's steps or attachments, which `repairAccess` reads once
   per call (one read for up to 500 IDs).
 
 Adding a step does not grow with the project: `settleProject` asks the named filters
@@ -219,44 +181,41 @@ so that appending to a long chain looks at the new step only.
 
 ### The removals' cursor
 
-The `cursor` of `removeStep` and `removeProject` carries the mark of the step or project (16
+The `cursor` of `removeStep` carries the mark of the step (16
 hexadecimal digits in lower case, see [Versions](#versions)) and the phase, `<mark>:<phase>`.
 Pass it unchanged:
 
 | `<phase>` | Phase |
 |---|---|
 | none (no `cursor`) | the first call: the checks begin |
-| `check:<holder>:<stage>:<position>` | the checks go on at a holder (the step, or the project and then each step by ID), a stage and a place in it; nothing has been written. In the stages over a room's objects the position is `<skip>,<page>`: the page of the room and how many of its objects are checked already |
-| `move:<room>:<position>` | `removeStep` only: what lies only in the step room (`0`) or its read room (`1`) is moved out |
-| `continue` | deleting; in `removeProject` first the steps, then the memberships of `members`, then the rest |
+| `check:<step>:<stage>:<position>` | the checks go on at the step, a stage (`0` its `documents`, `1` its `relatedTasks`) and a place in it; nothing has been written |
+| `move:<room>:<position>` | what lies only in the step room (`0`) or its read room (`1`) is moved out |
+| `continue` | deleting |
 
-A cursor of another form, also one without the mark, is refused with `projects.bad_params`; so
-is a `move:` cursor in `removeProject`, and a `check:` cursor of `removeProject` that names an
-object other than the project or one of its steps. A `check:` cursor naming a step that no longer
-exists starts the checks again. `continue` in `removeProject` is taken only while the project is
-archived (otherwise `projects.removal_interrupted`). `removeStep` takes `move:` and `continue` as
-they come. Every cursor is refused with `version.changed` when the mark no longer matches.
+A cursor of another form, also one without the mark, is refused with `projects.bad_params`.
+`removeStep` takes `move:` and `continue` as they come. Every cursor is refused with
+`version.changed` when the mark no longer matches.
 
 The checks write nothing: if one finds something, the call that finds it refuses with what it
-found so far, and `params.complete` tells whether all holders were checked (`false`: there may be
-more; `params.total` then counts only what was found). Only once every holder passed does the
-removal write: `removeStep` starts moving, `removeProject` archives the project.
+found so far, and `params.complete` tells whether every page was checked (`false`: there may be
+more; `params.total` then counts only what was found). Only once the checks passed does the
+removal write: `removeStep` starts moving.
 
 The cursor is no proof that the checks ran. Before a room is deleted, the call that deletes it
 reads the room again (one listing of up to 500 objects, and its child rooms). It refuses with
 `projects.rooms_not_empty` (`params.items`, `total`, `complete`, `room`) when something that is not
-part of the plan or of access lies only in rooms the removal deletes or in the project's own rooms,
-or when a child room would stay behind.
+part of the plan or of access lies only in rooms the removal deletes, or when a child room would
+stay behind.
 
 What lies in the room and elsewhere as well only loses its placement here, and each such
-placement counts as a write, since the kernel ends it with the room. When the rooms of a step (or
-of the project) cannot be deleted within the write budget of a call together with what ends with
+placement counts as a write, since the kernel ends it with the room. When the rooms of a step
+cannot be deleted within the write budget of a call together with what ends with
 them, or a room holds more than one listing (500 objects), the rooms are not deleted yet. The
 calls first end those placements themselves (as deleting the room would), as many as the write
 budget allows per call, and delete the rooms once the rest fits; a call that has already done
 something leaves this to the next call. Until then an item attached to the step or project may be
-linked at `attachments` without its placement in the read room: the people of the step or project
-no longer read it there, though the step or project is about to go anyway. Only when nothing can
+linked at `attachments` without its placement in the read room: the people of the step no longer
+read it there, though the step is about to go anyway. Only when nothing can
 be taken out of a room of more than one listing does it refuse with `complete: false`. Placements
 that are not the item's own (by a placement rule or through a whole) cannot be ended first; they
 still end with the room, and that one order may then go past the write budget. Reading a room again stops at the read budget of a call that has already
@@ -265,22 +224,19 @@ done something; the next call reads it first.
 What the same call moves out, or deletes with the room, counts as gone. So nothing is deleted that
 no check has seen, whatever the cursor says and whatever came into a room after the checks. A call
 that refuses writes nothing. A new frozen item, or a `removeStep` cursor that skips the check for
-frozen items, meets the kernel itself: by its documentation it refuses to delete a step or project
-that a frozen item points to (`object.frozen`), and the call fails without writing. This has not
+frozen items, meets the kernel itself: by its documentation it refuses to delete a step that a
+frozen item points to (`object.frozen`), and the call fails without writing. This has not
 yet run on a kernel (runtime check C38c). Other things the kernel refuses meanwhile (a lock) fail
 the call without writing as well.
 
 The kernel lists at most 500 child rooms of a room (`roomsMore` beyond) and offers no further page
-of them. The checks look at those. A room with more is checked in full just before it is deleted,
-once the rooms of the project's steps are gone, and a room whose listing still has more is not
-deleted. `removeStep` lists the child rooms of its rooms 500 at a time and moves as many as the
+of them. `removeStep` lists the child rooms of its rooms 500 at a time and moves as many as the
 budget allows per call. When none of those listed can be moved, it refuses with
 `projects.rooms_not_empty` (`complete: false`) instead of reading the same listing again.
 
-Both removals refuse with `projects.out_of_reach` (409) before their first write when a room they
-would delete hangs outside the module room `projects`, where the module's account cannot delete
-it. `removeProject` finds it during the checks, before it archives the project. `removeStep`
-checks it at the start of every call, before a call writes.
+`removeStep` refuses with `projects.out_of_reach` (409) before its first write when a room it would
+delete hangs outside the module room `projects`, where the module's account cannot delete it. It
+checks this at the start of every call, before the call writes.
 
 ## `removeStep`
 
@@ -314,60 +270,6 @@ While `done` is `false`, pass `cursor` in the next call, which leaves `expectVer
 ([the removals' cursor](#the-removals-cursor)). A call with `cursor` refuses with `version.changed`
 and writes nothing when the step itself changed since the previous call (its name, dates, status,
 progress, lead, …; [Versions](#versions)). A small step is removed in one call.
-
-## `removeProject` (removed)
-
-Projects are no longer deleted; this operation is gone. What follows describes how it worked.
-
-Only a member of the project's group `manager` (also through groups) or a holder of
-`projects:admin` at the project removes a project, also while it is archived; whoever only writes
-the project does not. The first calls check, in sections (`cursor` `check:…`) and before
-anything is written:
-
-- No frozen item is attached through `concerns` to the project or one of its steps; otherwise
-  `projects.has_frozen_items` with the list, as for `removeStep`. Archive the project instead.
-  Frozen items at `attachments` do not hinder.
-- Nothing that is not part of the plan lies only in the project's rooms (project room, read room,
-  step rooms and their read rooms); groups, memberships and assignments do not count. Otherwise
-  `projects.rooms_not_empty`; `params.items` names up to 50 of them, `params.total` their number,
-  `params.complete` whether every holder was checked. Move them to rooms of their own first, or
-  keep the project.
-
-The call in which the checks pass then sets the project's status to `archived` as the module's
-account, unless it is archived already, and writes a fresh value into `removal`
-([Versions](#versions)). It answers `done: false, archived: true, cursor: "<mark>:continue"` with
-`previousStatus`, the status the project had; a project archived already is not archived again,
-and the same call goes on deleting. From here on nobody taking part writes in the project while
-it is taken down, and a caller who stops can give the project back its status with
-`reopenProject` and `status: previousStatus`. Each further call deletes as many steps as the budget
-allows, by the ID of the steps, each with its dependencies, its group `lead` with its membership in
-`participants` (while the group exists, `guardDelete` refuses deleting the step), the step, its
-read room and its step room. Then the memberships of the group `members` are deleted, up to 40
-per call. From then on the members no longer reach the project: if it is reopened now, an
-administrator of projects (`projects:admin`) runs `repairAccess` for it to give them back their
-membership. The last call deletes the group `participants` (while it exists, `guardDelete` refuses
-deleting the project), the project, its read room and its project room; the other groups,
-memberships and assignments end with the rooms they lie in. `removedSteps` and `deletedRooms` count
-this call.
-
-Every room is read again just before it is deleted
-([the removals' cursor](#the-removals-cursor)). Something that came into the project's rooms after
-the checks refuses that call with `projects.rooms_not_empty`, and something the kernel refuses to
-delete with the rooms (a lock, a new frozen item) fails it; the call writes nothing. The project
-stays archived with the steps that are left, and the removed ones do not come back. Reopen it with
-`reopenProject`, or remove the cause and call again with the `cursor`.
-
-If someone takes the project out of the archive between two calls (`reopenProject`), the next call
-with a `continue` cursor is refused with `projects.removal_interrupted` (409) and changes nothing:
-reopening stops the removal for good: once the project is archived again, by hand or otherwise,
-the old cursor meets the changed mark (`version.changed`), since reopening cleared `removal`. To
-remove the project after all, start again without `cursor`. A project changed in another way
-between two calls (an administrator of projects writes in an archived project as well, and the
-checks before archiving may take several calls) refuses the next call with `version.changed` and
-changes nothing ([Versions](#versions)).
-
-Module code cannot read locks, so there is no pre-check for them: a lock held by another caller
-refuses the order with the kernel's `lock.held`, in `removeStep` as well.
 
 ## `repairAccess`
 
@@ -520,12 +422,12 @@ Every error carries a `hint` in English with the next step.
 | `projects.unknown_operation` | 400 | no such operation |
 | `projects.not_permitted` | 404 | the caller may not do this; also for a project that is archived in `moveStep`, a change of a dependency without write on its project, moving a step between projects without write on both, attaching an item the caller cannot read in full, a new project that does not name the caller or one of its groups as manager (the manager rule), `reopenProject` by someone outside the project's group `manager` without `projects:admin` at the project, and a link or unlink at `projectMembers`, `projectManager` or `stepLead` by someone who may not appoint there (`params.art` is `appoint`, `params.end` names the end) |
 | `projects.dependency_exists` | 409 | the two steps are already linked |
-| `projects.rooms_not_empty` | 409 | `removeStep`: something that is not part of the plan lies only in the rooms the removal deletes or in the project's rooms, or a room to delete holds a child room or more than one listing; `params.items` (at most 50), `params.total`, `params.complete`, and `params.room` when found just before deleting a room. With `complete: false`, `total` counts only what was found so far. For `removeStep`: call it again without `cursor`, which moves out what came into the step's rooms |
+| `projects.rooms_not_empty` | 409 | `removeStep`: something that is not part of the plan lies only in the rooms the removal deletes, or a room to delete holds a child room or more than one listing; `params.items` (at most 50), `params.total`, `params.complete`, and `params.room` when found just before deleting a room. With `complete: false`, `total` counts only what was found so far. For `removeStep`: call it again without `cursor`, which moves out what came into the step's rooms |
 | `projects.no_read_room` | 409 | an item is linked at `attachments` of a step or project that has no read room yet. A new step: link it to its project first (an earlier operation of the same order is enough). A project, or a step from before read rooms: an administrator runs `repairAccess` for the project |
-| `projects.out_of_reach` | 409 | a room or own placement of the project or step lies outside the module room `projects`. In `repairAccess` and the upgrade it appears as `errorId` in `failedItems`, and the run goes on; `removeStep` and `removeProject` answer with it before their first write (`params.project`, `step`, `id`, `room`). The tenant administrator hangs the room back, then an administrator of projects runs `repairAccess` or removes again |
+| `projects.out_of_reach` | 409 | a room or own placement of the project or step lies outside the module room `projects`. In `repairAccess` and the upgrade it appears as `errorId` in `failedItems`, and the run goes on; `removeStep` answers with it before its first write (`params.project`, `step`, `id`, `room`). The tenant administrator hangs the room back, then an administrator of projects runs `repairAccess` or removes again |
 | `version.changed` | 409 | in `removeStep`: the first call (or the call that archives) found an object of `expectVersions` changed (`expected`, `current` versions), or a call with `cursor` found the step or project changed since the previous call, also reopened (`expected`, `current` marks); `params.id`, `params.objects`; nothing written. Read the object again and start again without `cursor`. The kernel gives the same when the step or project changes between a call's checks and the order that writes it; after that refusal, call again with the same cursor |
 | `projects.upgrade_failed` | 400 | the upgrade hook stopped at a project: `params.project`, `params.step`, `params.position`, the original `params.errorId` and the whole error in `params.cause` |
-| `projects.has_frozen_items` | 409 | `removeStep`: frozen items are attached through `concerns` to the step, or to the project or one of its steps; `params.items` (at most 50, each `{id, holder}`), `params.total`, `params.complete` (whether every holder was checked; with `false`, `total` counts only what was found so far) |
+| `projects.has_frozen_items` | 409 | `removeStep`: frozen items are attached through `concerns` to the step; `params.items` (at most 50, each `{id, holder}`), `params.total`, `params.complete` (whether every holder was checked; with `false`, `total` counts only what was found so far) |
 | `projects.group_missing` | 409 | a new step, or a step moved there, cannot join its project's group `participants`, because the group is missing; `params.project`, `params.group` (its name). An administrator runs `repairAccess` for the project; if that reports a decoy group of the same name, the tenant administrator removes or renames the decoy first, which `repairAccess` cannot do |
 | `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are archived, not deleted |
 | `projects.use_operation` | 409 | a plain delete of a step while its group `lead` exists; `params.operation` names `projects:removeStep` |
@@ -534,7 +436,7 @@ Every error carries a `hint` in English with the next step.
 | `projects.too_many_dependencies` | 422 | a step has more than 500 dependencies on one side |
 | `projects.too_many_steps` | 422 | the cycle check would visit more than 1000 steps |
 | `projects.foreign_room` | 422 | a room of a project or step is not where it belongs, a project, step or new dependency lies of its own in a room where it does not belong, or a project was not created directly in `projects`; `params` name the `holder` and the `room` |
-| `projects.too_many_groups` | 422 | the caller belongs to more than 500 groups, more than the module looks through for the manager rule, `reopenProject` or `removeProject` |
+| `projects.too_many_groups` | 422 | the caller belongs to more than 500 groups, more than the module looks through for the manager rule or `reopenProject` |
 
 `projects.not_permitted` answers with 404, like the kernel does for objects the caller may not
 read, so the answer does not reveal whether the object exists.
@@ -554,5 +456,5 @@ kernel's `operation.human_only`.
   [Sections and the write budget](#sections-and-the-write-budget). Very large projects may hit the
   time limit there, and the order is then refused as a whole. The budget and its weights are
   estimates until measured on a kernel.
-- The manager rule, `reopenProject` and `removeProject` look through at most 500 groups of the
+- The manager rule and `reopenProject` look through at most 500 groups of the
   caller.

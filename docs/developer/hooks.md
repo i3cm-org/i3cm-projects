@@ -4,7 +4,8 @@ The module's hooks run inside the order that triggers them. The hook of phase `t
 (`checkPlan`) runs once per type at the end of the order, with every project, step or dependency the
 order changed, checks the end state and may refuse the order as a whole; hooks of phase `before` may
 refuse a change before it happens; hooks of phase `after` and filter hooks write derived values in
-the same order. Transaction hooks need kernel 0.13. They
+the same order. Transaction hooks need a kernel of the 0.13 line (see
+[building.md](building.md#prerequisites)). They
 run whatever started the order: an operation, the Gantt chart, a direct API call or a file written
 through the file system.
 
@@ -12,9 +13,9 @@ through the file system.
 
 | Trigger | Phase | Operation | State |
 |---|---|---|---|
-| `projects:Step` created, updated, linked or unlinked, or one of its dependencies (a part) changed (`part`) | transaction | `checkPlan` | built |
-| `projects:Dependency` created, updated, linked or unlinked | transaction | `checkPlan` | built |
-| `projects:Project` created, updated, linked or unlinked | transaction | `checkPlan` | built |
+| `projects:Step` created (or its type attached), updated, linked or unlinked, or one of its dependencies (a part) changed (`part`) | transaction | `checkPlan` | built |
+| `projects:Dependency` created (or its type attached), updated, linked or unlinked | transaction | `checkPlan` | built |
+| `projects:Project` created (or its type attached), updated, linked or unlinked | transaction | `checkPlan` | built |
 | `projects:Step` about to be linked to or unlinked from a project (`stepProject`) | before | `guardPlan` | built |
 | `projects:Dependency` about to be updated, or one of its ends (`successor`, `predecessor`) about to be linked | before | `guardPlan` | built |
 | an item linked at or unlinked from `attachments` of a project or step | after | `settleAttachments` | built |
@@ -27,12 +28,15 @@ through the file system.
 | the module is upgraded | lifecycle | `upgradeAccess` | built |
 
 `checkPlan` reads as the module's account (the kernel runs transaction hooks as the module's first
-carrier), so the rules hold even where the caller cannot read every step concerned. It checks each
-step once per call, however many changes of the order reach it: a drag in the chart that moves ten
-steps is checked once, at the end. A transaction hook cannot ask the rights of the account that
-wrote: the rules about the writer's rights run in `guardPlan` before each write, in the identity of
-the order, and the manager rule reads the groups and assignments of each account the kernel names as
-a writer of the new project.
+carrier), so the rules hold even where the caller cannot read every step concerned. It runs once
+per order and type: a drag in the chart that moves ten steps is one order and one check, at the
+end. Attaching one of the module's types to an object that existed already counts as creating it.
+A transaction hook cannot ask the rights of the account that wrote: the rules about the writer's
+rights run in `guardPlan` before each write, in the identity of the frame that writes. Where an
+operation writes through the module's account, that is the module's account, so every such
+operation checks the caller's rights itself before it acts as the module's account. The manager
+rule reads the groups and assignments of each account the kernel names as a writer of the new
+project (`by`); a new project for which the kernel names no account is refused.
 
 Besides the hooks, the kernel applies the module's placement rules as the module's account at the
 end of every order:
@@ -91,8 +95,11 @@ Placements are checked as well:
 - a new dependency lies of its own only in the project room of its successor's project.
 
 The project's rooms are checked whenever the project is created, updated, linked or unlinked; the
-step's rooms when the step is created, linked or unlinked (moved to another project, linked to a
-room); a dependency's room when it is created. Only the
+step's rooms when the step is created, linked or unlinked, at any end. This is stricter than
+before: a transaction hook names the kind of change, not the end, so a link at `stepLead` or
+`attachments` checks the step's rooms as well, and a step whose rooms drifted out of place blocks
+such a link until it is repaired (`repairAccess`). A dependency's room is checked when it is
+created. Only the
 module's account links these references; the checks stay beside the kernel's own protection as
 rules of the module, so they also hold for callers who may write everything, such as a tenant
 administrator. See [decision 0004](../decisions/0004-room-links-checked-by-the-module.md).

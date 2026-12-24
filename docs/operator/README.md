@@ -1,9 +1,12 @@
 # Operating the module
 
-> **Status:** 0.5.0 is in development and not released. It needs kernel 0.12.4 or later. Its
-> access hooks, the removals in sections, the repair of drifted access (`repairAccess`) and the
-> upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it creates, changes, moves,
-> archives, reopens and removes projects and steps, keeping their groups and assignments. It is
+> **Status:** 0.5.0 is in development and not released. It needs a kernel with transaction
+> hooks, which come with 0.13.0. Until that kernel is tagged, the manifest declares `minKernel`
+> 0.12.9, so that the module installs on development builds of the 0.13 line; it then moves to
+> 0.13.0. Its access hooks, the removal of steps in sections, the repair of drifted access
+> (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
+> creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
+> steps, keeping their groups and assignments. Projects are archived, never deleted. It is
 > unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
@@ -17,7 +20,7 @@ itself is described in the kernel's
 
 | Requirement | Value |
 |---|---|
-| Kernel | the 0.12 line, 0.12.4 or later, for 0.5.0; the 0.11 line for 0.4.0 |
+| Kernel | a kernel with transaction hooks (0.13.0; until it is tagged, a development build of the 0.13 line, `minKernel` 0.12.9) for 0.5.0; the 0.11 line for 0.4.0 |
 | Required modules | `base`, `tasks`, `dms` (the kernel brings all three) |
 | Languages | German and English texts (`de`, `en`) |
 | Configuration | none |

@@ -114,3 +114,7 @@ by the module's own placement, when linked at `attachments` of the project or st
 The upgrade and the repair leave out, before writing anything of it, a project or step whose rooms
 or own placements lie outside `projects`, where the module's account cannot move or remove, and
 report it (`projects.out_of_reach`).
+
+**Update of 2026-12-24.** Projects are no longer deleted, and the module's account has no right
+to delete them ([0016](0016-projects-are-never-deleted-plan-checks-run-as-a-transaction-hook.md)). The groups and assignments of a project therefore end only with
+a step's removal, a repair or by hand.

@@ -1,9 +1,12 @@
 # Setting up the module in a tenant
 
-> **Status:** 0.5.0 is in development and not released. It needs kernel 0.12.4 or later. Its
-> access hooks, the removals in sections, the repair of drifted access (`repairAccess`) and the
-> upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it creates, changes, moves,
-> archives, reopens and removes projects and steps, keeping their groups and assignments. It is
+> **Status:** 0.5.0 is in development and not released. It needs a kernel with transaction
+> hooks, which come with 0.13.0. Until that kernel is tagged, the manifest declares `minKernel`
+> 0.12.9, so that the module installs on development builds of the 0.13 line; it then moves to
+> 0.13.0. Its access hooks, the removal of steps in sections, the repair of drifted access
+> (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
+> creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
+> steps, keeping their groups and assignments. Projects are archived, never deleted. It is
 > unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
@@ -15,7 +18,7 @@ profiles, rooms, groups and assignments work in general is in the kernel's
 [tenant administration guide](https://github.com/i3cm-org/i3cm-base/blob/main/docs/tenant-admin/README.md)
 and [profiles-and-rights.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/tenant-admin/profiles-and-rights.md).
 
-This page describes version 0.5.0 of the module, for the kernel 0.12 line; 0.5.0 is not released yet. Keeping the
+This page describes version 0.5.0 of the module, for a kernel with transaction hooks (0.13.0; until it is tagged, a development build of the 0.13 line, `minKernel` 0.12.9); 0.5.0 is not released yet. Keeping the
 groups and assignments, repairing them and the upgrade from 0.4.0 are built but have not run on a
 kernel yet; do not activate 0.5.0 in a tenant used for production.
 
@@ -169,88 +172,23 @@ written: the module's account moves and removes only below `projects`. Hang the 
 
 ## Partly removed projects
 
-Earlier builds of 0.5.0 removed projects with `removeProject`; that operation is gone. A project
-that such a build left partly removed cannot be removed further: reopen it with `reopenProject`
-and run `repairAccess` for it, as described below. The rest of this section describes how that
-removal worked.
-
-`removeProject` works over several calls
-([developer/operations.md](../developer/operations.md#removeproject)). The first calls only check
-and write nothing. The call in which the checks pass archives the project. The calls after it
-delete the steps a few at a time, in the order of their IDs. Once no step is left, they end the
-memberships of the group `members`, up to 40 per call. The last call deletes the project with its
-groups and rooms. A call that is refused writes nothing, so the project stays as the last answered
-call left it. A removal stops halfway when the caller stops calling, or when a call is refused:
-something lies only in one of the project's rooms (`projects.rooms_not_empty`), a room hangs
-outside `projects` (`projects.out_of_reach`), the kernel refuses a lock (`lock.held`) or a frozen
-item (`object.frozen`), or the project was reopened (`projects.removal_interrupted`) or changed
-(`version.changed`) since the previous call.
-
-### Recognising one
-
-The module keeps no record of what a removal deleted. A partly removed project shows:
-
-- status `archived`, with its project room below `projects/archive`, and a value in the
-  project's attribute `removal`, which the module writes when a removal begins (also on a project
-  that was archived before); an archived project without it has no removal under way;
-- fewer steps than it had. Which steps are missing shows only against your own records of the
-  plan, or as missing dependencies of the steps that are left. The steps that are gone are those
-  with the lowest IDs. Each went completely: its dependencies (also those to steps that are left),
-  its group `lead`, its step room and its read room. Items that also lay elsewhere lost only their
-  placement in those rooms. The steps that are left are complete, except that the next one in the
-  order may already have lost some of its dependencies, and, where so many items lie in its rooms
-  and elsewhere as well that they cannot all lose their placement with the rooms in one call, some
-  of those placements;
-- once no step is left: the group `members` with fewer memberships than the project names at
-  `projectMembers`, or none. The members it no longer holds no longer read the project. The
-  project, its rooms, and the groups `members`, `manager` and `participants` are still there, and
-  so is the manager's membership. Items in the project's own rooms that also lie elsewhere may
-  have lost their placement there in the same way as in the steps' rooms.
-
-To see what the module would restore, count without writing: `{"project": "<project id>",
-"count": true}` to `repairAccess`. It counts in sections as well: while `done` is `false`, call
-again with its `cursor` and add up the counts. A `created` above 0 for a project with no steps
-left points to ended memberships of `members`, though it also counts other drift.
-
-### Finishing or undoing it
-
-Only a member of the project's group `manager` or a holder of `projects:admin` at the project
-calls `removeProject` and `reopenProject`, also while the project is archived (the tenant
-administrator needs one of these too).
-
-To finish the removal, call `removeProject` again with the `cursor` of the last answer:
-
-```sh
-curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -X POST \
-  "$SERVER/v1/modules/projects/ops/removeProject" \
-  -d '{"id": "<project id>", "cursor": "<cursor of the last answer>"}'
-```
-
-When a call was refused, remove the cause and call again with the same cursor: move the item that
-lies only in one of the rooms (`params.items`, `params.room`) to a room of its own, hang a room
-back below `projects`, or wait until the lock is released. A frozen item linked to the project or
-a step through `concerns` cannot be unlinked: keep the project archived, or reopen it. If the call
-is refused with `version.changed` or `projects.removal_interrupted`, or the cursor is lost, start
-again without `cursor`: the checks run again over what is left (writing nothing). A project that
-is still archived is then deleted further without being archived again; a reopened one is
-archived again first. The steps already deleted do not come back.
-
-To keep the project instead, reopen it with the status it had before (the `previousStatus` of the
-answer that archived it, `active` if unknown):
+Projects are not deleted. Earlier development builds of 0.5.0 removed projects over several calls;
+such a removal may have stopped halfway. A project left partly removed by such a build shows
+status `archived`, a value in its attribute `removal`, and fewer steps than it had (each step that
+is gone went completely, with its dependencies, its group `lead` and its two rooms); once no step
+was left, the group `members` may hold fewer memberships than the project names at
+`projectMembers`. It cannot be removed further. Reopen it with the status it had before (`active`
+if unknown), which clears `removal` and lifts the archive's write block:
 
 ```sh
 curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -X POST \
   "$SERVER/v1/modules/projects/ops/reopenProject" \
-  -d '{"project": "<project id>", "status": "<previousStatus>"}'
+  -d '{"project": "<project id>", "status": "<status>"}'
 ```
 
-Reopening lifts the archive's write block and ends the removal for good: its cursors are refused
-from then on, also if the project is archived again, and only a new `removeProject` without
-`cursor` removes it. The project's attribute `removal`, which the module keeps while a removal is
-under way, is cleared; do not set it by hand. Reopening does not give back memberships that the
-removal ended. After reopening a partly removed project, always run `repairAccess` for it; it
-writes nothing where nothing is missing. Only a holder of `projects:admin` (without a mask) at
-`projects` or above, or at the project's room or above, runs it:
+Then run `repairAccess` for it (a holder of `projects:admin` without a mask at `projects` or above,
+or at the project's room or above). It restores the memberships of `members` and writes nothing
+where nothing is missing:
 
 ```sh
 curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -X POST \
@@ -258,20 +196,14 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -X
   -d '{"project": "<project id>"}'
 ```
 
-While the answer has `done: false`, call again with its `cursor` (when that is `null`, call again
-without one). The repair adds a membership in `members` for everyone at `projectMembers`
-(`created` counts them). Members read the project again once it has run. A second run answers
-`created: 0, ended: 0, moved: 0`. The deleted steps stay deleted; add them again with `addStep`
-if they are needed.
+While the answer has `done: false`, call again with its `cursor`. The deleted steps stay deleted;
+add them again with `addStep` if they are needed. Archive the project again if it is to stay closed.
 
 ## Known limits
 
 - Items that lie only in a deleted step's read room end up directly in `projects/attached`, where
   no profile of this module except its account reaches them; a tenant administrator can fetch them
   from there ([decision 0011](../decisions/0011-strays-from-a-deleted-steps-read-room-go-to-projects-attached.md)).
-- A project cannot be removed while an item that is not part of the plan lies in its rooms and
-  nowhere else, such as a document created there; it is kept. Items that also lie elsewhere, such
-  as documents placed there by `fileItem`, do not stop the removal.
 - Nobody but a tenant administrator takes an item out of a project room again once `fileItem` has
   placed it there.
 - Room names follow the name of the project or step at its creation, not later renamings.
@@ -281,20 +213,16 @@ if they are needed.
   with the parts of these types.
 - Drift does not heal by itself; it shows only when an administrator runs `repairAccess`
   ([above](#repairing-access)). Do not rename, move or delete the module's groups by hand: the
-  module finds them by name in the project's or step's room, and deleting a project's
-  `participants` or a step's `lead` lets a plain delete of the project or step through, which
-  leaves its rooms behind.
+  module finds them by name in the project's or step's room, and deleting a step's
+  `lead` lets a plain delete of the step through, which leaves its rooms behind. Deleting a project
+  is refused in any case.
 - A group named like one of the module's groups but lying elsewhere, made by someone who may grant
   there, is ignored by the module but stops it from creating its own group, because group names
   are unique in a tenant; the order is then refused. `repairAccess` reports such groups as
   `decoyGroups`.
-- A project with frozen items attached through `concerns` cannot be removed, only archived; a step
-  with such items cannot be removed, only cancelled. Removing a project first checks over several
-  calls, writing nothing, then archives it and deletes over further calls; if it stops between two
-  of these, the project stays archived with the steps that are left
-  ([Partly removed projects](#partly-removed-projects)). Something put into one of
-  its rooms meanwhile, lying only there, stops the removal (`projects.rooms_not_empty`) instead of
-  being deleted. A room you hung outside `projects` stops it as well (`projects.out_of_reach`);
-  hang it back first.
+- A step with frozen items attached through `concerns` cannot be removed, only cancelled. Something
+  put into one of its rooms meanwhile, lying only there, stops the removal
+  (`projects.rooms_not_empty`) instead of being deleted. A room you hung outside `projects` stops
+  it as well (`projects.out_of_reach`); hang it back first.
 - While the module is upgraded, the whole tenant answers `503 tenant.syncing`; plan upgrades
   outside working hours.

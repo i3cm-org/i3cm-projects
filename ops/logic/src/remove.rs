@@ -12,7 +12,6 @@
 use super::*;
 use access::{LEAD, find_group};
 use std::cell::Cell;
-use std::collections::BTreeMap;
 
 /// Most reads (`get`, `ends`, `query`, `may`, `room-children`, each call one) of one call of
 /// `removeStep`: no further unit starts once they are spent. A unit reads at
@@ -20,9 +19,6 @@ use std::collections::BTreeMap;
 pub const READ_BUDGET: usize = 150;
 /// Objects one unit of checking or moving looks at.
 const PAGE_SMALL: u32 = 40;
-/// Reads after which a unit that checks the objects of a room stops within its page; the next unit
-/// goes on at the object after the last one it checked.
-const UNIT_READS: usize = 2 * PAGE_SMALL as usize;
 /// Objects read at once from a room just before it is deleted.
 const CLEAR_PAGE: u32 = 500;
 
@@ -395,77 +391,19 @@ fn check_mark(
     }
 }
 
-/// The stages of checking one holder: frozen items at `documents` and at `relatedTasks` (from an
-/// offset), then, for a project only, the objects and the child rooms of the holder's room and of
-/// its read room.
-const STAGES: usize = 6;
-const FROZEN_STAGES: usize = 2;
+/// The stages of checking a step: frozen items at `documents` and at `relatedTasks` (from an
+/// offset).
+const STAGES: usize = 2;
 const FROZEN_ENDS: [&str; 2] = ["documents", "relatedTasks"];
 
-/// The checks before a removal. The holders are the step, or the project and then its steps by ID.
+/// The checks before removing a step.
 struct Checker<'a> {
     sys: &'a Counted<'a>,
-    /// The project whose rooms count as its own, with its two rooms and the IDs of its steps. Only
-    /// a project removal set it, and projects are no longer removed: `removeStep` leaves it unset.
-    project: Option<(String, Vec<String>, BTreeSet<String>)>,
-    views: BTreeMap<String, Option<Value>>,
-    own_room: BTreeMap<String, bool>,
     frozen: Vec<Value>,
     frozen_total: usize,
-    content: Vec<String>,
-    content_total: usize,
-    /// Rooms found within `projects`.
-    known: BTreeSet<String>,
 }
 
-impl<'a> Checker<'a> {
-    fn view(&mut self, id: &str) -> Result<Option<Value>, String> {
-        if let Some(v) = self.views.get(id) {
-            return Ok(v.clone());
-        }
-        let v = get_live(self.sys, id)?;
-        self.views.insert(id.to_string(), v.clone());
-        Ok(v)
-    }
-
-    /// Whether `room` is one of the project's rooms: its room, its read room, or the room or read
-    /// room of one of its steps.
-    fn is_own_room(&mut self, room: &str) -> Result<bool, String> {
-        let Some((project, rooms, steps)) = &self.project else {
-            return Ok(false);
-        };
-        if rooms.iter().any(|r| r == room) {
-            return Ok(true);
-        }
-        if let Some(b) = self.own_room.get(room) {
-            return Ok(*b);
-        }
-        let (project, steps) = (project.clone(), steps.clone());
-        let own = match self.view(room)? {
-            Some(v) => {
-                one_ref(&v, "roomProject").as_deref() == Some(project.as_str())
-                    || one_ref(&v, "attachedOfProject").as_deref() == Some(project.as_str())
-                    || ["roomStep", "attachedOfStep"]
-                        .iter()
-                        .filter_map(|e| one_ref(&v, e))
-                        .any(|s| steps.contains(&s))
-            }
-            None => false,
-        };
-        self.own_room.insert(room.to_string(), own);
-        Ok(own)
-    }
-
-    fn found_content(&mut self, id: String) {
-        if self.content.contains(&id) {
-            return;
-        }
-        self.content_total += 1;
-        if self.content.len() < MAX_LISTED {
-            self.content.push(id);
-        }
-    }
-
+impl Checker<'_> {
     /// One unit at `holder`, `stage`, `at`; returns the next stage and place in this holder, `None`
     /// when the holder is done.
     fn unit(
@@ -474,113 +412,30 @@ impl<'a> Checker<'a> {
         stage: usize,
         at: &str,
     ) -> Result<Option<(usize, String)>, String> {
-        if stage < FROZEN_STAGES {
-            let offset: u32 = at.parse().unwrap_or(0);
-            let page = self
-                .sys
-                .ends(holder, FROZEN_ENDS[stage], offset, PAGE_SMALL)?;
-            for item in &page {
-                if get_live(self.sys, item)?.is_some_and(|v| v["frozen"] == true) {
-                    self.frozen_total += 1;
-                    if self.frozen.len() < MAX_LISTED {
-                        self.frozen.push(json!({ "id": item, "holder": holder }));
-                    }
-                }
-            }
-            return Ok(Some(if page.len() == PAGE_SMALL as usize {
-                (stage, (offset + PAGE_SMALL).to_string())
-            } else {
-                (stage + 1, String::new())
-            }));
-        }
-        let Some((project, ..)) = &self.project else {
+        if stage >= STAGES {
             return Ok(None);
-        };
-        if stage == FROZEN_STAGES && at.is_empty() {
-            // the rooms the removal will delete must lie within `projects`; refused before the
-            // project is archived
-            let project = project.clone();
-            let rooms: Vec<String> = self
-                .view(holder)?
-                .map(|v| {
-                    one_ref(&v, "room")
-                        .into_iter()
-                        .chain(one_ref(&v, "attachedRoom"))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let step = (holder != project).then_some(holder);
-            need_reach(self.sys, &mut self.known, &project, step, &rooms)?;
         }
-        let end = if stage < 4 { "room" } else { "attachedRoom" };
-        let Some(room) = self.view(holder)?.and_then(|v| one_ref(&v, end)) else {
-            return Ok((stage < 4).then(|| (4, String::new())));
-        };
-        let next_room = || (stage < 4).then(|| (4, String::new()));
-        if stage.is_multiple_of(2) {
-            // the objects lying in the room, page by page; plan and access are known by their types.
-            // `at` is `<skip>,<page cursor>`: a unit that has read enough stops within its page
-            let (skip, cursor) = match at.split_once(',') {
-                Some((n, c)) => (n.parse::<usize>().unwrap_or(0), c),
-                None => (0, at),
-            };
-            let start = self.sys.reads.get();
-            let page = self.sys.room_children(&room, PAGE_SMALL, cursor)?;
-            let objects = page["objects"].as_array().cloned().unwrap_or_default();
-            for (i, obj) in objects.iter().enumerate().skip(skip) {
-                if i > skip && self.sys.reads.get() - start >= UNIT_READS {
-                    return Ok(Some((stage, format!("{i},{cursor}"))));
-                }
-                let Some(id) = obj["id"].as_str() else {
-                    continue;
-                };
-                if structural(obj) {
-                    continue;
-                }
-                let Some(v) = get_live(self.sys, id)? else {
-                    continue;
-                };
-                if is_plan_or_access(&v) {
-                    continue;
-                }
-                let mut only_here = true;
-                for r in rooms_of(&v) {
-                    if !self.is_own_room(&r)? {
-                        only_here = false;
-                        break;
-                    }
-                }
-                if only_here {
-                    self.found_content(id.to_string());
+        let offset: u32 = at.parse().unwrap_or(0);
+        let page = self
+            .sys
+            .ends(holder, FROZEN_ENDS[stage], offset, PAGE_SMALL)?;
+        for item in &page {
+            if get_live(self.sys, item)?.is_some_and(|v| v["frozen"] == true) {
+                self.frozen_total += 1;
+                if self.frozen.len() < MAX_LISTED {
+                    self.frozen.push(json!({ "id": item, "holder": holder }));
                 }
             }
-            return Ok(Some(
-                match page["next"].as_str().filter(|n| !n.is_empty()) {
-                    Some(n) => (stage, format!("0,{n}")),
-                    None => (stage + 1, String::new()),
-                },
-            ));
         }
-        // the child rooms, which the kernel lists with the first page (at most 500), a part at a
-        // time. Beyond those (`roomsMore`) a room is checked just before it is deleted, once the
-        // rooms of its steps are gone (`clear_before_delete`)
-        let start: usize = at.parse().unwrap_or(0);
-        let children: Vec<String> = room_ids(&self.sys.room_children(&room, 1, "")?, "rooms");
-        let end = (start + PAGE_SMALL as usize).min(children.len());
-        for child in &children[start.min(end)..end] {
-            if !self.is_own_room(child)? {
-                self.found_content(child.clone());
-            }
-        }
-        Ok(if end < children.len() {
-            Some((stage, end.to_string()))
+        Ok(Some(if page.len() == PAGE_SMALL as usize {
+            (stage, (offset + PAGE_SMALL).to_string())
         } else {
-            next_room()
-        })
+            (stage + 1, String::new())
+        }))
     }
 
-    /// Refuses with what the checks found: frozen items first, then own content. `complete` tells
-    /// whether every holder was checked.
+    /// Refuses with the frozen items the checks found. `complete` tells whether every holder was
+    /// checked.
     fn refuse(&self, hint_frozen: &str, complete: bool) -> Result<(), String> {
         if self.frozen_total > 0 {
             return Err(error(
@@ -588,14 +443,6 @@ impl<'a> Checker<'a> {
                 "frozen items are attached, and they cannot be unlinked",
                 json!({ "items": self.frozen, "total": self.frozen_total, "complete": complete }),
                 hint_frozen,
-            ));
-        }
-        if self.content_total > 0 {
-            return Err(error(
-                "projects.rooms_not_empty",
-                "something that is not part of the plan lies only in the project's rooms",
-                json!({ "items": self.content, "total": self.content_total, "complete": complete }),
-                "move these items to rooms of their own first, or archive the project instead of removing it",
             ));
         }
         Ok(())
@@ -1062,7 +909,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let mut phase = phase;
     if let Phase::Start | Phase::Check(..) = phase {
         let start = match &phase {
-            Phase::Check(h, s, at) if h == id && *s < FROZEN_STAGES => (h.clone(), *s, at.clone()),
+            Phase::Check(h, s, at) if h == id && *s < STAGES => (h.clone(), *s, at.clone()),
             Phase::Check(..) => {
                 return Err(bad_params(
                     "cursor",
@@ -1073,14 +920,8 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         };
         let mut checker = Checker {
             sys: &sys,
-            project: None,
-            views: BTreeMap::new(),
-            own_room: BTreeMap::new(),
             frozen: vec![],
             frozen_total: 0,
-            content: vec![],
-            content_total: 0,
-            known: BTreeSet::new(),
         };
         let holders = [id.to_string()];
         if let Some(at) = run_checks(

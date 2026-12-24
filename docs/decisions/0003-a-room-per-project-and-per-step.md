@@ -43,3 +43,7 @@ changes: no room is kept any more. `removeStep` places what lies only in the ste
 project room and what lies only in the step's read room in `projects/attached`
 ([0011](0011-strays-from-a-deleted-steps-read-room-go-to-projects-attached.md)), then deletes both
 rooms; `removeProject` refuses while the project's rooms hold content of their own.
+
+**Update of 2026-12-24.** Projects are no longer deleted ([0016](0016-projects-are-never-deleted-plan-checks-run-as-a-transaction-hook.md)): a project's rooms stay
+with it, also while it is archived. `removeProject` is gone; `removeStep` deletes a step's rooms as
+above.

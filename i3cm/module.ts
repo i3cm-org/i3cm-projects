@@ -9,7 +9,7 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef } from "@
  * readable only, in a separate read room below `projects/attached`; an archived project room lies
  * below `projects/archive` and carries a block on writing for everyone taking part.
  */
-export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.5.0", minKernel: "0.13.0" };
+export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.5.0", minKernel: "0.12.9" };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached"];
 
 /*
@@ -65,7 +65,8 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read", "place", "remove"], types: ["*"], room: "projects" },
     { sign: "+", art: ["create", "write", "delete", "place", "remove"], types: ["base:Room"], room: "projects" },
     { sign: "+", art: ["grant"], types: ["base:Group", "base:GroupMembership", "base:Assignment"], room: "projects" },
-    { sign: "+", art: ["create", "write", "delete"], types: ["projects:Project", "projects:Step", "projects:Dependency"], room: "projects" },
+    { sign: "+", art: ["create", "write"], types: ["projects:Project"], room: "projects" },
+    { sign: "+", art: ["create", "write", "delete"], types: ["projects:Step", "projects:Dependency"], room: "projects" },
     { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects" },
     { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
 ];
@@ -153,9 +154,9 @@ export const hooks: HookDef[] = [
   { type: "projects:Dependency", on: "update", phase: "before", op: "guardPlan" },
   { type: "projects:Dependency", on: "link", end: "successor", phase: "before", op: "guardPlan" },
   { type: "projects:Dependency", on: "link", end: "predecessor", phase: "before", op: "guardPlan" },
-  { type: "projects:Project", phase: "transaction", on: ["create", "update", "link", "unlink"], op: "checkPlan" },
-  { type: "projects:Step", phase: "transaction", on: ["create", "update", "link", "unlink", "part"], op: "checkPlan" },
-  { type: "projects:Dependency", phase: "transaction", on: ["create", "update", "link", "unlink"], op: "checkPlan" },
+  { type: "projects:Project", phase: "transaction", on: ["create", "attach", "update", "link", "unlink"], op: "checkPlan" },
+  { type: "projects:Step", phase: "transaction", on: ["create", "attach", "update", "link", "unlink", "part"], op: "checkPlan" },
+  { type: "projects:Dependency", phase: "transaction", on: ["create", "attach", "update", "link", "unlink"], op: "checkPlan" },
   { type: "projects:Step", on: "link", end: "stepProject", phase: "after", op: "settleProject" },
   { type: "projects:Step", on: "unlink", end: "stepProject", phase: "after", op: "settleProject" },
   { filter: "@doneSteps", on: "enter", op: "onStepDone" },

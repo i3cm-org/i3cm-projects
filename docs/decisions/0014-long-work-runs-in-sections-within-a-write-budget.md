@@ -112,3 +112,9 @@ section) 10 s, at most 1 000 000 filter events, a call depth of 16, and an upgra
 sections. The upgrade, the repair and the removals leave out (or refuse) a project or step out of
 the module's reach before writing ([0015](0015-attachments-placed-only-by-the-module.md), update of
 [0008](0008-rights-through-room-assignments.md)).
+
+**Update of 2026-12-24.** Projects are no longer deleted ([0016](0016-projects-are-never-deleted-plan-checks-run-as-a-transaction-hook.md)). The removal in sections
+applies to steps only (`removeStep`); point 4 (archiving before deleting), the project's attribute
+`removal` and `projects.removal_interrupted` belong to the removal of projects and lapse with it.
+The attribute stays for projects that earlier development builds left partly removed; reopening
+clears it.

@@ -32,3 +32,8 @@ successors), so a rule checked after each single write would refuse valid plans 
 The rules hold everywhere, and the chart can send a whole draft as one order. Every change of a
 step reads its dependencies, which costs time on very large projects; the module limits how many
 dependencies and steps a check reads and refuses beyond that.
+
+**Update of 2026-12-24.** The decision stands. The rules now run once per order and type in the
+transaction hook `checkPlan` instead of per object in phase `commit`; a change of a dependency
+reaches its successor step as a change of a part. The rules about the writer's rights run before
+each write in `guardPlan` ([0016](0016-projects-are-never-deleted-plan-checks-run-as-a-transaction-hook.md)).

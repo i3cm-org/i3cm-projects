@@ -126,26 +126,23 @@ anything of it is written, and the run goes on. The upgrade from a version befor
 the items whose `concerns` named a project or step at its `attachments`, once, so that members keep
 reading them.
 
-## Removing in sections
+## Projects are kept, steps are removed in sections
 
 Projects are not deleted: a project that is done or was created by mistake is archived, and the
 hook `guardDelete` refuses deleting a project for everyone, an administrator of projects and the
-module's own account included. Documents, mails and tasks in a project are deleted on their own.
-The rest of this section describes `removeProject` as it was until it was removed; it applies to
-`removeStep` as far as steps are concerned.
+module's own account included. Documents, mails and tasks in a project are deleted on their own
+([decision 0016](decisions/0016-projects-are-never-deleted-plan-checks-run-as-a-transaction-hook.md)).
 
 Removing a step can touch many objects, and module code has a fixed time per order.
-`removeStep` and `repairAccess` therefore work in sections: each call does what
-fits into a budget of writes and reads and answers `done: false` until the work is done, and every
-state between two calls is a valid one. The removals first check, in sections and writing nothing,
-that no frozen item is attached through `concerns` (and, for a project, that nothing of its own
-lies only in its rooms). Then `removeProject` archives the project, so that nobody taking part
-writes while it is taken down, and deletes its steps a few at a time, then the memberships of
-`members`, and the project last
+`removeStep` and `repairAccess` therefore work in sections: each call does what fits into a budget
+of writes and reads and answers `done: false` until the work is done, and every state between two
+calls is a valid one. `removeStep` first checks, in sections and writing nothing, that no frozen
+item is attached through `concerns`; then it moves what lies only in the step's rooms out of them
+and deletes the step with its dependencies and rooms
 ([developer/operations.md](developer/operations.md#sections-and-the-write-budget)). Before a room is
 deleted it is read again, so nothing is deleted that no check has seen, whatever the cursor says.
-The cursor also carries a mark of the step or project being removed: a call with the cursor
-refuses with `version.changed` when someone changed that object since the previous call.
+The cursor also carries a mark of the step being removed: a call with the cursor refuses with
+`version.changed` when someone changed the step since the previous call.
 **Built.**
 
 The module's account `projects:system` creates, moves and deletes the rooms, groups, memberships

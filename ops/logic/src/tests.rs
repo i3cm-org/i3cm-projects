@@ -2742,6 +2742,112 @@ fn check_plan_manager_rule_asks_every_writer_but_the_modules_account() {
     check(&f, &later).unwrap();
 }
 
+#[test]
+fn attaching_the_type_counts_as_creating_it() {
+    let f = Fake::new();
+    person(&f, "bob");
+    let p = dispatch(
+        &f.caller(),
+        "createProject",
+        &json!({ "name": "Alpha", "projectManager": "me" }),
+    )
+    .unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let attached = |types: Value| {
+        let mut h = tx(PROJECT, &p, &["attach"]);
+        h["changed"][0]["attached"] = types;
+        h["changed"][0]["by"] = json!("bob");
+        h
+    };
+    // the project type attached to an object of bob's: the manager rule asks bob
+    let e = check(&f, &attached(json!([PROJECT]))).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    // another type attached: no new project
+    check(&f, &attached(json!(["other:Facet"]))).unwrap();
+    // a dependency type attached outside the project room: its room is checked as on create
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "planned"),
+        ("s2", "2026-12-06", "2026-12-08", "planned"),
+    ]);
+    f.room("room-o", "room-projects");
+    f.dependency("d", "s1", "s2", 0);
+    f.state.borrow_mut().objects.get_mut("d").unwrap().room = "room-o".into();
+    let mut dep = tx(DEPENDENCY, "d", &["attach"]);
+    dep["changed"][0]["attached"] = json!([DEPENDENCY]);
+    assert_eq!(
+        error_id(&check(&f, &dep).unwrap_err()),
+        "projects.foreign_room"
+    );
+    check(&f, &tx(DEPENDENCY, "d", &["update"])).unwrap();
+}
+
+#[test]
+fn a_new_project_without_a_named_writer_is_refused() {
+    let f = Fake::new();
+    let p = dispatch(
+        &f.caller(),
+        "createProject",
+        &json!({ "name": "Alpha", "projectManager": "me" }),
+    )
+    .unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for by in [json!([]), Value::Null] {
+        let mut h = tx(PROJECT, &p, &["create"]);
+        h["changed"][0]["by"] = by.clone();
+        let e = check(&f, &h).unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{by}");
+    }
+    // an update without `by` checks the rooms only
+    let mut h = tx(PROJECT, &p, &["update"]);
+    h["changed"][0]["by"] = json!([]);
+    check(&f, &h).unwrap();
+}
+
+#[test]
+fn every_operation_that_writes_as_the_carrier_checks_the_caller_first() {
+    for (op, params) in [
+        (
+            "addStep",
+            json!({ "project": "p", "name": "x", "start": "2026-12-10", "finish": "2026-12-11" }),
+        ),
+        (
+            "addDependency",
+            json!({ "predecessor": "s1", "successor": "s2" }),
+        ),
+        ("moveStep", json!({ "step": "s1", "project": "q" })),
+        ("removeStep", json!({ "id": "s1" })),
+        ("fileItem", json!({ "item": "doc", "target": "p" })),
+        ("fileItem", json!({ "item": "doc", "target": "s1" })),
+    ] {
+        let f = Fake::new();
+        f.project(&[
+            ("s1", "2026-12-01", "2026-12-05", "planned"),
+            ("s2", "2026-12-06", "2026-12-08", "planned"),
+        ]);
+        f.project_named("q", "active");
+        f.put("room-dms", room_obj("room-root"));
+        f.put(
+            "doc",
+            obj(DOCUMENT, "room-dms", json!({ "title": "Offer" })),
+        );
+        // the caller reads everything but writes neither the project nor its steps
+        f.state.borrow_mut().read_only =
+            BTreeSet::from(["p".to_string(), "s1".to_string(), "s2".to_string()]);
+        let e = dispatch(&f.caller(), op, &params).unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{op}: {e}");
+        assert!(
+            f.orders().is_empty(),
+            "{op}: nothing written, as the carrier neither"
+        );
+    }
+    // reopenProject and repairAccess ask membership in `manager` or projects:admin first; see
+    // reopen_project_only_for_the_manager_group_or_an_admin and repair_access_only_for_an_admin
+}
+
 // ---------- removing, rights, versions, status ----------
 
 #[test]
@@ -3964,8 +4070,18 @@ fn upgrade_access_cut_short_and_run_again_ends_in_the_same_state() {
 }
 
 #[test]
-fn every_operation_of_the_manifest_is_known() {
+fn every_operation_of_the_manifest_is_known_and_none_removes_a_project() {
     let manifest = include_str!("../../../i3cm/module.ts");
+    // projects are never deleted: no operation for it, and the module's account may not either
+    let system = &manifest[manifest.find("{ name: \"system\"").unwrap()..];
+    let system = &system[..system.find("] },").unwrap()];
+    for line in system.lines().filter(|l| l.contains("sign:")) {
+        assert!(
+            !(line.contains("\"delete\"")
+                && (line.contains("\"projects:Project\"") || line.contains("\"*\""))),
+            "{line}"
+        );
+    }
     let start = manifest.find("export const operations").unwrap();
     let section = &manifest[start..start + manifest[start..].find("];").unwrap()];
     let names: Vec<String> = section
@@ -3974,6 +4090,7 @@ fn every_operation_of_the_manifest_is_known() {
         .map(|part| part.split('"').next().unwrap().to_string())
         .collect();
     assert!(names.len() >= 16, "{names:?}");
+    assert!(!names.iter().any(|n| n == "removeProject"), "{names:?}");
     for name in names {
         let f = Fake::new();
         if let Err(e) = dispatch(&f.caller(), &name, &json!({})) {
