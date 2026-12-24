@@ -185,7 +185,7 @@ fn reason(params: &Value) -> Result<Option<String>, String> {
 
 /// Attaching state type `t` with when and why; who (`heldBy`, `cancelledBy`, `archivedBy`) the
 /// hook `settleAccess` links to the account that attached it.
-fn attach_ops(t: &str, id: &str, now: &str, why: Option<String>) -> Vec<Value> {
+pub(crate) fn attach_ops(t: &str, id: &str, now: &str, why: Option<String>) -> Vec<Value> {
     let (at, why_key) = match t {
         ON_HOLD => ("heldSince", "holdReason"),
         CANCELLED => ("cancelledAt", "cancelReason"),

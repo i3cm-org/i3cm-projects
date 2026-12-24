@@ -112,14 +112,6 @@ impl Counts {
             .collect()
     }
 
-    fn from_json(v: &Value) -> Self {
-        let mut c = Counts::default();
-        for (k, f) in COUNT_KEYS.iter().zip(c.fields()) {
-            *f = v[*k].as_u64().unwrap_or(0) as usize;
-        }
-        c
-    }
-
     /// The write counts of `self` with the read counts of `before`.
     fn keep_writes(self, before: Counts) -> Counts {
         Counts {
@@ -172,6 +164,8 @@ struct Rec<'a> {
     /// keeps, so nothing that gives access is created again (no group, membership or assignment
     /// but the block); what is too much still ends, and counting counts the same.
     closed: bool,
+    /// Parties a unit of the conversion creates at most.
+    chunk: usize,
 }
 
 impl<'a> Rec<'a> {
@@ -199,6 +193,7 @@ impl<'a> Rec<'a> {
             room_owner: BTreeMap::new(),
             reach: BTreeMap::new(),
             closed: false,
+            chunk: CONVERT_CHUNK,
         }
     }
 
@@ -234,7 +229,12 @@ impl<'a> Rec<'a> {
 
     /// One order, counted with one write per operation; stops before it if the budget is spent.
     fn write(&mut self, ops: Value) -> Result<Value, String> {
-        let n = ops.as_array().map_or(1, Vec::len);
+        self.write_with_hooks(ops, 0)
+    }
+
+    /// As `write`, counting `hooks` writes more for what the module's hooks write in its wake.
+    fn write_with_hooks(&mut self, ops: Value, hooks: usize) -> Result<Value, String> {
+        let n = ops.as_array().map_or(1, Vec::len) + hooks;
         let cost = self.write_cost(n);
         if self.in_unit && self.wrote && self.over(cost) {
             return Err(STOP.into());
@@ -1202,6 +1202,10 @@ fn reconcile_project(
         }
         let next = match &pos {
             Pos::Core => {
+                // the form of an earlier build first, each step a unit that finds what is done
+                if !convert(rec, id)? {
+                    return Ok(Some(pos));
+                }
                 let mut out = None;
                 let done = match rec.unit(|rec| {
                     out = sync_project(rec, id)?;
@@ -1607,22 +1611,6 @@ fn check_cursor(sys: &dyn Host, project: &str, pos: &Pos) -> Result<bool, String
     })
 }
 
-/// An error that ends the upgrade, with where it happened: the project, the step and the position,
-/// and the original error id.
-fn located(e: &str, rec: &Rec, project: &str) -> String {
-    let cause = serde_json::from_str::<Value>(e).unwrap_or_else(|_| json!(e));
-    let id = cause["error_id"].as_str().unwrap_or("").to_string();
-    error(
-        "projects.upgrade_failed",
-        "the upgrade stopped at a project",
-        json!({
-            "project": project, "step": rec.at_step, "position": rec.at,
-            "errorId": id, "cause": cause,
-        }),
-        "mend the project named in params.project (see params.cause), then run the upgrade again",
-    )
-}
-
 /// `repairAccess`: optional `project`, `cursor` and `count`. Only for a holder of `projects:admin`
 /// (without a mask) at the module room `projects` or a room above it, or at the project's room or
 /// a room above it (so an administrator of all projects may also run it for a project whose room
@@ -1677,6 +1665,11 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             return Err(not_admin(Some(project)));
         }
     }
+    // a cursor starting with `!`: an earlier call of this run left something out
+    let (left_out, cursor) = match cursor.and_then(|c| c.strip_prefix('!')) {
+        Some(rest) => (true, (!rest.is_empty()).then_some(rest)),
+        None => (false, cursor),
+    };
     let pos = Pos::decode(cursor).ok_or_else(bad_cursor)?;
     if !check_cursor(sys.as_ref(), project, &pos)? {
         return Err(bad_cursor());
@@ -1685,11 +1678,23 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !count && cursor.is_none() {
         parties::ensure_roles(sys.as_ref())?;
     }
+    // as the queue: a project the upgrade from before 0.5.0 queued links what `concerns` names
+    let relink = relinks(&sys.get(project)?);
     let mut rec = Rec::new(sys.as_ref(), count);
-    let next = reconcile_project(&mut rec, project, pos, false, false)?;
+    let next = reconcile_project(&mut rec, project, pos, true, relink)?;
+    let left_out = left_out || !rec.failed.is_empty();
+    // the run is complete and no call of it left anything out: the project needs no repair any more
+    if !count && next.is_none() && !left_out {
+        repaired(sys.as_ref(), project)?;
+    }
     let mut out = answer(&rec, &REPAIR_KEYS);
     out.insert("done".into(), json!(next.is_none()));
-    out.insert("cursor".into(), json!(next.and_then(|p| p.encode())));
+    let cursor = match next {
+        None => None,
+        Some(p) if left_out => Some(format!("!{}", p.encode().unwrap_or_default())),
+        Some(p) => p.encode(),
+    };
+    out.insert("cursor".into(), json!(cursor));
     Ok(Value::Object(out))
 }
 
@@ -1769,20 +1774,23 @@ fn next_project(sys: &dyn Host, after: Option<&str>) -> Result<Option<String>, S
         .map(String::from))
 }
 
-/// Lifecycle hook `upgrade` (`upgradeAccess`), as the carrier: every project of the tenant in full,
-/// by ID, each in its units, then the counting of the module rooms, in sections. A section stops
-/// before a unit past the budget and answers `{"more": true, "state": {after, project, step, scan,
-/// totals, failedItems}}` (`after` the last project done, `project` the one in progress, `step`
-/// where it stands, `scan` where the counting of the module rooms stands); the kernel commits the
-/// section and calls again with `state`. A project whose reconciliation fails other than by a
-/// refused order is left out and listed in `failedItems` (at most 50, all counted in `failed`), and
-/// the run goes on; so is a step that breaks a schedule rule, and a project or step with a room or own
-/// placement outside `projects` (`projects.out_of_reach`), before anything of it is written. A
-/// refused order aborts the kernel's
-/// whole section, so that error ends the hook. The last section answers `{projects, steps, created,
-/// ended, moved, legacyFiled, orphanRooms, strandedItems, duplicateGroups, decoyGroups, failed,
-/// failedItems, duplicateGroupIds}` over the whole run. Run again from the start, it ends in the
-/// same state.
+/// Projects one section of `upgradeAccess` looks at at most.
+const UPGRADE_LOOKS: usize = 200;
+
+/// Lifecycle hook `upgrade` (`upgradeAccess`), as the carrier: puts the module's roles into the
+/// catalog (once), then attaches `NeedsRepair` to every project of the tenant, by ID, in sections
+/// (at most `BUDGET` attachments or `UPGRADE_LOOKS` projects each); the schedule `repairQueue`
+/// does the conversion and the reconciliation afterwards, one project per run. So the upgrade, and
+/// the time the kernel answers the tenant with 503 meanwhile, stays short. `repairReason` is
+/// `upgrade`, or `upgrade from before 0.5.0` for an upgrade from a version before 0.5.0 (then the
+/// repair also links what `concerns` names at `attachments`). A project that carries
+/// `NeedsRepair` already keeps it as it is (a project the queue gave up on stays given up). A
+/// closed project is left out before anything is written (it is frozen and takes no type); one
+/// still in the form of an earlier build is listed in `closedUnconverted` (at most 50): neither the
+/// conversion nor a finding can reach it. Answers `{"more": true, "state": {...}}` between
+/// sections and at the end `{projects, queued, alreadyQueued, closed, closedUnconverted,
+/// closedUnconvertedCount, failed, failedItems}`; a project it cannot read is left out and listed in `failedItems`. Run again from
+/// the start, it ends in the same state.
 pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // a lifecycle hook runs as the module's carrier already
     let boxed;
@@ -1793,93 +1801,594 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
         boxed.as_ref()
     };
     let state = &params["state"];
-    // only the upgrade from a version before 0.5.0 links what `concerns` names at `attachments`:
-    // there read came from `concerns`; later the check of who shares an item holds
-    let relink = from_before_050(params["from"].as_str());
+    let reason = if from_before_050(params["from"].as_str()) {
+        REASON_UPGRADE_RELINK
+    } else {
+        REASON_UPGRADE
+    };
     // the module's roles first, once: every later section finds them
     if state.is_null() {
         parties::ensure_roles(sys)?;
     }
-    let mut rec = Rec::new(sys, false);
-    rec.n = Counts::from_json(&state["totals"]);
-    rec.failed = state["failedItems"].as_array().cloned().unwrap_or_default();
-    let ids = |k: &str| -> Vec<String> {
-        state[k]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    rec.duplicates = ids("duplicateGroupIds");
-    rec.kept = ids("keptGroupIds");
+    let count = |k: &str| state[k].as_u64().unwrap_or(0);
+    let mut unconverted_count = count("closedUnconvertedCount");
+    let (mut projects, mut queued, mut already, mut closed) = (
+        count("projects"),
+        count("queued"),
+        count("alreadyQueued"),
+        count("closed"),
+    );
+    let mut unconverted: Vec<Value> = state["closedUnconverted"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut failed = count("failed");
+    let mut failed_items: Vec<Value> = state["failedItems"].as_array().cloned().unwrap_or_default();
     let mut after = state["after"].as_str().map(String::from);
-    let mut current = state["project"].as_str().map(String::from);
-    let mut position = state["step"].as_str().map(String::from);
-    let mut at = scan_decode(state["scan"].as_str());
-    let more = |rec: &Rec,
-                after: &Option<String>,
-                project: Option<&str>,
-                step: Option<String>,
-                scan: Option<String>| {
-        json!({
-            "more": true,
-            "state": {
-                "after": after, "project": project, "step": step, "scan": scan,
-                "totals": rec.n.to_json(), "failedItems": rec.failed,
-                "duplicateGroupIds": rec.duplicates, "keptGroupIds": rec.kept,
-            },
-        })
-    };
-    while at.is_none() {
-        let project = match current.take() {
-            Some(p) => p,
-            None => {
-                position = None;
-                match next_project(sys, after.as_deref())? {
-                    Some(p) => p,
-                    None => {
-                        at = Some((0, String::new()));
-                        break;
-                    }
+    let (mut writes, mut looks) = (0, 0);
+    while let Some(project) = next_project(sys, after.as_deref())? {
+        if writes >= BUDGET || looks >= UPGRADE_LOOKS {
+            return Ok(json!({ "more": true, "state": {
+                "after": after, "projects": projects, "queued": queued, "alreadyQueued": already,
+                "closed": closed, "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "failed": failed,
+                "failedItems": failed_items,
+            } }));
+        }
+        looks += 1;
+        let view = match get_live(sys, &project) {
+            Ok(v) => v,
+            // left out and listed: an administrator runs repairAccess for it
+            Err(e) => {
+                failed += 1;
+                if failed_items.len() < MAX_LISTED {
+                    failed_items.push(json!({ "project": project, "errorId": error_name(&e) }));
                 }
+                None
             }
         };
-        let pos = Pos::decode(position.as_deref()).unwrap_or(Pos::Core);
-        match reconcile_project(&mut rec, &project, pos, true, relink) {
-            Ok(Some(p)) => {
-                return Ok(more(&rec, &after, Some(&project), p.encode(), None));
+        if let Some(v) = view {
+            projects += 1;
+            if state::closed(&v) {
+                closed += 1;
+                if legacy_form(&v) {
+                    unconverted_count += 1;
+                    if unconverted.len() < MAX_LISTED {
+                        unconverted.push(json!(project));
+                    }
+                }
+            } else if carries(&v, NEEDS_REPAIR) {
+                already += 1;
+            } else {
+                sys.order(
+                    &json!([{ "op": "attach", "id": project, "type": NEEDS_REPAIR,
+                    "values": { "repairReason": reason } }]),
+                )?;
+                queued += 1;
+                writes += 1;
             }
-            Ok(None) => {}
-            // a unit that wrote and then failed would leave the project half written in a section
-            // the kernel commits: that ends the hook, as a refused order does
-            Err(e) if !rec.order_failed && !rec.unit_wrote => rec.fail(&project, None, &e),
-            Err(e) => return Err(located(&e, &rec, &project)),
         }
         after = Some(project);
-        position = None;
     }
-    if let Some(a) = at
-        && let Some(stop) = scan(&mut rec, a)?
+    Ok(json!({
+        "projects": projects, "queued": queued, "alreadyQueued": already, "closed": closed,
+        "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "failed": failed, "failedItems": failed_items,
+    }))
+}
+
+// ---------- converting the form of an earlier build ----------
+
+/// Parties a unit of the conversion creates at most.
+const CONVERT_CHUNK: usize = 5;
+/// What the hooks write for one party created (memberships of the role's group), as counted.
+const PARTY_HOOK_WRITES: usize = 3;
+/// The finding a project carries: a `tasks:Task` part with the role `projects:admin`.
+const FINDING_ORIGIN: &str = "projects";
+const FINDING_SUBJECT: &str = "Project needs an administrator of projects";
+/// The keys of the points a finding names, one line each.
+const POINT_REPAIR: &str = "repair";
+const POINT_REMOVAL: &str = "removal";
+const POINT_REMOVAL_TEXT: &str = "An earlier build had begun to remove this project. Projects are no longer removed: the removal was not continued and the project was archived instead. Check the project and reopen it if it is still needed.";
+
+/// The project's points of its finding, by key, from the description of its `tasks:Task` part.
+fn finding_points(view: &Value) -> Vec<(String, String)> {
+    attr_str(view, TASK, "description")
+        .unwrap_or("")
+        .lines()
+        .filter_map(|l| {
+            let rest = l.strip_prefix("- [")?;
+            let (k, text) = rest.split_once("] ")?;
+            Some((k.to_string(), text.to_string()))
+        })
+        .collect()
+}
+
+/// Whether the project's `tasks:Task` part is the module's finding: origin, role and subject as
+/// the module writes them. This tells the module's finding from a task part someone attached for
+/// another purpose; it does not protect against someone who writes the same values on purpose.
+fn is_finding(view: &Value) -> bool {
+    carries(view, TASK)
+        && attr_str(view, TASK, "origin") == Some(FINDING_ORIGIN)
+        && attr_str(view, TASK, "role") == Some(PROFILE_ADMIN)
+        && attr_str(view, TASK, "subject") == Some(FINDING_SUBJECT)
+}
+
+/// Whether the project carries a `tasks:Task` part that is not the module's finding: then the
+/// module writes no finding there.
+fn foreign_task(view: &Value) -> bool {
+    carries(view, TASK) && !is_finding(view)
+}
+
+/// The note in `NeedsRepair.lastError` for a point that cannot go into a finding.
+fn no_finding_note(key: &str) -> String {
+    format!("finding not written ({key}): the project carries a task part of someone else")
+}
+
+fn finding_text(points: &[(String, String)]) -> String {
+    points
+        .iter()
+        .map(|(k, t)| format!("- [{k}] {t}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The operations that put the point `key` into the project's finding: a `tasks:Task` part with
+/// the role `projects:admin`, open, attached where the project has none, else the point added or
+/// its text replaced and the task opened again. At most one finding per project. Nothing when the
+/// project carries a task of someone else (it is not the module's to write).
+fn raise_point(view: &Value, id: &str, key: &str, text: &str) -> Vec<Value> {
+    if carries(view, TASK) && !is_finding(view) {
+        return vec![];
+    }
+    let mut points = finding_points(view);
+    match points.iter_mut().find(|(k, _)| k == key) {
+        Some(p) => p.1 = text.to_string(),
+        None => points.push((key.to_string(), text.to_string())),
+    }
+    let values = json!({
+        "subject": FINDING_SUBJECT, "status": "open", "role": PROFILE_ADMIN,
+        "origin": FINDING_ORIGIN, "description": finding_text(&points),
+    });
+    if carries(view, TASK) {
+        vec![json!({ "op": "update", "id": id, "types": { TASK: {
+            "status": "open", "description": values["description"] } } })]
+    } else {
+        vec![json!({ "op": "attach", "id": id, "type": TASK, "values": values })]
+    }
+}
+
+/// The operations that take the point `key` out of the project's finding; the finding goes when
+/// no point is left.
+fn clear_point(view: &Value, id: &str, key: &str) -> Vec<Value> {
+    if !is_finding(view) {
+        return vec![];
+    }
+    let mut points = finding_points(view);
+    let n = points.len();
+    points.retain(|(k, _)| k != key);
+    if points.len() == n {
+        return vec![];
+    }
+    if points.is_empty() {
+        return vec![json!({ "op": "detach", "id": id, "type": TASK })];
+    }
+    vec![
+        json!({ "op": "update", "id": id, "types": { TASK: { "description": finding_text(&points) } } }),
+    ]
+}
+
+/// Whether the project still has the form of an earlier build: a deprecated `status`, a removal
+/// begun, or someone named at `projectManager` or `projectMembers`.
+pub(crate) fn legacy_form(view: &Value) -> bool {
+    attr_str(view, PROJECT, "status").is_some_and(|v| !v.is_empty())
+        || attr(view, PROJECT, "removal").is_some()
+        || one_ref(view, "projectManager").is_some()
+        || one_ref(view, "projectMembers").is_some()
+}
+
+/// Converts a project of an earlier build, step by step, each step a unit that first looks whether
+/// it is done (so a run cut short and started again ends in the same state):
+/// 1. a removal begun: cleared, `Archived` attached, the point `removal` in the finding;
+/// 2. a deprecated `status` of `on_hold`, `cancelled` or `archived`: the state type attached (one
+///    the project carries already stays, so an archived project that carries `OnHold` keeps both),
+///    then `status` cleared (other values are cleared only);
+/// 3. `projectManager`: a party in the role `projects:manager`, then the link ended;
+/// 4. `projectMembers`: a party in the role `projects:member` each, one per account, then the
+///    links ended (up to `CONVERT_CHUNK` per unit).
+///
+/// The room "General" and moving the project room's own content there follow in the
+/// reconciliation. A closed project is left as it is: it cannot change. `false` when the budget
+/// stopped it.
+fn convert(rec: &mut Rec, id: &str) -> Result<bool, String> {
+    // counting mode counts access only: what a conversion would write depends on what it wrote
+    if rec.dry {
+        return Ok(true);
+    }
+    loop {
+        let mut more = false;
+        let done = rec.unit(|rec| {
+            more = convert_unit(rec, id)?;
+            Ok(())
+        })?;
+        if !done {
+            return Ok(false);
+        }
+        if !more {
+            return Ok(true);
+        }
+    }
+}
+
+/// One step of `convert`, the first one not done; `true` when it wrote (another may follow).
+fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
+    let Some(v) = rec.view(id)? else {
+        return Ok(false);
+    };
+    if state::closed(&v) || !legacy_form(&v) {
+        return Ok(false);
+    }
+    let now = rec.sys.now();
+    if attr(&v, PROJECT, "removal").is_some() {
+        let mut ops =
+            vec![json!({ "op": "update", "id": id, "types": { PROJECT: { "removal": null } } })];
+        if !state::archived(&v) {
+            ops.extend(state::attach_ops(ARCHIVED, id, &now, None));
+        }
+        if foreign_task(&v) {
+            // the point cannot go into a finding: it goes to NeedsRepair, where there is one
+            if carries(&v, NEEDS_REPAIR) {
+                ops.push(json!({ "op": "update", "id": id, "types": { NEEDS_REPAIR: {
+                    "lastError": no_finding_note(POINT_REMOVAL) } } }));
+            }
+        } else {
+            ops.extend(raise_point(&v, id, POINT_REMOVAL, POINT_REMOVAL_TEXT));
+        }
+        rec.write(Value::Array(ops))?;
+        rec.n.created += 1;
+        return Ok(true);
+    }
+    if let Some(status) = attr_str(&v, PROJECT, "status").filter(|s| !s.is_empty()) {
+        let mut ops = vec![];
+        let t = match status {
+            "on_hold" => Some(ON_HOLD),
+            "cancelled" => Some(CANCELLED),
+            "archived" => Some(ARCHIVED),
+            _ => None,
+        };
+        if let Some(t) = t
+            && !carries(&v, t)
+        {
+            let stronger = [CANCELLED, ARCHIVED].iter().any(|x| carries(&v, x));
+            if t == CANCELLED && carries(&v, ON_HOLD) {
+                ops.push(json!({ "op": "detach", "id": id, "type": ON_HOLD }));
+            }
+            if !(t == ON_HOLD && stronger) {
+                ops.extend(state::attach_ops(t, id, &now, None));
+            }
+        }
+        ops.push(json!({ "op": "update", "id": id, "types": { PROJECT: { "status": null } } }));
+        rec.write(Value::Array(ops))?;
+        rec.n.created += 1;
+        return Ok(true);
+    }
+    for (end, key) in [
+        ("projectManager", KEY_MANAGER),
+        ("projectMembers", KEY_MEMBER),
+    ] {
+        let named = rec.ends(id, end)?;
+        if named.is_empty() {
+            continue;
+        }
+        let role = parties::module_role(rec.sys, key)?;
+        rec.read()?;
+        let present: Vec<String> = parties::parties(rec.sys, id)?
+            .into_iter()
+            .filter(|(_, r, _)| r.as_deref() == Some(role.as_str()))
+            .filter_map(|(_, _, w)| w)
+            .collect();
+        let room = one_ref(&v, "room");
+        let mut ops = vec![];
+        let mut seen: Vec<&String> = vec![];
+        let mut hooks = 0;
+        for w in named.iter().take(rec.chunk) {
+            if !present.contains(w) && !seen.contains(&w) {
+                let x = local("party", id);
+                ops.push(match &room {
+                    Some(r) => json!({ "op": "create", "ref": x, "room": r, "types": { PARTY: {} } }),
+                    None => json!({ "op": "create", "ref": x, "sameRoomsAs": id, "types": { PARTY: {} } }),
+                });
+                ops.push(json!({ "op": "link", "reference": "projects:Party.partyProject", "from": x, "to": id }));
+                ops.push(json!({ "op": "link", "reference": "projects:Party.role", "from": x, "to": role }));
+                ops.push(
+                    json!({ "op": "link", "reference": "projects:Party.who", "from": x, "to": w }),
+                );
+                rec.n.created += 1;
+                hooks += PARTY_HOOK_WRITES;
+            }
+            seen.push(w);
+            ops.push(json!({ "op": "unlink", "id": id, "end": end, "target": w }));
+        }
+        rec.write_with_hooks(Value::Array(ops), hooks)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+// ---------- the repair queue ----------
+
+/// Failed attempts after which the queue leaves a project to people: it keeps `NeedsRepair` and
+/// gets the point `repair` in its finding, until `repairAccess` or `retryRepair`.
+pub const FAILURE_LIMIT: i64 = 5;
+/// How long after its mark an attempt may run: a run finds the mark of the run before; a mark
+/// older than this belongs to an attempt whose run did not finish (the kernel rolled it back).
+pub const ATTEMPT_WINDOW_SECS: i64 = 150;
+/// `repairReason` of the upgrade; the second also links what `concerns` names at `attachments`
+/// (an upgrade from before 0.5.0).
+pub const REASON_UPGRADE: &str = "upgrade";
+pub const REASON_UPGRADE_RELINK: &str = "upgrade from before 0.5.0";
+
+/// Whether the repair of the project links what `concerns` names at `attachments`: only for a
+/// project the upgrade from before 0.5.0 queued.
+fn relinks(view: &Value) -> bool {
+    attr_str(view, NEEDS_REPAIR, "repairReason") == Some(REASON_UPGRADE_RELINK)
+}
+
+fn needs(view: &Value, key: &str) -> Option<Value> {
+    attr(view, NEEDS_REPAIR, key).cloned()
+}
+
+fn seconds_between(earlier: &str, later: &str) -> Option<i64> {
+    let a = chrono::DateTime::parse_from_rfc3339(earlier).ok()?;
+    let b = chrono::DateTime::parse_from_rfc3339(later).ok()?;
+    Some((b - a).num_seconds())
+}
+
+/// The error id of an error, or its first characters.
+fn error_name(e: &str) -> String {
+    serde_json::from_str::<Value>(e)
+        .ok()
+        .and_then(|v| v["error_id"].as_str().map(String::from))
+        .unwrap_or_else(|| e.chars().take(80).collect())
+}
+
+/// A failed attempt: `failures` counted up, `lastError` set, in an order of its own that writes
+/// only `NeedsRepair` (nothing else can make it fail); `mark` starts the next attempt at once. At
+/// the limit the mark goes and `findingState` becomes `pending`: the finding follows in later runs,
+/// so that a finding that cannot be written does not take the count back.
+fn count_failure(
+    sys: &dyn Host,
+    view: &Value,
+    id: &str,
+    error: &str,
+    mark: bool,
+) -> Result<Value, String> {
+    let now = sys.now();
+    let failures = needs(view, "failures")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        + 1;
+    let limit = failures >= FAILURE_LIMIT;
+    let at = if mark && !limit {
+        json!(now)
+    } else {
+        Value::Null
+    };
+    let mut values = json!({ "failures": failures, "lastError": error, "attemptAt": at });
+    if limit {
+        values["findingState"] = json!("pending");
+    }
+    sys.order(&json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: values } }]))?;
+    Ok(
+        json!({ "project": id, "phase": if limit { "given_up" } else { "failed" }, "failures": failures, "lastError": error }),
+    )
+}
+
+/// The finding of a project the queue gave up on (`findingState` `pending`), over two runs like an
+/// attempt: a run marks it, the next writes the point `repair` (`raised`); a mark older than the
+/// window means the run that wrote it was taken back: the module gives the finding up (`failed`)
+/// and says so in `lastError`. A project that carries a task part of someone else gets no finding
+/// either (`failed`, with the note).
+fn finding_run(sys: &dyn Host, view: &Value, id: &str) -> Result<Value, String> {
+    let now = sys.now();
+    let last = needs(view, "lastError")
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_default();
+    let give_up = |note: String| -> Result<Value, String> {
+        sys.order(&json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: {
+            "findingState": "failed", "attemptAt": null, "lastError": format!("{last}; {note}") } } }]))?;
+        Ok(json!({ "project": id, "phase": "finding_failed" }))
+    };
+    if foreign_task(view) {
+        return give_up(no_finding_note(POINT_REPAIR));
+    }
+    let Some(mark) = needs(view, "attemptAt").and_then(|v| v.as_str().map(String::from)) else {
+        sys.order(
+            &json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: { "attemptAt": now } } }]),
+        )?;
+        return Ok(json!({ "project": id, "phase": "marked" }));
+    };
+    if !within_window(&mark, &now) {
+        return give_up("the finding could not be written; its run was taken back".into());
+    }
+    let failures = needs(view, "failures")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let text = format!(
+        "The repair stopped after {failures} failed attempts (last: {last}). Mend the cause, then run repairAccess for the project or retryRepair."
+    );
+    let mut ops = raise_point(view, id, POINT_REPAIR, &text);
+    ops.push(json!({ "op": "update", "id": id, "types": { NEEDS_REPAIR: {
+        "findingState": "raised", "attemptAt": null } } }));
+    sys.order(&Value::Array(ops))?;
+    Ok(json!({ "project": id, "phase": "finding" }))
+}
+
+/// Whether a mark written at `mark` belongs to the run before `now`.
+fn within_window(mark: &str, now: &str) -> bool {
+    seconds_between(mark, now).is_some_and(|s| (0..=ATTEMPT_WINDOW_SECS).contains(&s))
+}
+
+/// The first project of a named filter, by ID.
+fn first_of(sys: &dyn Host, filter: &str) -> Result<Option<String>, String> {
+    let found = sys.query(
+        PROJECT,
+        &json!({ "where": format!("@projects:{filter}"), "limit": 1 }),
+    )?;
+    Ok(found["items"][0]["id"].as_str().map(String::from))
+}
+
+/// Schedule `repairQueue` (every minute, as the module's account): one project carrying
+/// `NeedsRepair` per run, in one order. A refused order takes back everything its run wrote, so
+/// an attempt takes two runs:
+/// - a run that finds no mark marks the attempt (`attemptAt`);
+/// - a run that finds the mark of the run before (at most `ATTEMPT_WINDOW_SECS` old) does the
+///   work: the conversion and the full reconciliation, as far as the budget goes. Done, it takes
+///   `NeedsRepair` off and the point `repair` out of the finding; not done, it keeps the position
+///   in `position` for the next attempt. Either way the failures go back to none. After a failure
+///   it works in smaller pieces (one party per unit, a fifth of the budget), so that a slow project
+///   is not given up for its size;
+/// - a run that finds an older mark counts the attempt as failed (its run was taken back), and
+///   marks the next one. So does a work run whose project or a step was left out (`lastError`
+///   names the error).
+///
+/// A project with a mark comes first (by ID), so that the mark of one project does not grow old
+/// while another is worked on; then a project whose finding is pending (`finding_run`); then the
+/// queue by ID. Refused, writing nothing, for an account that may not create rooms in `projects`
+/// as the module's account may: a request of a person runs nothing here.
+///
+/// Answers `{project, phase}` (`phase`: `marked`, `section`, `done`, `failed`, `given_up`,
+/// `finding`, `finding_failed`), or `{project: null}` when no project waits.
+pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
+    let sys = host;
+    let top = need_module_room(sys, ROOM_PROJECTS)?;
+    if !sys.may(&top, "create@base:Room")? {
+        return Err(error(
+            "projects.not_permitted",
+            "the repair queue runs as the module's account, in its schedule",
+            json!({ "art": "repairQueue" }),
+            "leave it to the schedule; for one project run repairAccess or retryRepair",
+        ));
+    }
+    let id = match first_of(sys, "repairInProgress")? {
+        Some(id) => Some(id),
+        None => match first_of(sys, "repairFindings")? {
+            Some(id) => Some(id),
+            None => first_of(sys, "repairQueue")?,
+        },
+    };
+    let Some(id) = id else {
+        return Ok(json!({ "project": null }));
+    };
+    let Some(view) = get_live(sys, &id)? else {
+        return Ok(json!({ "project": null }));
+    };
+    if needs(&view, "findingState").and_then(|v| v.as_str().map(String::from))
+        == Some("pending".into())
     {
-        return Ok(more(&rec, &after, None, None, Some(scan_encode(&stop))));
+        return finding_run(sys, &view, &id);
     }
-    Ok(Value::Object(answer(
-        &rec,
-        &[
-            "projects",
-            "steps",
-            "created",
-            "ended",
-            "moved",
-            "legacyFiled",
-            "orphanRooms",
-            "strandedItems",
-            "duplicateGroups",
-            "decoyGroups",
-            "failed",
-        ],
-    )))
+    let now = sys.now();
+    let mark = needs(&view, "attemptAt").and_then(|v| v.as_str().map(String::from));
+    let Some(mark) = mark else {
+        sys.order(
+            &json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: { "attemptAt": now } } }]),
+        )?;
+        return Ok(json!({ "project": id, "phase": "marked" }));
+    };
+    if !within_window(&mark, &now) {
+        let e = format!(
+            "the attempt marked at {mark} did not finish; its run was taken back (the schedule's run names the error)"
+        );
+        return count_failure(sys, &view, &id, &e, true);
+    }
+    let relink = relinks(&view);
+    let pos = needs(&view, "position")
+        .and_then(|v| v.as_str().map(String::from))
+        .and_then(|p| Pos::decode(Some(&p)))
+        .unwrap_or(Pos::Core);
+    parties::ensure_roles(sys)?;
+    let mut rec = Rec::new(sys, false);
+    if needs(&view, "failures")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        > 0
+    {
+        rec.chunk = 1;
+        rec.limit = BUDGET / 5 * WRITE;
+    }
+    let out = reconcile_project(&mut rec, &id, pos, true, relink);
+    let next = match out {
+        Ok(next) => next,
+        // a refused order: the kernel takes back the run; the next run counts it
+        Err(e) if rec.order_failed => return Err(e),
+        Err(e) => {
+            let view = get_live(sys, &id)?.unwrap_or(view);
+            return count_failure(sys, &view, &id, &error_name(&e), false);
+        }
+    };
+    let view = get_live(sys, &id)?.unwrap_or(view);
+    if let Some(first) = rec.failed.first() {
+        let e = first["errorId"].as_str().unwrap_or("").to_string();
+        return count_failure(sys, &view, &id, &e, false);
+    }
+    match next {
+        Some(p) => {
+            sys.order(&json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: {
+                "attemptAt": null, "failures": null, "lastError": null, "position": p.encode() } } }]))?;
+            Ok(json!({ "project": id, "phase": "section", "position": p.encode() }))
+        }
+        None => {
+            let mut ops = vec![json!({ "op": "detach", "id": id, "type": NEEDS_REPAIR })];
+            ops.extend(clear_point(&view, &id, POINT_REPAIR));
+            sys.order(&Value::Array(ops))?;
+            Ok(json!({ "project": id, "phase": "done" }))
+        }
+    }
+}
+
+/// After a complete `repairAccess` that left nothing out: `NeedsRepair` off, the point `repair`
+/// out of the finding. Nothing at a closed project (it carries no `NeedsRepair`).
+fn repaired(sys: &dyn Host, id: &str) -> Result<(), String> {
+    let Some(view) = get_live(sys, id)? else {
+        return Ok(());
+    };
+    if state::closed(&view) {
+        return Ok(());
+    }
+    let mut ops = vec![];
+    if carries(&view, NEEDS_REPAIR) {
+        ops.push(json!({ "op": "detach", "id": id, "type": NEEDS_REPAIR }));
+    }
+    ops.extend(clear_point(&view, id, POINT_REPAIR));
+    if !ops.is_empty() {
+        sys.order(&Value::Array(ops))?;
+    }
+    Ok(())
+}
+
+/// `retryRepair`: `project`. For an administrator of projects, as for `repairAccess`: puts a
+/// project the queue gave up on back into it (failures, mark and last error cleared; the position
+/// stays). The point `repair` of its finding stays until the repair is done. Answers `{project,
+/// queued}`; `queued` is `false` for a project without `NeedsRepair`.
+pub fn retry_repair(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let sys = host.system()?;
+    let project = param_str(params, "project")
+        .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
+    get_kind(host, project, PROJECT, "project")?;
+    let carriers = carriers_of(sys.as_ref(), &host.me())?;
+    let start = need_module_room(sys.as_ref(), ROOM_PROJECTS)?;
+    if !holds_at(sys.as_ref(), &carriers, PROFILE_ADMIN, Some(start))? {
+        let room = one_ref(&sys.get(project)?, "room");
+        if room.is_none() || !holds_at(sys.as_ref(), &carriers, PROFILE_ADMIN, room)? {
+            return Err(not_admin(Some(project)));
+        }
+    }
+    let view = sys.get(project)?;
+    if !carries(&view, NEEDS_REPAIR) {
+        return Ok(json!({ "project": project, "queued": false }));
+    }
+    sys.order(
+        &json!([{ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
+        "attemptAt": null, "failures": null, "lastError": null, "findingState": null } } }]),
+    )?;
+    Ok(json!({ "project": project, "queued": true }))
 }

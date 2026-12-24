@@ -83,13 +83,15 @@ profile it assigns; only the module's account deletes projects and steps; no use
 removes, and the clerk places only documents, renditions, tasks, deadlines and steps; only the
 profile `archived` blocks; rights name only the module's rooms or the root, and `includes` name the
 module's profiles with their namespace (`projects:directory`); every hook-only operation has a
-hook, and no other operation is called by one; exactly `removeStep`, `removeFolder` and
-`repairAccess` act as the granting account `system`, and they, `reopenProject`,
+hook, and no other operation is called by one; exactly `removeStep`, `removeFolder`,
+`repairAccess` and `retryRepair` act as the granting account `system`, and they, `reopenProject`,
 `resumeProject` and `closeProject` are `humanOnly`; the clerk holds no
 `grant`, creates nothing, writes only projects and freezes only projects; no profile of people
 freezes; `guardFreeze` sees a freeze of every type of the module but `NeedsRepair` and the state
 types; `system` is the first carrier; placement rules have unique names and
-aim at the module's rooms or at room ends.
+aim at the module's rooms or at room ends; the one schedule runs `repairQueue` every minute, an
+operation that impersonates nobody and that a schedule may run, and the module account creates,
+writes and takes off the `tasks:Task` part of a finding.
 
 ## Building the component
 

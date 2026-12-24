@@ -5,8 +5,8 @@
 //! Rights come from the profiles and rooms. The operations are comfort: they write in the caller's
 //! identity what the caller may write directly, and the hooks check those writes as they check any
 //! order. The module's carrier `projects:system`, which grants, writes only in hooks (rooms,
-//! groups, memberships, assignments, placements in read rooms) and in the three operations for
-//! people only (`removeStep`, `removeFolder`, `repairAccess`). The carrier `projects:clerk`, which
+//! groups, memberships, assignments, placements in read rooms), in the operations for people only
+//! (`removeStep`, `removeFolder`, `repairAccess`, `retryRepair`) and in the schedule `repairQueue`. The carrier `projects:clerk`, which
 //! never grants, does in some operations, after they checked the caller, what the kernel offers
 //! the caller no right for: placing filed items and moved steps, taking a state type off an
 //! archived project, freezing an archived project for good (`closeProject`), and reading what a
@@ -47,7 +47,10 @@ pub use parties::{
     guard_role, hand_over_project, setup_roles,
 };
 pub use remove::{READ_BUDGET, remove_step};
-pub use repair::{BUDGET, repair_access, upgrade_access};
+pub use repair::{
+    ATTEMPT_WINDOW_SECS, BUDGET, FAILURE_LIMIT, repair_access, repair_queue, retry_repair,
+    upgrade_access,
+};
 use state::archived;
 pub use state::{
     ARCHIVED, CANCELLED, NEEDS_REPAIR, ON_HOLD, archive_project, cancel_project, close_project,
@@ -222,6 +225,8 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "projectState" => project_state(host, params),
         "repairAccess" => repair_access(host, params),
         "upgradeAccess" => upgrade_access(host, params),
+        "repairQueue" => repair_queue(host, params),
+        "retryRepair" => retry_repair(host, params),
         "settleAccess" => settle_access(host, params),
         "guardDelete" => guard_delete(host, params),
         "settleAttachments" => settle_attachments(host, params),
@@ -1526,6 +1531,7 @@ struct Changed {
     id: String,
     kinds: Vec<String>,
     attached: Vec<String>,
+    detached: Vec<String>,
     deleted: bool,
     by: Vec<String>,
 }
@@ -1567,6 +1573,7 @@ fn changed(params: &Value) -> Result<Vec<Changed>, String> {
                     .to_string(),
                 kinds: strings(&c["kinds"]),
                 attached: strings(&c["attached"]),
+                detached: strings(&c["detached"]),
                 deleted: c["deleted"].as_bool() == Some(true),
                 by: strings(&c["by"]),
             })
@@ -1583,7 +1590,9 @@ fn changed(params: &Value) -> Result<Vec<Changed>, String> {
 ///
 /// - A project: when created, the manager rule for every account that wrote it other than the
 ///   module's own; a new project for which the kernel names no account is refused. Then its rooms
-///   (`check_project_rooms`).
+///   (`check_project_rooms`), unless only the module's own account changed an existing project
+///   under repair (`NeedsRepair` attached, taken off in the order, or carried): the repair writes
+///   to projects whose rooms drifted, and must not fail on what it repairs.
 /// - A step: its schedule rules with every dependency on either side, also when only a part of it
 ///   (a dependency) changed; when created, linked or unlinked, its rooms (`check_step_rooms`).
 /// - A dependency: when created, its room; two different steps, no second dependency between them,
@@ -1609,7 +1618,21 @@ pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                         access::check_manager_rule(sys, account, &c.id)?;
                     }
                 }
-                check_project_rooms(sys, &c.id)?;
+                // the module's account alone wrote a project under repair (NeedsRepair attached,
+                // taken off in this order, or carried): the rooms are what the repair is there to
+                // set right, so they do not stop it. Any other write is checked
+                let only_module = !c.by.is_empty() && c.by.iter().all(|a| *a == own);
+                let repairing = only_module
+                    && !c.new_as(PROJECT)
+                    && (c
+                        .attached
+                        .iter()
+                        .chain(&c.detached)
+                        .any(|t| t == NEEDS_REPAIR)
+                        || get_live(sys, &c.id)?.is_some_and(|v| carries(&v, NEEDS_REPAIR)));
+                if !repairing {
+                    check_project_rooms(sys, &c.id)?;
+                }
             }
         }
         Some(STEP) => {
