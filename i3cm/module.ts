@@ -12,7 +12,7 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef } from "@
  * types attached to it (`OnHold`, `Cancelled`, `Archived`); while `Archived` is attached its room
  * lies below `projects/archive` and carries a block on writing for everyone taking part.
  */
-export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.5.0", minKernel: "0.13.0" };
+export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.6.0", minKernel: "0.13.0" };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
 
 /*

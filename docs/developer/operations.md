@@ -307,6 +307,11 @@ missing and ending what is too much:
   memberships the project names (`projectMembers`, `projectManager`; `participants` holds
   `members`, `manager` and the `lead` of each step), and exactly the module's assignments on them
   (other profiles' assignments stay);
+- (0.6.0) the project's room "General" below the project room, created if missing, and every
+  folder room of the project with the groups, memberships and assignments the folder hooks would
+  give, the block of an archived project included. These writes run outside the write budget of
+  the call, and the counting mode (`count`) reports no difference at folder rooms: it neither
+  counts them nor repairs them;
 - every item at the project's `attachments` that is a document or task with a placement of the
   module's own in the read room (the read check of whoever attached it is not made again: every link
   at `attachments` passed it when it was made, see [hooks.md](hooks.md#settleattachments));

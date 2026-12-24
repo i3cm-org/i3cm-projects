@@ -1,6 +1,7 @@
 # Operating the module
 
-> **Status:** 0.5.0 is released for kernel 0.13.0 and has not yet run on such a kernel. It needs kernel 0.13.0
+> **Status:** 0.5.0 is released for kernel 0.13.0 and has not yet run on such a kernel; main is
+> 0.6.0 in development (folders), not released. Both need kernel 0.13.0
 > (0.13.0-alpha.1 or later), which brings transaction hooks. Before any use, check that `checkPlan` appears in the kernel log (runtime check C64). Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
@@ -53,6 +54,11 @@ Upgrading the package follows the kernel's procedure for modules. The upgrade fr
 comes with the kernel's upgrade to the 0.12 line, which runs per tenant the module's `upgrade` hook
 first and then the placement rules for the stock. The hook is **built** and unit-tested against
 0.4.0-shaped data; try it on a copy of an instance first.
+
+The upgrade to 0.6.0 (in development) gives every project its room "General" and moves what lies
+of its own in a project room into it, in the same sections; the folder rooms of a project are
+brought in step outside the write budget, so a project with many folders makes for a longer
+section.
 
 - The module's hook `upgradeAccess` reconciles every project, by ID, and each project's steps, by
   ID: it creates the read rooms, the missing project and step rooms, the groups, memberships and

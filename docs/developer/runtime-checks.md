@@ -504,6 +504,9 @@ These need a kernel with transaction hooks.
   not count for `room.not_empty`).
 - C97. Upgrade a tenant with a document lying of its own in a project room → it lies in "General"
   afterwards; `moved` counts it.
+- C98. A project with many folders (100 and more, each with entries and folder parties) in the
+  upgrade and in `repairAccess` → each section stays within the kernel's time limit for hooks;
+  report the duration of the longest section and the number of writes the folder rooms added.
 
 ### Package and user interface
 
