@@ -442,7 +442,9 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// identity of whoever writes:
 /// - a new value other than empty is written only by the module's account; the state is the types
 ///   attached (`projects.status_deprecated`);
-/// - `cancelled` is never cleared (`projects.cancel_final`);
+/// - writing the value stored again changes nothing and passes;
+/// - `cancelled` is never cleared (`projects.cancel_final`), except by the module's account once
+///   `Cancelled` is attached (converting a project of an earlier build);
 /// - `archived` and `on_hold` are cleared only by the project's manager, an administrator of
 ///   projects or the module's account (`projects.not_permitted`).
 fn guard_status(host: &dyn Host, params: &Value, on: &str) -> Result<Value, String> {
@@ -454,6 +456,22 @@ fn guard_status(host: &dyn Host, params: &Value, on: &str) -> Result<Value, Stri
     let writer = host.me();
     let carrier = writer == sys.me();
     let empty = new.is_null() || new.as_str() == Some("");
+    // the value stored now; an update that writes it again changes nothing
+    let current = if on == "update" {
+        match get_live(sys.as_ref(), hook_id(params)?)? {
+            Some(p) => Some(p),
+            None => return Ok(json!({})),
+        }
+    } else {
+        None
+    };
+    let stored = current
+        .as_ref()
+        .and_then(|p| attr_str(p, PROJECT, "status"))
+        .filter(|v| !v.is_empty());
+    if (empty && stored.is_none()) || (!empty && new.as_str() == stored) {
+        return Ok(json!({}));
+    }
     if !empty {
         if carrier {
             return Ok(json!({}));
@@ -465,14 +483,12 @@ fn guard_status(host: &dyn Host, params: &Value, on: &str) -> Result<Value, Stri
             "attach OnHold, Cancelled or Archived, or use holdProject, cancelProject or archiveProject; the progress follows from the steps",
         ));
     }
-    if on != "update" {
-        return Ok(json!({}));
-    }
-    let id = hook_id(params)?;
-    let Some(p) = get_live(sys.as_ref(), id)? else {
+    let (Some(p), id) = (current, hook_id(params)?) else {
         return Ok(json!({}));
     };
     match attr_str(&p, PROJECT, "status") {
+        // converting a project: the module's account clears the value once the type carries it
+        Some("cancelled") if carrier && carries(&p, CANCELLED) => Ok(json!({})),
         Some("cancelled") => Err(error(
             "projects.cancel_final",
             "a cancelled project stays cancelled",

@@ -112,10 +112,13 @@ export class GanttElement extends I3cmElement {
     const id = this.projectId;
     if (!id) { this.render(); return; }
     this.#loadedFor = id;
+    this.projectState = null;
     const run = (async () => {
       try {
-        this.schedule = await loadSchedule(this.api, id);
-        this.projectState = await this.loadState(id);
+        // plan and state side by side; the state is asked again on every load, after a save too
+        const [schedule, state] = await Promise.all([loadSchedule(this.api, id), this.loadState(id)]);
+        this.schedule = schedule;
+        this.projectState = state;
         this.draft = new Map();
         this.refused = new Set();
         this.#key = null;

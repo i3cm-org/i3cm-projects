@@ -170,8 +170,10 @@ is converted, `on_hold`, `cancelled` and `archived` there count as the state typ
 next to the types the project carries; the hooks and the operations read both, the type first.
 `guardState` also runs before every create and update of a project and guards that value: only
 the module's account writes a value (`projects.status_deprecated`, 409, for anyone else, the manager
-included), `cancelled` is never cleared (`projects.cancel_final`), and `archived` or `on_hold` is
-cleared only by the project's manager or an administrator of projects.
+included), `cancelled` is never cleared (`projects.cancel_final`) except by the module's account
+once `Cancelled` is attached (converting a project), and `archived` or `on_hold` is cleared only by
+the project's manager or an administrator of projects. Writing the value stored again passes, so a
+client may send a project back as it read it.
 
 `progress()` (`none`, `planned`, `active`, `done`) and `state()` are computed by the data source
 `projectState` ([operations.md](operations.md#projectstate)), which asks the named filters

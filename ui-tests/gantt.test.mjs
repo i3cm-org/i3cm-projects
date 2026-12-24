@@ -93,3 +93,16 @@ test("the toolbar shows the project's state from projectState, and the chart wor
   assert.equal(bare.schedule.steps.length, 2);
   assert.equal(bare.querySelector(".projects-gantt-state"), null);
 });
+
+test("saving a move asks the state again", async () => {
+  const routes = scheduleRoutes();
+  routes["POST /v1/orders"] = { body: { txn: 99 } };
+  let n = 0;
+  routes["POST /v1/modules/projects/ops/projectState"] = () => ({ body: { project: "p", progress: ++n === 1 ? "planned" : "active", state: n === 1 ? "planned" : "active" } });
+  const g = await gantt(routes);
+  assert.equal(g.projectState.state, "planned");
+  g.onKey({ key: "ArrowRight", shiftKey: false, preventDefault() {} }, "a");
+  assert.equal(await g.save(), true);
+  assert.equal(g.api.calls.filter((c) => c.path === "/v1/modules/projects/ops/projectState").length, 2);
+  assert.equal(g.projectState.state, "active");
+});

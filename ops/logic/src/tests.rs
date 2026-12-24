@@ -5644,3 +5644,48 @@ fn a_project_whose_steps_are_all_cancelled_counts_as_planned() {
     assert_eq!(out["progress"], json!("planned"));
     assert_eq!(out["state"], json!("planned"));
 }
+
+#[test]
+fn writing_the_stored_status_again_passes() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.set(&p, PROJECT, "status", json!("archived"));
+    // a client that sends the whole project back with the value it read
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    f.caller()
+        .order(&json!([{ "op": "update", "id": p, "types": { PROJECT: { "name": "Alpha", "status": "archived" } } }]))
+        .unwrap();
+    // clearing what is empty already, too
+    f.set(&p, PROJECT, "status", Value::Null);
+    f.caller()
+        .order(&json!([{ "op": "update", "id": p, "types": { PROJECT: { "status": null } } }]))
+        .unwrap();
+    // a different value is still refused
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "update", "id": p, "types": { PROJECT: { "status": "on_hold" } } }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.status_deprecated");
+}
+
+#[test]
+fn the_module_account_clears_a_legacy_cancelled_once_the_type_hangs() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.set(&p, PROJECT, "status", json!("cancelled"));
+    let sys = |ops: Value| f.caller().system().unwrap().order(&ops);
+    let clear = json!([{ "op": "update", "id": p, "types": { PROJECT: { "status": null } } }]);
+    // without the type, not even the module's account
+    let e = sys(clear.clone()).unwrap_err();
+    assert_eq!(error_id(&e), "projects.cancel_final");
+    // converting: attach Cancelled, then clear the value, in one order
+    let mut ops = attach(CANCELLED, &p).as_array().unwrap().clone();
+    ops.extend(clear.as_array().unwrap().clone());
+    sys(Value::Array(ops)).unwrap();
+    assert_eq!(f.attr(&p, PROJECT, "status"), Value::Null);
+    assert_eq!(state_types(&f, &p), vec![CANCELLED]);
+    // anyone else still may not clear it
+    f.set(&p, PROJECT, "status", json!("cancelled"));
+    let e = f.caller().order(&clear).unwrap_err();
+    assert_eq!(error_id(&e), "projects.cancel_final");
+}
