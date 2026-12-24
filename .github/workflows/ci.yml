@@ -19,10 +19,14 @@ jobs:
       public: true                       # public repository: never the self-hosted runners
       tag-runner: github
       rust-toolchain: stable
-      # typecat needs the packages of the required modules tasks and dms; switch it on once
-      # they are published (module-deps)
-      typecat: false
+      # typecat checks the module against the kernel with the packages of tasks and dms below
+      typecat: true
       kernel-ref: v0.13.0-alpha.1        # minKernel "0.13.0": a pre-release kernel counts as its release
+      # packages of the required modules tasks and dms (URL and SHA-256): typecat and pack.mjs build
+      # the catalog with them, so a release can be packed
+      module-deps: |
+        https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.12/tasks-0.7.0-alpha.12.tar.gz 13ecee39ef65af54cb162920aa27c830902b2b76b23bb27759487865b5c7a427
+        https://github.com/i3cm-org/i3cm-dms/releases/download/v0.6.0-alpha.5/dms-0.6.0-alpha.5.tar.gz 3f3d5cebfa909e3696f1ab019a64c3cfc3c73f39f49c1460043ff5d454463f18
       # the tests of the browser code run on Node against the frame of the checked-out base
       lint-command: I3CM_BASE="$PWD/.i3cm-kernel" node --import ./ui-tests/setup.mjs --test ui-tests/*.test.mjs
       # the component crate only builds for wasm32-wasip2; the logic crate holds the tests
