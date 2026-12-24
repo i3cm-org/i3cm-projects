@@ -28,7 +28,11 @@ Three ways were open:
 1. The upgrade hook only attaches `NeedsRepair` to every project that is not closed (one write
    per project). The schedule `repairQueue` (`FREQ=MINUTELY`, as the module's account) does the
    conversion and the reconciliation afterwards, one project per run, as far as the write budget
-   goes; a project that does not fit goes on from the position kept on `NeedsRepair`.
+   goes; a project that does not fit goes on from the position kept on `NeedsRepair`. The hook
+   never sends an order the kernel could refuse for rights: a refused order takes back the whole
+   upgrade, and the kernel then holds the module (`module.upgrade_pending`) until a later sync
+   succeeds. It asks `may` first, and a project the module's account does not reach (its room
+   hangs outside `projects`) is left out and listed (`failedItems`, `projects.out_of_reach`).
 2. Every step of the conversion first looks whether it is done, so a run taken back or cut short
    and run again ends in the same state. `repairAccess` stays the way by hand and runs the same
    steps.

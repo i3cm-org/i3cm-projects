@@ -30,7 +30,7 @@ check those writes exactly as they check a plain order. The module's two account
 
 | Operation | Writes as | Checked by |
 |---|---|---|
-| `createProject` | the caller: the project, then the parties it names | the kernel (`create` in `projects`: `planner` or `admin`); `settleAccess` (who may name), `checkPlan` (manager rule), `checkParties` |
+| `createProject` | the caller: the project; `projects:system`: the parties it names | the kernel (`create` in `projects`: `planner` or `admin`); `settleAccess` (who may name), `checkPlan` (manager rule), `checkParties` |
 | `addStep` | the caller | `guardPlan` (write on the project), `checkPlan` |
 | `addDependency` | the caller | `guardPlan` (write on the successor's project), `checkPlan` |
 | `moveStep` | the clerk places the step in the new project room; the caller relinks it | the operation (write on both projects, none archived, no dependency), then `guardPlan` and `checkPlan` on the caller's relink |
@@ -73,9 +73,13 @@ A refusal by an operation answers like a missing object (see
 
 `createProject` creates the project in the caller's identity, and the kernel decides by the
 caller's right to create it in `projects` (`planner` or `admin`). The hook `settleAccess` makes the
-caller its manager (a default party, [hooks.md](hooks.md#parties)); rights a hook grants count
-within the same order, so the caller, now the manager, writes the parties for another manager and
-for members in the project room. On the end state of the order, the manager rule in `checkPlan`
+caller its manager (a default party, [hooks.md](hooks.md#parties)). The kernel fixes the rights
+of a call when it starts: the manager's group the hook gives the caller acts only from the
+caller's next call, so a party the caller wrote in the same call would be refused
+(`rights.denied`, `create` on `projects:Party`). The module's account therefore writes the parties
+for another manager and for members in the project room, for the caller who has just become the
+manager of the project it created; the kernel refuses the memberships this makes for an invited
+agent (`grant.reserved`), as for the hooks. On the end state of the order, the manager rule in `checkPlan`
 refuses a project that does not name the caller or one of its groups as manager, unless the
 caller holds `projects:admin` at the project, and `checkParties` checks the parties
 ([hooks.md](hooks.md#access)). A planner may write the same orders directly.

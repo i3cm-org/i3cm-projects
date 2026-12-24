@@ -284,6 +284,10 @@ struct Handle<'a> {
     carrier: bool,
     /// Whether that carrier is `projects:clerk`.
     clerk: bool,
+    /// Projects this handle created as the caller, within one operation call. As the kernel: the
+    /// caller's rights are fixed when the call starts, so rights the hooks grant on such a project
+    /// (the manager's group) act only in a later call.
+    made: std::cell::RefCell<BTreeSet<String>>,
 }
 
 fn not_found(id: &str) -> String {
@@ -550,6 +554,7 @@ impl Fake {
             fake: self,
             carrier: false,
             clerk: false,
+            made: Default::default(),
         }
     }
 
@@ -644,6 +649,33 @@ impl Fake {
     }
 
     /// Hangs a room below another parent, with its parent link.
+    /// Whether the room lies in `projects` or below it.
+    fn under_projects(&self, room: &str) -> bool {
+        let mut r = room.to_string();
+        for _ in 0..32 {
+            if r == "room-projects" {
+                return true;
+            }
+            if !self.exists(&r) {
+                return false;
+            }
+            r = self.obj(&r).room;
+            if r.is_empty() {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Whether the module's account reaches the object: it lies in a room of `projects` of its
+    /// own. The profile of `system` holds its rights on NeedsRepair there only.
+    fn system_reaches(&self, id: &str) -> bool {
+        self.obj(id)
+            .placements()
+            .iter()
+            .any(|r| self.under_projects(r))
+    }
+
     fn rehang(&self, room: &str, parent: &str) {
         let old = self.obj(room).room;
         if self.refs(room, "parent").contains(&old) {
@@ -1074,6 +1106,20 @@ impl Handle<'_> {
                     None => vec![module_room(op["room"].as_str().unwrap())],
                 };
                 let (t, a) = op["types"].as_object().unwrap().iter().next().unwrap();
+                if !self.carrier
+                    && t == PARTY
+                    && op["sameRoomsAs"]
+                        .as_str()
+                        .is_some_and(|m| self.made.borrow().contains(&resolve(created, m)))
+                {
+                    return Err(kernel_error(
+                        "rights.denied",
+                        json!({ "art": "create", "type": PARTY, "op_index": 0 }),
+                    ));
+                }
+                if !self.carrier && t == PROJECT {
+                    self.made.borrow_mut().insert(id.clone());
+                }
                 let mut o = obj(t, &rooms[0], a.clone());
                 o.more = rooms[1..].to_vec();
                 self.fake.put(&id, o);
@@ -1159,6 +1205,14 @@ impl Handle<'_> {
             "attach" | "detach" => {
                 let (id, t) = (s("id").unwrap(), s("type").unwrap());
                 let attach = op["op"] == "attach";
+                // as the kernel: the module's account holds NeedsRepair only in `projects`
+                if self.carrier && t == NEEDS_REPAIR && !self.fake.system_reaches(&id) {
+                    let art = if attach { "create" } else { "delete" };
+                    return Err(kernel_error(
+                        "rights.denied",
+                        json!({ "id": id, "art": art, "type": t }),
+                    ));
+                }
                 if !self.carrier && self.fake.state.borrow().read_only.contains(&id) {
                     let art = if attach { "create" } else { "delete" };
                     return Err(kernel_error(
@@ -1844,6 +1898,10 @@ impl Host for Handle<'_> {
             return Ok(right && !open);
         }
         if self.carrier {
+            drop(s);
+            if art.ends_with(&format!("@{NEEDS_REPAIR}")) {
+                return Ok(self.fake.system_reaches(id));
+            }
             return Ok(true);
         }
         // rooms in the module's rooms: the module's account creates them, no person
@@ -1911,6 +1969,7 @@ impl Host for Handle<'_> {
             fake: self.fake,
             carrier: true,
             clerk: false,
+            made: Default::default(),
         }))
     }
 
@@ -1924,6 +1983,7 @@ impl Host for Handle<'_> {
             fake: self.fake,
             carrier: true,
             clerk: true,
+            made: Default::default(),
         }))
     }
 
@@ -2039,24 +2099,59 @@ fn create_project_makes_both_rooms_and_moves_the_project_into_its_room() {
     assert_eq!(f.refs(&read, "parent"), vec!["room-attached"]);
     // a new project has no status: its progress is computed, its state is the types attached
     assert_eq!(f.attr(p, PROJECT, "status"), Value::Null);
-    // the project and the parties it names in the caller's identity; rooms, groups and moves
-    // only in the hooks, as the module's account
+    // the project in the caller's identity; the parties it names as the module's account, since
+    // the rights the hooks just granted the caller act only from its next call; rooms, groups
+    // and moves in the hooks
     let own = f.own_writes();
     assert_eq!(own.len(), 2, "{own:?}");
-    assert!(own.iter().all(|(w, _)| *w == "caller"), "{own:?}");
-    assert_eq!(own[0].1, vec!["create"]);
-    assert_eq!(own[1].1, vec!["create", "link", "link", "link"]);
+    assert_eq!(own[0], ("caller", vec!["create".to_string()]));
+    assert_eq!(
+        own[1],
+        (
+            "system",
+            ["create", "link", "link", "link"]
+                .map(String::from)
+                .to_vec()
+        )
+    );
+    let parties: Vec<String> = f
+        .state
+        .borrow()
+        .objects
+        .iter()
+        .filter(|(_, o)| o.has(PARTY))
+        .map(|(id, _)| id.clone())
+        .collect();
     assert!(
-        f.state
-            .borrow()
-            .writes
+        parties
             .iter()
-            .filter(|(w, _, _)| *w != "caller")
-            .all(|(w, d, _)| *w == "system" && *d > 0),
-        "the module's account writes in hooks only"
+            .any(|x| f.refs(x, "partyProject") == vec![p.to_string()]
+                && f.refs(x, "who") == vec!["ann".to_string()]),
+        "ann is a party of the project"
     );
     // the end state keeps the room rules and the manager rule
     check(&f, &tx(PROJECT, p, &["create", "link"])).unwrap();
+}
+
+#[test]
+fn the_caller_cannot_write_parties_of_the_project_it_creates_in_the_same_call() {
+    // as the kernel: the rights of a call are fixed when it starts; the manager's group the hook
+    // gives the caller acts only in its next call
+    let f = Fake::new();
+    f.put("ann", Obj::default());
+    let h = f.caller();
+    let out = h
+        .order(&json!([{ "op": "create", "ref": "p", "room": ROOM_PROJECTS, "types": { PROJECT: { "name": "A" } } }]))
+        .unwrap();
+    let p = out["p"].as_str().unwrap().to_string();
+    let e = h
+        .order(&json!([{ "op": "create", "ref": "x", "sameRoomsAs": p, "types": { PARTY: {} } }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "rights.denied");
+    // in a later call it may
+    f.caller()
+        .order(&json!([{ "op": "create", "ref": "y", "sameRoomsAs": p, "types": { PARTY: {} } }]))
+        .unwrap();
 }
 
 #[test]
@@ -4649,6 +4744,7 @@ fn later(f: &Fake, secs: i64) {
         fake: f,
         carrier: true,
         clerk: false,
+        made: Default::default(),
     }
     .now();
     let t = chrono::DateTime::parse_from_rfc3339(&now).unwrap() + chrono::Duration::seconds(secs);
@@ -4673,6 +4769,7 @@ fn drain_until(
             fake: f,
             carrier: true,
             clerk: false,
+            made: Default::default(),
         };
         let out = dispatch(&sys, "repairQueue", &json!({}));
         if out.is_err() {
@@ -4704,6 +4801,33 @@ fn drain(f: &Fake) -> Vec<Value> {
 /// moved to another project with its step room still below the old project's room and itself
 /// still lying there, a step without a step room, a dependency in the old room, a step room of a
 /// deleted step, and a document filed into a project room.
+#[test]
+fn the_upgrade_leaves_out_a_project_out_of_reach_and_never_holds_the_module() {
+    let f = Fake::new();
+    stock_040(&f);
+    // a project whose room hangs outside `projects`, first by ID
+    f.put("room-out", room_obj("room-root"));
+    f.room("room-a", "room-out");
+    f.put(
+        "a",
+        obj(
+            PROJECT,
+            "room-a",
+            json!({ "name": "A", "status": "active" }),
+        ),
+    );
+    f.link("projects:Project.room", "a", "room-a");
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    let out = dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    assert_eq!(out["failed"], json!(1), "{out}");
+    assert_eq!(
+        out["failedItems"],
+        json!([{ "project": "a", "errorId": "projects.out_of_reach" }])
+    );
+    assert!(!f.obj("a").has(NEEDS_REPAIR));
+    assert!(f.obj("q").has(NEEDS_REPAIR), "the others are queued");
+}
+
 fn stock_040(f: &Fake) {
     for who in ["ann", "lee"] {
         f.put(who, obj("base:PersonAccount", "room-root", json!({})));
@@ -5298,8 +5422,16 @@ fn the_queue_leaves_out_projects_and_steps_out_of_reach_and_leaves_them_to_peopl
     f.put("room-out", room_obj("room-root"));
     f.rehang("room-s1", "room-out");
     f.rehang("room-x", "room-out");
-    upgrade_result(&f).unwrap();
-    for p in ["x", "q"] {
+    let out = upgrade_result(&f).unwrap();
+    // x the module's account does not reach: the upgrade leaves it out and lists it, so that it
+    // never holds the module; q's step is out of reach, and the queue leaves q to people
+    assert_eq!(
+        out["failedItems"],
+        json!([{ "project": "x", "errorId": "projects.out_of_reach" }])
+    );
+    assert!(!f.obj("x").has(NEEDS_REPAIR));
+    {
+        let p = "q";
         assert_eq!(
             f.attr(p, NEEDS_REPAIR, "failures"),
             json!(FAILURE_LIMIT),
@@ -8423,7 +8555,7 @@ fn linking_another_who_replaces_the_earlier_one_after_the_check() {
 fn operations_ask_only_for_the_carriers_they_declare() {
     // as module.ts declares them: no carrier, or the clerk; `system` only in hooks
     let declared: &[(&str, &[&str])] = &[
-        ("createProject", &[]),
+        ("createProject", &["system"]),
         ("addStep", &[]),
         ("addDependency", &[]),
         ("holdProject", &[]),
@@ -9272,6 +9404,7 @@ fn a_run_late_by_two_minutes_still_works_on_its_mark() {
         fake: &f,
         carrier: true,
         clerk: false,
+        made: Default::default(),
     };
     assert_eq!(
         dispatch(&sys, "repairQueue", &json!({})).unwrap()["phase"],
@@ -9305,6 +9438,7 @@ fn a_marked_project_comes_first_so_its_mark_does_not_grow_old() {
         fake: &f,
         carrier: true,
         clerk: false,
+        made: Default::default(),
     };
     dispatch(&sys, "repairQueue", &json!({})).unwrap();
     // a project with a lower ID joins the queue meanwhile
@@ -9364,6 +9498,7 @@ fn a_finding_that_cannot_be_written_leaves_the_count_and_says_so() {
         fake: &f,
         carrier: true,
         clerk: false,
+        made: Default::default(),
     };
     let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
     assert_eq!(out["phase"], json!("finding_failed"));
@@ -9432,6 +9567,7 @@ fn after_a_failure_the_queue_works_in_smaller_pieces() {
         fake: &f,
         carrier: true,
         clerk: false,
+        made: Default::default(),
     };
     dispatch(&sys, "repairQueue", &json!({})).unwrap();
     later(&f, 60);

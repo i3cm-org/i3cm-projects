@@ -332,11 +332,11 @@ Each case is: action → expected. "Plain order" means not through an operation.
 ### Upgrade and repair
 
 - C48. Large project and large upgrade → priority check R1.
-- C49. Upgrade with a step that ends before it starts → the upgrade runs through and queues the
-  project; the queue's attempts on it fail with `lastError` `projects.schedule_violated` up to the
-  limit (C112), the step stays as it was; after the step is corrected, `repairAccess` for the
-  project ends with `done: true` and takes `NeedsRepair` off. A refused order in a queue run →
-  priority check R3.
+- C49. A step that ends before it starts cannot be made as stock: on 0.5.0, `addStep` and a direct
+  `PATCH` answer `422 projects.schedule_violated` (its `checkPlan` already refuses it), so the
+  upgrade never meets one. The check is therefore: on 0.6.0, `addStep` and `PATCH` of such a step →
+  `422 projects.schedule_violated`, nothing written. How the queue handles a project whose repair
+  keeps failing is C112. A refused order in a queue run → priority check R3.
 - C49b. `tadmin` hangs P's project room, or S1's step room, below a room outside `projects`; then
   the upgrade runs, and `padmin` calls `repairAccess` for P → neither fails with `rights.denied`;
   `failedItems` names P (or P and S1) with `projects.out_of_reach`, nothing of it is written, the
@@ -628,12 +628,16 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
 Setup: a tenant with the 0.5.0 package and stock: P5 with `status` `on_hold`, `projectManager`
 `me` and three `projectMembers`, a document lying of its own in its project room; P6 `archived`
 with a removal begun (`removal` set, as 0.5.0 left it); P7 `cancelled`; P8 closed (archived and
-frozen). Then the operator syncs to 0.6.0. Time each step; a schedule can be run at once in a
+frozen; a 0.5.0 tenant cannot make it: the kernel refuses the freeze with `object.no_freeze`,
+so P8 is left out where the stock cannot be built, and the checks on P8 are skipped and recorded
+as such). Pdrift: a project whose room `tadmin` hung outside `projects`. Then the operator syncs to 0.6.0. Time each step; a schedule can be run at once in a
 development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
 
 - C109. The upgrade: the sync answers within seconds for a handful of projects (record how long
   the tenant answered `503 tenant.syncing`, and for how many projects). The hook's answer:
-  `queued` 3, `closed` 1, `closedUnconverted` empty; P5 to P7 carry `NeedsRepair` with
+  `queued` 3, `closed` 1 (0 without P8), `closedUnconverted` empty, `failed` 1 with
+  `failedItems` `[{project: Pdrift, errorId: projects.out_of_reach}]`; the sync succeeds and the
+  module is not held (`module.upgrade_pending` never answers). P5 to P7 carry `NeedsRepair` with
   `repairReason` `upgrade`, P8 none, and the kernel reports no `frozenSkipped` for the module (the
   hook leaves P8 out before writing; if the kernel reports some, record it). Then query each filter of the queue
   and record its hits: `@projects:repairQueue` lists P5 to P7 (by ID), `@projects:repairInProgress`
@@ -675,9 +679,10 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   taken back, and the next attempts work in smaller pieces (one party per unit, a fifth of the
   budget): record whether P9 still ends `done` before 5 failures, and the timings, so that the
   budget and the chunk can be set from them.
-- C115. A project whose room `tadmin` hung outside `projects` (a drifted room) is queued by the
-  upgrade (the attachment of `NeedsRepair` is not refused by `checkPlan`), and the marks and counts
-  of the queue are written; after `given_up` it waits for people (C112). Also: a tenant administrator (`base:admin`)
+- C115. A project whose room `tadmin` hung outside `projects` (Pdrift) is not queued: the module's
+  account holds its rights on `NeedsRepair` in `projects` only, and the upgrade asks before it
+  writes, so it lists Pdrift in `failedItems` (`projects.out_of_reach`) and the sync goes through
+  (C109). After `tadmin` hangs the room back, `padmin` runs `repairAccess` for Pdrift → `done: true`. Also: a tenant administrator (`base:admin`)
   starts `repairQueue` by request (`POST /v1/modules/projects/ops/repairQueue`); record whether the module
   refuses it (`projects.not_permitted`) or runs it in the administrator's identity, with every
   write checked, as 0022 expects for an account that may create rooms in `projects`.

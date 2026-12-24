@@ -667,16 +667,18 @@ fn check_step(sys: &dyn Host, id: &str) -> Result<(), String> {
 const MAX_NEW_MEMBERS: usize = 10;
 
 /// `createProject`: `name`, optional `projectManager` (one ID), `projectMembers` (one ID or a list
-/// of at most 10) and `leadMayHandOver` (a boolean). Everything is written as the caller, with the
-/// caller's rights: the project in `projects` (the profile `projects:planner`); the hook
-/// `settleAccess` builds its rooms, groups and assignments in the same order, moves it into its
-/// project room and makes the caller its manager (a default party). The caller, now the manager
-/// (rights a hook grants count in the same order), then writes a party for a `projectManager`
-/// other than itself and for each member (roles `projects:manager` and `projects:member`) in the
-/// project room; a manager named so replaces the default party. On the end state the caller must
-/// manage the project (the manager rule in `checkPlan`) and the parties must fit (`checkParties`);
-/// naming someone in a role with access is checked by `settleAccess` as for any direct write.
-/// Returns `{project, room}`; `room` is the project room, or null for a caller who may not read it.
+/// of at most 10) and `leadMayHandOver` (a boolean). The project is written as the caller, with the
+/// caller's rights, in `projects` (the profile `projects:planner`); the hook `settleAccess` builds
+/// its rooms, groups and assignments in the same order, moves it into its project room and makes
+/// the caller its manager (a default party). The rights of a call are fixed when it starts: the
+/// manager's group the hook gave the caller acts only from the caller's next call. So the module's
+/// account writes the parties for a `projectManager` other than the caller and for each member
+/// (roles `projects:manager` and `projects:member`) in the project room, for the caller who has
+/// just become the manager of the project it created; a manager named so replaces the default
+/// party. The kernel refuses the grants this makes for an invited agent (`grant.reserved`), as it
+/// refuses those of the hooks. On the end state the parties must fit (`checkParties`) and the
+/// manager rule of `checkPlan` holds. Returns `{project, room}`, the room read as the module's
+/// account.
 pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let name =
         param_str(params, "name").ok_or_else(|| bad_params("name", "give the project a name"))?;
@@ -757,9 +759,11 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
                 json!({ "op": "link", "reference": "projects:Party.who", "from": x, "to": who }),
             );
         }
-        host.order(&Value::Array(ops))?;
+        // the caller manages the project it has just created, through a group its rights of this
+        // call do not hold yet: the module's account writes the parties
+        host.system()?.order(&Value::Array(ops))?;
     }
-    let room = get_live(host, &project)?.and_then(|v| one_ref(&v, "room"));
+    let room = get_live(host.system()?.as_ref(), &project)?.and_then(|v| one_ref(&v, "room"));
     Ok(json!({ "project": project, "room": room }))
 }
 

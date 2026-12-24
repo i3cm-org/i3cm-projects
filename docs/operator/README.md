@@ -104,7 +104,10 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
   closedUnconvertedCount, failed, failedItems}`; `failedItems` lists projects it could not read.
   The kernel keeps what the sync reported per module; read the answer of the upgrade hook there
   (the operator's module sync report, see the kernel's operator guide), in particular
-  `closedUnconvertedCount` (all of them) and `closedUnconverted` (the first 50 IDs).
+  `closedUnconvertedCount` (all of them) and `closedUnconverted` (the first 50 IDs), and
+  `failedItems`: a project whose room hangs outside `projects` is listed there with
+  `projects.out_of_reach` and left out, so that the upgrade never holds the module; hang its room
+  back below `projects` and have an administrator of projects run `repairAccess` for it.
 
 What the conversion and the reconciliation do, project by project (each step finds what is done,
 so a run taken back or cut short and run again ends in the same state):

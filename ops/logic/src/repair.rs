@@ -1796,6 +1796,15 @@ fn next_project(sys: &dyn Host, after: Option<&str>) -> Result<Option<String>, S
         .map(String::from))
 }
 
+/// A project the upgrade leaves out because the module's account may not attach or write
+/// `NeedsRepair` there: counted in `failed`, listed with `projects.out_of_reach`.
+fn out_of_reach_upgrade(failed: &mut u64, items: &mut Vec<Value>, project: &str) {
+    *failed += 1;
+    if items.len() < MAX_LISTED {
+        items.push(json!({ "project": project, "errorId": "projects.out_of_reach" }));
+    }
+}
+
 /// Projects one section of `upgradeAccess` looks at at most.
 const UPGRADE_LOOKS: usize = 200;
 
@@ -1811,8 +1820,12 @@ const UPGRADE_LOOKS: usize = 200;
 /// still in the form of an earlier build is listed in `closedUnconverted` (at most 50): neither the
 /// conversion nor a finding can reach it. Answers `{"more": true, "state": {...}}` between
 /// sections and at the end `{projects, queued, alreadyQueued, closed, closedUnconverted,
-/// closedUnconvertedCount, failed, failedItems}`; a project it cannot read is left out and listed in `failedItems`. Run again from
-/// the start, it ends in the same state.
+/// closedUnconvertedCount, failed, failedItems}`; a project it cannot read is left out and listed in `failedItems`, and so is
+/// one the module's account may not attach `NeedsRepair` to (`projects.out_of_reach`: its room
+/// hangs outside `projects`), asked with `may` before anything is written. The hook never sends
+/// an order the kernel could refuse for rights: a refused order takes back the whole upgrade, and
+/// the kernel then holds the module (`module.upgrade_pending`). Run again from the start, it ends
+/// in the same state.
 pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // a lifecycle hook runs as the module's carrier already
     let boxed;
@@ -1886,7 +1899,9 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
                     .and_then(Value::as_i64)
                     .is_some_and(|n| n >= FAILURE_LIMIT)
                     || attr(&v, NEEDS_REPAIR, "findingState").is_some();
-                if gave_up {
+                if gave_up && !sys.may(&project, &format!("write@{NEEDS_REPAIR}"))? {
+                    out_of_reach_upgrade(&mut failed, &mut failed_items, &project);
+                } else if gave_up {
                     sys.order(
                         &json!([{ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
                         "failures": null, "findingState": null, "attemptAt": null } } }]),
@@ -1894,6 +1909,11 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
                     requeued += 1;
                     writes += 1;
                 }
+            } else if !sys.may(&project, &format!("create@{NEEDS_REPAIR}"))? {
+                // a refused order would take back the whole upgrade and hold the module: a
+                // project the module's account does not reach (its room hangs outside
+                // `projects`) is left out and listed
+                out_of_reach_upgrade(&mut failed, &mut failed_items, &project);
             } else {
                 sys.order(
                     &json!([{ "op": "attach", "id": project, "type": NEEDS_REPAIR,

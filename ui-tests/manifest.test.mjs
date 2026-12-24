@@ -119,14 +119,14 @@ test("hook handlers are hook-only and each has a hook; requests reach only the o
   for (const h of hooks) assert.ok(operations.some((o) => o.name === h.op), `hook op ${h.op} is not an operation`);
 });
 
-test("the granting account acts in hooks and in five operations; no operation asks for a person; the clerk never grants", () => {
+test("the granting account acts in hooks and in six operations; no operation asks for a person; the clerk never grants", () => {
   // removeStep, removeFolder and repairAccess act through `system` on rooms, groups, assignments
   // and content in ways no direct right covers yet, retryRepair on NeedsRepair, settleFinding on
   // the finding (tasks lets nobody close a task with a role), each after asking
   // the caller's right; every other operation writes as the caller, or through the clerk where the
   // kernel offers the caller no right. Whoever holds the right of a profile runs the operation, a
   // person or an agent alike
-  const viaSystem = ["removeStep", "removeFolder", "repairAccess", "retryRepair", "settleFinding"];
+  const viaSystem = ["createProject", "removeStep", "removeFolder", "repairAccess", "retryRepair", "settleFinding"];
   for (const o of operations) {
     const imp = o.impersonates ?? [];
     if (!o.hookOnly) assert.equal(imp.includes("system"), viaSystem.includes(o.name), `${o.name}: impersonates system`);

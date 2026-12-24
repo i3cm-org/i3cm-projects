@@ -89,7 +89,7 @@ operation asks for a right.
   the manager's profile comes from a group, which is never copied.
 - `repairAccess` by an invited agent counts and ends what is too much, but a call that would create
   an assignment or a membership stops with the kernel's `grant.reserved`. The kernel's catalog
-  check warns `operation.grants_without_human` for `removeStep`, `removeFolder`, `repairAccess`,
+  check warns `operation.grants_without_human` for `createProject`, `removeStep`, `removeFolder`, `repairAccess`,
   `retryRepair` and `settleFinding`, which act as `system` without `humanOnly`; the kernel refuses the grants such an
   operation would make for an invited agent itself.
 - The kernel's catalog check warns `profile.user_moves` for `projects:manager` and

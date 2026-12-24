@@ -176,8 +176,9 @@ export const placements = [
  * administrator of projects, the profiles that hold `delete` on Archived and OnHold; closeProject
  * freezes for whoever holds `freeze` on the project.
  * - createProject, addStep, addDependency: as the caller; the hook settleAccess builds the rooms,
- *   groups and assignments of a new project or step in the same order, and the parties a new
- *   project names are written by the caller once it manages the project.
+ *   groups and assignments of a new project or step in the same order. The parties a new project
+ *   names are written by `system`: the kernel fixes a call's rights when it starts, so the
+ *   manager's group the caller has just got acts only from its next call.
  * - moveStep: the clerk places the step in the new project room; the caller relinks it (guardPlan);
  *   the hook settleAccess moves its placements, rooms and group.
  * - removeStep (`delete` on the step): refuses while frozen items are attached through concerns; this check
@@ -273,7 +274,7 @@ export const placements = [
  *   is not closed, in sections; repairQueue does the rest after the upgrade.
  */
 export const operations: OperationDef[] = [
-  { name: "createProject" },
+  { name: "createProject", impersonates: ["system"] },
   { name: "addStep" },
   { name: "addDependency" },
   { name: "moveStep", impersonates: ["clerk"] },

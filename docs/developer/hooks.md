@@ -478,7 +478,11 @@ version of the module comes into a tenant
 ([decision 0022](../decisions/0022-the-repair-runs-as-a-schedule-in-the-module.md)): it puts the
 module's roles into the catalog, then attaches `projects:NeedsRepair` to every project that is not
 closed, by ID, with `repairReason` `upgrade`, or `upgrade from before 0.5.0` when `from` of the
-lifecycle event is older than 0.5.0. A project that carries `NeedsRepair` already keeps it; one the
+lifecycle event is older than 0.5.0. Before each write it asks `may` (`create@projects:NeedsRepair`,
+or `write@` for a project put back into the queue): a refused order would take back the whole
+upgrade and the kernel would hold the module (`module.upgrade_pending`), so a project the module's
+account does not reach, its room hung outside `projects`, is left out and listed in `failedItems`
+with `projects.out_of_reach`. A project that carries `NeedsRepair` already keeps it; one the
 queue gave up on (`failures` at the limit, or a `findingState`) goes back into the queue, its
 `failures`, `findingState` and `attemptAt` cleared and counted in `requeued`, since the new version
 may mend the cause.
