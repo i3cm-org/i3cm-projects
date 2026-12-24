@@ -84,10 +84,12 @@ removes, and the clerk places only documents, renditions, tasks, deadlines and s
 profile `archived` blocks; rights name only the module's rooms or the root, and `includes` name the
 module's profiles with their namespace (`projects:directory`); every hook-only operation has a
 hook, and no other operation is called by one; exactly `removeStep`, `removeFolder`,
-`repairAccess` and `retryRepair` act as the granting account `system`, and they, `reopenProject`,
-`resumeProject` and `closeProject` are `humanOnly`; the clerk holds no
-`grant`, creates nothing, writes only projects and freezes only projects; no profile of people
-freezes; `guardFreeze` sees a freeze of every type of the module but `NeedsRepair` and the state
+`repairAccess` and `retryRepair` act as the granting account `system`, and no operation is
+`humanOnly`; only the manager, administrators and the module's account delete steps and folders;
+of the profiles of people only `admin` creates roles (the right `repairAccess` and `retryRepair`
+ask for); the clerk holds no `grant`, creates nothing, writes only projects and freezes only
+projects; only the manager, administrators and `system` freeze besides it, and only the project
+and its state types; `guardFreeze` sees a freeze of every type of the module but `NeedsRepair` and the state
 types; `system` is the first carrier; placement rules have unique names and
 aim at the module's rooms or at room ends; the one schedule runs `repairQueue` every minute, an
 operation that impersonates nobody and that a schedule may run, and the module account creates,
@@ -118,10 +120,15 @@ manifest writes each profile and operation out in full.
 > `tasks` and `dms` are published. The type compiler does not check the paths of named filters
 > (such as `steps.status`); the server's catalog check does.
 >
-> From 0.6.0 no operation that requests reach acts as the granting account `system` without being
-> `humanOnly`: the comfort operations write as the caller or act as the clerk, which holds no
-> `grant`. The type compiler of kernel v0.13.0-alpha.1 gives no `operation.grants_without_human`
-> any more.
+> From 0.6.0 no operation is `humanOnly`
+> ([decision 0023](../decisions/0023-profile-rights-instead-of-human-only-operations.md)): each asks
+> the caller for a right of its profiles. `removeStep`, `removeFolder`, `repairAccess` and
+> `retryRepair` act as the granting account `system`, so the type compiler warns `operation.grants_without_human` for
+> them; the kernel refuses the grants such an operation would make for an invited agent itself
+> (`grant.reserved`). It also warns `profile.user_moves` for `manager` and `admin`, which freeze
+> for the check of `closeProject`; the hook `guardFreeze` refuses every direct freeze. The type
+> compiler of kernel v0.13.0-alpha.1 reports these six warnings and no error; `freeze` is given
+> on the project and its state types only, not on `NeedsRepair` (`@noFreeze`).
 
 ```sh
 cd <base>

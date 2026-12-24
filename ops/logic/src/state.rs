@@ -157,9 +157,14 @@ fn begin(host: &dyn Host, params: &Value) -> Result<(String, Value), String> {
 }
 
 /// The module's carrier `projects:clerk` (no `grant`), for a change the block of an archived
-/// project stops its manager from writing directly (taking `Archived` or `OnHold` off), after the
-/// check that the caller manages the project or administers projects. `guardState` lets the clerk
-/// pass for that reason; nothing else writes state types as the clerk.
+/// project stops its manager from writing directly (taking `Archived` or `OnHold` off), once the
+/// caller holds `delete` on Archived and OnHold through its profiles: projects:manager (through the
+/// group `manager`) or projects:admin, the only profiles of people that hold it
+/// (`manager_or_admin`, read as the clerk, from the assignments). `may` cannot ask it: the block
+/// of the archived project names `delete` and stops everyone taking part, the manager too, and
+/// ending that block is what the clerk is for. An agent a person invited passes with a copy of
+/// that person's projects:admin. `guardState` lets the clerk pass for that reason; nothing else
+/// writes state types as the clerk.
 fn clerk_for<'h>(host: &'h dyn Host, id: &str, what: &str) -> Result<Box<dyn Host + 'h>, String> {
     let clerk = host.clerk()?;
     if !access::manager_or_admin(clerk.as_ref(), &host.me(), id)? {
@@ -417,9 +422,11 @@ pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
 }
 
 /// `closeProject`: `project`, optional `expectVersions`. Freezes an archived project for good, with
-/// its parts, as the module's carrier `projects:clerk` after checking that the caller manages the
-/// project or administers projects (the block of the archived project stops its manager, and no
-/// profile of people holds `freeze`). Refused for a project that is not archived
+/// its parts, as the module's carrier `projects:clerk` after checking that the caller holds
+/// `freeze` on the project (projects:manager, projects:admin; the block of an archived project
+/// names no `freeze`, so `may` sees the right there). The caller does not freeze it itself: the
+/// hook `guardFreeze` lets only the clerk freeze a project, so there is one way for everyone.
+/// Without the right `projects.not_permitted`. Refused for a project that is not archived
 /// (`projects.state_conflict`) and for one an earlier build left in its old form, with a
 /// deprecated `status`, manager or members, or a removal begun (`projects.not_converted`): frozen,
 /// it would keep that form. The kernel refuses it while `NeedsRepair` or another type marking work
@@ -434,7 +441,8 @@ pub fn close_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
         out["closed"] = json!(true);
         return Ok(out);
     }
-    let clerk = clerk_for(host, &id, "closes")?;
+    let clerk = host.clerk()?;
+    may_freeze(host, clerk.as_ref(), &id)?;
     // the clerk reads every part, also a removal or a deprecated end the caller may not see
     let p = clerk.get(&id)?;
     // as `archived(&p)`. The deprecated `status` is redundant here, since the check below refuses
@@ -469,6 +477,26 @@ pub fn close_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let mut out = answer(&id, &st, true);
     out["closed"] = json!(true);
     Ok(out)
+}
+
+/// Refuses unless the caller holds `freeze` on the project (`projects.not_permitted`). `may` also
+/// answers `false` when the project or a part cannot be frozen now (`NeedsRepair` or other work
+/// still to do, a type the right does not cover); then the clerk may not freeze it either, and the
+/// kernel names the reason when the clerk tries, but only for a caller who holds the right through
+/// its profiles, as the project's manager or an administrator of projects (`manager_or_admin`,
+/// read as the clerk). The freeze fails then all the same: that check chooses only the answer.
+fn may_freeze(host: &dyn Host, clerk: &dyn Host, id: &str) -> Result<(), String> {
+    if host.may(id, "freeze")?
+        || (!clerk.may(id, "freeze")? && access::manager_or_admin(clerk, &host.me(), id)?)
+    {
+        return Ok(());
+    }
+    Err(error(
+        "projects.not_permitted",
+        "only who holds freeze on the project, its manager or an administrator of projects, closes it",
+        json!({ "id": id, "art": "freeze" }),
+        "ask the project's manager or an administrator of projects",
+    ))
 }
 
 /// The module's types whose freezing `guardFreeze` sees: the project, its parts, the roles.

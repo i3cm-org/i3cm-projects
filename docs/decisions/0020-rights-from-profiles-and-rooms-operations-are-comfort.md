@@ -118,3 +118,11 @@ operation's.
 **Update of 2026-12-24.** `closeProject` (0.6.0) runs only on a person's own request as well: it
 freezes an archived project for good, through the clerk
 ([0021](0021-projects-are-frozen-only-when-closed.md)).
+
+**Update of 2026-12-24 (0.6.0).** [0023](0023-profile-rights-instead-of-human-only-operations.md)
+replaces `humanOnly` (points 3, 4 and 5 and the update above): no operation asks whether the caller
+is a person any more. `removeStep` and `removeFolder` ask for `delete` on the step or folder,
+`repairAccess` for `create` on `projects:RoleKind` in `projects/roles` (only `projects:admin`),
+`reopenProject` and `resumeProject` for `delete` on `Archived` and `OnHold` (the manager or
+`projects:admin`, read past the block), `closeProject` for `freeze` on the project. The open
+question on ending a block directly stays open.

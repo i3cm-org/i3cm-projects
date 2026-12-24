@@ -5,8 +5,9 @@
 //! Rights come from the profiles and rooms. The operations are comfort: they write in the caller's
 //! identity what the caller may write directly, and the hooks check those writes as they check any
 //! order. The module's carrier `projects:system`, which grants, writes only in hooks (rooms,
-//! groups, memberships, assignments, placements in read rooms), in the operations for people only
-//! (`removeStep`, `removeFolder`, `repairAccess`, `retryRepair`) and in the schedule `repairQueue`. The carrier `projects:clerk`, which
+//! groups, memberships, assignments, placements in read rooms), in the schedule `repairQueue` and in
+//! four operations, after asking the caller's right of its profiles (`removeStep`, `removeFolder`,
+//! `repairAccess`, `retryRepair`); no operation asks whether the caller is a person. The carrier `projects:clerk`, which
 //! never grants, does in some operations, after they checked the caller, what the kernel offers
 //! the caller no right for: placing filed items and moved steps, taking a state type off an
 //! archived project, freezing an archived project for good (`closeProject`), and reading what a
@@ -130,7 +131,7 @@ pub trait Host {
     /// What lies directly in a room: `{objects, rooms, roomsMore, next}`.
     fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String>;
     /// A handle acting as the module's carrier `projects:system`, which grants: only hooks use it
-    /// (and the operations that stay for people only).
+    /// (and removeStep, removeFolder and repairAccess, after checking the caller's right).
     fn system(&self) -> Result<Box<dyn Host + '_>, String>;
     /// A handle acting as the module's carrier `projects:clerk`, which reads, places items and
     /// steps, and takes state types off an archived project, and never grants.

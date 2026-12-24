@@ -447,8 +447,9 @@ pub(crate) fn settle_folder_change(
 }
 
 /// Hook `guardFolder` (phase `before`): a folder stays in its project and an entry at its folder
-/// (`projects.folder_moves`); a folder with its room is deleted through `removeFolder`
-/// (`projects.use_operation`); an entry is unlinked from its folder before it is deleted, so that
+/// (`projects.folder_moves`); a folder is deleted only through `removeFolder`, also one without
+/// its room (`projects.use_operation`; the manager and administrators of projects hold `delete` on
+/// folders only for the operation's check); an entry is unlinked from its folder before it is deleted, so that
 /// the change reaches the rooms (`projects.entry_linked`). The module's account passes the last two.
 pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
@@ -473,7 +474,7 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
         (FOLDER_ACCESS, "link") if one_ref(&v, "accessFolder").is_some() => {
             Err(moves("accessFolder"))
         }
-        (FOLDER, "delete") if !carrier && one_ref(&v, "room").is_some() => Err(error(
+        (FOLDER, "delete") if !carrier => Err(error(
             "projects.use_operation",
             "folders are deleted through the module's operation",
             json!({ "id": id, "operation": "projects:removeFolder" }),
@@ -528,8 +529,9 @@ fn structure(types: &[String]) -> bool {
             .all(|t| ACCESS_TYPES.contains(&t.as_str()) || t.starts_with("projects:"))
 }
 
-/// `removeFolder`: `id`, optional `moveContent` (boolean), `expectVersions` (the folder). The
-/// project's manager or an administrator of projects removes a folder without subfolders
+/// `removeFolder`: `id`, optional `moveContent` (boolean), `expectVersions` (the folder). Whoever
+/// holds `delete` on the folder (projects:manager, projects:admin; the hook guardFolder refuses
+/// deleting it directly) removes a folder without subfolders
 /// (`projects.folder_not_empty`); content in its room (documents, mails, tasks) is refused too,
 /// unless `moveContent` is true: then it moves to the project's room "General" in the same order,
 /// where more roles may see it. The parties named for the folder are emptied and deleted, the
@@ -556,12 +558,14 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(project) = project_of_folder(sys, id)? else {
         return Err(bad_params("id", "the folder belongs to no project"));
     };
-    if !access::manager_or_admin(sys, &host.me(), &project)? {
+    // the right of the caller's profiles; the block of an archived project names `delete`, so
+    // nobody taking part in one holds it there
+    if !host.may(id, "delete")? {
         return Err(error(
             "projects.not_permitted",
-            "only the project's manager or an administrator of projects removes a folder",
-            json!({ "id": id, "art": "removeFolder" }),
-            "ask the project's manager or an administrator of projects",
+            "only who holds delete on the folder, the project's manager or an administrator of projects, removes it",
+            json!({ "id": id, "art": "delete" }),
+            "ask the project's manager or an administrator of projects; in an archived project, reopen it first",
         ));
     }
     let p = sys.get(&project)?;

@@ -1561,11 +1561,35 @@ fn scan_encode(at: &(usize, String)) -> String {
     format!("m:{}|{}", at.0, at.1)
 }
 
+/// Whether the caller holds `create` on `projects:RoleKind` in `projects/roles`: of the profiles of
+/// people only projects:admin holds it.
+fn keeps_roles(host: &dyn Host, sys: &dyn Host) -> Result<bool, String> {
+    let roles = need_module_room(sys, parties::ROOM_ROLES)?;
+    host.may(&roles, &format!("create@{}", parties::ROLE_KIND))
+}
+
+/// The check of `repairAccess` and `retryRepair` for one project: the caller reads the project and
+/// keeps the catalog of roles (`keeps_roles`), or holds projects:admin, without a mask, assigned
+/// at the project's room or a room above it (an administrator of that project only). Both are
+/// rights of projects:admin; neither asks whether the caller is a person.
+fn may_repair(host: &dyn Host, sys: &dyn Host, project: &str) -> Result<(), String> {
+    get_kind(host, project, PROJECT, "project")?;
+    if keeps_roles(host, sys)? {
+        return Ok(());
+    }
+    let carriers = carriers_of(sys, &host.me())?;
+    let room = one_ref(&sys.get(project)?, "room");
+    if room.is_none() || !holds_at(sys, &carriers, PROFILE_ADMIN, room)? {
+        return Err(not_admin(Some(project)));
+    }
+    Ok(())
+}
+
 fn not_admin(id: Option<&str>) -> String {
     error(
         "projects.not_permitted",
         "only an administrator of projects repairs access",
-        json!({ "id": id, "art": "repair" }),
+        json!({ "id": id, "art": "create@projects:RoleKind" }),
         "ask an administrator of projects to run repairAccess",
     )
 }
@@ -1611,10 +1635,18 @@ fn check_cursor(sys: &dyn Host, project: &str, pos: &Pos) -> Result<bool, String
     })
 }
 
-/// `repairAccess`: optional `project`, `cursor` and `count`. Only for a holder of `projects:admin`
-/// (without a mask) at the module room `projects` or a room above it, or at the project's room or
-/// a room above it (so an administrator of all projects may also run it for a project whose room
-/// hangs outside `projects`).
+/// `repairAccess`: optional `project`, `cursor` and `count`. Only for whoever holds `create` on
+/// `projects:RoleKind` in the module room `projects/roles` (`may`): of the profiles of people only
+/// projects:admin holds it, an agent a person invited only through a copy of that person's
+/// projects:admin. Keeping the tenant's roles is what the access of every project follows from;
+/// the right lies outside every project room, so the block of an archived project does not stop
+/// it, and it is asked the same way with or without a project. For one project it also passes a
+/// holder of projects:admin assigned, without a mask, at the project's room or a room above it (an
+/// administrator of that project only, whose fixed rooms may not reach `projects/roles`). Without
+/// either `projects.not_permitted`.
+/// The kernel refuses module code acting for an invited agent to create assignments, memberships
+/// or tokens (`grant.reserved`): such an agent counts and ends, but a call that would create one
+/// stops with that error.
 ///
 /// With `project`: the full reconciliation of that project in sections (see the module's
 /// description). A project or step with a room or own placement outside `projects` is left out
@@ -1631,7 +1663,6 @@ fn check_cursor(sys: &dyn Host, project: &str, pos: &Pos) -> Result<bool, String
 /// `failedItems` and left out.
 pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys = host.system()?;
-    let carriers = carriers_of(sys.as_ref(), &host.me())?;
     let cursor = param_str(params, "cursor");
     let count = match &params["count"] {
         Value::Null => false,
@@ -1649,22 +1680,13 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "pass the cursor the previous call answered, or leave it out to start",
         )
     };
-    let start = need_module_room(sys.as_ref(), ROOM_PROJECTS)?;
-    let admin_of_all = holds_at(sys.as_ref(), &carriers, PROFILE_ADMIN, Some(start))?;
     let Some(project) = param_str(params, "project") else {
-        if !admin_of_all {
+        if !keeps_roles(host, sys.as_ref())? {
             return Err(not_admin(None));
         }
         return tenant_counts(sys.as_ref(), cursor).and_then(|v| v.ok_or_else(bad_cursor));
     };
-    // the caller must see the project; whether it may repair it is asked as the carrier
-    get_kind(host, project, PROJECT, "project")?;
-    if !admin_of_all {
-        let room = one_ref(&sys.get(project)?, "room");
-        if room.is_none() || !holds_at(sys.as_ref(), &carriers, PROFILE_ADMIN, room)? {
-            return Err(not_admin(Some(project)));
-        }
-    }
+    may_repair(host, sys.as_ref(), project)?;
     // a cursor starting with `!`: an earlier call of this run left something out
     let (left_out, cursor) = match cursor.and_then(|c| c.strip_prefix('!')) {
         Some(rest) => (true, (!rest.is_empty()).then_some(rest)),
@@ -2365,7 +2387,8 @@ fn repaired(sys: &dyn Host, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `retryRepair`: `project`. For an administrator of projects, as for `repairAccess`: puts a
+/// `retryRepair`: `project`. For an administrator of projects, with the same right as
+/// `repairAccess` for one project (`may_repair`, `projects.not_permitted` without it): puts a
 /// project the queue gave up on back into it (failures, mark and last error cleared; the position
 /// stays). The point `repair` of its finding stays until the repair is done. Answers `{project,
 /// queued}`; `queued` is `false` for a project without `NeedsRepair`.
@@ -2373,15 +2396,7 @@ pub fn retry_repair(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys = host.system()?;
     let project = param_str(params, "project")
         .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
-    get_kind(host, project, PROJECT, "project")?;
-    let carriers = carriers_of(sys.as_ref(), &host.me())?;
-    let start = need_module_room(sys.as_ref(), ROOM_PROJECTS)?;
-    if !holds_at(sys.as_ref(), &carriers, PROFILE_ADMIN, Some(start))? {
-        let room = one_ref(&sys.get(project)?, "room");
-        if room.is_none() || !holds_at(sys.as_ref(), &carriers, PROFILE_ADMIN, room)? {
-            return Err(not_admin(Some(project)));
-        }
-    }
+    may_repair(host, sys.as_ref(), project)?;
     let view = sys.get(project)?;
     if !carries(&view, NEEDS_REPAIR) {
         return Ok(json!({ "project": project, "queued": false }));

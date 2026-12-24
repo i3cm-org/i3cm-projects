@@ -32,3 +32,4 @@ the kernel's [decisions](https://github.com/i3cm-org/i3cm-base/tree/main/docs/de
 | [0020](0020-rights-from-profiles-and-rooms-operations-are-comfort.md) | Rights come from profiles and rooms; operations are comfort | accepted, partly built |
 | [0021](0021-projects-are-frozen-only-when-closed.md) | Projects are frozen only when they are closed | accepted |
 | [0022](0022-the-repair-runs-as-a-schedule-in-the-module.md) | The repair runs as a schedule in the module | proposed |
+| [0023](0023-profile-rights-instead-of-human-only-operations.md) | Rights of profiles instead of operations for people only | accepted |

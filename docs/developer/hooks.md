@@ -199,8 +199,9 @@ client may send a project back as it read it.
 
 **`guardFreeze`** (phase `before`, on `freeze`; the kernel runs it only for a writer who may freeze
 the object, and for the object named, not for the parts frozen with it): a project is frozen only
-by the clerk, in `closeProject` (`projects.use_operation`, 409, for anyone else, an administrator of
-the tenant included); a party, step, dependency, folder or entry only with its project
+by the clerk, in `closeProject` (`projects.use_operation`, 409, for anyone else, the project's
+manager, an administrator of projects or of the tenant and the module's account `system` included,
+who hold `freeze`); a party, step, dependency, folder or entry only with its project
 (`projects.freeze_with_project`, 409); a role of the catalog never (`projects.role_frozen`, 409).
 A closed project's state is `closed`.
 
@@ -392,8 +393,9 @@ the table above says. An entry, and naming someone for a folder, needs the right
 ([below](#who-may-appoint)). Archiving and reopening bring the folder rooms in step as well.
 
 **`guardFolder`** (phase `before`) keeps a folder in its project and an entry at its folder
-(`projects.folder_moves`, 409), refuses a plain delete of a folder that has its room
-(`projects.use_operation`, 409: use `removeFolder`), and a delete of an entry still linked to its
+(`projects.folder_moves`, 409), refuses every plain delete of a folder by anyone but the module's
+account, also of one without its room (`projects.use_operation`, 409: use `removeFolder`; the
+manager and administrators hold `delete` on folders only for the operation's check), and a delete of an entry still linked to its
 folder (`projects.entry_linked`, 409: unlink `accessFolder` first, in the same order, so that the
 change reaches the rooms; a delete runs no unlink hook). The module's account passes the last two.
 
@@ -465,8 +467,10 @@ most 500 groups of the caller (`projects.too_many_groups` beyond that).
 **`guardDelete`** (phase `before`) refuses deleting a project, for everyone, an administrator of
 projects and the module's own account included, with `projects.not_deletable` (409): projects are
 archived, not deleted. Documents, mails and tasks in a project are deleted on their own. It refuses
-a plain delete of a step with `projects.use_operation` (409), naming `removeStep`, as long as the
-step's group `lead` exists; `removeStep` deletes that group first. It refuses deleting a filled
+every plain delete of a step by anyone but the module's account with `projects.use_operation`
+(409), naming `removeStep`, also of a step without its group `lead` (the manager and
+administrators hold `delete` on steps only for the operation's check); the module's account too
+while the group exists: `removeStep` deletes that group first. It refuses deleting a filled
 party of a role with access ([Parties](#parties)).
 
 **`upgradeAccess`** (lifecycle `upgrade`, as the module's account) only queues the work when a new

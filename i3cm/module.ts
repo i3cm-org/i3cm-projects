@@ -37,18 +37,23 @@ export const profiles: ProfileDef[] = [
   /**
    * Writes the project, creates and writes steps, dependencies, documents and tasks in its rooms,
    * names the parties, puts the project on hold, cancels and archives it (attaches the state types;
-   * takes off OnHold and Archived). Assigned to the group `manager`.
+   * takes off OnHold and Archived). Deletes steps and folders, through removeStep and removeFolder
+   * (the hooks guardDelete and guardFolder refuse deleting them directly). Holds `freeze` on the
+   * project and its state types, for closeProject: the hook guardFreeze lets only the module's
+   * account `clerk` freeze a project, so the right counts only as the operation's check. Assigned
+   * to the group `manager`.
    */
   { name: "manager", assign: "data", rights: [
     { sign: "+", art: ["read"], types: ["*"] },
     { sign: "+", art: ["write"], types: ["projects:Project"] },
     { sign: "+", art: ["create", "write", "delete"], types: ["projects:Party"] },
     { sign: "+", art: ["create"], types: ["projects:Folder", "projects:FolderAccess"] },
-    { sign: "+", art: ["delete"], types: ["projects:FolderAccess"] },
+    { sign: "+", art: ["delete"], types: ["projects:Folder", "projects:FolderAccess"] },
     { sign: "+", art: ["create", "write"], types: ["projects:Step", "projects:Dependency"] },
-    { sign: "+", art: ["delete"], types: ["projects:Dependency"] },
+    { sign: "+", art: ["delete"], types: ["projects:Step", "projects:Dependency"] },
     { sign: "+", art: ["create"], types: ["projects:OnHold", "projects:Cancelled", "projects:Archived"] },
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived"] },
+    { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived"] },
     { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"] } ] },
   /** Writes the step and creates and writes documents and tasks in its room. Assigned to the group `lead` at the step room. */
   { name: "lead", assign: "data", rights: [
@@ -75,10 +80,12 @@ export const profiles: ProfileDef[] = [
   { name: "planner", includes: ["projects:directory"], rights: [
     { sign: "+", art: ["create"], types: ["projects:Project"], room: "projects" } ] },
   /**
-   * Administers every project of the tenant. Deletes steps only through the operation; projects are
-   * archived, never deleted. Attaches and takes off the state types and NeedsRepair (Cancelled is
-   * never taken off). Names the parties of every project, also of an archived one, and keeps the
-   * tenant's roles in the catalog.
+   * Administers every project of the tenant. Deletes steps and folders only through the operations
+   * (removeStep, removeFolder); projects are archived, never deleted. Attaches and takes off the
+   * state types and NeedsRepair (Cancelled is never taken off). Names the parties of every project,
+   * also of an archived one, and keeps the tenant's roles in the catalog: `create` on RoleKind in
+   * `projects/roles` is the right repairAccess asks for, since no other profile of people holds it.
+   * Holds `freeze` on projects for closeProject, as the manager does.
    */
   { name: "admin", includes: ["projects:directory"], rights: [
     { sign: "+", art: ["read", "write", "create"], types: ["projects:Project", "projects:Step", "projects:Dependency"], room: "projects" },
@@ -87,16 +94,19 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["projects:RoleKind"], room: "projects/roles" },
     { sign: "+", art: ["read", "create"], types: ["projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
-    { sign: "+", art: ["delete"], types: ["projects:Dependency"], room: "projects" },
+    { sign: "+", art: ["delete"], types: ["projects:Step", "projects:Dependency"], room: "projects" },
+    { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived"], room: "projects" },
     { sign: "+", art: ["read", "write"], types: ["tasks:Task"], room: "projects" },
     { sign: "+", art: ["read"], types: ["base:Room"], room: "projects" } ] },
   /**
-   * Only for the module's account `system`, which acts in hooks (and in the operations that
-   * stay for people only: removeStep, removeFolder, repairAccess, retryRepair; and in the
-   * schedule repairQueue): builds and removes rooms,
-   * groups, memberships and assignments, places items in read rooms, hangs the room of an archived
-   * project below `projects/archive`. Holds every right of the profiles it assigns, except the
-   * block. Reads every type in the root room, so that it sees every part of an item.
+   * Only for the module's account `system`, which acts in hooks, in the schedule repairQueue and
+   * in the operations that act on rooms, groups and content in ways no direct right covers
+   * (removeStep, removeFolder, repairAccess, retryRepair, each after checking the caller's right):
+   * builds and removes rooms, groups, memberships and assignments, places items in read rooms,
+   * hangs the room of an archived project below `projects/archive`. Holds every right of the
+   * profiles it assigns, except the block, so also `freeze` on projects (the manager's); the hook
+   * guardFreeze refuses it all the same. Reads every type in the root room, so that it sees every
+   * part of an item.
    */
   { name: "system",
     selfService: "module account: keeps rooms, groups and assignments in step with the project data inside hooks, which check the writer first",
@@ -109,6 +119,7 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["create", "write"], types: ["projects:RoleKind"], room: "projects/roles" },
     { sign: "+", art: ["create", "write"], types: ["projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
+    { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived"], room: "projects" },
     { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["tasks:Task"], room: "projects" },
     { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
@@ -118,9 +129,9 @@ export const profiles: ProfileDef[] = [
    * document or task into a project's room "General" or a step room (fileItem) and a step into
    * the project room it moves to (moveStep), and taking Archived or OnHold off an archived
    * project, whose block stops its manager (reopenProject, resumeProject), and freezing an
-   * archived project (closeProject; no profile of people holds `freeze`, and the hook guardFreeze
-   * lets only the clerk freeze a project). It reads everything in the module's rooms and every
-   * type in the root room, for the checks.
+   * archived project (closeProject, after checking that the caller holds `freeze` on it; the hook
+   * guardFreeze lets only the clerk freeze a project, so there is one way for everyone). It reads
+   * everything in the module's rooms and every type in the root room, for the checks.
    */
   { name: "clerk", rights: [
     { sign: "+", art: ["read"], types: ["*"], room: "projects" },
@@ -150,22 +161,27 @@ export const placements = [
 
 /**
  * Code in ops/. Rights come from the profiles and rooms: whoever holds the right writes directly,
- * and the hooks hold the rules of the module for every writer, a person or an agent alike. The
- * operations are comfort: they write in the caller's identity what the caller may write directly,
- * bundled in one call. The account `system`, which grants, writes only in hooks and in the three
- * operations that stay for people only (humanOnly), because they act through it on content and
- * rooms in ways no direct right covers yet: removeStep, removeFolder, repairAccess. The account
- * `clerk`, which never grants, does in some operations, after they checked the caller, what the
- * kernel offers the caller no right for (see its profile). reopenProject and resumeProject are
- * for people only as well: through the clerk they end the block of an archived project, and the
- * kernel keeps invited agents only from creating rights, not from ending a block. So is
- * closeProject, which cannot be undone.
+ * and the hooks hold the rules of the module for every writer, a person or an agent alike. No
+ * operation asks whether the caller is a person: whoever holds the right of a profile runs the
+ * operation that needs it, and an agent a person invited holds it only through a copy of that
+ * person's assignment. The operations are comfort: they write in the caller's identity what the
+ * caller may write directly, bundled in one call. The account `system`, which grants, writes only
+ * in hooks and in three operations that act through it on content and rooms in ways no direct
+ * right covers yet, after checking the caller's right: removeStep (`delete` on the step),
+ * removeFolder (`delete` on the folder), repairAccess (`create` on RoleKind in `projects/roles`,
+ * which only projects:admin holds). The kernel refuses module code acting for an invited agent to
+ * create assignments, memberships or tokens, so repairAccess run by such an agent stops where it
+ * would create one. The account `clerk`, which never grants, does in some operations, after they
+ * checked the caller, what the kernel offers the caller no right for (see its profile):
+ * reopenProject and resumeProject end the block of an archived project for its manager or an
+ * administrator of projects, the profiles that hold `delete` on Archived and OnHold; closeProject
+ * freezes for whoever holds `freeze` on the project.
  * - createProject, addStep, addDependency: as the caller; the hook settleAccess builds the rooms,
  *   groups and assignments of a new project or step in the same order, and the parties a new
  *   project names are written by the caller once it manages the project.
  * - moveStep: the clerk places the step in the new project room; the caller relinks it (guardPlan);
  *   the hook settleAccess moves its placements, rooms and group.
- * - removeStep (humanOnly): refuses while frozen items are attached through concerns; this check
+ * - removeStep (`delete` on the step): refuses while frozen items are attached through concerns; this check
  *   and then the deletion run in sections within a budget of reads and writes (`done: false` asks
  *   the caller to call again), and the step's content moves to the project's room "General", where
  *   more roles write it than in the step room. Projects are not deleted: they are archived.
@@ -175,23 +191,26 @@ export const placements = [
  * - archiveProject, holdProject, resumeProject, cancelProject: attach or take off Archived, OnHold
  *   or Cancelled as the caller (guardState); reopenProject, and resumeProject on an archived
  *   project, take the type off as the clerk after checking that the caller manages the project or
- *   administers projects, since the block of the archived project stops its manager.
- * - closeProject (humanOnly): the project's manager or an administrator of projects closes an
- *   archived project for good; the clerk freezes it with its parts (parties, steps, dependencies,
+ *   administers projects (the profiles with `delete` on Archived and OnHold), since the block of
+ *   the archived project stops its manager, also from `may`.
+ * - closeProject (`freeze` on the project, which the block does not stop): whoever holds it, the
+ *   project's manager or an administrator of projects, closes an archived project for good; the
+ *   clerk freezes it with its parts (parties, steps, dependencies,
  *   folders and entries). Refused for a project an earlier build left in its old form. A closed
  *   project refuses reopenProject, resumeProject and fileItem (`projects.closed`); the kernel
  *   refuses every other change to it. Work goes on in a copy.
  * - handOverProject: the project's manager or an administrator of projects names the next manager
  *   in its own order; the hook settleAccess checks it and ends the earlier `who`.
- * - removeFolder (humanOnly): the project's manager or an administrator of projects removes a
- *   folder without subfolders; its content is refused, or with moveContent moved to the project's
+ * - removeFolder (`delete` on the folder): the project's manager or an administrator of projects
+ *   removes a folder without subfolders; its content is refused, or with moveContent moved to the project's
  *   room "General" in the same order, where more roles read it; its parties, groups and room go
  *   with it.
  * - setupRoles (lifecycle activate; upgradeAccess does it too): puts the module's roles
  *   projects:manager, projects:member and projects:contributor into the catalog, by key, once.
  * - projectState (data source): progress() and state() of a project, computed from its steps and
  *   its state types; nothing stores them.
- * - repairAccess (projects:admin, humanOnly): full reconciliation of a project's rooms, groups,
+ * - repairAccess (projects:admin, proven by `create` on RoleKind in `projects/roles`, or for one
+ *   project by projects:admin assigned at its room or above): full reconciliation of a project's rooms, groups,
  *   memberships, assignments and placements in sections, or counts what it would change; without a
  *   project it counts across the tenant. It creates assignments and memberships through `system`.
  *   It converts a project of an earlier build first (as repairQueue does); complete and with
@@ -202,7 +221,8 @@ export const placements = [
  *   as far as the budget goes; done, it takes NeedsRepair off. A failed attempt counts in
  *   `failures`; after 5 the project stays with NeedsRepair and its finding (a tasks:Task part with
  *   the role projects:admin) names the point, until repairAccess or retryRepair.
- * - retryRepair (projects:admin, humanOnly): puts a project the queue gave up on back into it.
+ * - retryRepair (projects:admin, the same right as repairAccess for one project): puts a project
+ *   the queue gave up on back into it.
  * Hook handlers (hookOnly):
  * - settleAccess: the rooms, groups, memberships and assignments a single change needs; with
  *   Archived attached or taken off, the block and the place of the project room; with a state type
@@ -239,10 +259,15 @@ export const placements = [
  *   projects or the module's account). On a project it guards the deprecated status: only the
  *   module's account writes a value, cancelled is never cleared, archived and on_hold only by the
  *   manager or an administrator.
- * - guardFreeze (phase before, on freeze): a project is frozen only by the clerk (closeProject); a
- *   party, step, dependency, folder or entry only with its project; a role of the catalog never.
- * - guardDelete refuses deleting a project, for everyone, a step past removeStep, and a party that
- *   still names someone in a role with access (unlink `who` first, in the same order).
+ * - guardFreeze (phase before, on freeze): a project is frozen only by the clerk (closeProject),
+ *   never directly, also not by its manager or an administrator, who hold `freeze` for the
+ *   operation's check; a party, step, dependency, folder or entry only with its project; a role of
+ *   the catalog never.
+ * - guardDelete refuses deleting a project, for everyone, a step by anyone but the module's account
+ *   (removeStep), and a party that still names someone in a role with access (unlink `who` first,
+ *   in the same order). guardFolder refuses deleting a folder by anyone but the module's account
+ *   (removeFolder). The manager and administrators hold `delete` on steps and folders only for the
+ *   check of these operations.
  * - upgradeAccess (lifecycle upgrade): the module's roles, then NeedsRepair on every project that
  *   is not closed, in sections; repairQueue does the rest after the upgrade.
  */
@@ -251,19 +276,19 @@ export const operations: OperationDef[] = [
   { name: "addStep" },
   { name: "addDependency" },
   { name: "moveStep", impersonates: ["clerk"] },
-  { name: "removeStep", impersonates: ["system"], humanOnly: true },
+  { name: "removeStep", impersonates: ["system"] },
   { name: "fileItem", impersonates: ["clerk"] },
   { name: "archiveProject" },
   { name: "holdProject" },
-  { name: "resumeProject", impersonates: ["clerk"], humanOnly: true },
+  { name: "resumeProject", impersonates: ["clerk"] },
   { name: "cancelProject" },
-  { name: "reopenProject", impersonates: ["clerk"], humanOnly: true },
-  { name: "closeProject", impersonates: ["clerk"], humanOnly: true },
+  { name: "reopenProject", impersonates: ["clerk"] },
+  { name: "closeProject", impersonates: ["clerk"] },
   { name: "handOverProject", impersonates: ["clerk"] },
-  { name: "removeFolder", impersonates: ["system"], humanOnly: true },
+  { name: "removeFolder", impersonates: ["system"] },
   { name: "projectState", dataSource: true },
-  { name: "repairAccess", impersonates: ["system"], humanOnly: true },
-  { name: "retryRepair", impersonates: ["system"], humanOnly: true },
+  { name: "repairAccess", impersonates: ["system"] },
+  { name: "retryRepair", impersonates: ["system"] },
   { name: "repairQueue" },
   { name: "settleAccess", impersonates: ["system", "clerk"], hookOnly: true },
   { name: "settleAttachments", impersonates: ["system"], hookOnly: true },

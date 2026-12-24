@@ -74,3 +74,10 @@ writer who may freeze it.
 - Agents do not close projects.
 - The unit tests run against a stand-in of the kernel; this decision counts as confirmed once the
   [runtime checks](../developer/runtime-checks.md) C105 to C108 have passed on a kernel.
+
+**Update of 2026-12-24 (0.6.0).** [0023](0023-profile-rights-instead-of-human-only-operations.md)
+replaces `humanOnly` (point 2) and the profile rule of point 3: `projects:manager` and
+`projects:admin` hold `freeze` on the project and its state types, and `closeProject` asks the
+caller for it; the clerk still freezes, and `guardFreeze` still refuses every other freeze of a
+project, also by them. An agent holding a copy of `projects:admin` closes projects; the
+consequence "Agents do not close projects" no longer holds.
