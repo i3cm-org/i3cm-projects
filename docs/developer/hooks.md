@@ -20,6 +20,7 @@ through the file system.
 | `projects:Dependency` about to be updated, or one of its ends (`successor`, `predecessor`) about to be linked | before | `guardPlan` | built |
 | an item linked at or unlinked from `attachments` of a project or step | after | `settleAttachments` | built |
 | `projects:OnHold`, `projects:Cancelled`, `projects:Archived` or `projects:NeedsRepair` about to be attached or detached (their `create` and `delete` hooks) | before | `guardState` | built |
+| `projects:Project`, `projects:Step`, `projects:Dependency`, `projects:Party`, `projects:Folder`, `projects:FolderAccess` or `projects:RoleKind` about to be frozen (the object named, not the parts frozen with it) | before | `guardFreeze` | built |
 | `projects:Project` created or updated, linked to or unlinked from `projectMembers` or `projectManager` | after | `settleAccess` | built |
 | `projects:Party` linked to or unlinked from its project (`partyProject`), its role (`role`) or who fills it (`who`) | after | `settleAccess` | built |
 | `projects:Project` created, linked or unlinked, or one of its parties (a part) changed (`part`) | transaction | `checkParties` | built |
@@ -194,6 +195,13 @@ once `Cancelled` is attached (converting a project), and `archived` or `on_hold`
 the project's manager, an administrator of projects or the clerk in `reopenProject` and
 `resumeProject`. Writing the value stored again passes, so a
 client may send a project back as it read it.
+
+**`guardFreeze`** (phase `before`, on `freeze`; the kernel runs it only for a writer who may freeze
+the object, and for the object named, not for the parts frozen with it): a project is frozen only
+by the clerk, in `closeProject` (`projects.use_operation`, 409, for anyone else, an administrator of
+the tenant included); a party, step, dependency, folder or entry only with its project
+(`projects.freeze_with_project`, 409); a role of the catalog never (`projects.role_frozen`, 409).
+A closed project's state is `closed`.
 
 `progress()` (`none`, `planned`, `active`, `done`) and `state()` are computed by the data source
 `projectState` ([operations.md](operations.md#projectstate)), which asks the named filters

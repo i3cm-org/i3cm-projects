@@ -114,3 +114,7 @@ operation's.
   models rights coarsely (objects a caller may not write, the clerk's rights), not the profiles
   and rooms. This decision counts as confirmed only once the runtime checks C99 to C104
   ([runtime checks](../developer/runtime-checks.md)) have passed on a kernel.
+
+**Update of 2026-12-24.** `closeProject` (0.6.0) runs only on a person's own request as well: it
+freezes an archived project for good, through the clerk
+([0021](0021-projects-are-frozen-only-when-closed.md)).

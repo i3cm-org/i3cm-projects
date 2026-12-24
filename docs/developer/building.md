@@ -84,9 +84,11 @@ removes, and the clerk places only documents, renditions, tasks, deadlines and s
 profile `archived` blocks; rights name only the module's rooms or the root, and `includes` name the
 module's profiles with their namespace (`projects:directory`); every hook-only operation has a
 hook, and no other operation is called by one; exactly `removeStep`, `removeFolder` and
-`repairAccess` act as the granting account `system`, and they, `reopenProject` and
-`resumeProject` are `humanOnly`; the clerk holds no
-`grant`, creates nothing and writes only projects; `system` is the first carrier; placement rules have unique names and
+`repairAccess` act as the granting account `system`, and they, `reopenProject`,
+`resumeProject` and `closeProject` are `humanOnly`; the clerk holds no
+`grant`, creates nothing, writes only projects and freezes only projects; no profile of people
+freezes; `guardFreeze` sees a freeze of every type of the module but `NeedsRepair` and the state
+types; `system` is the first carrier; placement rules have unique names and
 aim at the module's rooms or at room ends.
 
 ## Building the component

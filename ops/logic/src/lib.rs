@@ -9,7 +9,8 @@
 //! people only (`removeStep`, `removeFolder`, `repairAccess`). The carrier `projects:clerk`, which
 //! never grants, does in some operations, after they checked the caller, what the kernel offers
 //! the caller no right for: placing filed items and moved steps, taking a state type off an
-//! archived project, and reading what a check needs. Each call runs in one order: all or nothing. Removing a step or a project and
+//! archived project, freezing an archived project for good (`closeProject`), and reading what a
+//! check needs. Each call runs in one order: all or nothing. Removing a step or a project and
 //! the full reconciliation (`repairAccess`, the lifecycle hook `upgradeAccess`) work in sections
 //! within a write budget: each call does what fits and answers whether it is done, and every state
 //! between two calls is a valid one. The hooks read as the carrier and write the rooms, groups,
@@ -49,8 +50,8 @@ pub use remove::{READ_BUDGET, remove_step};
 pub use repair::{BUDGET, repair_access, upgrade_access};
 use state::archived;
 pub use state::{
-    ARCHIVED, CANCELLED, NEEDS_REPAIR, ON_HOLD, archive_project, cancel_project, guard_state,
-    hold_project, project_state, reopen_project, resume_project,
+    ARCHIVED, CANCELLED, NEEDS_REPAIR, ON_HOLD, archive_project, cancel_project, close_project,
+    guard_freeze, guard_state, hold_project, project_state, reopen_project, resume_project,
 };
 
 pub const CARRIER: &str = "projects:system";
@@ -165,6 +166,10 @@ fn status_of(id: &str) -> u16 {
         | "projects.rooms_not_empty"
         | "projects.use_operation"
         | "projects.has_frozen_items"
+        | "projects.closed"
+        | "projects.not_converted"
+        | "projects.freeze_with_project"
+        | "projects.role_frozen"
         | "projects.group_missing"
         | "projects.no_read_room"
         | "projects.out_of_reach"
@@ -213,6 +218,7 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "resumeProject" => resume_project(host, params),
         "cancelProject" => cancel_project(host, params),
         "reopenProject" => reopen_project(host, params),
+        "closeProject" => close_project(host, params),
         "projectState" => project_state(host, params),
         "repairAccess" => repair_access(host, params),
         "upgradeAccess" => upgrade_access(host, params),
@@ -222,6 +228,7 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "checkPlan" => check_plan(host, params),
         "guardPlan" => guard_plan(host, params),
         "guardState" => guard_state(host, params),
+        "guardFreeze" => guard_freeze(host, params),
         "checkParties" => check_parties(host, params),
         "guardRole" => guard_role(host, params),
         "guardParty" => guard_party(host, params),
@@ -1045,6 +1052,8 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "pass the ID of a document or a task",
         ));
     };
+    // a closed project and its steps are frozen: nothing is filed into them any more
+    state::refuse_closed(target_id, &target)?;
     require(
         host,
         target_id,

@@ -112,7 +112,8 @@ test("the granting account acts in hooks and in the three operations for people 
   const viaSystem = ["removeStep", "removeFolder", "repairAccess"];
   // through the clerk they end the block of an archived project; the kernel keeps invited agents
   // only from creating rights, not from ending a block
-  const endingTheBlock = ["reopenProject", "resumeProject"];
+  // closeProject freezes for good
+  const endingTheBlock = ["reopenProject", "resumeProject", "closeProject"];
   for (const o of operations) {
     const imp = o.impersonates ?? [];
     if (!o.hookOnly) assert.equal(imp.includes("system"), viaSystem.includes(o.name), `${o.name}: impersonates system`);
@@ -128,7 +129,11 @@ test("the granting account acts in hooks and in the three operations for people 
     assert.ok(!r.art.includes("grant") && !r.art.includes("*"), "clerk grants");
     assert.ok(!r.art.includes("create"), "clerk creates");
     if (r.art.includes("write")) assert.deepEqual(r.types, ["projects:Project"], "clerk writes only projects");
+    if (r.art.includes("freeze")) assert.deepEqual(r.types, ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], "clerk freezes only projects");
   }
+  // no profile of people freezes: only the clerk closes a project
+  for (const p of profiles.filter((x) => x.name !== "clerk"))
+    for (const r of p.rights ?? []) assert.ok(r.sign !== "+" || !(r.art ?? []).includes("freeze"), `${p.name} freezes`);
   assert.equal(byName.clerk.includes, undefined, "clerk includes no profile");
 });
 
@@ -188,4 +193,14 @@ test("folders: settleAccess follows folders and entries, guardFolder keeps them 
       for (const t of ["projects:Folder", "projects:FolderAccess"]) assert.ok(!r.types.includes(t), `${p.name} may change ${t}`);
     }
   }
+});
+
+test("guardFreeze sees every freeze of the project, its parts and the roles; only closeProject freezes", () => {
+  for (const t of ["Project", "Step", "Dependency", "Party", "Folder", "FolderAccess", "RoleKind"]) {
+    assert.ok(hooks.some((h) => h.op === "guardFreeze" && h.type === `projects:${t}` && h.on === "freeze" && h.phase === "before"), `guardFreeze on ${t}`);
+  }
+  const close = operations.find((o) => o.name === "closeProject");
+  assert.deepEqual(close.impersonates, ["clerk"]);
+  assert.equal(close.humanOnly, true);
+  assert.deepEqual(operations.find((o) => o.name === "guardFreeze").impersonates, ["clerk"]);
 });

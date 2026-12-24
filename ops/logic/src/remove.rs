@@ -819,8 +819,9 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// `removeStep`: `id`, optional `expectVersions` (the step and its dependencies) and `cursor`. The
-/// caller needs write on the project. Works as the carrier, in sections within the budget; while
-/// `done` is `false`, call again with `cursor`. The phases: (1) the check (`cursor` `check:…`):
+/// caller needs write on the project. Every call refuses with `projects.closed` while the project
+/// (or the step with it) is closed, before anything is written. Works as the carrier, in sections
+/// within the budget; while `done` is `false`, call again with `cursor`. The phases: (1) the check (`cursor` `check:…`):
 /// refuses with `projects.has_frozen_items` while a frozen item is attached to the step through
 /// `concerns`, before anything is written; (2) moving (`move:…`): what lies only in the step room
 /// goes into the project room, what lies only in the step's read room into the module room
@@ -859,6 +860,12 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys = Counted::new(boxed.as_ref());
     let mut spend = Spend::new(&sys);
     let step_sys = sys.get(id)?;
+    let project = sys.get(&project_id)?;
+    // a closed project stays as it was closed, with its steps: refused in every call, before the
+    // check or the moving write anything (placing and moving are free at a frozen object, and only
+    // the deletion would meet `object.frozen`, after the step's rooms were emptied)
+    state::refuse_closed(&project_id, &step_sys)?;
+    state::refuse_closed(&project_id, &project)?;
     // the step as the earlier calls saw it; this call's own writes leave the mark as it is, so
     // it goes on into the cursor this call answers
     let step_mark = mark(&own_data(&sys, id, &step_sys, STEP, &STEP_OWN_ENDS)?);
@@ -938,7 +945,6 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         phase = Phase::Move(0, String::new());
     }
-    let project = sys.get(&project_id)?;
     // content goes to the project's room "General", or for a project of an earlier build without
     // it to the project room
     let project_room = one_ref(&project, "generalRoom")

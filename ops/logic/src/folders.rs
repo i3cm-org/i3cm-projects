@@ -163,11 +163,14 @@ pub(crate) fn build_folder(sys: &dyn Host, id: &str) -> Result<(), String> {
 
 /// Brings every folder room of the project in step (see the module comment): the groups of the
 /// folder parties and their members, and the module's assignments at each folder room. What is
-/// not wanted any more ends; assignments of other profiles stay.
+/// not wanted any more ends; assignments of other profiles stay. At a closed project nothing that
+/// gives access is created again (no group, membership or assignment but the block): access there
+/// ends through the groups the administrator keeps, and what was ended by hand stays ended.
 pub(crate) fn settle_folders(sys: &dyn Host, project: &str) -> Result<(), String> {
     let Some(p) = get_live(sys, project)? else {
         return Ok(());
     };
+    let grow = !state::closed(&p);
     let all = folders(sys, project)?;
     let named = folder_parties(sys, project)?;
     let is_archived = archived(&p);
@@ -233,7 +236,7 @@ pub(crate) fn settle_folders(sys: &dyn Host, project: &str) -> Result<(), String
             let name = format!("role-{r}");
             let group = match find_group(sys, &f.id, &name)? {
                 Some(g) => g,
-                None if want.is_empty() => continue,
+                None if want.is_empty() || !grow => continue,
                 None => ensure_group(sys, &f.id, &name, room)?.0,
             };
             let current = memberships(sys, &group)?;
@@ -245,7 +248,7 @@ pub(crate) fn settle_folders(sys: &dyn Host, project: &str) -> Result<(), String
             if !gone.is_empty() {
                 sys.order(&Value::Array(gone))?;
             }
-            for w in &want {
+            for w in want.iter().filter(|_| grow) {
                 if !current.iter().any(|(_, m)| m == w) {
                     sys.order(&Value::Array(membership_ops(&group, w, room)))?;
                 }
@@ -327,9 +330,10 @@ pub(crate) fn settle_folders(sys: &dyn Host, project: &str) -> Result<(), String
         sys.order(&Value::Array(gone))?;
     }
     for (g, profile, room) in &wanted {
-        if !current
-            .iter()
-            .any(|(_, h, p, r)| h == g && p == profile && r == room)
+        if (grow || *profile == PROFILE_ARCHIVED)
+            && !current
+                .iter()
+                .any(|(_, h, p, r)| h == g && p == profile && r == room)
         {
             sys.order(&Value::Array(assignment_ops(profile, room, g)))?;
         }

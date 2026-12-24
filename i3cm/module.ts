@@ -10,7 +10,8 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef } from "@
  * profiles below at these rooms (hook settleAccess). Items attached to a project or step lie,
  * readable only, in a separate read room below `projects/attached`. A project's state is a set of
  * types attached to it (`OnHold`, `Cancelled`, `Archived`); while `Archived` is attached its room
- * lies below `projects/archive` and carries a block on writing for everyone taking part.
+ * lies below `projects/archive` and carries a block on writing for everyone taking part. An
+ * archived project can be closed: frozen for good with its parts, through closeProject only.
  */
 export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.6.0", minKernel: "0.13.0" };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
@@ -113,14 +114,17 @@ export const profiles: ProfileDef[] = [
    * the caller, for the few things the kernel offers the caller no right or check for: placing a
    * document or task into a project's room "General" or a step room (fileItem) and a step into
    * the project room it moves to (moveStep), and taking Archived or OnHold off an archived
-   * project, whose block stops its manager (reopenProject, resumeProject). It reads everything in
-   * the module's rooms and every type in the root room, for the checks.
+   * project, whose block stops its manager (reopenProject, resumeProject), and freezing an
+   * archived project (closeProject; no profile of people holds `freeze`, and the hook guardFreeze
+   * lets only the clerk freeze a project). It reads everything in the module's rooms and every
+   * type in the root room, for the checks.
    */
   { name: "clerk", rights: [
     { sign: "+", art: ["read"], types: ["*"], room: "projects" },
     { sign: "+", art: ["place"], types: ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline", "projects:Step"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived"], room: "projects" },
     { sign: "+", art: ["write"], types: ["projects:Project"], room: "projects" },
+    { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
 ];
 
@@ -151,7 +155,8 @@ export const placements = [
  * `clerk`, which never grants, does in some operations, after they checked the caller, what the
  * kernel offers the caller no right for (see its profile). reopenProject and resumeProject are
  * for people only as well: through the clerk they end the block of an archived project, and the
- * kernel keeps invited agents only from creating rights, not from ending a block.
+ * kernel keeps invited agents only from creating rights, not from ending a block. So is
+ * closeProject, which cannot be undone.
  * - createProject, addStep, addDependency: as the caller; the hook settleAccess builds the rooms,
  *   groups and assignments of a new project or step in the same order, and the parties a new
  *   project names are written by the caller once it manages the project.
@@ -168,6 +173,11 @@ export const placements = [
  *   or Cancelled as the caller (guardState); reopenProject, and resumeProject on an archived
  *   project, take the type off as the clerk after checking that the caller manages the project or
  *   administers projects, since the block of the archived project stops its manager.
+ * - closeProject (humanOnly): the project's manager or an administrator of projects closes an
+ *   archived project for good; the clerk freezes it with its parts (parties, steps, dependencies,
+ *   folders and entries). Refused for a project an earlier build left in its old form. A closed
+ *   project refuses reopenProject, resumeProject and fileItem (`projects.closed`); the kernel
+ *   refuses every other change to it. Work goes on in a copy.
  * - handOverProject: the project's manager or an administrator of projects names the next manager
  *   in its own order; the hook settleAccess checks it and ends the earlier `who`.
  * - removeFolder (humanOnly): the project's manager or an administrator of projects removes a
@@ -217,6 +227,8 @@ export const placements = [
  *   projects or the module's account). On a project it guards the deprecated status: only the
  *   module's account writes a value, cancelled is never cleared, archived and on_hold only by the
  *   manager or an administrator.
+ * - guardFreeze (phase before, on freeze): a project is frozen only by the clerk (closeProject); a
+ *   party, step, dependency, folder or entry only with its project; a role of the catalog never.
  * - guardDelete refuses deleting a project, for everyone, a step past removeStep, and a party that
  *   still names someone in a role with access (unlink `who` first, in the same order).
  * - upgradeAccess (lifecycle upgrade): full reconciliation of every project, in sections.
@@ -233,6 +245,7 @@ export const operations: OperationDef[] = [
   { name: "resumeProject", impersonates: ["clerk"], humanOnly: true },
   { name: "cancelProject" },
   { name: "reopenProject", impersonates: ["clerk"], humanOnly: true },
+  { name: "closeProject", impersonates: ["clerk"], humanOnly: true },
   { name: "handOverProject", impersonates: ["clerk"] },
   { name: "removeFolder", impersonates: ["system"], humanOnly: true },
   { name: "projectState", dataSource: true },
@@ -242,6 +255,7 @@ export const operations: OperationDef[] = [
   { name: "checkPlan", hookOnly: true },
   { name: "guardPlan", impersonates: ["system"], hookOnly: true },
   { name: "guardState", impersonates: ["system", "clerk"], hookOnly: true },
+  { name: "guardFreeze", impersonates: ["clerk"], hookOnly: true },
   { name: "guardDelete", impersonates: ["system"], hookOnly: true },
   { name: "checkParties", hookOnly: true },
   { name: "guardRole", impersonates: ["system"], hookOnly: true },
@@ -320,6 +334,13 @@ export const hooks: HookDef[] = [
   { type: "projects:Cancelled", on: "create", phase: "after", op: "settleAccess" },
   { type: "projects:Archived", on: "create", phase: "after", op: "settleAccess" },
   { type: "projects:Archived", on: "delete", phase: "after", op: "settleAccess" },
+  { type: "projects:Project", on: "freeze", phase: "before", op: "guardFreeze" },
+  { type: "projects:Step", on: "freeze", phase: "before", op: "guardFreeze" },
+  { type: "projects:Dependency", on: "freeze", phase: "before", op: "guardFreeze" },
+  { type: "projects:Party", on: "freeze", phase: "before", op: "guardFreeze" },
+  { type: "projects:Folder", on: "freeze", phase: "before", op: "guardFreeze" },
+  { type: "projects:FolderAccess", on: "freeze", phase: "before", op: "guardFreeze" },
+  { type: "projects:RoleKind", on: "freeze", phase: "before", op: "guardFreeze" },
   { on: "activate", op: "setupRoles" },
   { on: "upgrade", op: "upgradeAccess" },
 ];

@@ -174,9 +174,9 @@ root room. It acts only inside hooks and inside the three operations that stay f
 (`removeStep`, `removeFolder`, `repairAccess`). A second account, `projects:clerk`, never grants:
 after an operation has checked the caller, it places documents and tasks into a project's room
 "General" or a step room (`fileItem`) and a step into the project room it moves to (`moveStep`),
-and takes `Archived` or `OnHold` off an archived project (`reopenProject`, `resumeProject`), the
-things the kernel offers the caller no right for yet; the last two run only on a person's own
-request
+takes `Archived` or `OnHold` off an archived project (`reopenProject`, `resumeProject`), and
+freezes an archived project for good (`closeProject`), the things the kernel offers the caller no
+right for yet; the last three run only on a person's own request
 ([decision 0009](decisions/0009-check-the-caller-first-then-act-as-the-module.md)). Agents get
 rights by assignment; the kernel keeps invited agents from granting.
 
@@ -203,7 +203,7 @@ rights by assignment; the kernel keeps invited agents from granting.
 A project's state is a set of types attached to it: `OnHold`, `Cancelled`, `Archived`. Its progress
 (planned, active, done) is computed from its steps and stored nowhere
 ([decision 0017](decisions/0017-project-state-is-attached-types-progress-is-computed.md)). A project
-with `Archived` attached is closed and kept: its room lies below `projects/archive`, and the block
+with `Archived` attached is kept: its room lies below `projects/archive`, and the block
 `archived` at `participants` keeps everyone taking part from writing, creating and deleting there.
 Archiving is attaching `Archived` (`archiveProject`, or directly by the manager). The hook
 `settleAccess` then hangs the room below `projects/archive` and assigns the block; a placement rule
@@ -212,7 +212,11 @@ type attached to the object. `reopenProject` takes `Archived` off as the clerk, 
 member of the project's group `manager` or a holder of `projects:admin` at the project (an unmasked
 assignment at the project's room or a room above it); the block ends and the room hangs below
 `projects` again. A cancelled project is not blocked: it stays readable and writable until it is
-archived, and it stays cancelled. Projects of earlier builds hold their state in the deprecated
+archived, and it stays cancelled. An archived project can be closed for good (`closeProject`): the
+clerk freezes it, and the kernel freezes its parts with it; its links then show the state of that
+moment, nothing is attached to it or taken off, and work goes on in a copy. Nothing else freezes the
+module's objects: the hook `guardFreeze` refuses it
+([decision 0021](decisions/0021-projects-are-frozen-only-when-closed.md)). Projects of earlier builds hold their state in the deprecated
 attribute `status` until they are converted; it counts as the state type of that name. **Built.**
 
 ## Limits by design
