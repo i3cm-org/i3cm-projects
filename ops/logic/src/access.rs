@@ -627,7 +627,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// holder of `projects:admin` at the project, for a step's lead also a member of `members` and,
 /// while the project has `leadMayHandOver` set, the step's current lead (a member of its group
 /// `lead`, also through groups), and anyone while the project has no `manager` group or an empty
-/// one (a project being created; the manager rule at commit then checks its creator). Hooks run in
+/// one (a project being created; the manager rule at the end of the order then checks its creator). Hooks run in
 /// the order's identity, right after each operation, so the check sees the groups as the earlier
 /// operations of the order left them.
 ///
@@ -688,26 +688,34 @@ fn check_appoint(
     ))
 }
 
-/// Hook `guardDelete` (phase `before`, delete of a project or step): refuses while the project's
-/// `participants` or the step's `lead` exists. The module's operations delete that group first;
-/// anyone else deleting past them would leave rooms, groups and assignments without their project.
+/// Hook `guardDelete` (phase `before`, delete of a project or step). A project is never deleted:
+/// it is archived instead, and the delete is refused for everyone, an administrator of projects and
+/// the module's own account included (`projects.not_deletable`). A step is refused while its group
+/// `lead` exists: `removeStep` deletes that group first; anyone else deleting past it would leave
+/// rooms, groups and assignments without their step.
 pub fn guard_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
-    let sys = host.system()?;
-    let (role, operation) = match params["type"].as_str() {
-        Some(PROJECT) => (PARTICIPANTS, "removeProject"),
-        Some(STEP) => (LEAD, "removeStep"),
-        _ => return Ok(json!({})),
-    };
-    if find_group(sys.as_ref(), id, role)?.is_some() {
-        return Err(error(
-            "projects.use_operation",
-            "projects and steps are deleted through the module's operations",
-            json!({ "id": id, "operation": format!("projects:{operation}") }),
-            &format!("call {operation}; it removes the rooms, groups and assignments as well"),
-        ));
+    match params["type"].as_str() {
+        Some(PROJECT) => Err(error(
+            "projects.not_deletable",
+            "projects are not deleted",
+            json!({ "id": id }),
+            "archive the project instead (status archived); documents, mails and tasks in it are deleted on their own",
+        )),
+        Some(STEP) => {
+            let sys = host.system()?;
+            if find_group(sys.as_ref(), id, LEAD)?.is_some() {
+                return Err(error(
+                    "projects.use_operation",
+                    "steps are deleted through the module's operation",
+                    json!({ "id": id, "operation": "projects:removeStep" }),
+                    "call removeStep; it removes the rooms, groups and assignments as well",
+                ));
+            }
+            Ok(json!({}))
+        }
+        _ => Ok(json!({})),
     }
-    Ok(json!({}))
 }
 
 /// The groups `account` belongs to, directly or through groups it belongs to (at most
@@ -818,14 +826,15 @@ pub(crate) fn manager_or_admin(
     holds(sys, &carriers, PROFILE_ADMIN, project)
 }
 
-/// The manager rule, on the end state of an order that created the project (phase `commit`): the
-/// caller must manage it (`manages`).
+/// The manager rule, on the end state of an order that created the project (phase `transaction`,
+/// `checkPlan`): `account`, an account that wrote the project in that order, must manage it
+/// (`manages`).
 pub(crate) fn check_manager_rule(
-    host: &dyn Host,
     sys: &dyn Host,
+    account: &str,
     project: &str,
 ) -> Result<(), String> {
-    if get_live(sys, project)?.is_none() || manages(sys, &host.me(), project)? {
+    if get_live(sys, project)?.is_none() || manages(sys, account, project)? {
         return Ok(());
     }
     Err(error(

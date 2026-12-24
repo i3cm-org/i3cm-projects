@@ -89,7 +89,7 @@ order that the server checks.
 
 > **Planned; details are open.** The chart is to keep archived projects read-only and offer
 > *Reopen* to managers and administrators (`reopenProject` is built), and to repeat removals that
-> work in sections (`removeStep`, `removeProject`, built) until they answer `done: true`. Projects and steps are to get a tab for their `attachments`. After the kernel ships the
+> work in sections (`removeStep`, built) until they answer `done: true`. Projects and steps are to get a tab for their `attachments`. After the kernel ships the
 > features for it, the chart's colours move to the kernel's colour roles instead of fixed
 > fallbacks, each type gets an icon, the zoom setting moves from the browser to the person's
 > settings, and the tool page moves to the kernel's new page declaration.

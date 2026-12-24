@@ -128,7 +128,7 @@ first and then the placement rules for the stock. The hook is **built** and unit
 The module's work happens inside orders. Every check reads only the steps and dependencies
 concerned; limits for reading are listed in
 [developer/operations.md](../developer/operations.md#limits). The kernel gives each order, and
-each section of a lifecycle hook, at most 10 s; it counts no writes. `removeStep`, `removeProject`,
+each section of a lifecycle hook, at most 10 s; it counts no writes. `removeStep`,
 `repairAccess` and the upgrade hook work in sections within a budget of the module's own (50 writes
 per call, and for the removals no further unit once 150 reads are spent; starting values until
 measured on a kernel), so that

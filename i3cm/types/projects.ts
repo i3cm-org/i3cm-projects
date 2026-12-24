@@ -35,9 +35,9 @@ export class Project {
    */
   attachments?: Ref<AnyObject, "attachedToProjects">[];
   /**
-   * The removal under way, set by the module only: `removeProject` writes a fresh value when its
-   * checks pass, and taking the project out of the archive clears it, so that a reopen ends that
-   * removal for good. Missing on projects that no removal has begun.
+   * A removal begun by an earlier build, which removed projects in sections; projects are no longer
+   * removed, and nothing sets it any more. Taking the project out of the archive clears it.
+   * Missing on projects that no removal has begun.
    */
   removal?: string;
 }

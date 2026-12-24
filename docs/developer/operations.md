@@ -1,18 +1,22 @@
 # Operations
 
 Operations are called with `POST /v1/modules/projects/ops/<name>` and a JSON body with the
-parameters. Each call runs in one order: all or nothing. `removeStep`, `removeProject` and
+parameters. Each call runs in one order: all or nothing. `removeStep` and
 `repairAccess` do their work in sections over several calls, within a budget per call (see
 [Sections and the write budget](#sections-and-the-write-budget)). The checks that hold for every write (the
 schedule rules, the room rules) run as hooks and are described in [hooks.md](hooks.md); this page
 covers what the operations add.
 
-Each section says whether a feature is **built** in 0.5.0 or **not built yet**.
+Each section says whether a feature is **built** in 0.5.0 or **not built yet**. Projects are not
+deleted: there is no `removeProject` any more, and the hook `guardDelete` refuses deleting a
+project for everyone ([hooks.md](hooks.md#deletes-and-the-upgrade)); a project that is done or was
+created by mistake is archived. The sections below that describe the removal of a project remain
+as a record of how removals in sections work; they no longer apply.
 
 ## Rights
 
 All operations except `createProject` first check whether the caller may do what the operation
-does on the objects concerned. Most ask the kernel. `reopenProject` and `removeProject` instead
+does on the objects concerned. Most ask the kernel. `reopenProject` instead
 read, as the module's account, whether the caller belongs to the project's group `manager` (also
 through groups) or holds `projects:admin` at the project, because in an archived project the
 block stops the manager's own write. `projects:admin` counts only as an assignment without a mask at the project's room or a room
@@ -23,14 +27,14 @@ like a missing object (see
 
 `createProject` checks nothing itself: it creates the project in the caller's identity, and the
 kernel decides by the caller's right to create it in `projects` (`planner` or `admin`). On the end
-state of the order, the manager rule in `checkSchedule` refuses a project that does not name the
+state of the order, the manager rule in `checkPlan` refuses a project that does not name the
 caller or one of its groups as manager, unless the caller holds `projects:admin` at the project
 ([hooks.md](hooks.md#access)).
 
 Changing who is named at `projectMembers`, `projectManager` or `stepLead` grants rights through
 the module's account, so write on the project or step is not enough for it. The hook
 `settleAccess` checks it for every order a person, an agent or a drone starts, but not for the
-module's own orders (`moveStep`, `removeStep`, `removeProject`, `reopenProject`, `repairAccess`).
+module's own orders (`moveStep`, `removeStep`, `reopenProject`, `repairAccess`).
 Not checked yet:
 linking a step that already has its rooms to another project by a plain order adds the step's
 `lead` to that project's `participants` with write on both projects alone. See
@@ -38,7 +42,7 @@ linking a step that already has its rooms to another project by a plain order ad
 
 The operations that make or end memberships, assignments or the block through the module's
 account run only on a person's own request (`humanOnly`): `createProject`, `addStep`, `moveStep`,
-`removeStep`, `removeProject`, `reopenProject` and `repairAccess`. The kernel refuses these
+`removeStep`, `reopenProject` and `repairAccess`. The kernel refuses these
 operations for agents and drones (`operation.human_only`). This closes only the operations: a plain
 order that sets off `settleAccess` still grants through the module's account, see
 [decision 0013](../decisions/0013-granting-operations-only-on-a-persons-request.md).
@@ -134,7 +138,6 @@ checks of `removeProject` run over several calls, the project's status may still
 | `addDependency` | `predecessor`, `successor`; optional `kind` (default `finish_start`), `lag` (default 0) | write on the successor's project | checks same project, duplicates, cycles and dates, then creates the dependency in the project room | `dependency` |
 | `moveStep` | `step`, `project` (the project it moves to) | write on both projects | moves the step with its step room and read room to the other project, see [below](#movestep); refused with `projects.group_missing` while that project lacks its group `participants` | `step`, `project`, `room` |
 | `removeStep` | `id`; optional `cursor` | write on the project | refuses while frozen items are attached to the step; otherwise, in sections, keeps what lies only in the step's rooms, deletes its dependencies, then its group `lead`, the step and both its rooms, see [below](#removestep) | `done`, `cursor`, `deletedRoom`, `moved`, `removedDependencies` |
-| `removeProject` | `id`; optional `cursor` | membership in the project's group `manager` (also through groups) or `projects:admin`, also while the project is archived | refuses while frozen items are attached or the project's rooms hold content of their own; otherwise archives the project, then deletes in sections its steps with their rooms, then its groups, the project and its rooms, see [below](#removeproject) | `done`, `cursor`, `removedSteps`, `deletedRooms`, and `archived` and `previousStatus` from the call that archived |
 | `fileItem` | `item` (a document or task), `target` (a project or step) | write on the target; write on the item, or for a frozen item read | attaches the item and places it in the target's room, see [below](#fileitem) | `linked`, `placed`, and `room` or `reason` |
 | `reopenProject` | `project`; optional `status` (default `active`; also `planned`, `on_hold`, `done`, `cancelled`) | membership in the project's group `manager` (also through groups) or `projects:admin`, also while the project is archived | takes an archived project out of the archive, see [below](#reopenproject) | `project`, `status`, `reopened` |
 | `repairAccess` | optional `project`, `cursor`, `count` | `projects:admin` without a mask at `projects` or a room above it, or at the project's room or a room above it (without `project`: at `projects` or above) | reconciles a project's rooms, groups, memberships, assignments and placements in full, in sections, or only counts; without `project` counts across the tenant, see [below](#repairaccess) | `done`, `cursor`, `created`, `ended`, `moved`, `duplicateGroups`, `duplicateGroupIds`, `keptGroupIds`, `decoyGroups`, `strandedItems`, `orphanRooms`, `failed`, `failedItems` |
@@ -143,8 +146,8 @@ All of these are **built**. `createProject` links at most 10 members in its own 
 order stays small; further members are linked through `projectMembers` afterwards
 (`projects.bad_params` otherwise).
 
-`settleAccess`, `settleAttachments`, `checkSchedule`, `onStepDone`, `settleProject`, `guardDelete`
-and `upgradeAccess` are declared as operations too, because hooks call them. They are hook-only:
+`settleAccess`, `settleAttachments`, `checkPlan`, `guardPlan`, `onStepDone`, `settleProject`,
+`guardDelete` and `upgradeAccess` are declared as operations too, because hooks call them. They are hook-only:
 a direct call is refused. See [hooks.md](hooks.md).
 
 ## `moveStep`
@@ -158,7 +161,7 @@ room below the new project's rooms, with everything that lies in them. In the sa
 `settleAccess` moves the step's group `lead` from the old project's `participants` to the new
 one's. Moving a step to the project it belongs to changes nothing.
 
-Relinking `stepProject` directly, without `moveStep`, is refused by `checkSchedule` unless the
+Relinking `stepProject` directly, without `moveStep`, is refused by `guardPlan` unless the
 caller writes both projects; it also fails the room rules, because the step's rooms stay below the
 old project.
 
@@ -312,7 +315,9 @@ While `done` is `false`, pass `cursor` in the next call, which leaves `expectVer
 and writes nothing when the step itself changed since the previous call (its name, dates, status,
 progress, lead, …; [Versions](#versions)). A small step is removed in one call.
 
-## `removeProject`
+## `removeProject` (removed)
+
+Projects are no longer deleted; this operation is gone. What follows describes how it worked.
 
 Only a member of the project's group `manager` (also through groups) or a holder of
 `projects:admin` at the project removes a project, also while it is archived; whoever only writes
@@ -513,17 +518,17 @@ Every error carries a `hint` in English with the next step.
 | `projects.bad_params` | 400 | a parameter is missing or has the wrong form, or `expectVersions` names an object the operation does not write |
 | `projects.wrong_type` | 400 | an object is not of the expected type: a step or project where one is required, a target that is neither project nor step, an item that is neither document nor task |
 | `projects.unknown_operation` | 400 | no such operation |
-| `projects.not_permitted` | 404 | the caller may not do this; also for a project that is archived in `moveStep`, a change of a dependency without write on its project, moving a step between projects without write on both, attaching an item the caller cannot read in full, a new project that does not name the caller or one of its groups as manager (the manager rule), `reopenProject` or `removeProject` by someone outside the project's group `manager` without `projects:admin` at the project, and a link or unlink at `projectMembers`, `projectManager` or `stepLead` by someone who may not appoint there (`params.art` is `appoint`, `params.end` names the end) |
+| `projects.not_permitted` | 404 | the caller may not do this; also for a project that is archived in `moveStep`, a change of a dependency without write on its project, moving a step between projects without write on both, attaching an item the caller cannot read in full, a new project that does not name the caller or one of its groups as manager (the manager rule), `reopenProject` by someone outside the project's group `manager` without `projects:admin` at the project, and a link or unlink at `projectMembers`, `projectManager` or `stepLead` by someone who may not appoint there (`params.art` is `appoint`, `params.end` names the end) |
 | `projects.dependency_exists` | 409 | the two steps are already linked |
-| `projects.rooms_not_empty` | 409 | `removeStep` or `removeProject`: something that is not part of the plan lies only in the rooms the removal deletes or in the project's rooms, or a room to delete holds a child room or more than one listing; `params.items` (at most 50), `params.total`, `params.complete`, and `params.room` when found just before deleting a room. With `complete: false`, `total` counts only what was found so far. For `removeStep`: call it again without `cursor`, which moves out what came into the step's rooms |
+| `projects.rooms_not_empty` | 409 | `removeStep`: something that is not part of the plan lies only in the rooms the removal deletes or in the project's rooms, or a room to delete holds a child room or more than one listing; `params.items` (at most 50), `params.total`, `params.complete`, and `params.room` when found just before deleting a room. With `complete: false`, `total` counts only what was found so far. For `removeStep`: call it again without `cursor`, which moves out what came into the step's rooms |
 | `projects.no_read_room` | 409 | an item is linked at `attachments` of a step or project that has no read room yet. A new step: link it to its project first (an earlier operation of the same order is enough). A project, or a step from before read rooms: an administrator runs `repairAccess` for the project |
 | `projects.out_of_reach` | 409 | a room or own placement of the project or step lies outside the module room `projects`. In `repairAccess` and the upgrade it appears as `errorId` in `failedItems`, and the run goes on; `removeStep` and `removeProject` answer with it before their first write (`params.project`, `step`, `id`, `room`). The tenant administrator hangs the room back, then an administrator of projects runs `repairAccess` or removes again |
-| `projects.removal_interrupted` | 409 | `removeProject` was called with `cursor: "<mark>:continue"`, but the project is not archived: someone reopened it, or it was never archived by this removal; start again without `cursor` |
-| `version.changed` | 409 | in `removeStep` or `removeProject`: the first call (or the call that archives) found an object of `expectVersions` changed (`expected`, `current` versions), or a call with `cursor` found the step or project changed since the previous call, also reopened (`expected`, `current` marks); `params.id`, `params.objects`; nothing written. Read the object again and start again without `cursor`. The kernel gives the same when the step or project changes between a call's checks and the order that writes it; after that refusal, call again with the same cursor |
+| `version.changed` | 409 | in `removeStep`: the first call (or the call that archives) found an object of `expectVersions` changed (`expected`, `current` versions), or a call with `cursor` found the step or project changed since the previous call, also reopened (`expected`, `current` marks); `params.id`, `params.objects`; nothing written. Read the object again and start again without `cursor`. The kernel gives the same when the step or project changes between a call's checks and the order that writes it; after that refusal, call again with the same cursor |
 | `projects.upgrade_failed` | 400 | the upgrade hook stopped at a project: `params.project`, `params.step`, `params.position`, the original `params.errorId` and the whole error in `params.cause` |
-| `projects.has_frozen_items` | 409 | `removeStep` or `removeProject`: frozen items are attached through `concerns` to the step, or to the project or one of its steps; `params.items` (at most 50, each `{id, holder}`), `params.total`, `params.complete` (whether every holder was checked; with `false`, `total` counts only what was found so far) |
+| `projects.has_frozen_items` | 409 | `removeStep`: frozen items are attached through `concerns` to the step, or to the project or one of its steps; `params.items` (at most 50, each `{id, holder}`), `params.total`, `params.complete` (whether every holder was checked; with `false`, `total` counts only what was found so far) |
 | `projects.group_missing` | 409 | a new step, or a step moved there, cannot join its project's group `participants`, because the group is missing; `params.project`, `params.group` (its name). An administrator runs `repairAccess` for the project; if that reports a decoy group of the same name, the tenant administrator removes or renames the decoy first, which `repairAccess` cannot do |
-| `projects.use_operation` | 409 | a plain delete of a project or step; `params.operation` names `projects:removeProject` or `projects:removeStep` |
+| `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are archived, not deleted |
+| `projects.use_operation` | 409 | a plain delete of a step while its group `lead` exists; `params.operation` names `projects:removeStep` |
 | `projects.schedule_violated` | 422 | a schedule rule is broken; `params` name the `step`, the `rule` (`order`, `milestone`, `progress`, `project`, `dependency`) and, for a dependency, `dependency` and `earliestStart` |
 | `projects.dependency_cycle` | 422 | a step depends on itself, or the dependency closes a cycle |
 | `projects.too_many_dependencies` | 422 | a step has more than 500 dependencies on one side |

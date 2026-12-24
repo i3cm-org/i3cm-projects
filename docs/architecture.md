@@ -41,9 +41,11 @@ flowchart TB
 1. A caller (a person in the UI, the Gantt chart, an agent, a script) sends an order: an operation
    of the module, or plain object writes through the API.
 2. The kernel checks the caller's rights for every write against the profiles.
-3. Before the order commits, the module's hooks of phase `commit` run on its end state and check
-   the schedule rules and the room rules ([developer/hooks.md](developer/hooks.md)). One broken
-   rule refuses the whole order.
+3. Before each write, `guardPlan` (phase `before`) checks that the writer may change the plan
+   there. Before the order commits, the module's transaction hook `checkPlan` runs once per type
+   on its end state, with every project, step and dependency the order changed, and checks the
+   schedule rules, the room rules and the manager rule ([developer/hooks.md](developer/hooks.md)).
+   One broken rule refuses the whole order.
 4. Hooks of phase `after` and filter hooks settle derived values in the same order: the rooms,
    groups, memberships and assignments of the project, the progress of a done step, the status of
    the project and the placement of attached items. At the end of the order the kernel applies the
@@ -77,7 +79,7 @@ projects                  module room
   project room. In the order that first links a step to its project, it creates the step room below
   the project room and the step's read room below the project's read room. `createProject` and
   `addStep` set these orders off; a plain create through the API does the same. Only the module's
-  account links these rooms (`room`, `attachedRoom`), and `checkSchedule` checks on every order
+  account links these rooms (`room`, `attachedRoom`), and `checkPlan` checks on every order
   that each lies where it belongs ([developer/hooks.md](developer/hooks.md#room-rules)).
 - A project lies of its own only in its project room, a step only in its project's room, and a
   dependency only in the project room. The placement rule `stepInRoom` places every step in its
@@ -110,7 +112,7 @@ at rooms, and they flow down the room tree; rights on a whole apply to its parts
 **Built:** the profiles, the rooms, the module's account with the rights it needs, creating the
 groups, keeping their memberships and assigning the profiles (`settleAccess`), the rule that a
 project is created only with the caller or one of its groups as manager (the manager rule in
-`checkSchedule`), and the rule on who may change `projectMembers`, `projectManager` and
+`checkPlan`), and the rule on who may change `projectMembers`, `projectManager` and
 `stepLead`: the project's manager or an administrator, for a lead also a member, because such a
 link grants rights ([developer/hooks.md](developer/hooks.md#who-may-appoint)), and the full
 reconciliation. The hooks write only the difference a single change asks for, so drift does not
@@ -126,8 +128,14 @@ reading them.
 
 ## Removing in sections
 
-Removing a step or a project can touch many objects, and module code has a fixed time per order.
-`removeStep`, `removeProject` and `repairAccess` therefore work in sections: each call does what
+Projects are not deleted: a project that is done or was created by mistake is archived, and the
+hook `guardDelete` refuses deleting a project for everyone, an administrator of projects and the
+module's own account included. Documents, mails and tasks in a project are deleted on their own.
+The rest of this section describes `removeProject` as it was until it was removed; it applies to
+`removeStep` as far as steps are concerned.
+
+Removing a step can touch many objects, and module code has a fixed time per order.
+`removeStep` and `repairAccess` therefore work in sections: each call does what
 fits into a budget of writes and reads and answers `done: false` until the work is done, and every
 state between two calls is a valid one. The removals first check, in sections and writing nothing,
 that no frozen item is attached through `concerns` (and, for a project, that nothing of its own

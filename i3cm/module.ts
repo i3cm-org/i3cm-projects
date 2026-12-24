@@ -9,7 +9,7 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef } from "@
  * readable only, in a separate read room below `projects/attached`; an archived project room lies
  * below `projects/archive` and carries a block on writing for everyone taking part.
  */
-export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.5.0", minKernel: "0.12.4" };
+export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.5.0", minKernel: "0.13.0" };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached"];
 
 /*
@@ -48,7 +48,7 @@ export const profiles: ProfileDef[] = [
   /** Creates projects. The module refuses one that does not name the caller or one of its groups as manager. */
   { name: "planner", includes: ["projects:directory"], rights: [
     { sign: "+", art: ["create"], types: ["projects:Project"], room: "projects" } ] },
-  /** Administers every project of the tenant. Deletes projects and steps only through the operations. */
+  /** Administers every project of the tenant. Deletes steps only through the operation; projects are archived, never deleted. */
   { name: "admin", includes: ["projects:directory"], rights: [
     { sign: "+", art: ["read", "write", "create"], types: ["projects:Project", "projects:Step", "projects:Dependency"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:Dependency"], room: "projects" },
@@ -91,10 +91,9 @@ export const placements = [
  * own request (humanOnly).
  * - createProject, addStep, addDependency, moveStep: build the plan; the hook settleAccess builds the
  *   rooms, groups and assignments of a new project or step in the same order.
- * - removeStep, removeProject: refuse while frozen items are attached through concerns, and
- *   removeProject while own content lies only in the project's rooms; these checks and then the
+ * - removeStep: refuses while frozen items are attached through concerns; this check and then the
  *   deletion run in sections within a budget of reads and writes (`done: false` asks the caller to
- *   call again). removeProject archives the project once the checks pass, before it deletes.
+ *   call again). Projects are not deleted: they are archived.
  * - fileItem: attaches a document or task to a project or step and places it in its room; a
  *   frozen item it links at `attachments` instead. A link at `concerns` alone places nothing.
  * - reopenProject takes a project out of the archive.
@@ -105,9 +104,13 @@ export const placements = [
  * - settleAccess: the rooms, groups, memberships and assignments a single change needs.
  * - settleAttachments: places an item linked at `attachments` in the read room of the project or
  *   step, a placement of the module's own, and ends only that placement on unlink.
- * - checkSchedule: on the end state, dates, dependencies, rooms and placements, and the manager rule.
+ * - checkPlan (phase transaction): once per order and type, on the end state, as the module's
+ *   account: dates, dependencies, rooms and placements, and the manager rule for every account that
+ *   wrote a new project.
+ * - guardPlan (phase before, in the writer's identity): linking a step to a project or unlinking it
+ *   needs write on that project; changing a dependency needs write on its successor's project.
  * - onStepDone, settleProject: progress of a done step and project status from the steps.
- * - guardDelete refuses deleting a project or step past the module's operations.
+ * - guardDelete refuses deleting a project, for everyone, and a step past removeStep.
  * - upgradeAccess (lifecycle upgrade): full reconciliation of every project, in sections.
  */
 export const operations: OperationDef[] = [
@@ -116,13 +119,13 @@ export const operations: OperationDef[] = [
   { name: "addDependency", impersonates: ["system"] },
   { name: "moveStep", impersonates: ["system"], humanOnly: true },
   { name: "removeStep", impersonates: ["system"], humanOnly: true },
-  { name: "removeProject", impersonates: ["system"], humanOnly: true },
   { name: "fileItem", impersonates: ["system"] },
   { name: "reopenProject", impersonates: ["system"], humanOnly: true },
   { name: "repairAccess", impersonates: ["system"], humanOnly: true },
   { name: "settleAccess", impersonates: ["system"], hookOnly: true },
   { name: "settleAttachments", impersonates: ["system"], hookOnly: true },
-  { name: "checkSchedule", impersonates: ["system"], hookOnly: true },
+  { name: "checkPlan", hookOnly: true },
+  { name: "guardPlan", impersonates: ["system"], hookOnly: true },
   { name: "onStepDone", impersonates: ["system"], hookOnly: true },
   { name: "settleProject", impersonates: ["system"], hookOnly: true },
   { name: "guardDelete", impersonates: ["system"], hookOnly: true },
@@ -145,20 +148,14 @@ export const hooks: HookDef[] = [
   { type: "projects:Step", on: "unlink", end: "attachments", phase: "after", op: "settleAttachments" },
   { type: "projects:Project", on: "delete", phase: "before", op: "guardDelete" },
   { type: "projects:Step", on: "delete", phase: "before", op: "guardDelete" },
-  { type: "projects:Project", on: "create", phase: "commit", op: "checkSchedule" },
-  { type: "projects:Project", on: "update", phase: "commit", op: "checkSchedule" },
-  { type: "projects:Project", on: "link", end: "room", phase: "commit", op: "checkSchedule" },
-  { type: "projects:Project", on: "link", end: "attachedRoom", phase: "commit", op: "checkSchedule" },
-  { type: "projects:Step", on: "create", phase: "commit", op: "checkSchedule" },
-  { type: "projects:Step", on: "update", phase: "commit", op: "checkSchedule" },
-  { type: "projects:Step", on: "link", end: "stepProject", phase: "commit", op: "checkSchedule" },
-  { type: "projects:Step", on: "unlink", end: "stepProject", phase: "commit", op: "checkSchedule" },
-  { type: "projects:Step", on: "link", end: "room", phase: "commit", op: "checkSchedule" },
-  { type: "projects:Step", on: "link", end: "attachedRoom", phase: "commit", op: "checkSchedule" },
-  { type: "projects:Dependency", on: "create", phase: "commit", op: "checkSchedule" },
-  { type: "projects:Dependency", on: "update", phase: "commit", op: "checkSchedule" },
-  { type: "projects:Dependency", on: "link", end: "successor", phase: "commit", op: "checkSchedule" },
-  { type: "projects:Dependency", on: "link", end: "predecessor", phase: "commit", op: "checkSchedule" },
+  { type: "projects:Step", on: "link", end: "stepProject", phase: "before", op: "guardPlan" },
+  { type: "projects:Step", on: "unlink", end: "stepProject", phase: "before", op: "guardPlan" },
+  { type: "projects:Dependency", on: "update", phase: "before", op: "guardPlan" },
+  { type: "projects:Dependency", on: "link", end: "successor", phase: "before", op: "guardPlan" },
+  { type: "projects:Dependency", on: "link", end: "predecessor", phase: "before", op: "guardPlan" },
+  { type: "projects:Project", phase: "transaction", on: ["create", "update", "link", "unlink"], op: "checkPlan" },
+  { type: "projects:Step", phase: "transaction", on: ["create", "update", "link", "unlink", "part"], op: "checkPlan" },
+  { type: "projects:Dependency", phase: "transaction", on: ["create", "update", "link", "unlink"], op: "checkPlan" },
   { type: "projects:Step", on: "link", end: "stepProject", phase: "after", op: "settleProject" },
   { type: "projects:Step", on: "unlink", end: "stepProject", phase: "after", op: "settleProject" },
   { filter: "@doneSteps", on: "enter", op: "onStepDone" },

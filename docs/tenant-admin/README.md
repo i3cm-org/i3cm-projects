@@ -37,7 +37,7 @@ The tenant administrator assigns these three:
 |---|---|---|
 | `directory` | everyone who works with projects | read accounts and groups (`base:Carrier`) in the root room, so that people can be named as manager, member or lead; without it nobody can link a member |
 | `planner` | people who start projects; includes `directory` | create projects in `projects`. A planner must name itself or one of its groups (also through groups) as manager, or the module refuses the project; the rest follows from `manager` |
-| `admin` | the people who look after all projects; includes `directory` | read, write and create projects, steps and dependencies in the module room, delete dependencies, read the rooms there; name anyone as manager, member or lead; reopen and remove any project with `reopenProject` and `removeProject`; projects and steps are deleted only through the operations; tasks and documents in the project rooms only as far as other profiles allow |
+| `admin` | the people who look after all projects; includes `directory` | read, write and create projects, steps and dependencies in the module room, delete dependencies, read the rooms there; name anyone as manager, member or lead; reopen any project with `reopenProject`; steps are deleted only through `removeStep`, projects never; tasks and documents in the project rooms only as far as other profiles allow |
 
 The module's account assigns the others, each to a group the module keeps in the project's rooms.
 These profiles name no room and are meant for data (`assign: "data"`); nobody assigns them by
@@ -80,7 +80,7 @@ kernel lets an account assign only rights it holds itself; it uses them only to 
 to create or write tasks or documents. It is not subject to the block of the archive.
 
 The operations that make or end memberships, assignments or the block through the module's account
-(`createProject`, `addStep`, `moveStep`, `removeStep`, `removeProject`, `reopenProject`,
+(`createProject`, `addStep`, `moveStep`, `removeStep`, `reopenProject`,
 `repairAccess`) run only on a person's own request; agents and drones cannot create projects or
 steps through these operations. This closes only the operations. A plain order that creates a
 project or links a member still sets off the module's hook, which grants as the module's account;
@@ -131,8 +131,9 @@ The upgrade from a version before 0.5.0 linked the items whose `concerns` named 
 A project set to `archived` is closed and kept: everyone taking part keeps reading but no longer
 writes, creates or deletes in its rooms, also not objects that lie there and elsewhere. An
 administrator who also takes part in the project is blocked like everyone else. A manager of the
-project or an administrator takes it out of the archive with `reopenProject`. A manager of the
-project or an administrator can also remove an archived project with `removeProject`.
+project or an administrator takes it out of the archive with `reopenProject`. Projects are not
+deleted, archived ones neither: deleting a project is refused for everyone, administrators
+included. Documents, mails and tasks in a project are deleted on their own.
 
 ## Repairing access
 
@@ -167,6 +168,11 @@ written: the module's account moves and removes only below `projects`. Hang the 
 `projects`, then repair again. Details are in [developer/operations.md](../developer/operations.md#repairaccess).
 
 ## Partly removed projects
+
+Earlier builds of 0.5.0 removed projects with `removeProject`; that operation is gone. A project
+that such a build left partly removed cannot be removed further: reopen it with `reopenProject`
+and run `repairAccess` for it, as described below. The rest of this section describes how that
+removal worked.
 
 `removeProject` works over several calls
 ([developer/operations.md](../developer/operations.md#removeproject)). The first calls only check

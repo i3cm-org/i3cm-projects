@@ -1,8 +1,10 @@
 # Hooks and schedule rules
 
-The module's hooks run inside the order that triggers them. Hooks of phase `commit` check the end
-state of the order and may refuse it as a whole; hooks of phase `before` may refuse a change before
-it happens; hooks of phase `after` and filter hooks write derived values in the same order. They
+The module's hooks run inside the order that triggers them. The hook of phase `transaction`
+(`checkPlan`) runs once per type at the end of the order, with every project, step or dependency the
+order changed, checks the end state and may refuse the order as a whole; hooks of phase `before` may
+refuse a change before it happens; hooks of phase `after` and filter hooks write derived values in
+the same order. Transaction hooks need kernel 0.13. They
 run whatever started the order: an operation, the Gantt chart, a direct API call or a file written
 through the file system.
 
@@ -10,11 +12,11 @@ through the file system.
 
 | Trigger | Phase | Operation | State |
 |---|---|---|---|
-| `projects:Step` created or updated | commit | `checkSchedule` | built |
-| `projects:Step` linked to or unlinked from a project (`stepProject`) | commit | `checkSchedule` | built |
-| `projects:Step` linked to a room (`room`, `attachedRoom`) | commit | `checkSchedule` | built |
-| `projects:Dependency` created or updated, or one of its ends (`successor`, `predecessor`) linked | commit | `checkSchedule` | built |
-| `projects:Project` created or updated, or linked to a room (`room`, `attachedRoom`) | commit | `checkSchedule` | built |
+| `projects:Step` created, updated, linked or unlinked, or one of its dependencies (a part) changed (`part`) | transaction | `checkPlan` | built |
+| `projects:Dependency` created, updated, linked or unlinked | transaction | `checkPlan` | built |
+| `projects:Project` created, updated, linked or unlinked | transaction | `checkPlan` | built |
+| `projects:Step` about to be linked to or unlinked from a project (`stepProject`) | before | `guardPlan` | built |
+| `projects:Dependency` about to be updated, or one of its ends (`successor`, `predecessor`) about to be linked | before | `guardPlan` | built |
 | an item linked at or unlinked from `attachments` of a project or step | after | `settleAttachments` | built |
 | `projects:Step` linked to or unlinked from a project | after | `settleProject` | built |
 | a step enters `@doneSteps` | filter | `onStepDone` | built |
@@ -24,9 +26,13 @@ through the file system.
 | `projects:Project` or `projects:Step` deleted | before | `guardDelete` | built |
 | the module is upgraded | lifecycle | `upgradeAccess` | built |
 
-`checkSchedule` reads as the module's account, so the rules hold even where the caller cannot read
-every step concerned. Where a rule is about the caller's rights, it asks the kernel about the
-identity of the order.
+`checkPlan` reads as the module's account (the kernel runs transaction hooks as the module's first
+carrier), so the rules hold even where the caller cannot read every step concerned. It checks each
+step once per call, however many changes of the order reach it: a drag in the chart that moves ten
+steps is checked once, at the end. A transaction hook cannot ask the rights of the account that
+wrote: the rules about the writer's rights run in `guardPlan` before each write, in the identity of
+the order, and the manager rule reads the groups and assignments of each account the kernel names as
+a writer of the new project.
 
 Besides the hooks, the kernel applies the module's placement rules as the module's account at the
 end of every order:
@@ -56,7 +62,7 @@ An order that breaks one of these rules is refused with `projects.schedule_viola
 Rule 5 is not checked while one of the two steps is cancelled. The other rules still hold for such
 a dependency.
 
-Two rules are about who changes the plan (`projects.not_permitted` otherwise):
+Two rules are about who changes the plan (`guardPlan`, `projects.not_permitted` otherwise):
 
 - Creating, updating or relinking a dependency needs write on the project of its successor. A
   step's lead writes the step, and with it the dependencies that are parts of it, but must not
@@ -66,7 +72,7 @@ Two rules are about who changes the plan (`projects.not_permitted` otherwise):
 
 ## Room rules
 
-The rooms of projects and steps decide who reaches what lies in them, so `checkSchedule` also
+The rooms of projects and steps decide who reaches what lies in them, so `checkPlan` also
 checks them at the end of every order, whoever writes and however (`projects.foreign_room`
 otherwise):
 
@@ -84,9 +90,9 @@ Placements are checked as well:
   `stepInRoom`);
 - a new dependency lies of its own only in the project room of its successor's project.
 
-The project's rooms are checked when the project is created, updated or linked to a room; the
-step's rooms when the step is created, moved to another project or linked to a room; a
-dependency's room when it is created. Only the
+The project's rooms are checked whenever the project is created, updated, linked or unlinked; the
+step's rooms when the step is created, linked or unlinked (moved to another project, linked to a
+room); a dependency's room when it is created. Only the
 module's account links these references; the checks stay beside the kernel's own protection as
 rules of the module, so they also hold for callers who may write everything, such as a tenant
 administrator. See [decision 0004](../decisions/0004-room-links-checked-by-the-module.md).
@@ -235,7 +241,8 @@ This holds for every check of the module that names `projects:admin`.
 
 ### The manager rule
 
-In `checkSchedule`, when a project is created: the caller must be named at `projectManager`,
+In `checkPlan`, when a project is created: every account that wrote it in the order (`by` of the
+transaction hook), other than the module's own account, must be named at `projectManager`,
 belong to a group named there (also through groups), or hold `projects:admin` at the project;
 otherwise `projects.not_permitted`. The check reads the groups, memberships and assignments as
 they stand within the order, because rights count from the start of an order. It looks through at
@@ -243,9 +250,11 @@ most 500 groups of the caller (`projects.too_many_groups` beyond that).
 
 ### Deletes and the upgrade
 
-**`guardDelete`** (phase `before`) refuses a plain delete of a project or step with
-`projects.use_operation` (409), naming `removeProject` or `removeStep`, as long as the project's
-group `participants` or the step's group `lead` exists. The operations delete that group first.
+**`guardDelete`** (phase `before`) refuses deleting a project, for everyone, an administrator of
+projects and the module's own account included, with `projects.not_deletable` (409): projects are
+archived, not deleted. Documents, mails and tasks in a project are deleted on their own. It refuses
+a plain delete of a step with `projects.use_operation` (409), naming `removeStep`, as long as the
+step's group `lead` exists; `removeStep` deletes that group first.
 
 **`upgradeAccess`** (lifecycle `upgrade`, as the module's account) reconciles every project of the
 tenant in full when a new version of the module comes into it, the upgrade from 0.4.0 in

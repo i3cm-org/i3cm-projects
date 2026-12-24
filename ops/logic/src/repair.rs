@@ -32,7 +32,7 @@ use access::{
 use remove::is_plan_or_access;
 use std::collections::BTreeMap;
 
-/// Most writes one call of `removeStep`, `removeProject`, `repairAccess` or one section of
+/// Most writes one call of `removeStep`, `repairAccess` or one section of
 /// `upgradeAccess` may cause (a starting value until measured on a kernel).
 pub const BUDGET: usize = 50;
 

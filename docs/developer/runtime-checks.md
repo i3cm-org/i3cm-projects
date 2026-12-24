@@ -6,6 +6,12 @@ This is the test plan for running `projects` 0.5.0 on a real kernel. The unit te
 cascades cost, how its placements, locks and lifecycle sections behave, and whether the rights
 come out as planned.
 
+Projects are no longer deleted and `removeProject` is gone: the checks below that call it no
+longer apply. In their place, deleting a project must be refused with `projects.not_deletable` for
+everyone, also a tenant administrator and an administrator of projects. The schedule and room
+checks now run once per order in the transaction hook `checkPlan` (kernel 0.13.0 or later); a
+drag in the chart that moves several steps is one order and one check.
+
 ## Setup
 
 - Kernel v0.12.8 with its embedded PostgreSQL.

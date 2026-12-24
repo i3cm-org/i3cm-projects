@@ -1,9 +1,10 @@
 # Documentation
 
-> **Status:** 0.5.0 is in development and not released. It needs kernel 0.12.4 or later. Its
-> access hooks, the removals in sections, the repair of drifted access (`repairAccess`) and the
-> upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it creates, changes, moves,
-> archives, reopens and removes projects and steps, keeping their groups and assignments. It is
+> **Status:** 0.5.0 is in development and not released. It needs kernel 0.13.0 or later, for
+> its transaction hook. Its access hooks, the removal of steps in sections, the repair of drifted
+> access (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel
+> it creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
+> steps, keeping their groups and assignments. Projects are archived, never deleted. It is
 > unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
@@ -11,7 +12,7 @@
 The `projects` module of i3cm: projects and project steps with their own rooms, dependencies and
 milestones, rights derived from who manages, takes part in or leads something, and a Gantt chart
 in which steps are moved by drag and drop. This documentation describes version 0.5.0 of the
-module, for the kernel 0.12 line (0.12.4 or later); 0.5.0 is under development and not released
+module, for kernel 0.13.0 or later; 0.5.0 is under development and not released
 yet. Each page
 says per feature whether it is **built** or **not built yet**. **Built** means implemented and
 unit-tested against a stand-in for the kernel; nothing of 0.5.0 has run on a kernel yet. Version

@@ -14,7 +14,9 @@
 //! Rights are asked with `may` before anything is written; `createProject` asks nothing, there the
 //! kernel decides on the creation in the caller's identity. A failed `order` aborts the whole order
 //! even if the code catches the error, so nothing here tries a write to find out whether it works.
-//! Schedule and room rules are checked on the end state of an order (phase `commit`).
+//! Schedule and room rules are checked once on the end state of an order (phase `transaction`,
+//! hook `checkPlan`), as the carrier. The rules about who changes the plan ask the rights of the
+//! writer, so they run before each write (phase `before`, hook `guardPlan`).
 
 use chrono::{Duration, NaiveDate};
 use serde_json::{Map, Value, json};
@@ -30,7 +32,7 @@ mod tests;
 
 use access::{ACCESS_TYPES, LEAD, PARTICIPANTS, own_rooms};
 pub use access::{guard_delete, settle_access};
-pub use remove::{READ_BUDGET, remove_project, remove_step};
+pub use remove::{READ_BUDGET, remove_step};
 pub use repair::{BUDGET, repair_access, upgrade_access};
 
 pub const CARRIER: &str = "projects:system";
@@ -111,7 +113,8 @@ pub trait Host {
 fn status_of(id: &str) -> u16 {
     match id {
         "projects.not_permitted" => 404,
-        "projects.dependency_exists"
+        "projects.not_deletable"
+        | "projects.dependency_exists"
         | "projects.rooms_not_empty"
         | "projects.use_operation"
         | "projects.has_frozen_items"
@@ -157,7 +160,6 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "addDependency" => add_dependency(host, params),
         "moveStep" => move_step(host, params),
         "removeStep" => remove_step(host, params),
-        "removeProject" => remove_project(host, params),
         "fileItem" => file_item(host, params),
         "reopenProject" => reopen_project(host, params),
         "repairAccess" => repair_access(host, params),
@@ -165,7 +167,8 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "settleAccess" => settle_access(host, params),
         "guardDelete" => guard_delete(host, params),
         "settleAttachments" => settle_attachments(host, params),
-        "checkSchedule" => check_schedule_hook(host, params),
+        "checkPlan" => check_plan(host, params),
+        "guardPlan" => guard_plan(host, params),
         "onStepDone" => on_step_done(host, params),
         "settleProject" => settle_project_hook(host, params),
         other => Err(error(
@@ -594,7 +597,7 @@ const MAX_NEW_MEMBERS: usize = 10;
 /// `projectMembers` (one ID or a list of at most 10) and `leadMayHandOver` (a boolean). Creates the project in `projects` and links
 /// manager and members as the caller; the hook `settleAccess` builds its rooms, groups and
 /// assignments in the same order and moves it into its project room, and on the end state the
-/// caller must manage it (the manager rule in `checkSchedule`). Returns `{project, room}`.
+/// caller must manage it (the manager rule in `checkPlan`). Returns `{project, room}`.
 pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let name =
         param_str(params, "name").ok_or_else(|| bad_params("name", "give the project a name"))?;
@@ -739,7 +742,7 @@ pub fn add_dependency(host: &dyn Host, params: &Value) -> Result<Value, String> 
             "a dependency links two steps of the same project",
         ));
     }
-    // the same checks run again on the end state of the order (checkSchedule); here they give the
+    // the same checks run again on the end state of the order (checkPlan); here they give the
     // clearer message before anything is written
     check_dependency(sys.as_ref(), pred_id, succ_id, None)?;
     check_pair(&pred, &succ_sys, lag, succ_id, "new")?;
@@ -1198,8 +1201,8 @@ fn check_attached_before(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<()
 //
 // Only the module's carrier links the room ends, and the kernel protects them; these checks keep
 // the rooms where the rights expect them, whoever writes. They run on the end state of the order
-// (phase `commit`) and never trust the hook's `other`: the kernel calls a commit hook once per
-// object and lists every event of the order in `triggers`.
+// (phase `transaction`, `checkPlan`) and read the objects themselves: the kernel names what changed,
+// not which link.
 
 /// The ends at a room that name what it is the room of.
 const ROOM_ENDS: [&str; 4] = [
@@ -1358,26 +1361,8 @@ fn check_dependency_room(sys: &dyn Host, id: &str, dep: &Value, succ: &str) -> R
     Ok(())
 }
 
-/// Every event that called a commit hook: `triggers`, or the parameters themselves for a caller
-/// that sends one event.
-fn triggers(params: &Value) -> Vec<Value> {
-    match params["triggers"].as_array() {
-        Some(t) if !t.is_empty() => t.clone(),
-        _ => vec![params.clone()],
-    }
-}
-
-/// The objects at the other end of the events `on` at `end`.
-fn others(triggers: &[Value], on: &str, end: &str) -> Vec<String> {
-    triggers
-        .iter()
-        .filter(|t| t["on"] == on && t["end"] == end)
-        .filter_map(|t| param_str(t, "other").map(String::from))
-        .collect()
-}
-
-/// Refuse unless the caller (`host`, the identity of the order) may write `project`. A project or
-/// object that is gone needs nothing.
+/// Refuse unless the identity of the order (`host`) may write `project`. A project that is gone
+/// needs nothing.
 fn caller_writes(
     host: &dyn Host,
     sys: &dyn Host,
@@ -1392,31 +1377,61 @@ fn caller_writes(
     Err(error("projects.not_permitted", description, params, hint))
 }
 
-/// On the end state of an order (phase `commit`, read-only), once per object with every event in
-/// `triggers`. A dependency: the caller's write on the successor's project, on creation its room,
-/// its rules and those of its successor. A project: on creation the manager rule, then its rooms
-/// (`check_project_rooms`). A step: on a new or ended project
-/// the caller's write on that project; its schedule rules; on creation, a new project or a new
-/// room also its rooms (`check_step_rooms`).
-pub fn check_schedule_hook(host: &dyn Host, params: &Value) -> Result<Value, String> {
+/// The project a step belongs to, read as the carrier; `None` if the step or its link is gone.
+fn project_of(sys: &dyn Host, step: &str) -> Result<Option<String>, String> {
+    Ok(get_live(sys, step)?.and_then(|s| one_ref(&s, "stepProject")))
+}
+
+/// Hook `guardPlan` (phase `before`), in the identity of the order: who changes the plan. Linking a
+/// step to a project or unlinking it from one needs write on that project, so moving a step needs
+/// write on both (a step's lead writes the step, not the projects). Updating a dependency or
+/// linking one of its ends needs write on the project of its successor: a lead writes the step and
+/// with it the dependencies that are its parts, but does not free the step from its predecessors.
+/// A transaction hook reads as the module's account and cannot ask the writer's rights, so these
+/// rules run here, before each write.
+pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
+    let other = param_str(params, "other");
     let sys = host.system()?;
-    let ts = triggers(params);
     match params["type"].as_str() {
+        Some(STEP) => {
+            if params["end"] != "stepProject" {
+                return Ok(json!({}));
+            }
+            let Some(project) = other else {
+                return Ok(json!({}));
+            };
+            caller_writes(
+                host,
+                sys.as_ref(),
+                project,
+                json!({ "step": id, "project": project }),
+                "the caller may not move the step to or from this project",
+                "moving a step to another project needs write on both projects; use moveStep",
+            )?;
+        }
         Some(DEPENDENCY) => {
-            let Some(dep) = get_live(sys.as_ref(), id)? else {
-                return Ok(json!({}));
+            // the successor: the step linked now, else the one the dependency has; before its
+            // successor is linked, the predecessor linked now stands in (checkPlan wants both in
+            // the same project)
+            let linked_successor = params["on"] == "link" && params["end"] == "successor";
+            let successor = if linked_successor {
+                other.map(String::from)
+            } else {
+                get_live(sys.as_ref(), id)?.and_then(|d| one_ref(&d, "successor"))
             };
-            let (Some(pred), Some(succ)) =
-                (one_ref(&dep, "predecessor"), one_ref(&dep, "successor"))
-            else {
-                return Ok(json!({}));
+            let step = match successor {
+                Some(s) => Some(s),
+                None if params["on"] == "link" && params["end"] == "predecessor" => {
+                    other.map(String::from)
+                }
+                None => None,
             };
-            // the lead of a step writes it, and with it its dependencies (parts of it); the plan's
-            // dependencies are changed only by who writes the project
-            if let Some(project) =
-                get_live(sys.as_ref(), &succ)?.and_then(|s| one_ref(&s, "stepProject"))
-            {
+            let project = match step {
+                Some(s) => project_of(sys.as_ref(), &s)?,
+                None => None,
+            };
+            if let Some(project) = project {
                 caller_writes(
                     host,
                     sys.as_ref(),
@@ -1426,45 +1441,118 @@ pub fn check_schedule_hook(host: &dyn Host, params: &Value) -> Result<Value, Str
                     "ask the project's manager to change the dependency",
                 )?;
             }
-            if ts.iter().any(|t| t["on"] == "create") {
-                check_dependency_room(sys.as_ref(), id, &dep, &succ)?;
-            }
-            check_dependency(sys.as_ref(), &pred, &succ, Some(id))?;
-            check_step(sys.as_ref(), &succ)?;
         }
+        _ => {}
+    }
+    Ok(json!({}))
+}
+
+/// One entry of `changed` of a transaction hook: the object, what happened to it in the order, and
+/// the accounts that wrote it.
+struct Changed {
+    id: String,
+    kinds: Vec<String>,
+    deleted: bool,
+    by: Vec<String>,
+}
+
+impl Changed {
+    fn has(&self, kind: &str) -> bool {
+        self.kinds.iter().any(|k| k == kind)
+    }
+}
+
+/// A string or a list of strings.
+fn strings(v: &Value) -> Vec<String> {
+    match v {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect(),
+        _ => vec![],
+    }
+}
+
+fn changed(params: &Value) -> Result<Vec<Changed>, String> {
+    let hint = "transaction hooks are called by the kernel with the changed objects";
+    let list = params["changed"]
+        .as_array()
+        .ok_or_else(|| bad_params("changed", hint))?;
+    list.iter()
+        .map(|c| {
+            Ok(Changed {
+                id: param_str(c, "id")
+                    .ok_or_else(|| bad_params("changed", hint))?
+                    .to_string(),
+                kinds: strings(&c["kinds"]),
+                deleted: c["deleted"].as_bool() == Some(true),
+                by: strings(&c["by"]),
+            })
+        })
+        .collect()
+}
+
+/// Hook `checkPlan` (phase `transaction`): once at the end of an order, per type, with every
+/// project, step or dependency the order changed. It reads the end state as the module's first
+/// carrier (`host`), only reads, and refuses the whole order with the first broken rule. Objects
+/// deleted in the order pass.
+///
+/// - A project: when created, the manager rule for every account that wrote it other than the
+///   module's own; then its rooms (`check_project_rooms`).
+/// - A step: its schedule rules with every dependency on either side, also when only a part of it
+///   (a dependency) changed; when created or linked, its rooms (`check_step_rooms`).
+/// - A dependency: when created, its room; two different steps, no second dependency between them,
+///   no cycle; then the schedule rules of its successor.
+///
+/// Each step is checked once per call, however many of the changes reach it.
+pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let sys = host;
+    let own = sys.me();
+    let entries = changed(params)?;
+    let live = entries.iter().filter(|c| !c.deleted);
+    let mut checked: BTreeSet<String> = BTreeSet::new();
+    match params["type"].as_str() {
         Some(PROJECT) => {
-            if ts.iter().any(|t| t["on"] == "create") {
-                access::check_manager_rule(host, sys.as_ref(), id)?;
+            for c in live {
+                if c.has("create") {
+                    for account in c.by.iter().filter(|a| **a != own) {
+                        access::check_manager_rule(sys, account, &c.id)?;
+                    }
+                }
+                check_project_rooms(sys, &c.id)?;
             }
-            check_project_rooms(sys.as_ref(), id)?
         }
-        _ => {
-            let created = ts.iter().any(|t| t["on"] == "create");
-            let moved: Vec<String> = others(&ts, "link", "stepProject")
-                .into_iter()
-                .chain(others(&ts, "unlink", "stepProject"))
-                .collect();
-            if !created && get_live(sys.as_ref(), id)?.is_some() {
-                for p in &moved {
-                    caller_writes(
-                        host,
-                        sys.as_ref(),
-                        p,
-                        json!({ "step": id, "project": p }),
-                        "the caller may not move the step to or from this project",
-                        "moving a step to another project needs write on both projects; use moveStep",
-                    )?;
+        Some(STEP) => {
+            for c in live {
+                if checked.insert(c.id.clone()) {
+                    check_step(sys, &c.id)?;
+                }
+                if c.has("create") || c.has("link") || c.has("unlink") {
+                    check_step_rooms(sys, &c.id)?;
                 }
             }
-            check_step(sys.as_ref(), id)?;
-            if created
-                || !moved.is_empty()
-                || !others(&ts, "link", "room").is_empty()
-                || !others(&ts, "link", "attachedRoom").is_empty()
-            {
-                check_step_rooms(sys.as_ref(), id)?;
+        }
+        Some(DEPENDENCY) => {
+            for c in live {
+                let Some(dep) = get_live(sys, &c.id)? else {
+                    continue;
+                };
+                let (Some(pred), Some(succ)) =
+                    (one_ref(&dep, "predecessor"), one_ref(&dep, "successor"))
+                else {
+                    continue;
+                };
+                if c.has("create") {
+                    check_dependency_room(sys, &c.id, &dep, &succ)?;
+                }
+                check_dependency(sys, &pred, &succ, Some(&c.id))?;
+                if checked.insert(succ.clone()) {
+                    check_step(sys, &succ)?;
+                }
             }
         }
+        _ => {}
     }
     Ok(json!({}))
 }
