@@ -6489,3 +6489,27 @@ fn check_parties_counts_cardinality_and_minimum_of_every_role() {
         "projects.role_cardinality"
     );
 }
+
+#[test]
+fn hand_over_project_passes_expect_versions_of_the_project() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let e = op(
+        &f,
+        "handOverProject",
+        json!({ "project": p, "to": "lee", "expectVersions": { "lee": 1 } }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.bad_params");
+    let before = f.orders().len();
+    let mut expect = Map::new();
+    expect.insert(p.clone(), json!(4));
+    op(
+        &f,
+        "handOverProject",
+        json!({ "project": p, "to": "lee", "expectVersions": expect }),
+    )
+    .unwrap();
+    let orders = f.orders();
+    assert_eq!(orders[before].1["expectVersions"], Value::Object(expect));
+}

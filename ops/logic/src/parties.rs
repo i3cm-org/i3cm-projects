@@ -596,7 +596,7 @@ fn manager_count(project: &str, managers: usize, parties: usize) -> String {
         "projects.manager_count",
         "a project has exactly one manager",
         json!({ "project": project, "managers": managers, "parties": parties }),
-        "hand the project over with handOverProject, or change the manager in one order: link who of the manager party to the new manager and unlink the old one",
+        "hand the project over with handOverProject; an administrator of projects may also relink who of the manager party in one order",
     )
 }
 
@@ -743,7 +743,8 @@ pub(crate) fn guard_party_delete(sys: &dyn Host, id: &str) -> Result<(), String>
     Ok(())
 }
 
-/// `handOverProject`: `project`, `to` (an account or group the caller reads). The project's
+/// `handOverProject`: `project`, `to` (an account or group the caller reads), optional
+/// `expectVersions` (the project only). The project's
 /// manager or an administrator of projects hands the project over: as the module's account, in one
 /// order, the manager party names `to` instead (its `who` unlinked and linked again, so the party
 /// and its history stay), or gets created where the project has none; the deprecated
@@ -759,6 +760,7 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
         )
     })?;
     get_kind(host, project, PROJECT, "project")?;
+    let expect = expected(params, &[project])?;
     if get_live(host, to)?.is_none() {
         return Err(bad_params("to", "name an account or group you can read"));
     }
@@ -817,7 +819,7 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
     for w in all_ends(sys, project, "projectManager")? {
         ops.push(json!({ "op": "unlink", "id": project, "end": "projectManager", "target": w }));
     }
-    let out = sys.order(&Value::Array(ops))?;
+    let out = sys.order(&with_versions(Value::Array(ops), expect))?;
     let party = out[party.as_str()]
         .as_str()
         .map(String::from)
