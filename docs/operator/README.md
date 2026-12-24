@@ -3,7 +3,8 @@
 > **Status:** 0.5.0 is in development and not released. It needs a kernel with transaction
 > hooks, which come with 0.13.0. Until that kernel is tagged, the manifest declares `minKernel`
 > 0.12.9, so that the module installs on development builds of the 0.13 line; it then moves to
-> 0.13.0. Its access hooks, the removal of steps in sections, the repair of drifted access
+> 0.13.0. The released kernel 0.12.9 is not enough: without transaction hooks the plan
+> checks do not run. Before any use, check that `checkPlan` appears in the kernel log (runtime check C64). Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
 > steps, keeping their groups and assignments. Projects are archived, never deleted. It is

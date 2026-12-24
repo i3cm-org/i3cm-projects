@@ -15,7 +15,8 @@ and `ui/`.
   tag v0.13.0-alpha.1 exists, `minKernel` in the manifest is 0.12.9, so that the module installs
   on development builds of the 0.13 line, and CI checks against v0.12.9 (`kernel-ref` in
   `.github/workflows/ci.yml`). Once the tag exists, `minKernel` becomes 0.13.0 and CI uses the
-  image of v0.13.0-alpha.1; a pre-release kernel counts as its release.
+  image of v0.13.0-alpha.1; a pre-release kernel counts as its release. The released kernel 0.12.9 is not enough: it has no transaction hooks, so the plan checks would
+  not run there. Do not install this build on it.
   Version 0.5.0 is not released ([operator/README.md](../operator/README.md#requirements)).
   Kernel 0.12.9 is to fix two things the module meets. First, the kernel keeps the local names of
   an order (`ref` of `create`) for the whole order instead of one `order` call; the module works

@@ -33,7 +33,7 @@ test("the module account holds every right of each profile it assigns, in every 
   }
 });
 
-test("only the module account deletes projects and steps", () => {
+test("only the module account deletes steps; nobody is granted deleting projects", () => {
   for (const p of profiles) {
     if (p.name === "system") continue;
     for (const r of grants(p)) if (r.art.includes("delete") || r.art.includes("*")) {
@@ -76,7 +76,7 @@ test("hook handlers are hook-only and each has a hook; requests reach only the o
 
 test("operations that grant through the module account run only on a person's own request", () => {
   // they make or end memberships, assignments or the block (directly or through the hooks they set off)
-  const granting = ["createProject", "addStep", "moveStep", "removeStep", "removeProject", "reopenProject", "repairAccess"];
+  const granting = ["createProject", "addStep", "moveStep", "removeStep", "reopenProject", "repairAccess"];
   for (const o of operations) {
     assert.equal(o.humanOnly === true, granting.includes(o.name), `${o.name}: humanOnly`);
     if (o.humanOnly) assert.ok(!o.hookOnly, `${o.name}: humanOnly and hookOnly`);

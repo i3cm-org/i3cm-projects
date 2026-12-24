@@ -81,7 +81,8 @@ and the checks of point 8. Waiting for placement rules: placing items attached t
 into the read rooms (point 4) and moving an archived project's room.
 
 **Update of 2026-12-16.** The kernel features this design depends on are released with the kernel
-0.12 line; 0.5.0 needs kernel 0.12.4 or later. This replaces the state above. Built: the groups,
+0.12 line; 0.5.0 needed kernel 0.12.4 or later at that time; for the kernel it needs now see
+[0016](0016-projects-are-never-deleted-plan-checks-run-as-a-transaction-hook.md) and `docs/developer/building.md`. This replaces the state above. Built: the groups,
 memberships and assignments of points 1 and 2 (hook `settleAccess`); the placement rules of point 4
 and moving an archived project's room (`archiveProject`); the block and reopening of point 6
 (`reopenProject`); the refusal of a plain delete of a project or step (`guardDelete`); and the
