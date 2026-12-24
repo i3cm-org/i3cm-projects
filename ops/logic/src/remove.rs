@@ -819,7 +819,9 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// `removeStep`: `id`, optional `expectVersions` (the step and its dependencies) and `cursor`. The
-/// caller needs write on the project. Every call refuses with `projects.closed` while the project
+/// caller needs `delete` on the step (projects:manager, projects:admin; `projects.not_permitted`
+/// without it, also for everyone taking part in an archived project, whose block names `delete`).
+/// Every call refuses with `projects.closed` while the project
 /// (or the step with it) is closed, before anything is written. Works as the carrier, in sections
 /// within the budget; while `done` is `false`, call again with `cursor`. The phases: (1) the check (`cursor` `check:…`):
 /// refuses with `projects.has_frozen_items` while a frozen item is attached to the step through
@@ -850,11 +852,13 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let (phase, expected_mark) = Phase::decode(params)?;
     let step = get_kind(host, id, STEP, "id")?;
     let project_id = one_ref(&step, "stepProject").ok_or("step has no project")?;
+    // the right of the profiles projects:manager and projects:admin; the hook guardDelete refuses
+    // deleting the step directly, so this operation is the way for whoever holds it
     require(
         host,
-        &project_id,
-        "write",
-        "ask the project's manager to remove the step",
+        id,
+        "delete",
+        "ask the project's manager or an administrator of projects to remove the step",
     )?;
     let boxed = host.system()?;
     let sys = Counted::new(boxed.as_ref());

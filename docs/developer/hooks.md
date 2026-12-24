@@ -198,8 +198,9 @@ client may send a project back as it read it.
 
 **`guardFreeze`** (phase `before`, on `freeze`; the kernel runs it only for a writer who may freeze
 the object, and for the object named, not for the parts frozen with it): a project is frozen only
-by the clerk, in `closeProject` (`projects.use_operation`, 409, for anyone else, an administrator of
-the tenant included); a party, step, dependency, folder or entry only with its project
+by the clerk, in `closeProject` (`projects.use_operation`, 409, for anyone else, the project's
+manager, an administrator of projects or of the tenant and the module's account `system` included,
+who hold `freeze`); a party, step, dependency, folder or entry only with its project
 (`projects.freeze_with_project`, 409); a role of the catalog never (`projects.role_frozen`, 409).
 A closed project's state is `closed`.
 

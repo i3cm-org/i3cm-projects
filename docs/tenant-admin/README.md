@@ -39,7 +39,7 @@ The tenant administrator assigns these three:
 |---|---|---|
 | `directory` | everyone who works with projects | read accounts and groups (`base:Carrier`) in the root room, so that people can be named as manager, member or lead; without it nobody can link a member |
 | `planner` | people who start projects; includes `directory` | create projects in `projects`. A planner must name itself or one of its groups (also through groups) as manager, or the module refuses the project; the rest follows from `manager` |
-| `admin` | the people who look after all projects; includes `directory` | read, write and create projects, steps and dependencies in the module room, delete dependencies, read the rooms there; name anyone as manager, member or lead; reopen any project with `reopenProject`; steps are deleted only through `removeStep`, projects never; tasks and documents in the project rooms only as far as other profiles allow |
+| `admin` | the people who look after all projects; includes `directory` | read, write and create projects, steps and dependencies in the module room, delete steps, folders and dependencies, freeze projects, read the rooms there; name anyone as manager, member or lead; keep the catalog of roles, which is also the right `repairAccess` asks for; reopen and close any project with `reopenProject` and `closeProject`; steps and folders are deleted only through `removeStep` and `removeFolder`, projects never, and a project is frozen only through `closeProject`; tasks and documents in the project rooms only as far as other profiles allow |
 
 The module's account assigns the others, each to a group the module keeps in the project's rooms.
 These profiles name no room and are meant for data (`assign: "data"`); nobody assigns them by
@@ -51,7 +51,7 @@ hand. The groups are named `projects:<project or step id>:<role>`, for example
 |---|---|---|---|
 | `member` | project room | `members` (the parties in the role `projects:member`) and the group of every other role with access `read` | read everything in the project room and its step rooms |
 | `contributor` | project room | `contributors` (the parties in the role `projects:contributor`) and the group of every other role with access `write` | read everything in the project room and its step rooms; create and write documents, tasks and deadlines |
-| `manager` | project room | `manager` (the party in the role `projects:manager`) | read everything; write the project; create, write and delete its parties; create and write steps and dependencies; delete dependencies; create and write documents, tasks and deadlines |
+| `manager` | project room | `manager` (the party in the role `projects:manager`) | read everything; write the project; create, write and delete its parties; create and write steps and dependencies; delete steps, folders and dependencies (steps and folders through `removeStep` and `removeFolder`); freeze the project, which counts only as the check of `closeProject`; create and write documents, tasks and deadlines |
 | `lead` | step room | `lead` of the step (the carrier at `stepLead`) | read everything in the step room; write the step; create and write documents, tasks and deadlines |
 | `planReader` | project room | `participants` (the groups `members`, `manager` and every step's `lead`) | read projects, steps and dependencies, nothing else; so a step's lead reads the whole plan but not the rooms of other steps |
 | `attachedReader` | project's read room; step's read room | `members` and `manager` at the project's read room; the step's `lead` at the step's read room | read documents, renditions, images, tasks and deadlines attached to the project or step |
@@ -125,9 +125,14 @@ directly, and the operations write in the caller's identity what the caller may 
 ([decision 0020](../decisions/0020-rights-from-profiles-and-rooms-operations-are-comfort.md)).
 Agents get rights by assignment: an agent account you make and name, for example, as a project's
 manager works like a person in that role, and an agent account that holds `planner` creates
-projects. Assign `planner` and `admin` to agent accounts as deliberately as to people. Only
-`removeStep`, `removeFolder`, `repairAccess`, `reopenProject`, `resumeProject` and `closeProject`
-still run only on a person's own request. `closeProject` closes an archived project for good: it is
+projects. Assign `planner` and `admin` to agent accounts as deliberately as to people. From 0.6.0
+no operation asks whether the caller is a person
+([decision 0023](../decisions/0023-profile-rights-instead-of-human-only-operations.md)): each asks
+for a right of a profile, and an agent a person invited holds it only through a copy of that
+person's assignment. With a copy of `admin` such an agent closes, reopens and resumes archived
+projects, removes steps and folders and repairs access (it stops where the repair would create an
+assignment or membership); an agent of a manager holds none of these, since the manager's profile
+comes from a group. `closeProject` (the manager or `admin`, who hold `freeze`) closes an archived project for good: it is
 frozen with its parts and shows the state of that moment; work goes on in a copy. Nothing else
 freezes a project; while it needs repair it is not closed. Access to a closed project ends
 through its groups, which you keep: a membership or assignment you end there stays ended, since
@@ -192,8 +197,8 @@ included. Documents, mails and tasks in a project are deleted on their own.
 
 The module keeps groups and assignments in step with each change, but it does not notice changes
 made past it: a group deleted or moved by hand, a room hung elsewhere, a membership added directly.
-A holder of `projects:admin` (without a mask, at `projects` or above, or at the project's room or
-above for one project) finds and repairs such drift with the operation `repairAccess`:
+A holder of `projects:admin` (without a mask; the operation asks for its right to keep the catalog
+of roles) finds and repairs such drift with the operation `repairAccess`:
 
 - `{}`: counts only, across the tenant, in sections (pass the answer's `cursor` until `done`, and
   add up the counts): the projects without their group `participants` (`withoutParticipants`, the
@@ -236,8 +241,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -X
   -d '{"project": "<project id>"}'
 ```
 
-Then run `repairAccess` for it (a holder of `projects:admin` without a mask at `projects` or above,
-or at the project's room or above). It restores the memberships of `members` and writes nothing
+Then run `repairAccess` for it (a holder of `projects:admin` without a mask). It restores the memberships of `members` and writes nothing
 where nothing is missing:
 
 ```sh

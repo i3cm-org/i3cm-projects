@@ -170,14 +170,19 @@ they write in the caller's identity what the caller may write directly
 ([decision 0020](decisions/0020-rights-from-profiles-and-rooms-operations-are-comfort.md), from
 0.6.0). The module's account `projects:system` creates, moves and deletes the rooms, groups,
 memberships and assignments and places and removes items in read rooms. It reads every type in the
-root room. It acts only inside hooks and inside the three operations that stay for people only
-(`removeStep`, `removeFolder`, `repairAccess`). A second account, `projects:clerk`, never grants:
+root room. It acts only inside hooks and inside three operations that first ask the caller for a
+right of its profiles (`removeStep`, `removeFolder`, `repairAccess`). A second account,
+`projects:clerk`, never grants:
 after an operation has checked the caller, it places documents and tasks into a project's room
 "General" or a step room (`fileItem`) and a step into the project room it moves to (`moveStep`),
 takes `Archived` or `OnHold` off an archived project (`reopenProject`, `resumeProject`), and
 freezes an archived project for good (`closeProject`), the things the kernel offers the caller no
-right for yet; the last three run only on a person's own request
-([decision 0009](decisions/0009-check-the-caller-first-then-act-as-the-module.md)). Agents get
+right for yet ([decision 0009](decisions/0009-check-the-caller-first-then-act-as-the-module.md)).
+No operation asks whether the caller is a person: each asks for a right of a profile (`freeze` on
+the project for `closeProject`, `delete` on the state type for `reopenProject` and
+`resumeProject`, read past the block of the archive, `delete` on the step or folder, `create` on
+the catalog of roles for `repairAccess`;
+[decision 0023](decisions/0023-profile-rights-instead-of-human-only-operations.md)). Agents get
 rights by assignment; the kernel keeps invited agents from granting.
 
 ## Attaching

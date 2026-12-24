@@ -6,7 +6,11 @@
 //! whole order, across the `order` calls of an operation and of the hooks inside it, and the
 //! stand-in is stricter still, keeping them for its whole life. Orders are logged and reads
 //! counted, so that a test can count the writes and reads of one call against the budget, and
-//! lifecycle sections are driven the way the kernel drives them (`more` and `state`).
+//! lifecycle sections are driven the way the kernel drives them (`more` and `state`). The rights
+//! that removeStep, removeFolder, closeProject and repairAccess ask for with `may` follow the
+//! module's profiles (manager through its group, admin by an unmasked assignment, the block of an
+//! archived project), so that an agent holding a profile's right and a person without it can be
+//! told apart.
 
 use super::*;
 use std::cell::RefCell;
@@ -186,8 +190,8 @@ struct State {
     rooms_cap: Option<usize>,
     /// Most objects one page of `room_children` holds, whatever the limit asked (the kernel: 500).
     objects_cap: Option<usize>,
-    /// Whether the caller holds `freeze` on the module's types (as `base:admin` does); no profile of
-    /// the module gives it to people.
+    /// Whether the caller holds `freeze` on every type (as `base:admin` does); the module's
+    /// profiles give it to the manager and administrators of projects on projects only.
     may_freeze: bool,
 }
 
@@ -375,6 +379,100 @@ impl Fake {
 
     fn put(&self, id: &str, o: Obj) {
         self.state.borrow_mut().objects.insert(id.into(), o);
+    }
+
+    /// The groups `account` belongs to, also through groups, the account itself first.
+    fn carriers(&self, account: &str) -> Vec<String> {
+        let mut out = vec![account.to_string()];
+        let mut i = 0;
+        while i < out.len() {
+            let c = out[i].clone();
+            if self.exists(&c) {
+                for m in self.refs(&c, "groupMemberships") {
+                    if !self.exists(&m) {
+                        continue;
+                    }
+                    for g in self.refs(&m, "group") {
+                        if !out.contains(&g) {
+                            out.push(g);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Whether one of `carriers` holds `profile` without a mask, in any room.
+    fn holds_profile(&self, carriers: &[String], profile: &str) -> bool {
+        carriers.iter().filter(|c| self.exists(c)).any(|c| {
+            self.refs(c, "assignments").iter().any(|a| {
+                self.exists(a)
+                    && self.obj(a).attrs.get("base:Assignment").is_some_and(|v| {
+                        v.get("profile") == Some(&json!(profile))
+                            && v.get("mask")
+                                .and_then(Value::as_str)
+                                .is_none_or(str::is_empty)
+                    })
+            })
+        })
+    }
+
+    /// The rights the profiles of `module.ts` give people for what the five operations that act
+    /// as a carrier ask the caller with `may`: `freeze` on a project (projects:manager through the
+    /// group `manager`, projects:admin; the block of an archived project does not name it),
+    /// `delete` on a step or folder (the same profiles; the block stops it for everyone taking
+    /// part) and `create@projects:RoleKind` in `projects/roles` (projects:admin only). In a project
+    /// built by hand, without groups, the caller `me` stands for its manager. `None` for every
+    /// other art: the stand-in answers it from its sets of refused objects.
+    fn profile_may(&self, account: &str, id: &str, art: &str) -> Option<bool> {
+        let (kind, ty) = match art.split_once('@') {
+            Some((k, t)) => (k, Some(t)),
+            None => (art, None),
+        };
+        let o = self.obj(id);
+        let carriers = self.carriers(account);
+        let admin = self.holds_profile(&carriers, access::PROFILE_ADMIN);
+        let manages = |project: &str| match self.find(project, "manager") {
+            Some(g) => carriers.contains(&g),
+            None => account == "me",
+        };
+        let blocked = |project: &str| {
+            let rooms: Vec<String> = self.refs(project, "room");
+            carriers.iter().filter(|c| self.exists(c)).any(|c| {
+                self.assignments(c)
+                    .iter()
+                    .any(|(prof, r)| prof == access::PROFILE_ARCHIVED && rooms.contains(r))
+            })
+        };
+        match kind {
+            "create" if ty == Some(ROLE_KIND) && id == "room-roles" => Some(admin),
+            "freeze" if o.has(PROJECT) => {
+                let base_admin = self.state.borrow().may_freeze;
+                let types_ok = base_admin || people_freeze(&o);
+                let open = std::iter::once(id.to_string())
+                    .chain(self.parts_of(id))
+                    .any(|x| self.obj(&x).has(NEEDS_REPAIR));
+                Some((base_admin || manages(id) || admin) && types_ok && !open)
+            }
+            "delete" if ty.is_none_or(|t| t == STEP || t == FOLDER) => {
+                let end = if o.has(STEP) {
+                    "stepProject"
+                } else if o.has(FOLDER) {
+                    "folderProject"
+                } else {
+                    return None;
+                };
+                let project = self.refs(id, end).first().cloned()?;
+                let refused = {
+                    let st = self.state.borrow();
+                    st.read_only.contains(id) || st.no_delete.contains(id)
+                };
+                Some((manages(&project) || admin) && !blocked(&project) && !refused)
+            }
+            _ => None,
+        }
     }
 
     /// A room below `parent`, with its parent link.
@@ -762,6 +860,19 @@ fn clerk_freezes(o: &Obj) -> bool {
             .all(|(t, _)| CLERK_FREEZES.contains(&t.as_str()))
 }
 
+/// The types projects:manager, projects:admin and the module's account `system` hold `freeze` on
+/// (their profiles in `module.ts`): the project and its state types, not `NeedsRepair`.
+const PEOPLE_FREEZE: [&str; 4] = [PROJECT, ON_HOLD, CANCELLED, ARCHIVED];
+
+/// As `clerk_freezes`, for the types of `PEOPLE_FREEZE`.
+fn people_freeze(o: &Obj) -> bool {
+    o.has(PROJECT)
+        && o.types
+            .iter()
+            .filter(|(_, implied)| !implied)
+            .all(|(t, _)| PEOPLE_FREEZE.contains(&t.as_str()))
+}
+
 fn obj(t: &str, room: &str, attrs: Value) -> Obj {
     let mut o = Obj {
         room: room.into(),
@@ -811,6 +922,27 @@ impl Handle<'_> {
                 json!({ "id": id, "op": op["op"], "who": CLERK }),
             ))
         }
+    }
+
+    /// Whether the handle holds `freeze` on every explicit type of `id` (the right only, not
+    /// whether work still to do holds it open): `system` as the profiles it assigns, the caller
+    /// through its profiles (`profile_may`) or as `base:admin`.
+    fn may_freeze_rights(&self, id: &str) -> bool {
+        let o = self.fake.obj(id);
+        if self.carrier {
+            return people_freeze(&o);
+        }
+        if self.fake.state.borrow().may_freeze {
+            return true;
+        }
+        let me = self.me();
+        let carriers = self.fake.carriers(&me);
+        let admin = self.fake.holds_profile(&carriers, access::PROFILE_ADMIN);
+        let manages = match self.fake.find(id, "manager") {
+            Some(g) => carriers.contains(&g),
+            None => me == "me",
+        };
+        people_freeze(&o) && (admin || manages)
     }
 
     fn carrier_only(&self, art: &str, id: &str) -> Result<(), String> {
@@ -1065,8 +1197,9 @@ impl Handle<'_> {
                 if !self.fake.exists(&id) {
                     return Err(not_found(&id));
                 }
-                // the clerk passed `clerk_may`; `system` holds no `freeze`, people only as `base:admin`
-                if !self.clerk && (self.carrier || !self.fake.state.borrow().may_freeze) {
+                // the clerk passed `clerk_may`; `system`, the manager and an administrator of
+                // projects hold `freeze` on the project and its state types, `base:admin` on all
+                if !self.clerk && !self.may_freeze_rights(&id) {
                     return Err(kernel_error(
                         "rights.denied",
                         json!({ "id": id, "art": "freeze" }),
@@ -1141,7 +1274,7 @@ impl Handle<'_> {
                 let may = if self.clerk {
                     clerk_freezes(&o)
                 } else {
-                    !self.carrier && self.fake.state.borrow().may_freeze
+                    self.may_freeze_rights(id)
                 };
                 let t = state::FREEZE_GUARDED.into_iter().find(|t| o.has(t))?;
                 may.then(|| {
@@ -1587,9 +1720,29 @@ impl Host for Handle<'_> {
         if !s.objects.contains_key(id) {
             return Ok(false);
         }
+        if self.carrier && art == "freeze" {
+            // as the kernel: the right on every explicit type, and no work still to do
+            let o = &s.objects[id];
+            let right = if self.clerk {
+                clerk_freezes(o)
+            } else {
+                people_freeze(o)
+            };
+            drop(s);
+            let open = std::iter::once(id.to_string())
+                .chain(self.fake.parts_of(id))
+                .any(|x| self.fake.obj(&x).has(NEEDS_REPAIR));
+            return Ok(right && !open);
+        }
         if self.carrier {
             return Ok(true);
         }
+        let me = self.me();
+        drop(s);
+        if let Some(answer) = self.fake.profile_may(&me, id, art) {
+            return Ok(answer);
+        }
+        let s = self.fake.state.borrow();
         let denied = match art.split('@').next().unwrap() {
             "write" => s.read_only.contains(id),
             "delete" => s.read_only.contains(id) || s.no_delete.contains(id),
@@ -2291,10 +2444,18 @@ fn remove_step_deletes_it_with_dependencies_and_rooms_and_keeps_what_lay_only_th
 }
 
 #[test]
-fn remove_step_needs_only_write_on_the_project() {
+fn remove_step_needs_delete_on_the_step() {
+    // write on the project alone is not enough: the right is `delete` on the step
     let f = Fake::new();
     f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
     f.state.borrow_mut().no_delete.insert("s1".into());
+    let e = dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap_err();
+    assert_eq!(
+        (error_id(&e), status(&e)),
+        ("projects.not_permitted".into(), 404)
+    );
+    assert!(f.exists("s1") && f.orders().is_empty());
+    f.state.borrow_mut().no_delete.clear();
     dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap();
     assert!(!f.exists("s1") && !f.exists("room-s1") && !f.exists("att-s1"));
 }
@@ -3352,10 +3513,10 @@ fn every_operation_that_writes_as_the_carrier_checks_the_caller_first() {
 // ---------- removing, rights, versions, status ----------
 
 #[test]
-fn remove_refused_without_write_on_the_project() {
+fn remove_refused_without_delete_on_the_step() {
     let f = Fake::new();
     f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    f.state.borrow_mut().read_only.insert("p".into());
+    f.state.borrow_mut().read_only.insert("s1".into());
     assert_eq!(
         error_id(&dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap_err()),
         "projects.not_permitted"
@@ -7690,17 +7851,15 @@ fn agent_with_manager_role_may_grant_access() {
     assert_eq!(f.members(&f.find(&s, LEAD).unwrap()), vec!["max"]);
     op(&f, "holdProject", json!({ "project": p })).unwrap();
     assert_eq!(f.refs(&p, "heldBy"), vec!["bot"], "who put it on hold");
-    // it takes OnHold off directly (resumeProject is for people only: in an archived project it
-    // ends the block through the clerk)
+    // it takes OnHold off directly, and resumes, archives and reopens through the operations as a
+    // person would: nothing asks whether the caller is a person
     f.caller().order(&detach(ON_HOLD, &p)).unwrap();
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    op(&f, "resumeProject", json!({ "project": p })).unwrap();
     op(&f, "archiveProject", json!({ "project": p })).unwrap();
     assert!(blocked(&f, &p));
-    // reopening is for people only; an administrator of projects reopens
-    f.state.borrow_mut().caller_as = None;
-    f.admin();
     op(&f, "reopenProject", json!({ "project": p })).unwrap();
     assert!(!blocked(&f, &p));
-    f.state.borrow_mut().caller_as = Some("bot".into());
     // and hands the project on to a person, in its own order
     op(&f, "handOverProject", json!({ "project": p, "to": "kim" })).unwrap();
     assert_eq!(f.members(&f.find(&p, "manager").unwrap()), vec!["kim"]);
@@ -8132,7 +8291,8 @@ fn remove_step_refuses_a_closed_project_in_every_call_before_it_writes() {
     let room = f.refs(&s, "room")[0].clone();
     f.put("doc1", obj(DOCUMENT, &room, json!({})));
     op(&f, "closeProject", json!({ "project": p })).unwrap();
-    f.admin();
+    // an administrator of projects who takes no part: the block stops everyone taking part
+    outside_admin(&f);
     let before = f.orders().len();
     let phases = [
         None,
@@ -8155,7 +8315,7 @@ fn remove_step_refuses_a_closed_project_in_every_call_before_it_writes() {
     // step (the block of the archive stops only those taking part)
     let f = Fake::new();
     let (_, parts) = closable(&f);
-    f.admin();
+    outside_admin(&f);
     until_done(&f, "removeStep", json!({ "id": parts[1] }), 0);
     assert!(!f.exists(&parts[1]) && !f.exists(&parts[2]));
 }
@@ -8261,10 +8421,24 @@ fn only_close_project_freezes_and_parts_never_alone() {
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.role_frozen");
     assert!(parts.iter().chain([&p, &role]).all(|x| !f.obj(x).frozen));
-    // the module's granting account holds no `freeze`
+    // the module's granting account holds `freeze` (it assigns the manager's profile), and the
+    // manager holds it for closeProject: neither freezes the project directly
     let e = caller
         .system()
         .unwrap()
+        .order(&json!([{ "op": "freeze", "id": p }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.use_operation");
+    f.state.borrow_mut().may_freeze = false;
+    let e = caller
+        .order(&json!([{ "op": "freeze", "id": p }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.use_operation");
+    assert!(!f.obj(&p).frozen);
+    // a member holds no `freeze`
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = f
+        .caller()
         .order(&json!([{ "op": "freeze", "id": p }]))
         .unwrap_err();
     assert_eq!(error_id(&e), "rights.denied");
@@ -8304,4 +8478,166 @@ fn hand_over_unlinks_a_deprecated_manager_of_someone_else_first_and_the_callers_
     let who = pos(&|o| o["reference"] == "projects:Party.who");
     assert!(kim < who && who < me, "{list}");
     assert!(f.refs(&p, "projectManager").is_empty());
+}
+
+// ---------- rights of profiles, for people and agents alike ----------
+
+/// A person `adm` who holds projects:admin and takes part in no project, acting as the caller.
+fn outside_admin(f: &Fake) {
+    person(f, "adm");
+    f.put(
+        "asg-adm",
+        obj(
+            "base:Assignment",
+            "room-projects",
+            json!({ "profile": "projects:admin" }),
+        ),
+    );
+    f.link("base:Assignment.holder", "asg-adm", "adm");
+    f.state.borrow_mut().caller_as = Some("adm".into());
+}
+
+/// An agent a person invited, holding a copy of that person's projects:admin (`mask` `read` for
+/// an agent invited read only), and acting as the caller from now on.
+fn invited_agent_with_admin(f: &Fake, id: &str, mask: Option<&str>) {
+    f.put(id, obj("base:AgentAccount", "room-root", json!({})));
+    let mut attrs = json!({ "profile": "projects:admin", "origin": "agentCopy" });
+    if let Some(m) = mask {
+        attrs["mask"] = json!(m);
+    }
+    let a = format!("asg-{id}");
+    f.put(&a, obj("base:Assignment", "room-projects", attrs));
+    f.link("base:Assignment.holder", &a, id);
+    f.state.borrow_mut().caller_as = Some(id.into());
+}
+
+#[test]
+fn close_project_for_whoever_holds_freeze_an_invited_agent_too() {
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    // a person without the right: refused before anything is written
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(
+        (error_id(&e), status(&e)),
+        ("projects.not_permitted".into(), 404)
+    );
+    // an agent invited read only holds the copy with the mask: no `freeze`
+    invited_agent_with_admin(&f, "reader", Some("read"));
+    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert!(freezes(&f).is_empty() && !f.obj(&p).frozen);
+    // an agent with a copy of projects:admin holds `freeze`: the clerk freezes the project
+    invited_agent_with_admin(&f, "agent", None);
+    let out = op(&f, "closeProject", json!({ "project": p })).unwrap();
+    assert_eq!(out["closed"], json!(true));
+    assert!(f.obj(&p).frozen);
+    assert_eq!(freezes(&f), vec![("clerk", p.clone())]);
+}
+
+#[test]
+fn the_manager_closes_an_archived_project_the_block_names_no_freeze() {
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    assert!(blocked(&f, &p));
+    let caller = f.caller();
+    assert!(
+        caller.may(&p, "freeze").unwrap(),
+        "the manager holds freeze"
+    );
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    assert_eq!(freezes(&f), vec![("clerk", p.clone())]);
+}
+
+#[test]
+fn reopen_and_resume_for_the_manager_or_an_admin_an_invited_agent_too() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    f.forget_writes();
+    // a person without the right
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    for name in ["resumeProject", "reopenProject"] {
+        let e = op(&f, name, json!({ "project": p })).unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{name}");
+    }
+    assert!(f.own_writes().is_empty());
+    // an agent with a copy of projects:admin: the clerk takes the types off
+    invited_agent_with_admin(&f, "agent", None);
+    op(&f, "resumeProject", json!({ "project": p })).unwrap();
+    assert_eq!(state_types(&f, &p), vec![ARCHIVED]);
+    op(&f, "reopenProject", json!({ "project": p })).unwrap();
+    assert!(state_types(&f, &p).is_empty());
+    assert!(!blocked(&f, &p));
+    assert!(
+        f.own_writes().iter().all(|(w, _)| *w == "clerk"),
+        "{:?}",
+        f.own_writes()
+    );
+}
+
+#[test]
+fn remove_step_and_folder_for_whoever_holds_delete_an_invited_agent_too() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    // a person without the right (a member)
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = op(&f, "removeStep", json!({ "id": s })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    let e = op(&f, "removeFolder", json!({ "id": costs })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert!(f.exists(&s) && f.exists(&costs));
+    // an agent invited read only
+    invited_agent_with_admin(&f, "reader", Some("read"));
+    let e = op(&f, "removeStep", json!({ "id": s })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    // an agent with a copy of projects:admin
+    invited_agent_with_admin(&f, "agent", None);
+    remove_in_calls(&f, "removeStep", &s);
+    assert!(!f.exists(&s));
+    op(&f, "removeFolder", json!({ "id": costs })).unwrap();
+    assert!(!f.exists(&costs));
+}
+
+#[test]
+fn the_block_of_an_archived_project_stops_removing_for_the_manager() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    let e = op(&f, "removeStep", json!({ "id": s })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    let e = op(&f, "removeFolder", json!({ "id": costs })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert!(f.exists(&s) && f.exists(&costs));
+}
+
+#[test]
+fn repair_access_for_whoever_holds_create_on_role_kinds_an_invited_agent_too() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    // a person without the right: the manager, a member
+    for who in [None, Some("ann")] {
+        f.state.borrow_mut().caller_as = who.map(String::from);
+        for params in [json!({ "project": p }), json!({})] {
+            let e = repair(&f, params).unwrap_err();
+            assert_eq!(error_id(&e), "projects.not_permitted", "{who:?}");
+        }
+    }
+    // an agent invited read only
+    invited_agent_with_admin(&f, "reader", Some("read"));
+    let e = repair(&f, json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    // an agent with a copy of projects:admin
+    invited_agent_with_admin(&f, "agent", None);
+    let out = repair(&f, json!({ "project": p })).unwrap();
+    assert_eq!(out["done"], json!(true));
+    assert_eq!(
+        out["created"],
+        json!(0),
+        "a project the hooks built needs nothing"
+    );
+    repair(&f, json!({})).unwrap();
 }
