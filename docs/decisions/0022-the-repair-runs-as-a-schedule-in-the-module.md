@@ -32,7 +32,10 @@ Three ways were open:
    never sends an order the kernel could refuse for rights: a refused order takes back the whole
    upgrade, and the kernel then holds the module (`module.upgrade_pending`) until a later sync
    succeeds. It asks `may` first, and a project the module's account does not reach (its room
-   hangs outside `projects`) is left out and listed (`failedItems`, `projects.out_of_reach`).
+   hangs outside `projects`) is left out and listed (`failedItems`, `projects.out_of_reach`);
+   the module's roles are created only where `may` allows it, else listed (`roles.missing`).
+   `may` answers for rights only: an order refused for another reason (a lock held, a hook of
+   another module) still takes back the upgrade; the operator's way out is in the operator guide.
 2. Every step of the conversion first looks whether it is done, so a run taken back or cut short
    and run again ends in the same state. `repairAccess` stays the way by hand and runs the same
    steps.

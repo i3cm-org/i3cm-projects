@@ -676,7 +676,8 @@ const MAX_NEW_MEMBERS: usize = 10;
 /// (roles `projects:manager` and `projects:member`) in the project room, for the caller who has
 /// just become the manager of the project it created; a manager named so replaces the default
 /// party. The kernel refuses the grants this makes for an invited agent (`grant.reserved`), as it
-/// refuses those of the hooks. On the end state the parties must fit (`checkParties`) and the
+/// refuses those of the hooks. The operation reads first, as the module's account, that the
+/// caller manages the new project (`projects.not_permitted` otherwise). On the end state the parties must fit (`checkParties`) and the
 /// manager rule of `checkPlan` holds. Returns `{project, room}`, the room read as the module's
 /// account.
 pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
@@ -760,8 +761,18 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
             );
         }
         // the caller manages the project it has just created, through a group its rights of this
-        // call do not hold yet: the module's account writes the parties
-        host.system()?.order(&Value::Array(ops))?;
+        // call do not hold yet: the module's account writes the parties, once it has read that
+        // the caller is the manager (the default party settleAccess gave it)
+        let sys = host.system()?;
+        if !access::manages(sys.as_ref(), &host.me(), &project)? {
+            return Err(error(
+                "projects.not_permitted",
+                "only the manager of the new project names its parties",
+                json!({ "project": project }),
+                "create the project first, then add the parties as its manager",
+            ));
+        }
+        sys.order(&Value::Array(ops))?;
     }
     let room = get_live(host.system()?.as_ref(), &project)?.and_then(|v| one_ref(&v, "room"));
     Ok(json!({ "project": project, "room": room }))

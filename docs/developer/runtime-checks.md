@@ -466,10 +466,11 @@ These need a kernel with transaction hooks.
 - C86. A change of a party gives P a new version (kind `part`), and `checkParties` runs once per
   order with P in `changed`; a party of P is read by everyone who reads P and written only by whom
   writes P or holds `projects:Party` rights at its room.
-- C87. Rights an after hook grants within an order count for the later operations of the same
-  order (the kernel keeps no cache): `planner` creates P and then, in the same order, a party in
-  P's project room (`sameRoomsAs: P`) → works. A refusal here is a fault of the kernel; report it
-  with the order.
+- C87. The kernel fixes the rights of a call when it starts: rights an after hook grants count
+  from the caller's next call. `planner` creates P and then, in the same order, a party in P's
+  project room (`sameRoomsAs: P`) → `rights.denied` (`create` on `projects:Party`), nothing
+  written; the same party in a later order → works. `createProject` naming members therefore
+  writes the parties as `system` (C99).
 - C88. `admin` changes the access of a tenant role a party has → `projects.role_in_use`; changes
   the label of `projects:member` → works, its access → `projects.module_role`; deletes a tenant role
   a party has → `projects.role_in_use`.
@@ -523,8 +524,8 @@ count as refused.
   `addDependency`, `holdProject`, `resumeProject`, `archiveProject`, `reopenProject`,
   `handOverProject` to `second` and back (as `second`) → the kernel log shows each order in the
   caller's identity, and only hooks (and the clerk in `reopenProject`) acting as module accounts.
-  `createProject`'s second order (the parties) goes through only because the rights the hook gave
-  `owner` count within the order (C87). `mem` calls each → refused, nothing written.
+  `createProject`'s second order (the parties) is written by `system`, after the operation read
+  that `owner` manages the new project (C87). `mem` calls each → refused, nothing written.
 - C100. Agents by assignment. `second` hands P over to `bot` → `bot` adds a step, names `outsider`
   as member by a plain order and by `createProject` (with `projects:planner`), puts P on hold
   (`heldBy` is `bot`), takes OnHold off by a plain order, archives it, and hands it back to
@@ -559,8 +560,9 @@ count as refused.
 - C104. Handing over in one order. `owner` links `second` at `who` of P's manager party by a plain
   order → `second` manages P, `owner` no longer, one order; the kernel takes the second `who`
   within the order (cardinality counted at its end). `owner` unlinking itself first and then linking
-  `second` → `rights.denied` (`owner` lost write on the party with its membership); else it goes
-  through (empty manager group). `owner` handing over
+  `second` in the same order → works as well: the kernel fixes `owner`'s rights when the call
+  starts, so `owner` keeps write on the party until the order ends (C87); record it if the kernel
+  refuses. `owner` handing over
   an archived P → `projects.not_permitted` from the operation (no write, the block); by plain order
   `rights.denied`; `padmin` → works.
 
@@ -694,8 +696,9 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   the clerk on the `@noFreeze` type `projects:NeedsRepair` brings no warning (checked with
   0.13.0-alpha.1; record whether the kernel's own check at sync warns), nor does the schedule
   `repairQueue`. The warning
-  `operation.grants_without_human` is expected for 0.5.0 and gone from 0.6.0 (see
-  [building.md](building.md)). The 0.4.0
+  `operation.grants_without_human` is expected for 0.5.0 and in 0.6.0 for the six operations that
+  act as `system` (`createProject`, `removeStep`, `removeFolder`, `repairAccess`, `retryRepair`,
+  `settleFinding`; see [building.md](building.md)). The 0.4.0
   package is refused by the kernel with `module.conditions_unsupported`. No right in
   `i3cm/module.ts` carries `when`.
 - C58. Pages per level, zoom as a personal setting, type icons and colours from the kernel's

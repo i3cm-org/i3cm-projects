@@ -482,7 +482,10 @@ lifecycle event is older than 0.5.0. Before each write it asks `may` (`create@pr
 or `write@` for a project put back into the queue): a refused order would take back the whole
 upgrade and the kernel would hold the module (`module.upgrade_pending`), so a project the module's
 account does not reach, its room hung outside `projects`, is left out and listed in `failedItems`
-with `projects.out_of_reach`. A project that carries `NeedsRepair` already keeps it; one the
+with `projects.out_of_reach`. The module's roles it creates only where `may` allows it; the answer
+`roles` (`{created, missing, outside}`) names the keys still missing and those whose role lies
+outside `projects/roles`. `may` answers for rights only: an order refused for another reason (a
+lock held, a hook of another module) still takes the upgrade back. A project that carries `NeedsRepair` already keeps it; one the
 queue gave up on (`failures` at the limit, or a `findingState`) goes back into the queue, its
 `failures`, `findingState` and `attemptAt` cleared and counted in `requeued`, since the new version
 may mend the cause.

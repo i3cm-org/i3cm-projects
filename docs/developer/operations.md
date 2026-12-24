@@ -77,8 +77,8 @@ caller its manager (a default party, [hooks.md](hooks.md#parties)). The kernel f
 of a call when it starts: the manager's group the hook gives the caller acts only from the
 caller's next call, so a party the caller wrote in the same call would be refused
 (`rights.denied`, `create` on `projects:Party`). The module's account therefore writes the parties
-for another manager and for members in the project room, for the caller who has just become the
-manager of the project it created; the kernel refuses the memberships this makes for an invited
+for another manager and for members in the project room, after reading as the module's account
+that the caller manages the project it created (`projects.not_permitted` otherwise); the kernel refuses the memberships this makes for an invited
 agent (`grant.reserved`), as for the hooks. On the end state of the order, the manager rule in `checkPlan`
 refuses a project that does not name the caller or one of its groups as manager, unless the
 caller holds `projects:admin` at the project, and `checkParties` checks the parties
@@ -168,7 +168,7 @@ rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked
 
 | Operation | Parameters | Needs | Does | Returns |
 |---|---|---|---|---|
-| `createProject` | `name`; optional `projectManager` (an ID; missing: the caller), `projectMembers` (an ID or a list of at most 10), `leadMayHandOver` (a boolean) | the right to create a project in `projects`; the caller or one of its groups as manager, or `projects:admin` | creates the project in `projects`; in the same order the hook `settleAccess` creates its rooms, groups and assignments, moves the project into its project room and makes the caller its manager; a different manager and the members become parties (roles `projects:manager`, `projects:member`) in the project room | `project`, `room` |
+| `createProject` | `name`; optional `projectManager` (an ID; missing: the caller), `projectMembers` (an ID or a list of at most 10), `leadMayHandOver` (a boolean) | the right to create a project in `projects`; the caller or one of its groups as manager, or `projects:admin` | creates the project in `projects`; in the same order the hook `settleAccess` creates its rooms, groups and assignments, moves the project into its project room and makes the caller its manager; a different manager and the members become parties (roles `projects:manager`, `projects:member`) in the project room | `project`, `room` (always given: read as the module's account) |
 | `addStep` | `project`, `name`, `start`, `finish`; optional `status` (default `planned`), `milestone`, `stepLead` | write on the project | creates the step in the project room and links it to the project; in the same order `settleAccess` creates its step room, read room, group and assignments | `step`, `room` |
 | `addDependency` | `predecessor`, `successor`; optional `kind` (default `finish_start`), `lag` (default 0) | write on the successor's project | checks same project, duplicates, cycles and dates, then creates the dependency in the project room | `dependency` |
 | `moveStep` | `step`, `project` (the project it moves to) | write on both projects; neither archived | moves the step with its step room and read room to the other project, see [below](#movestep); refused with `projects.group_missing` while that project lacks its group `participants` | `step`, `project`, `room` |

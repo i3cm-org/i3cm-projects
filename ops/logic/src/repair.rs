@@ -1820,12 +1820,15 @@ const UPGRADE_LOOKS: usize = 200;
 /// still in the form of an earlier build is listed in `closedUnconverted` (at most 50): neither the
 /// conversion nor a finding can reach it. Answers `{"more": true, "state": {...}}` between
 /// sections and at the end `{projects, queued, alreadyQueued, closed, closedUnconverted,
-/// closedUnconvertedCount, failed, failedItems}`; a project it cannot read is left out and listed in `failedItems`, and so is
-/// one the module's account may not attach `NeedsRepair` to (`projects.out_of_reach`: its room
-/// hangs outside `projects`), asked with `may` before anything is written. The hook never sends
-/// an order the kernel could refuse for rights: a refused order takes back the whole upgrade, and
-/// the kernel then holds the module (`module.upgrade_pending`). Run again from the start, it ends
-/// in the same state.
+/// closedUnconvertedCount, failed, failedItems, roles}`; a project it cannot read is left out and
+/// listed in `failedItems`, and so is one the module's account may not attach `NeedsRepair` to
+/// (`projects.out_of_reach`: its room hangs outside `projects`), asked with `may` before anything
+/// is written; the module's roles are created only where `may` allows it (`roles`: created,
+/// missing, outside `projects/roles`). The hook sends no order the kernel could refuse for
+/// rights: a refused order takes back the whole upgrade, and the kernel then holds the module
+/// (`module.upgrade_pending`). `may` answers for rights only; an order refused for another reason
+/// (a lock held, a hook of another module) still holds it. Run again from the start, it ends in
+/// the same state.
 pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // a lifecycle hook runs as the module's carrier already
     let boxed;
@@ -1841,10 +1844,12 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
     } else {
         REASON_UPGRADE
     };
-    // the module's roles first, once: every later section finds them
-    if state.is_null() {
-        parties::ensure_roles(sys)?;
-    }
+    // the module's roles first, once: every later section finds them; reported, never refused
+    let roles = if state.is_null() {
+        parties::ensure_roles_reported(sys)?
+    } else {
+        state["roles"].clone()
+    };
     let count = |k: &str| state[k].as_u64().unwrap_or(0);
     let mut unconverted_count = count("closedUnconvertedCount");
     let mut requeued = count("requeued");
@@ -1868,6 +1873,7 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
                 "after": after, "projects": projects, "queued": queued, "alreadyQueued": already,
                 "closed": closed, "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "requeued": requeued, "failed": failed,
                 "failedItems": failed_items,
+                "roles": roles,
             } }));
         }
         looks += 1;
@@ -1928,6 +1934,7 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
     Ok(json!({
         "projects": projects, "queued": queued, "alreadyQueued": already, "closed": closed,
         "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "requeued": requeued, "failed": failed, "failedItems": failed_items,
+        "roles": roles,
     }))
 }
 

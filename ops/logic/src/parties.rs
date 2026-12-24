@@ -110,6 +110,41 @@ pub(crate) fn ensure_roles(sys: &dyn Host) -> Result<usize, String> {
     Ok(n)
 }
 
+/// The module's roles for the upgrade, which must never send an order the kernel could refuse:
+/// creates the missing ones only where the module's account may create roles in `projects/roles`
+/// (`may`), else leaves them out. Answers `{created, missing, outside}`: the keys still missing,
+/// and the keys whose role lies outside `projects/roles` (found and used all the same; a key is
+/// unique in the tenant, so the module cannot put a second one there).
+pub(crate) fn ensure_roles_reported(sys: &dyn Host) -> Result<Value, String> {
+    let room = crate::module_room(sys, ROOM_ROLES)?;
+    let (mut missing, mut outside) = (vec![], vec![]);
+    for (key, ..) in MODULE_ROLES {
+        match find_role(sys, key)? {
+            None => missing.push(key),
+            Some(id) => {
+                let inside = room.as_ref().is_some_and(|r| {
+                    crate::get_live(sys, &id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|v| crate::rooms_of(&v).contains(r))
+                });
+                if !inside {
+                    outside.push(key);
+                }
+            }
+        }
+    }
+    let may = match &room {
+        Some(r) => sys.may(r, &format!("create@{ROLE_KIND}"))?,
+        None => false,
+    };
+    if missing.is_empty() || !may {
+        return Ok(json!({ "created": 0, "missing": missing, "outside": outside }));
+    }
+    let created = ensure_roles(sys)?;
+    Ok(json!({ "created": created, "missing": [], "outside": outside }))
+}
+
 /// The module's role `key`, created with the others if the catalog lacks it.
 pub(crate) fn module_role(sys: &dyn Host, key: &str) -> Result<String, String> {
     if let Some(r) = find_role(sys, key)? {
@@ -866,13 +901,12 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
     }
     let role = known_role(sys, KEY_MANAGER)?;
     let mut ops = vec![];
-    // The caller writes as the manager it is until the old `who` goes: that ends its membership
-    // of the group `manager`, and with it its rights at the project, at once. So the new `who` is
-    // linked last, and `settleAccess` ends the old one as the module's account once it has checked
-    // that the caller may name the manager (a party names one `who`; linking another replaces it).
-    // The deprecated `projectManager`: entries that name someone else go before the new `who` is
-    // linked, while the caller still writes as manager; an entry naming the caller goes last, as
-    // the caller may manage through it until then.
+    // The kernel fixes the caller's rights when the call starts: it writes as the manager it was
+    // until the call ends, also after its own `who` goes. The order keeps the new `who` last all
+    // the same, and `settleAccess` ends the old one as the module's account once it has checked
+    // that the caller may name the manager (a party names one `who`; linking another replaces
+    // it). The deprecated `projectManager`: entries that name someone else go before the new
+    // `who` is linked; an entry naming the caller goes last.
     let me = host.me();
     let (mine, others): (Vec<String>, Vec<String>) = all_ends(sys, project, "projectManager")?
         .into_iter()

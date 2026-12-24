@@ -154,6 +154,8 @@ impl Obj {
 
 #[derive(Default)]
 struct State {
+    /// Whether the module's account may not create roles in `projects/roles` (`may` says false).
+    roles_closed: bool,
     objects: BTreeMap<String, Obj>,
     next: u32,
     /// Objects the caller may not write (nor delete).
@@ -286,7 +288,9 @@ struct Handle<'a> {
     clerk: bool,
     /// Projects this handle created as the caller, within one operation call. As the kernel: the
     /// caller's rights are fixed when the call starts, so rights the hooks grant on such a project
-    /// (the manager's group) act only in a later call.
+    /// (the manager's group) act only in a later call. The stand-in models that snapshot only for
+    /// creating a party of such a project; rights the caller loses within a call (unlinking itself)
+    /// it does not model.
     made: std::cell::RefCell<BTreeSet<String>>,
 }
 
@@ -1901,6 +1905,9 @@ impl Host for Handle<'_> {
             drop(s);
             if art.ends_with(&format!("@{NEEDS_REPAIR}")) {
                 return Ok(self.fake.system_reaches(id));
+            }
+            if art == format!("create@{ROLE_KIND}") && self.fake.state.borrow().roles_closed {
+                return Ok(false);
             }
             return Ok(true);
         }
@@ -4826,6 +4833,46 @@ fn the_upgrade_leaves_out_a_project_out_of_reach_and_never_holds_the_module() {
     );
     assert!(!f.obj("a").has(NEEDS_REPAIR));
     assert!(f.obj("q").has(NEEDS_REPAIR), "the others are queued");
+}
+
+#[test]
+fn the_upgrade_reports_roles_it_may_not_create_and_goes_on() {
+    let f = Fake::new();
+    stock_040(&f);
+    // the catalog lacks the module's roles, and the module's account may not create them
+    let roles: Vec<String> = f
+        .state
+        .borrow()
+        .objects
+        .iter()
+        .filter(|(_, o)| o.has(ROLE_KIND))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for r in &roles {
+        f.state.borrow_mut().objects.remove(r);
+    }
+    f.state.borrow_mut().roles_closed = true;
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    let out = dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    assert_eq!(out["roles"]["created"], json!(0), "{out}");
+    assert_eq!(
+        out["roles"]["missing"],
+        json!([
+            "projects:manager",
+            "projects:member",
+            "projects:contributor"
+        ])
+    );
+    assert!(
+        f.obj("q").has(NEEDS_REPAIR),
+        "the projects are queued all the same"
+    );
+    // allowed again: the next upgrade creates them
+    f.state.borrow_mut().roles_closed = false;
+    let out = dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    assert_eq!(out["roles"]["created"], json!(3));
+    assert_eq!(out["roles"]["missing"], json!([]));
+    assert_eq!(out["roles"]["outside"], json!([]));
 }
 
 fn stock_040(f: &Fake) {

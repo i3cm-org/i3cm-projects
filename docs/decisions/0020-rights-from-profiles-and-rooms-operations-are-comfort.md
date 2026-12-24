@@ -107,7 +107,9 @@ operation's.
 - The manager no longer hands over an archived project; an administrator of projects does, whom the
   block does not stop. A call of `resumeProject` or `reopenProject` with nothing to change answers
   `changed: false` before any check.
-- `operation.grants_without_human` no longer appears for the module.
+- `operation.grants_without_human` no longer appeared for the module then; from 0.6.0 it appears
+  again for the operations that act as `system` ([0023](0023-profile-rights-instead-of-human-only-operations.md)),
+  `createProject` among them (see the addendum).
 - Open: a kernel check on placing into module rooms would turn `fileItem` and `moveStep` into rules;
   the kernel's deletion concept would let `removeStep` and `removeFolder` go.
 - **Confirmed only after C99 to C104.** The unit tests run against a stand-in of the kernel that
@@ -126,3 +128,14 @@ is a person any more. `removeStep` and `removeFolder` ask for `delete` on the st
 `reopenProject` and `resumeProject` for `delete` on `Archived` and `OnHold` (the manager or
 `projects:admin`, read past the block), `closeProject` for `freeze` on the project. The open
 question on ending a block directly stays open.
+
+## Addendum: rights granted within a call
+
+This decision assumed that rights a hook grants count within the same order, so that
+`createProject` could write the parties it names as the caller, once the hook had made the caller
+the manager. The kernel does not do that: it fixes the rights of a call when it starts, and a party
+the caller writes in the same call is refused (`rights.denied`, `create` on `projects:Party`).
+`createProject` therefore reads, as the module's account, that the caller manages the new project
+and writes the parties as `system`; the kernel refuses the memberships this makes for an invited
+agent (`grant.reserved`), as it does for the hooks. The same snapshot means a caller keeps its
+rights until the call ends after it unlinks itself (runtime checks C87, C99, C104).

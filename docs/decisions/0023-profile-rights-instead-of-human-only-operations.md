@@ -102,6 +102,9 @@ operation asks for a right.
 - A part of another module (`@partOf`) at a project or a step is frozen with it. `guardFreeze`
   sees only the module's own types, so it neither refuses nor checks such a part; what keeps a
   part from being frozen on its own is the other module's rights, not this module.
+- The unit tests model the kernel's snapshot of a caller's rights (fixed when a call starts) only
+  for a party of a project the caller created in the same call; that a caller keeps its rights
+  after unlinking itself within a call they do not model (runtime checks C87, C104).
 - Still open, as in 0020: an invited agent holding a copy of `projects:admin` can take `Archived`
   off directly, and `settleAccess` then ends the block; the kernel checks `grant.reserved` only when
   something is created, not when a block ends. Whether it should is a question to the kernel.

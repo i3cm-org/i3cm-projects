@@ -107,7 +107,16 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
   `closedUnconvertedCount` (all of them) and `closedUnconverted` (the first 50 IDs), and
   `failedItems`: a project whose room hangs outside `projects` is listed there with
   `projects.out_of_reach` and left out, so that the upgrade never holds the module; hang its room
-  back below `projects` and have an administrator of projects run `repairAccess` for it.
+  back below `projects` and have an administrator of projects run `repairAccess` for it. `roles`
+  names module roles the upgrade could not create (`missing`) or found outside `projects/roles`
+  (`outside`).
+- **When the module answers `module.upgrade_pending` after an upgrade.** The kernel holds a module
+  whose sync failed, for that tenant, until a later sync succeeds (the kernel's operator guide,
+  "When a sync fails"). Read the server log for `module sync failed`: it names the tenant, the
+  error and its `params` (for example `rights.denied` with the `op` and `type`). Mend the cause
+  (for an object out of reach: hang its room back below `projects`), then repeat the sync with
+  `POST /v1/operator/modules/sync`, or restart the server; the upgrade runs again from the start
+  and ends in the same state. Reads go on meanwhile.
 
 What the conversion and the reconciliation do, project by project (each step finds what is done,
 so a run taken back or cut short and run again ends in the same state):
