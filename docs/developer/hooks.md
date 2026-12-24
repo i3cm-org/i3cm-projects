@@ -524,9 +524,11 @@ anything is written: a request of a person runs nothing here. (A tenant administ
 right through `base:admin`; such a call acts in that administrator's identity, and every write is
 checked as usual.)
 
-`checkPlan` checks the rooms of a project (`check_project_rooms`) only when someone other than the
-module's account changed it, or the project is new: the repair writes to projects whose rooms
-drifted, and must not fail on what it is there to set right.
+`checkPlan` leaves out the rooms of a project (`check_project_rooms`) only for a project under
+repair that the module's account alone changed: `NeedsRepair` attached or taken off in the order,
+or carried by the project. The repair writes to projects whose rooms drifted, and must not fail on
+what it is there to set right. Every other write is checked, also the module account's in
+`removeStep`, `removeFolder` or a hook, and a new project always.
 
 The conversion of a project of an earlier build runs first, at the start of every repair (queue
 and `repairAccess`), each step a unit that first looks whether it is done: (1) a removal begun:

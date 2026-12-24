@@ -8651,22 +8651,48 @@ fn check_plan_lets_the_module_account_repair_a_project_whose_room_drifted() {
     f.project(&[]);
     f.put("room-dms", room_obj("room-root"));
     relink(&f, "p", "projects:Project.room", "room-dms");
-    let only_module = |kinds: Value, attached: Value| {
+    let by_module = |kinds: Value, attached: Value, detached: Value| {
         json!({ "phase": "transaction", "type": PROJECT, "changed": [{ "id": "p", "kinds": kinds,
-            "attached": attached, "deleted": false, "by": [CARRIER] }], "page": 0, "pages": 1 })
+            "attached": attached, "detached": detached, "deleted": false, "by": [CARRIER] }],
+            "page": 0, "pages": 1 })
     };
-    // NeedsRepair attached, its attempt marked, the conversion: by the module's account alone
-    check(&f, &only_module(json!(["attach"]), json!([NEEDS_REPAIR]))).unwrap();
-    check(&f, &only_module(json!(["update"]), json!([]))).unwrap();
+    // without repair: a write of the module's account is checked like any other
+    let e = check(&f, &by_module(json!(["update"]), json!([]), json!([]))).unwrap_err();
+    assert_eq!(error_id(&e), "projects.foreign_room");
+    // NeedsRepair attached in the order, or taken off in it
     check(
         &f,
-        &only_module(json!(["attach", "update", "link"]), json!([ARCHIVED])),
+        &by_module(json!(["attach"]), json!([NEEDS_REPAIR]), json!([])),
+    )
+    .unwrap();
+    check(
+        &f,
+        &by_module(json!(["detach"]), json!([]), json!([NEEDS_REPAIR])),
+    )
+    .unwrap();
+    // a project carrying NeedsRepair: marks, counts and the conversion pass
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("p")
+        .unwrap()
+        .types
+        .push((NEEDS_REPAIR.into(), false));
+    f.set("p", NEEDS_REPAIR, "repairReason", json!("upgrade"));
+    check(&f, &by_module(json!(["update"]), json!([]), json!([]))).unwrap();
+    check(
+        &f,
+        &by_module(
+            json!(["attach", "update", "link"]),
+            json!([ARCHIVED]),
+            json!([]),
+        ),
     )
     .unwrap();
     // anyone else's change, or a new project, is still checked
     let e = check(&f, &tx(PROJECT, "p", &["update"])).unwrap_err();
     assert_eq!(error_id(&e), "projects.foreign_room");
-    let e = check(&f, &only_module(json!(["create"]), json!([]))).unwrap_err();
+    let e = check(&f, &by_module(json!(["create"]), json!([]), json!([]))).unwrap_err();
     assert_eq!(error_id(&e), "projects.foreign_room");
 }
 

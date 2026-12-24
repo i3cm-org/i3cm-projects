@@ -37,8 +37,9 @@ Three ways were open:
    150 s counts the attempt as failed (`failures`, `lastError`) and marks the next one. A project
    or step left out counts the same way, with its error. The count is an order of its own that
    writes only `NeedsRepair`; the finding at the limit follows in runs of its own, so a finding
-   that cannot be written does not take the count back. The module's own writes to a project are
-   not stopped by the room check of `checkPlan`: the repair must not fail on what it repairs.
+   that cannot be written does not take the count back. The module's own writes to a project under
+   repair (`NeedsRepair` attached, taken off or carried) are not stopped by the room check of
+   `checkPlan`: the repair must not fail on what it repairs. Its other writes stay checked.
 4. After 5 failures in a row the queue leaves the project to people: it keeps `NeedsRepair`, and
    its finding names the point. A finding is the project's part `tasks:Task` with the role
    `projects:admin`, one line per point, at most one per project; the module takes its points

@@ -1531,6 +1531,7 @@ struct Changed {
     id: String,
     kinds: Vec<String>,
     attached: Vec<String>,
+    detached: Vec<String>,
     deleted: bool,
     by: Vec<String>,
 }
@@ -1572,6 +1573,7 @@ fn changed(params: &Value) -> Result<Vec<Changed>, String> {
                     .to_string(),
                 kinds: strings(&c["kinds"]),
                 attached: strings(&c["attached"]),
+                detached: strings(&c["detached"]),
                 deleted: c["deleted"].as_bool() == Some(true),
                 by: strings(&c["by"]),
             })
@@ -1588,8 +1590,9 @@ fn changed(params: &Value) -> Result<Vec<Changed>, String> {
 ///
 /// - A project: when created, the manager rule for every account that wrote it other than the
 ///   module's own; a new project for which the kernel names no account is refused. Then its rooms
-///   (`check_project_rooms`), unless only the module's own account changed an existing project:
-///   the repair writes to projects whose rooms drifted, and must not fail on what it repairs.
+///   (`check_project_rooms`), unless only the module's own account changed an existing project
+///   under repair (`NeedsRepair` attached, taken off in the order, or carried): the repair writes
+///   to projects whose rooms drifted, and must not fail on what it repairs.
 /// - A step: its schedule rules with every dependency on either side, also when only a part of it
 ///   (a dependency) changed; when created, linked or unlinked, its rooms (`check_step_rooms`).
 /// - A dependency: when created, its room; two different steps, no second dependency between them,
@@ -1615,9 +1618,19 @@ pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                         access::check_manager_rule(sys, account, &c.id)?;
                     }
                 }
-                // the module's account alone wrote it (a repair marking, converting or reconciling
-                // it): the rooms are what the repair is there to set right, so they do not stop it
-                if c.new_as(PROJECT) || c.by.is_empty() || c.by.iter().any(|a| *a != own) {
+                // the module's account alone wrote a project under repair (NeedsRepair attached,
+                // taken off in this order, or carried): the rooms are what the repair is there to
+                // set right, so they do not stop it. Any other write is checked
+                let only_module = !c.by.is_empty() && c.by.iter().all(|a| *a == own);
+                let repairing = only_module
+                    && !c.new_as(PROJECT)
+                    && (c
+                        .attached
+                        .iter()
+                        .chain(&c.detached)
+                        .any(|t| t == NEEDS_REPAIR)
+                        || get_live(sys, &c.id)?.is_some_and(|v| carries(&v, NEEDS_REPAIR)));
+                if !repairing {
                     check_project_rooms(sys, &c.id)?;
                 }
             }
