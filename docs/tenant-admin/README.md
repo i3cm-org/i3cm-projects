@@ -106,22 +106,32 @@ should name a new one
 on the project, even for the lead of its successor.
 
 `system` belongs to the module's own account and is assigned by activation. It creates, moves and
-deletes the rooms, keeps the groups and assignments, places items in the rooms, hangs the room of
-an archived project below `projects/archive`, and attaches and takes off the state types in the
-operations that change a project's state. It reads every type in the root room, so that it sees
-every part of an item before placing it. It holds every right of the profiles it assigns,
-including create and write on documents, tasks and deadlines in the project rooms, because the
-kernel lets an account assign only rights it holds itself; it uses them only to place items, never
-to create or write tasks or documents. It is not subject to the block of the archive.
+deletes the rooms, keeps the groups and assignments, places items in the read rooms and hangs the
+room of an archived project below `projects/archive`, in the module's hooks. It reads every type
+in the root room, so that it sees every part of an item before placing it. It holds every right of
+the profiles it assigns, including create and write on documents, tasks and deadlines in the
+project rooms, because the kernel lets an account assign only rights it holds itself; it uses them
+only to place items, never to create or write tasks or documents. It is not subject to the block
+of the archive.
 
-The operations that make or end memberships, assignments or the block through the module's account
-(`createProject`, `addStep`, `moveStep`, `removeStep`, `archiveProject`, `reopenProject`,
-`repairAccess`) run only on a person's own request; agents and drones cannot create projects or
-steps through these operations. This closes only the operations. A plain order that creates a
-project or links a member still sets off the module's hook, which grants as the module's account;
-the kernel refuses that only for invited agents. A drone or a module's agent account that holds
-`planner` can still create a project by a plain order, so assign `planner` only to people
-([decision 0013](../decisions/0013-granting-operations-only-on-a-persons-request.md)).
+`clerk` (from 0.6.0) belongs to the module's second account, also assigned by activation. It never
+grants and creates nothing. The operations use it, after checking the caller, to place documents
+and tasks into a project's room "General" or a step room (`fileItem`), a step into the project
+room it moves to (`moveStep`), and to take `Archived` or `OnHold` off an archived project, whose
+block stops its manager (`reopenProject`, `resumeProject`).
+
+From 0.6.0 rights come from these profiles and rooms alone: whoever holds the right writes
+directly, and the operations write in the caller's identity what the caller may write directly
+([decision 0020](../decisions/0020-rights-from-profiles-and-rooms-operations-are-comfort.md)).
+Agents get rights by assignment: an agent account you make and name, for example, as a project's
+manager works like a person in that role, and an agent account that holds `planner` creates
+projects. Assign `planner` and `admin` to agent accounts as deliberately as to people. Only
+`removeStep`, `removeFolder`, `repairAccess`, `reopenProject` and `resumeProject` still run only on
+a person's own request. The kernel keeps agents a person invited from granting: they fail at every
+order that would create an assignment or membership (creating projects and steps, naming someone
+in a role with access, archiving), whatever rights were copied to them. An invited agent of a
+holder of `projects:admin` can still take `Archived` off a project by a plain order, which ends the
+block; invite agents of such holders in mode `read` where that matters.
 
 ## Rooms
 

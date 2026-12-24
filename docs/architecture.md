@@ -28,7 +28,7 @@ flowchart TB
 | Part | Where | What it does |
 |---|---|---|
 | Types | `i3cm/types/projects.ts` | `projects:Project`, `projects:Step`, `projects:Dependency` with their references, and the types attached to a project for its state (`OnHold`, `Cancelled`, `Archived`) and for work still to do (`NeedsRepair`); see [developer/types.md](developer/types.md) |
-| Manifest | `i3cm/module.ts` | the rooms `projects`, `projects/archive` and `projects/attached`, the profiles, the module's account `projects:system`, the operations, the hooks and the named filters |
+| Manifest | `i3cm/module.ts` | the rooms `projects`, `projects/archive`, `projects/attached`, `projects/roles` and `projects/folders`, the profiles, the module's accounts `projects:system` and `projects:clerk`, the operations, the hooks and the named filters |
 | Views | `i3cm/aspects/projects.ts` | the views *Projects*, *My steps* and *Milestones* |
 | Texts | `i3cm/i18n/{de,en}.ftl` | German and English texts of the views, the chart and its messages |
 | Templates | `i3cm/ui/projects.html` | snippets of the views and the tool page *Gantt* |
@@ -164,15 +164,21 @@ The cursor also carries a mark of the step being removed: a call with the cursor
 `version.changed` when someone changed the step since the previous call.
 **Built.**
 
-The module's account `projects:system` creates, moves and deletes the rooms, groups, memberships
-and assignments and places and removes items. It reads every type in the root room, so that it
-sees every part of an item before placing it. It acts only inside operations that have checked the
-caller first, and inside hooks
-([decision 0009](decisions/0009-check-the-caller-first-then-act-as-the-module.md)). The operations
-that make or end memberships, assignments or the block through it run only on a person's own
-request; agents and drones cannot call them. A plain order still sets off the granting hooks, so
-this does not keep every agent from creating a project
-([decision 0013](decisions/0013-granting-operations-only-on-a-persons-request.md)).
+Rights come from the profiles and rooms: whoever holds the right writes directly, a person or an
+agent alike, and the hooks hold the module's rules for every writer. The operations are comfort:
+they write in the caller's identity what the caller may write directly
+([decision 0020](decisions/0020-rights-from-profiles-and-rooms-operations-are-comfort.md), from
+0.6.0). The module's account `projects:system` creates, moves and deletes the rooms, groups,
+memberships and assignments and places and removes items in read rooms. It reads every type in the
+root room. It acts only inside hooks and inside the three operations that stay for people only
+(`removeStep`, `removeFolder`, `repairAccess`). A second account, `projects:clerk`, never grants:
+after an operation has checked the caller, it places documents and tasks into a project's room
+"General" or a step room (`fileItem`) and a step into the project room it moves to (`moveStep`),
+and takes `Archived` or `OnHold` off an archived project (`reopenProject`, `resumeProject`), the
+things the kernel offers the caller no right for yet; the last two run only on a person's own
+request
+([decision 0009](decisions/0009-check-the-caller-first-then-act-as-the-module.md)). Agents get
+rights by assignment; the kernel keeps invited agents from granting.
 
 ## Attaching
 
@@ -202,7 +208,7 @@ with `Archived` attached is closed and kept: its room lies below `projects/archi
 Archiving is attaching `Archived` (`archiveProject`, or directly by the manager). The hook
 `settleAccess` then hangs the room below `projects/archive` and assigns the block; a placement rule
 cannot do it, because a rule triggers only on an attribute or a data end of its own type, not on a
-type attached to the object. `reopenProject` takes `Archived` off as the module's account, for a
+type attached to the object. `reopenProject` takes `Archived` off as the clerk, for a
 member of the project's group `manager` or a holder of `projects:admin` at the project (an unmasked
 assignment at the project's room or a room above it); the block ends and the room hangs below
 `projects` again. A cancelled project is not blocked: it stays readable and writable until it is

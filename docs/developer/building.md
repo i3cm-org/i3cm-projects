@@ -80,11 +80,14 @@ I3CM_BASE=<base> node --import ./ui-tests/setup.mjs --test ui-tests/*.test.mjs
 profile carries a condition or a minus right; the profiles the module assigns name no room and
 carry `assign: "data"`, the others name a room; the module's account holds every right of each
 profile it assigns; only the module's account deletes projects and steps; no user profile places or
-removes; only the profile `archived` blocks; rights name only the module's rooms or the root, and
-`includes` name the module's profiles with their namespace (`projects:directory`); every
-hook-only operation has a hook, and no other operation is called by one; exactly the operations
-that grant through the module's account are `humanOnly` (`repairAccess` among them); placement
-rules have unique names and aim at the module's rooms or at room ends.
+removes, and the clerk places only documents, renditions, tasks, deadlines and steps; only the
+profile `archived` blocks; rights name only the module's rooms or the root, and `includes` name the
+module's profiles with their namespace (`projects:directory`); every hook-only operation has a
+hook, and no other operation is called by one; exactly `removeStep`, `removeFolder` and
+`repairAccess` act as the granting account `system`, and they, `reopenProject` and
+`resumeProject` are `humanOnly`; the clerk holds no
+`grant`, creates nothing and writes only projects; `system` is the first carrier; placement rules have unique names and
+aim at the module's rooms or at room ends.
 
 ## Building the component
 
@@ -111,10 +114,10 @@ manifest writes each profile and operation out in full.
 > `tasks` and `dms` are published. The type compiler does not check the paths of named filters
 > (such as `steps.status`); the server's catalog check does.
 >
-> The type compiler warns with `operation.grants_without_human` for every operation of the module
-> that is not `humanOnly`, because the module's account holds `grant`. This includes the hook
-> operations, which cannot be `humanOnly`, and `addDependency` and `fileItem`. The warning is
-> expected and accepted.
+> From 0.6.0 no operation that requests reach acts as the granting account `system` without being
+> `humanOnly`: the comfort operations write as the caller or act as the clerk, which holds no
+> `grant`. The type compiler of kernel v0.13.0-alpha.1 gives no `operation.grants_without_human`
+> any more.
 
 ```sh
 cd <base>

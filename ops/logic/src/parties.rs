@@ -119,6 +119,14 @@ pub(crate) fn module_role(sys: &dyn Host, key: &str) -> Result<String, String> {
     find_role(sys, key)?.ok_or_else(|| format!("the role {key} is missing from the catalog"))
 }
 
+/// The role of the catalog with `key`, read in `host`'s identity, without writing: operations that
+/// act as the caller use it (the lifecycle hooks put the module's roles into the catalog).
+pub(crate) fn known_role(host: &dyn Host, key: &str) -> Result<String, String> {
+    find_role(host, key)?.ok_or_else(|| {
+        format!("the role {key} is missing from the catalog, or the caller may not read it")
+    })
+}
+
 /// Lifecycle hook `setupRoles` (activate): the module's roles in the catalog.
 pub fn setup_roles(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     let sys = host.system()?;
@@ -421,8 +429,10 @@ pub(crate) fn replace_default(
 /// `settleAccess` for a link or unlink at `partyProject`, `role` or `who` of a party: the groups of
 /// the roles and projects involved (the party's current ones and, on unlink or relink, the one
 /// named at `other`). Naming someone in a role with access, or giving a filled party such a role or
-/// project, needs the right to grant at the project (`check_appoint`). A manager party that is not
-/// the default replaces the default party.
+/// project, needs the right to grant at the project (`check_appoint`). A party names one `who`:
+/// linking another one replaces it, the module's account unlinking the earlier one once the check
+/// passed (so a manager hands over in its own order, `handOverProject`). A manager party that is
+/// not the default replaces the default party.
 pub(crate) fn settle_party(
     host: &dyn Host,
     sys: &dyn Host,
@@ -431,21 +441,44 @@ pub(crate) fn settle_party(
     end: &str,
     other: &str,
 ) -> Result<(), String> {
-    let view = get_live(sys, id)?;
+    let mut view = get_live(sys, id)?;
     let project = view.as_ref().and_then(|v| one_ref(v, "partyProject"));
     let role_id = view.as_ref().and_then(|v| one_ref(v, "role"));
-    let who = view.as_ref().and_then(|v| one_ref(v, "who"));
     let role = match &role_id {
         Some(r) => read_role(sys, r)?,
         None => None,
     };
+    let for_folder = view
+        .as_ref()
+        .is_some_and(|v| one_ref(v, "folder").is_some());
+    let gives_access = role
+        .as_ref()
+        .is_some_and(|r| r.gives_access() || for_folder);
+    let mut appointed = false;
+    if on == "link" && end == "who" && view.is_some() {
+        let earlier: Vec<String> = all_ends(sys, id, "who")?
+            .into_iter()
+            .filter(|w| w != other)
+            .collect();
+        if !earlier.is_empty() {
+            // the check first, while the caller still is who it was
+            if let (Some(project), true) = (&project, gives_access) {
+                check_appoint(host, sys, project, None, end)?;
+            }
+            appointed = true;
+            let ops: Vec<Value> = earlier
+                .iter()
+                .map(|w| json!({ "op": "unlink", "id": id, "end": "who", "target": w }))
+                .collect();
+            sys.order(&Value::Array(ops))?;
+            view = get_live(sys, id)?;
+        }
+    }
+    let who = view.as_ref().and_then(|v| one_ref(v, "who"));
     if on == "link"
         && let (Some(project), Some(role)) = (&project, &role)
     {
-        let for_folder = view
-            .as_ref()
-            .is_some_and(|v| one_ref(v, "folder").is_some());
-        if who.is_some() && (role.gives_access() || for_folder) {
+        if who.is_some() && gives_access && !appointed {
             check_appoint(host, sys, project, None, end)?;
         }
         let by_default = view
@@ -790,12 +823,15 @@ pub(crate) fn guard_party_delete(sys: &dyn Host, id: &str) -> Result<(), String>
 }
 
 /// `handOverProject`: `project`, `to` (an account or group the caller reads), optional
-/// `expectVersions` (the project only). The project's
-/// manager or an administrator of projects hands the project over: as the module's account, in one
-/// order, the manager party names `to` instead (its `who` unlinked and linked again, so the party
-/// and its history stay), or gets created where the project has none; the deprecated
-/// `projectManager` is unlinked. The default mark of the party ends. Works on an archived project
-/// too. Returns `{project, manager, party}`.
+/// `expectVersions` (the project only). The project's manager or an administrator of projects
+/// hands the project over, in one order and in its own identity, as it may directly: the manager
+/// party names `to` instead (its `who` unlinked and linked again, so the party and its history
+/// stay), or gets created where the project has none; the deprecated `projectManager` is
+/// unlinked. The default mark of the party ends. The hooks check it as any such write (who may name
+/// the manager, `settleAccess`; exactly one manager, `checkParties`) and move the membership of
+/// the group `manager`. The module's carrier `projects:clerk` only reads (the catalog of roles and
+/// the parties, which the caller may not read in full). On an archived project the block stops the
+/// manager: there an administrator of projects hands it over. Returns `{project, manager, party}`.
 pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let project = param_str(params, "project")
         .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
@@ -810,16 +846,16 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
     if get_live(host, to)?.is_none() {
         return Err(bad_params("to", "name an account or group you can read"));
     }
-    let sys = host.system()?;
-    let sys = sys.as_ref();
-    if !access::manager_or_admin(sys, &host.me(), project)? {
+    if !host.may(project, "write")? {
         return Err(error(
             "projects.not_permitted",
             "only the project's manager or an administrator of projects hands it over",
             json!({ "id": project, "art": "handOver" }),
-            "ask the project's manager or an administrator of projects",
+            "ask the project's manager or an administrator of projects; an archived project only an administrator of projects hands over",
         ));
     }
+    let clerk = host.clerk()?;
+    let sys = clerk.as_ref();
     if !get_live(sys, to)?.is_some_and(|v| is_carrier(&v)) {
         return Err(error(
             "projects.party_needs_account",
@@ -828,30 +864,37 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
             "name an account or a group",
         ));
     }
-    let role = module_role(sys, KEY_MANAGER)?;
+    let role = known_role(sys, KEY_MANAGER)?;
     let mut ops = vec![];
+    // The caller writes as the manager it is until the old `who` goes: that ends its membership
+    // of the group `manager`, and with it its rights at the project, at once. So the new `who` is
+    // linked last, and `settleAccess` ends the old one as the module's account once it has checked
+    // that the caller may name the manager (a party names one `who`; linking another replaces it).
+    let legacy: Vec<Value> = all_ends(sys, project, "projectManager")?
+        .into_iter()
+        .map(|w| json!({ "op": "unlink", "id": project, "end": "projectManager", "target": w }))
+        .collect();
     let party = match parties(sys, project)?
         .into_iter()
         .find(|(_, r, _)| r.as_deref() == Some(role.as_str()))
     {
         Some((id, _, who)) => {
-            if who.as_deref() != Some(to) {
-                if let Some(w) = who {
-                    ops.push(json!({ "op": "unlink", "id": id, "end": "who", "target": w }));
-                }
-                ops.push(json!({ "op": "link", "reference": "projects:Party.who", "from": id, "to": to }));
-            }
             ops.push(
                 json!({ "op": "update", "id": id, "types": { PARTY: { "byDefault": null } } }),
             );
+            if who.as_deref() != Some(to) {
+                ops.push(json!({ "op": "link", "reference": "projects:Party.who", "from": id, "to": to }));
+            }
+            // the deprecated manager last: a caller who manages through it keeps that until then
+            ops.extend(legacy);
             id
         }
         None => {
-            let room = get_live(sys, project)?
-                .and_then(|p| one_ref(&p, "room"))
-                .ok_or_else(|| access::group_missing(project))?;
             let x = local("party", project);
-            ops.push(json!({ "op": "create", "ref": x, "room": room, "types": { PARTY: {} } }));
+            // in the project room, the one room the project lies in of its own
+            ops.push(
+                json!({ "op": "create", "ref": x, "sameRoomsAs": project, "types": { PARTY: {} } }),
+            );
             ops.push(json!({ "op": "link", "reference": "projects:Party.partyProject", "from": x, "to": project }));
             ops.push(
                 json!({ "op": "link", "reference": "projects:Party.role", "from": x, "to": role }),
@@ -859,13 +902,12 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
             ops.push(
                 json!({ "op": "link", "reference": "projects:Party.who", "from": x, "to": to }),
             );
+            // the deprecated manager goes last: the caller manages through it until then
+            ops.extend(legacy);
             x
         }
     };
-    for w in all_ends(sys, project, "projectManager")? {
-        ops.push(json!({ "op": "unlink", "id": project, "end": "projectManager", "target": w }));
-    }
-    let out = sys.order(&with_versions(Value::Array(ops), expect))?;
+    let out = host.order(&with_versions(Value::Array(ops), expect))?;
     let party = out[party.as_str()]
         .as_str()
         .map(String::from)

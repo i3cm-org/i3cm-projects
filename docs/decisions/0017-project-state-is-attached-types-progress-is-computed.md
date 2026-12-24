@@ -65,3 +65,8 @@ entry type. Clients ask `projectState` per project; the Gantt chart shows the st
 `archivedProjects` read the attached types and, for old projects, the deprecated value; whether a
 project is done they compute from its steps. A tenant's projects of earlier builds keep working
 unconverted.
+
+**Update of 2026-12-24.** From 0.6.0 the state operations attach and take off the types in the
+caller's identity; only `reopenProject`, and `resumeProject` on an archived project, act through
+the clerk, which never grants. `settleAccess` links who attached a type
+([0020](0020-rights-from-profiles-and-rooms-operations-are-comfort.md)).

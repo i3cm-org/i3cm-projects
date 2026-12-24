@@ -72,6 +72,12 @@ impl Host for Kernel<'_> {
             self.conn().impersonate(projects_logic::CARRIER)?,
         )))
     }
+
+    fn clerk(&self) -> Result<Box<dyn Host + '_>, String> {
+        Ok(Box::new(Kernel::Carrier(
+            self.conn().impersonate(projects_logic::CLERK)?,
+        )))
+    }
 }
 
 impl Guest for Projects {

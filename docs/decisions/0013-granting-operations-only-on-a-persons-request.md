@@ -1,6 +1,6 @@
 # 0013 — Operations that grant through the module's account run only on a person's own request
 
-- Status: accepted
+- Status: superseded by [0020](0020-rights-from-profiles-and-rooms-operations-are-comfort.md)
 - Date: 2026-12-16
 
 ## Context
@@ -55,3 +55,9 @@ are `createProject`, `addStep`, `moveStep`, `removeStep`, `reopenProject` and `r
 only on a person's own request as well; `holdProject`, `resumeProject` and `cancelProject` grant
 nothing and are open to agents
 ([0017](0017-project-state-is-attached-types-progress-is-computed.md)).
+
+**Update of 2026-12-24 (superseded).** From 0.6.0 rights come from profiles and rooms, and the
+operations write in the caller's identity
+([0020](0020-rights-from-profiles-and-rooms-operations-are-comfort.md)). Only `removeStep`,
+`removeFolder` and `repairAccess` still run only on a person's own request; the kernel itself keeps
+invited agents from granting.

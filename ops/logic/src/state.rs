@@ -6,11 +6,12 @@
 //! that name, next to the types the project carries. The operations below take a legacy value off
 //! where they end that state (`resumeProject`, `reopenProject`, `cancelProject` ending a hold).
 //!
-//! The operations check the caller first (manager of the project or administrator of projects,
-//! also while the project is archived and the block stops the manager's own writes) and then
-//! attach or take off the type as the module's account. A manager may also attach or take off a
-//! state type directly; the hook `guardState` (phase `before`) checks every such change, in the
-//! identity of whoever writes it.
+//! The operations attach or take off the type as the caller, as a client may do directly; the hook
+//! `guardState` (phase `before`) checks every such change in the identity of whoever writes it
+//! (manager of the project or administrator of projects), and the hook `settleAccess` links who
+//! attached it. Only where the block of an archived project stops its manager (taking `Archived`
+//! or `OnHold` off) does an operation check the caller itself and act as the module's carrier
+//! `projects:clerk`, which holds no `grant`.
 
 use super::*;
 
@@ -122,19 +123,21 @@ pub fn project_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }))
 }
 
-/// The project of a state operation, read in the caller's identity, and the module's account,
-/// after the check that the caller manages the project or administers projects. `what` names the
-/// change in the error.
-fn begin<'h>(
-    host: &'h dyn Host,
-    params: &Value,
-    what: &str,
-) -> Result<(String, Box<dyn Host + 'h>, Value), String> {
+/// The project of a state operation, read in the caller's identity.
+fn begin(host: &dyn Host, params: &Value) -> Result<(String, Value), String> {
     let id = param_str(params, "project")
         .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
-    get_kind(host, id, PROJECT, "project")?;
-    let sys = host.system()?;
-    if !access::manager_or_admin(sys.as_ref(), &host.me(), id)? {
+    let p = get_kind(host, id, PROJECT, "project")?;
+    Ok((id.to_string(), p))
+}
+
+/// The module's carrier `projects:clerk` (no `grant`), for a change the block of an archived
+/// project stops its manager from writing directly (taking `Archived` or `OnHold` off), after the
+/// check that the caller manages the project or administers projects. `guardState` lets the clerk
+/// pass for that reason; nothing else writes state types as the clerk.
+fn clerk_for<'h>(host: &'h dyn Host, id: &str, what: &str) -> Result<Box<dyn Host + 'h>, String> {
+    let clerk = host.clerk()?;
+    if !access::manager_or_admin(clerk.as_ref(), &host.me(), id)? {
         return Err(error(
             "projects.not_permitted",
             &format!("only the project's manager or an administrator of projects {what} it"),
@@ -142,8 +145,7 @@ fn begin<'h>(
             "ask the project's manager or an administrator of projects",
         ));
     }
-    let p = sys.get(id)?;
-    Ok((id.to_string(), sys, p))
+    Ok(clerk)
 }
 
 /// The optional `reason` as text.
@@ -156,21 +158,53 @@ fn reason(params: &Value) -> Result<Option<String>, String> {
     }
 }
 
-/// Attaching state type `t` with when, who and why, linking who to the caller's account.
-fn attach_ops(t: &str, id: &str, now: &str, by: &str, why: Option<String>) -> Vec<Value> {
-    let (at, by_end, why_key) = match t {
-        ON_HOLD => ("heldSince", "heldBy", "holdReason"),
-        CANCELLED => ("cancelledAt", "cancelledBy", "cancelReason"),
-        _ => ("archivedAt", "archivedBy", "archiveReason"),
+/// Attaching state type `t` with when and why; who (`heldBy`, `cancelledBy`, `archivedBy`) the
+/// hook `settleAccess` links to the account that attached it.
+fn attach_ops(t: &str, id: &str, now: &str, why: Option<String>) -> Vec<Value> {
+    let (at, why_key) = match t {
+        ON_HOLD => ("heldSince", "holdReason"),
+        CANCELLED => ("cancelledAt", "cancelReason"),
+        _ => ("archivedAt", "archiveReason"),
     };
     let mut values = json!({ at: now });
     if let Some(w) = why {
         values[why_key] = json!(w);
     }
-    vec![
-        json!({ "op": "attach", "id": id, "type": t, "values": values }),
-        json!({ "op": "link", "reference": format!("{t}.{by_end}"), "from": id, "to": by }),
-    ]
+    vec![json!({ "op": "attach", "id": id, "type": t, "values": values })]
+}
+
+/// The end at a project that names who attached state type `t`.
+pub(crate) fn by_end(t: &str) -> Option<&'static str> {
+    match t {
+        ON_HOLD => Some("heldBy"),
+        CANCELLED => Some("cancelledBy"),
+        ARCHIVED => Some("archivedBy"),
+        _ => None,
+    }
+}
+
+/// After a state type was attached (hook `settleAccess`, phase `after`): its `by` names the account
+/// that attached it, linked by the module's account. A change the module's carriers wrote names
+/// nobody: their operations and hooks act on someone's behalf, and the clerk never attaches.
+/// A `by` linked already stays.
+pub(crate) fn settle_by(host: &dyn Host, sys: &dyn Host, t: &str, id: &str) -> Result<(), String> {
+    let Some(end) = by_end(t) else {
+        return Ok(());
+    };
+    let writer = host.me();
+    if writer == sys.me() || writer == host.clerk()?.me() {
+        return Ok(());
+    }
+    let Some(p) = get_live(sys, id)? else {
+        return Ok(());
+    };
+    if !carries(&p, t) || !all_ends(sys, id, end)?.is_empty() {
+        return Ok(());
+    }
+    sys.order(
+        &json!([{ "op": "link", "reference": format!("{t}.{end}"), "from": id, "to": writer }]),
+    )?;
+    Ok(())
 }
 
 fn conflict(id: &str, wanted: &str, present: &str, hint: &str) -> String {
@@ -187,18 +221,19 @@ fn answer(id: &str, p_after: &BTreeSet<&'static str>, changed: bool) -> Value {
     json!({ "project": id, "states": names(p_after), "changed": changed })
 }
 
-/// Runs `ops` as the module's account with the caller's `expectVersions` for the project.
-fn apply(sys: &dyn Host, params: &Value, id: &str, ops: Vec<Value>) -> Result<(), String> {
+/// Runs `ops` in `writer`'s identity with the caller's `expectVersions` for the project.
+fn apply(writer: &dyn Host, params: &Value, id: &str, ops: Vec<Value>) -> Result<(), String> {
     let expect = expected(params, &[id])?;
-    sys.order(&with_versions(Value::Array(ops), expect))?;
+    writer.order(&with_versions(Value::Array(ops), expect))?;
     Ok(())
 }
 
-/// `holdProject`: `project`, optional `reason`, `expectVersions`. Attaches `OnHold`; refused for a
-/// cancelled or archived project. A project on hold already stays as it is.
+/// `holdProject`: `project`, optional `reason`, `expectVersions`. Attaches `OnHold` as the caller,
+/// which `guardState` checks (the project's manager or an administrator of projects); refused for
+/// a cancelled or archived project. A project on hold already stays as it is.
 pub fn hold_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let why = reason(params)?;
-    let (id, sys, p) = begin(host, params, "puts on hold")?;
+    let (id, p) = begin(host, params)?;
     let mut st = states(&p);
     for (t, name) in [(ARCHIVED, "archived"), (CANCELLED, "cancelled")] {
         if st.contains(t) {
@@ -215,19 +250,21 @@ pub fn hold_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Ok(answer(&id, &st, false));
     }
     apply(
-        sys.as_ref(),
+        host,
         params,
         &id,
-        attach_ops(ON_HOLD, &id, &host.now(), &host.me(), why),
+        attach_ops(ON_HOLD, &id, &host.now(), why),
     )?;
     st.insert(ON_HOLD);
     Ok(answer(&id, &st, true))
 }
 
 /// `resumeProject`: `project`, optional `expectVersions`. Takes `OnHold` off (and a deprecated
-/// `status` `on_hold`). A project not on hold stays as it is.
+/// `status` `on_hold`) as the caller; on an archived project, whose block stops its manager, as the
+/// module's carrier `projects:clerk` after checking the caller. A project not on hold stays as it
+/// is.
 pub fn resume_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let (id, sys, p) = begin(host, params, "resumes")?;
+    let (id, p) = begin(host, params)?;
     let mut st = states(&p);
     if !st.contains(ON_HOLD) {
         expected(params, &[])?;
@@ -240,17 +277,22 @@ pub fn resume_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     if attr_str(&p, PROJECT, "status") == Some("on_hold") {
         ops.push(json!({ "op": "update", "id": id, "types": { PROJECT: { "status": null } } }));
     }
-    apply(sys.as_ref(), params, &id, ops)?;
+    if st.contains(ARCHIVED) {
+        let clerk = clerk_for(host, &id, "resumes")?;
+        apply(clerk.as_ref(), params, &id, ops)?;
+    } else {
+        apply(host, params, &id, ops)?;
+    }
     st.remove(ON_HOLD);
     Ok(answer(&id, &st, true))
 }
 
 /// `cancelProject`: `project`, optional `reason`, `expectVersions`. Attaches `Cancelled` and ends a
-/// hold; refused for an archived project. Nothing takes `Cancelled` off again: work goes on in a
-/// copy. A cancelled project stays as it is.
+/// hold, as the caller; refused for an archived project. Nothing takes `Cancelled` off again: work
+/// goes on in a copy. A cancelled project stays as it is.
 pub fn cancel_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let why = reason(params)?;
-    let (id, sys, p) = begin(host, params, "cancels")?;
+    let (id, p) = begin(host, params)?;
     let mut st = states(&p);
     if st.contains(ARCHIVED) {
         return Err(conflict(
@@ -272,39 +314,42 @@ pub fn cancel_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     if attr_str(&p, PROJECT, "status") == Some("on_hold") {
         ops.push(json!({ "op": "update", "id": id, "types": { PROJECT: { "status": null } } }));
     }
-    ops.extend(attach_ops(CANCELLED, &id, &host.now(), &host.me(), why));
-    apply(sys.as_ref(), params, &id, ops)?;
+    ops.extend(attach_ops(CANCELLED, &id, &host.now(), why));
+    apply(host, params, &id, ops)?;
     st.remove(ON_HOLD);
     st.insert(CANCELLED);
     Ok(answer(&id, &st, true))
 }
 
-/// `archiveProject`: `project`, optional `reason`, `expectVersions`. Attaches `Archived`; the hook
-/// `settleAccess` then hangs the project room below `projects/archive` and sets the block for
-/// everyone taking part. On hold and cancelled stay as they are. An archived project stays as it
-/// is.
+/// `archiveProject`: `project`, optional `reason`, `expectVersions`. Attaches `Archived` as the
+/// caller; the hook `settleAccess` then hangs the project room below `projects/archive` and sets the
+/// block for everyone taking part. On hold and cancelled stay as they are. An archived project
+/// stays as it is.
 pub fn archive_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let why = reason(params)?;
-    let (id, sys, p) = begin(host, params, "archives")?;
+    let (id, p) = begin(host, params)?;
     let mut st = states(&p);
     if st.contains(ARCHIVED) {
         expected(params, &[])?;
         return Ok(answer(&id, &st, false));
     }
     apply(
-        sys.as_ref(),
+        host,
         params,
         &id,
-        attach_ops(ARCHIVED, &id, &host.now(), &host.me(), why),
+        attach_ops(ARCHIVED, &id, &host.now(), why),
     )?;
     st.insert(ARCHIVED);
     Ok(answer(&id, &st, true))
 }
 
 /// `reopenProject`: `project`, optional `expectVersions`. Takes `Archived` off (and a deprecated
-/// `status` `archived`, and a removal begun by an earlier build); the hook `settleAccess` ends the
-/// block and hangs the project room back below `projects`. On hold and cancelled stay. A project
-/// that is not archived stays as it is. Answers `{project, states, changed, reopened}`.
+/// `status` `archived`, and a removal begun by an earlier build) as the module's carrier
+/// `projects:clerk`, after checking that the caller manages the project or administers projects:
+/// the block of the archived project stops its manager from doing it directly. The hook
+/// `settleAccess` ends the block and hangs the project room back below `projects`. On hold and
+/// cancelled stay. A project that is not archived stays as it is. Answers `{project, states,
+/// changed, reopened}`.
 pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if params.get("status").is_some_and(|s| !s.is_null()) {
         return Err(bad_params(
@@ -312,7 +357,7 @@ pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
             "the state of a project follows from its steps and its state types; reopenProject takes no status",
         ));
     }
-    let (id, sys, p) = begin(host, params, "reopens")?;
+    let (id, p) = begin(host, params)?;
     let mut st = states(&p);
     if !st.contains(ARCHIVED) {
         expected(params, &[])?;
@@ -320,6 +365,9 @@ pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         out["reopened"] = json!(false);
         return Ok(out);
     }
+    let clerk = clerk_for(host, &id, "reopens")?;
+    // the clerk reads every part, also a removal the caller may not see
+    let p = clerk.get(&id)?;
     let mut ops = vec![];
     if carries(&p, ARCHIVED) {
         ops.push(json!({ "op": "detach", "id": id, "type": ARCHIVED }));
@@ -332,7 +380,7 @@ pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         }
         ops.push(json!({ "op": "update", "id": id, "types": { PROJECT: values } }));
     }
-    apply(sys.as_ref(), params, &id, ops)?;
+    apply(clerk.as_ref(), params, &id, ops)?;
     st.remove(ARCHIVED);
     let mut out = answer(&id, &st, true);
     out["reopened"] = json!(true);
@@ -385,7 +433,9 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     let sys = host.system()?;
     let writer = host.me();
-    if writer != sys.me() {
+    // the module's carriers: `system`, and `clerk` in the operations that checked the caller
+    // first (taking a state type off an archived project); the clerk holds no right on NeedsRepair
+    if writer != sys.me() && writer != host.clerk()?.me() {
         let allowed = if t == NEEDS_REPAIR {
             access::administers(sys.as_ref(), &writer, id)?
         } else {
@@ -455,6 +505,8 @@ fn guard_status(host: &dyn Host, params: &Value, on: &str) -> Result<Value, Stri
     let sys = host.system()?;
     let writer = host.me();
     let carrier = writer == sys.me();
+    // the clerk clears a value for a caller its operation checked: as the manager would
+    let clerk = writer == host.clerk()?.me();
     let empty = new.is_null() || new.as_str() == Some("");
     // the value stored now; an update that writes it again changes nothing
     let current = if on == "update" {
@@ -496,7 +548,7 @@ fn guard_status(host: &dyn Host, params: &Value, on: &str) -> Result<Value, Stri
             "go on in a copy of the project",
         )),
         Some("archived" | "on_hold")
-            if !carrier && !access::manager_or_admin(sys.as_ref(), &writer, id)? =>
+            if !carrier && !clerk && !access::manager_or_admin(sys.as_ref(), &writer, id)? =>
         {
             Err(error(
                 "projects.not_permitted",
