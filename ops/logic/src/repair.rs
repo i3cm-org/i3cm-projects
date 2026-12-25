@@ -27,7 +27,7 @@ use super::*;
 use access::{
     GENERAL, GROUP, MANAGER, MEMBERS, MODULE_PROFILES, PROFILE_ADMIN, PROFILE_ARCHIVED,
     PROFILE_ATTACHED_READER, PROFILE_LEAD, PROFILE_MANAGER, PROFILE_MEMBER, PROFILE_PLAN_READER,
-    assignment_ops, assignments, carriers_of, group_name, holds_at, membership_ops, memberships,
+    assignment_ops, assignments, group_name, membership_ops, memberships,
 };
 use remove::is_plan_or_access;
 use std::collections::BTreeMap;
@@ -47,6 +47,10 @@ pub const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
 /// that only read (a large project that fits) is cut there. Safe, since every such unit moves the
 /// position on, so the next call goes on after it.
 pub const HARD_LIMIT: std::time::Duration = std::time::Duration::from_secs(7);
+/// Reads after which a call starts no further unit, whatever the budget of writes says: a read is
+/// a tenth of a write in the budget, but takes the kernel some milliseconds, so a call that reads
+/// much is cut here before the clock does it (the units are pages, of some 100 reads at most).
+pub const READ_MAX: usize = 600;
 
 /// The reconciliation counts in tenths of a write: a write is 10, a read 1, a unit looked at 2
 /// (a project or step that needs nothing costs a fifth of a write besides its reads).
@@ -188,6 +192,13 @@ struct Rec<'a> {
     chunk: usize,
     /// When the call began, for `TIME_LIMIT`.
     started: std::time::Instant,
+    /// Reads of the call so far (in the units of `spend`), for `READ_MAX`.
+    reads: usize,
+    /// Per call: the key of a role (its ID to `key`), and the module role of a key.
+    role_keys: BTreeMap<String, Option<String>>,
+    key_roles: BTreeMap<String, Option<String>>,
+    /// Per call: memberships (group, member) created or, counting, counted.
+    made: BTreeSet<(String, String)>,
 }
 
 impl<'a> Rec<'a> {
@@ -222,6 +233,10 @@ impl<'a> Rec<'a> {
             closed: false,
             chunk: CONVERT_CHUNK,
             started,
+            reads: 0,
+            role_keys: BTreeMap::new(),
+            key_roles: BTreeMap::new(),
+            made: BTreeSet::new(),
         }
     }
 
@@ -234,6 +249,7 @@ impl<'a> Rec<'a> {
             return Err(STOP.into());
         }
         self.spent += n;
+        self.reads += n;
         Ok(())
     }
 
@@ -312,6 +328,47 @@ impl<'a> Rec<'a> {
         Ok(self.view(room)?.and_then(|v| one_ref(&v, "parent")))
     }
 
+    /// The key of a role, read once per call.
+    fn role_key(&mut self, role: &str) -> Result<Option<String>, String> {
+        if let Some(k) = self.role_keys.get(role) {
+            return Ok(k.clone());
+        }
+        let k = self
+            .view(role)?
+            .and_then(|r| attr_str(&r, ROLE_KIND, "key").map(String::from));
+        self.role_keys.insert(role.to_string(), k.clone());
+        Ok(k)
+    }
+
+    /// The module role of a key, looked up once per call.
+    fn key_role(&mut self, key: &str) -> Result<Option<String>, String> {
+        if let Some(r) = self.key_roles.get(key) {
+            return Ok(r.clone());
+        }
+        self.read()?;
+        let r = parties::find_role(self.sys, key)?;
+        self.key_roles.insert(key.to_string(), r.clone());
+        Ok(r)
+    }
+
+    /// The memberships of `member` in `group`, read through both sides' IDs (two reads).
+    fn memberships_of(&mut self, group: &str, member: &str) -> Result<Vec<String>, String> {
+        if dry_id(group) || dry_id(member) {
+            return Ok(vec![]);
+        }
+        self.spend(2 * READ)?;
+        access::linking(self.sys, group, "memberships", member, "groupMemberships")
+    }
+
+    /// A page of IDs at an end, from `offset`.
+    fn page(&mut self, id: &str, end: &str, offset: usize) -> Result<Vec<String>, String> {
+        if dry_id(id) {
+            return Ok(vec![]);
+        }
+        self.read()?;
+        self.sys.ends(id, end, offset as u32, COUNT_PAGE)
+    }
+
     fn memberships(&mut self, group: &str) -> Result<Vec<(String, String)>, String> {
         if dry_id(group) {
             return Ok(vec![]);
@@ -338,8 +395,10 @@ impl<'a> Rec<'a> {
         self.first = self.units == 0;
         self.unit_wrote = false;
         // past `TIME_LIMIT` no further unit starts once the call wrote (so every call gets on),
-        // past `HARD_LIMIT` none at all; one begun runs to its end
-        let out = if !self.first && self.time_up() && (self.wrote || self.hard_up()) {
+        // past `HARD_LIMIT` or `READ_MAX` none at all; one begun runs to its end
+        let out = if !self.first
+            && ((self.time_up() && (self.wrote || self.hard_up())) || self.reads >= READ_MAX)
+        {
             Err(STOP.into())
         } else {
             self.spend(QUIET).and_then(|()| f(self))
@@ -831,24 +890,12 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
     let members = sync_group(rec, id, MEMBERS, &room)?;
     let manager = sync_group(rec, id, MANAGER, &room)?;
     let participants = sync_group(rec, id, PARTICIPANTS, &room)?;
-    for (group, end, key) in [
-        (&members, "projectMembers", KEY_MEMBER),
-        (&manager, "projectManager", KEY_MANAGER),
-    ] {
-        if let Some(g) = group {
-            let mut want = rec.ends(id, end)?;
-            for w in party_whos(rec, id, key)? {
-                if !want.contains(&w) {
-                    want.push(w);
-                }
-            }
-            sync_members(rec, g, &room, &want)?;
-        }
-    }
+    // the memberships of `members` and `manager` follow in units of their own (`Pos::Fill`,
+    // `Pos::Trim`), a page each: a large project would not fit one call
     if let Some(g) = &participants {
-        let want: Vec<String> = members.iter().chain(manager.iter()).cloned().collect();
-        let current = rec.memberships(g)?;
-        add_members(rec, g, &room, &want, &current)?;
+        for w in members.iter().chain(manager.iter()) {
+            ensure_membership(rec, g, w, &room)?;
+        }
     }
     if let Some(g) = &members {
         sync_assignments(
@@ -885,24 +932,115 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
     }))
 }
 
-/// Who fills the module's role `key` in the project through a party.
-fn party_whos(rec: &mut Rec, id: &str, key: &str) -> Result<Vec<String>, String> {
-    let mut out = vec![];
-    for party in rec.ends(id, "parties")? {
-        let Some(v) = rec.view(&party)? else {
-            continue;
+/// A membership of `member` in `group`, created unless there is one; none at a closed project,
+/// where one ended by hand stays ended. Counted once per call and pair.
+fn ensure_membership(rec: &mut Rec, group: &str, member: &str, room: &str) -> Result<(), String> {
+    if rec.closed {
+        return Ok(());
+    }
+    let pair = (group.to_string(), member.to_string());
+    if rec.made.contains(&pair) || !rec.memberships_of(group, member)?.is_empty() {
+        return Ok(());
+    }
+    rec.write(Value::Array(membership_ops(group, member, room)))?;
+    rec.n.created += 1;
+    rec.made.insert(pair);
+    Ok(())
+}
+
+/// The ends whose targets `Pos::Fill` makes members, by stage: the project's parties, then the
+/// deprecated `projectMembers` and `projectManager`.
+const FILL_ENDS: [&str; 3] = ["parties", "projectMembers", "projectManager"];
+
+/// One page of `Pos::Fill`: whom the page names gets its membership in `members` or `manager`.
+/// Returns how many IDs the page held (0: the stage is done).
+fn fill_unit(
+    rec: &mut Rec,
+    ctx: &Ctx,
+    id: &str,
+    stage: usize,
+    offset: usize,
+) -> Result<usize, String> {
+    let page = rec.page(id, FILL_ENDS[stage], offset)?;
+    for x in &page {
+        let (group, who) = match stage {
+            0 => {
+                let Some(v) = rec.view(x)? else {
+                    continue;
+                };
+                if one_ref(&v, "folder").is_some() {
+                    continue;
+                }
+                let (Some(role), Some(who)) = (one_ref(&v, "role"), one_ref(&v, "who")) else {
+                    continue;
+                };
+                let group = match rec.role_key(&role)?.as_deref() {
+                    Some(KEY_MEMBER) => &ctx.members,
+                    Some(KEY_MANAGER) => &ctx.manager,
+                    _ => continue,
+                };
+                (group, who)
+            }
+            1 => (&ctx.members, x.clone()),
+            _ => (&ctx.manager, x.clone()),
         };
-        let (Some(role), Some(who)) = (one_ref(&v, "role"), one_ref(&v, "who")) else {
-            continue;
-        };
-        let is_key = rec
-            .view(&role)?
-            .is_some_and(|r| attr_str(&r, ROLE_KIND, "key") == Some(key));
-        if is_key && !out.contains(&who) {
-            out.push(who);
+        if let Some(g) = group {
+            ensure_membership(rec, g, &who, &ctx.room)?;
         }
     }
-    Ok(out)
+    Ok(page.len())
+}
+
+/// Whether `who` belongs in the group of the module role `key`: a party of the project in that
+/// role names it (read through both sides' IDs), or the deprecated end of the role does.
+fn wanted_in(rec: &mut Rec, project: &str, key: &str, who: &str) -> Result<bool, String> {
+    if let Some(role) = rec.key_role(key)? {
+        rec.spend(3 * READ)?;
+        if parties::party_of(rec.sys, project, &role, who)? {
+            return Ok(true);
+        }
+    }
+    let legacy = if key == KEY_MANAGER {
+        "managedProjects"
+    } else {
+        "projectMemberships"
+    };
+    Ok(rec.ends(who, legacy)?.iter().any(|p| p == project))
+}
+
+/// One page of `Pos::Trim` for the group of `key`: memberships of anyone not wanted there, and
+/// second ones of the same member, end. Returns the memberships kept (the next offset moves by
+/// those) and whether the page was empty.
+fn trim_unit(
+    rec: &mut Rec,
+    project: &str,
+    group: &str,
+    key: &str,
+    offset: usize,
+) -> Result<(usize, bool), String> {
+    let page = rec.page(group, "memberships", offset)?;
+    let mut kept = 0;
+    for m in &page {
+        let member = rec.view(m)?.and_then(|v| one_ref(&v, "member"));
+        let keep = match &member {
+            Some(w) => {
+                let first = rec.memberships_of(group, w)?.first() == Some(m);
+                first && wanted_in(rec, project, key, w)?
+            }
+            None => false,
+        };
+        if keep {
+            kept += 1;
+            continue;
+        }
+        if rec.dry {
+            kept += 1;
+        } else {
+            rec.write(json!([{ "op": "delete", "id": m }]))?;
+        }
+        rec.n.ended += 1;
+    }
+    Ok((kept, page.is_empty()))
 }
 
 /// The context of a project whose core unit ran in an earlier call. `None` when the project is
@@ -1095,6 +1233,12 @@ fn is_lead_of_project(rec: &mut Rec, group: &str, project: &str) -> Result<bool,
 enum Pos {
     /// The project's core is next.
     Core,
+    /// The memberships of `members` and `manager` from what names them: stage 0 the parties,
+    /// 1 `projectMembers`, 2 `projectManager`, from this offset.
+    Fill(usize, usize),
+    /// The memberships of `members` (0) and `manager` (1) against what names them, from this
+    /// offset among those kept.
+    Trim(usize, usize),
     /// The project's attachments, after this item.
     Attach(Option<String>),
     /// The steps by ID, after this step.
@@ -1114,6 +1258,8 @@ impl Pos {
         let opt = |o: &Option<String>| o.clone().unwrap_or_default();
         Some(match self {
             Pos::Core => return None,
+            Pos::Fill(st, n) => format!("f:{st}|{n}"),
+            Pos::Trim(g, n) => format!("g:{g}|{n}"),
             Pos::Attach(a) => format!("a:{}", opt(a)),
             Pos::Steps(a) => format!("s:{}", opt(a)),
             Pos::StepAttach(s, a) => format!("t:{s}|{}", opt(a)),
@@ -1136,6 +1282,17 @@ impl Pos {
                 Pos::StepAttach(step.to_string(), some(item))
             }
             "c" => Pos::Clean(rest.parse().ok()?),
+            "f" | "g" => {
+                let (a, n) = rest.split_once('|')?;
+                let (a, n) = (a.parse::<usize>().ok()?, n.parse::<usize>().ok()?);
+                if tag == "f" && a < 3 {
+                    Pos::Fill(a, n)
+                } else if tag == "g" && a < 2 {
+                    Pos::Trim(a, n)
+                } else {
+                    return None;
+                }
+            }
             "k" => {
                 let mut it = rest.splitn(3, '|');
                 let holder = it.next()?.to_string();
@@ -1278,9 +1435,10 @@ fn reconcile_project(
                     return Ok(Some(pos));
                 }
                 let mut out = None;
-                // the core has no position of its own to go on from: a call cut here before it
-                // wrote would start here again, and again. So, as long as the call wrote nothing,
-                // this unit counts as the first of the call, which neither budget nor time stops
+                // the core has no position of its own: a call cut here before it wrote would
+                // start here again. It reads a bounded amount (rooms, groups, assignments; the
+                // memberships follow in pages), so while the call wrote nothing it counts as the
+                // first unit of the call, which neither budget nor time stops
                 if !rec.wrote {
                     rec.units = 0;
                 }
@@ -1302,7 +1460,55 @@ fn reconcile_project(
                     return Ok(None);
                 };
                 ctx = Some(c);
-                Pos::Attach(None)
+                Pos::Fill(0, 0)
+            }
+            Pos::Fill(stage, offset) => {
+                let (stage, offset) = (*stage, *offset);
+                let c = ctx.as_ref().expect("context of the project");
+                let mut n = 0;
+                if !rec.unit(|rec| {
+                    n = fill_unit(rec, c, id, stage, offset)?;
+                    Ok(())
+                })? {
+                    return Ok(Some(pos));
+                }
+                match (n, stage) {
+                    (0, 2) => Pos::Trim(0, 0),
+                    (0, _) => Pos::Fill(stage + 1, 0),
+                    _ => Pos::Fill(stage, offset + n),
+                }
+            }
+            Pos::Trim(g, offset) => {
+                let (g, offset) = (*g, *offset);
+                let c = ctx.as_ref().expect("context of the project");
+                let (group, key) = if g == 0 {
+                    (c.members.clone(), KEY_MEMBER)
+                } else {
+                    (c.manager.clone(), KEY_MANAGER)
+                };
+                let next = |g: usize| {
+                    if g == 0 {
+                        Pos::Trim(1, 0)
+                    } else {
+                        Pos::Attach(None)
+                    }
+                };
+                match group {
+                    None => next(g),
+                    Some(group) => {
+                        let mut out = (0, true);
+                        if !rec.unit(|rec| {
+                            out = trim_unit(rec, id, &group, key, offset)?;
+                            Ok(())
+                        })? {
+                            return Ok(Some(pos));
+                        }
+                        match out {
+                            (_, true) => next(g),
+                            (kept, false) => Pos::Trim(g, offset + kept),
+                        }
+                    }
+                }
             }
             Pos::Attach(at) => {
                 let read = ctx.as_ref().map(|c| c.read.clone()).unwrap_or_default();
@@ -1659,9 +1865,8 @@ fn may_repair(host: &dyn Host, sys: &dyn Host, project: &str) -> Result<(), Stri
     if keeps_roles(host, sys)? {
         return Ok(());
     }
-    let carriers = carriers_of(sys, &host.me())?;
     let room = one_ref(&sys.get(project)?, "room");
-    if room.is_none() || !holds_at(sys, &carriers, PROFILE_ADMIN, room)? {
+    if room.is_none() || !access::holds_profile(sys, &host.me(), PROFILE_ADMIN, room)? {
         return Err(not_admin(Some(project)));
     }
     Ok(())
@@ -2028,6 +2233,10 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
 const CONVERT_CHUNK: usize = 5;
 /// What the hooks write for one party created (memberships of the role's group), as counted.
 const PARTY_HOOK_WRITES: usize = 3;
+/// What the hooks read for one party created and its deprecated link ended (some 40 calls of the
+/// kernel, measured on the stand-in): counted toward `READ_MAX`, which the hooks' reads, made
+/// inside the order, would not reach otherwise.
+const PARTY_HOOK_READS: usize = 40;
 /// The finding a project carries: a `tasks:Task` part with the role `projects:admin`.
 const FINDING_ORIGIN: &str = "projects";
 const FINDING_SUBJECT: &str = "Project needs an administrator of projects";
@@ -2289,6 +2498,7 @@ fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
                 );
                 rec.n.created += 1;
                 hooks += PARTY_HOOK_WRITES;
+                rec.reads += PARTY_HOOK_READS;
             }
             seen.push(w);
             ops.push(json!({ "op": "unlink", "id": id, "end": end, "target": w }));

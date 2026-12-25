@@ -351,8 +351,13 @@ the manager role, only the deprecated `projectManager` counts, and it must name 
   (`projects.party_needs_account`, 422); called for changed parties, it asks this of those
   parties only (the others were checked when they changed).
 
-It reads the parties of a project once per check, so that a large project costs one read per
-party and not one per party and role.
+A project created or linked, or a folder changed, is checked in full, which reads every party of
+the project once. A change of parties (the parties themselves, or the project only as their whole,
+`part`) is checked for what it touches: the changed parties, and every party of the project in
+the manager role, in a role with a minimum and in a role of cardinality one among the changed. These
+are found through the IDs both sides name (the project's `parties` and the role's `roleParties`),
+so neither the project's other parties nor the role's parties in other projects are read. A
+deleted party can break only the manager or a minimum rule, which this covers.
 
 The manager hands the project over with `handOverProject`
 ([operations.md](operations.md#overview)), or by the same plain order: link the next manager at
@@ -541,9 +546,17 @@ so the failed runs never come three in a row.
 2. A run in the minute after the mark does the work: the conversion (below) and the full
    reconciliation of `repairAccess` ([operations.md](operations.md#repairaccess)), with the room
    "General" and moving what lies of its own in the project room and is not of the plan into it,
-   from `position`, within the budget. The first part, before the plan, has no position of its
-   own; as long as the call wrote nothing, neither budget nor time stops it, so that every call
-   gets past it (otherwise each run would start there again). Done, it takes `NeedsRepair` off and the point `repair` out
+   from `position`, within the budget. The project's core (rooms, its own placement, groups,
+   their assignments and the two groups in `participants`) reads a bounded amount and has no
+   position of its own; as long as the call wrote nothing, neither budget nor time stops it, so
+   that every call gets past it. The memberships of `members` and `manager` follow in pages of
+   20 with positions of their own: first whom the parties and the deprecated ends name gets a
+   membership (`f:`), then each membership is kept only if a party of the role or the deprecated
+   end still names its member, and a second one of the same member ends (`g:`). A membership is
+   found through the IDs both sides name (the group's `memberships` and the member's
+   `groupMemberships`), and a party naming an account through the project's `parties` and the
+   account's `partyIn`, so neither a large project nor an account in many projects is read
+   object by object. Done, it takes `NeedsRepair` off and the point `repair` out
    of the finding (`phase: done`). Cut short by the budget, it writes the position to `position`,
    clears `failures` and `lastError` and marks the next attempt in `attemptAt` (`phase: section`),
    so that the run of the next minute goes on from there. After a failure (`failures` above 0) it
@@ -556,13 +569,19 @@ so the failed runs never come three in a row.
    its own (`QUEUE_BUDGET`, 200 writes; `repairAccess` keeps `BUDGET`, 50) and, once it wrote,
    starts no further unit after 4 s (`TIME_LIMIT`, counted from the start of the run), whatever
    is left of the budget; a call that wrote nothing yet starts none after 7 s (`HARD_LIMIT`):
-   units that only read move the position on, so the next call goes on after them. The time is
+   units that only read move the position on, so the next call goes on after them. A read is a
+   tenth of a write in the budget but takes the kernel some milliseconds, so a call also starts
+   no unit after 600 reads (`READ_MAX`), with what the hooks read for each party a conversion
+   creates counted as 40. The time is
    asked only at the start of a unit: a unit that reserved its
    writes (a room and the placements it relies on) always runs to its end. A party's hooks settle
-   only the account or group it names, read from that side (`partyIn`, `groupMemberships`), and
-   the conversion asks the same side whether a party names an account already; so a party costs
-   the same in a project with 160 members as in one with three, and such a project of 0.5.0
-   converts in some ten runs. A known risk remains: in a project with folders, every change of a
+   only the account or group it names, through the IDs both sides name, and the conversion asks
+   the same way whether a party names an account already; so a party costs the same (some 40
+   reads with its hooks) in a project with 160 members as in one with three, and in a project
+   whose account takes part in 300 others as in its first. Whether the writer manages the project
+   or administers projects is read from the manager group's and the `projects:admin`
+   assignments' side, not from the writer's groups. Such a project of 0.5.0 converts in some
+   fifteen runs, one each minute. A known risk remains: in a project with folders, every change of a
    party still settles the folder rooms, which reads all parties of the project; a large project
    with folders costs more per party.
 3. A run two or more minutes after the mark counts the attempt as failed, since its run did not
@@ -571,8 +590,10 @@ so the failed runs never come three in a row.
    is followed by one that ends well, and the kernel never sees three failed runs in a row from
    the module's own causes. A work run that left out the project or a
    step (`projects.out_of_reach`, a step that breaks a schedule rule) or failed with an error of
-   the module or of a read counts the same way, with that error in `lastError`. Counting writes
-   only `NeedsRepair`, in an order of its own.
+   the module or of a read counts the same way, with that error in `lastError`, but marks no new
+   attempt: that run ended well, so the next run, in the same minute or later, starts the next
+   attempt with a mark (`phase: marked`). Counting writes only `NeedsRepair`, in an order of its
+   own.
 4. At 5 failures in a row (`FAILURE_LIMIT`) the run clears `attemptAt` and sets `findingState`
    `pending` (`phase: given_up`); nothing else, so the count stands even if the finding cannot be
    written. The finding follows in two runs of its own: one marks, the next puts the point `repair`

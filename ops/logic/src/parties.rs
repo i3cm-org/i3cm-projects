@@ -287,6 +287,7 @@ pub(crate) fn settle_role_for(
     project: &str,
     role: &Role,
     who: &str,
+    linked: bool,
 ) -> Result<(), String> {
     if !role.gives_access() {
         return settle_role(sys, project, role);
@@ -306,14 +307,18 @@ pub(crate) fn settle_role_for(
     if get_live(sys, who)?.is_none() {
         return settle_role(sys, project, role);
     }
-    settle_profile(
-        sys,
-        &group,
-        role,
-        &room,
-        &read,
-        one_ref(&p, "generalRoom").as_deref(),
-    )?;
+    // the group's profiles follow its role, kept in step for a person's change (the module's own
+    // repair sets them in the core of the project); an unlink changes none of them
+    if linked {
+        settle_profile(
+            sys,
+            &group,
+            role,
+            &room,
+            &read,
+            one_ref(&p, "generalRoom").as_deref(),
+        )?;
+    }
     if names(sys, project, role, who)? {
         access::ensure_member(sys, &group, who, &room, true)?;
     } else {
@@ -323,14 +328,15 @@ pub(crate) fn settle_role_for(
 }
 
 /// Whether a party of the project with the role `role` (an ID) names `who`, not one of a folder;
-/// read from `who`'s side.
+/// only the parties both sides name are read (`linking`: two reads of IDs), so neither a large
+/// project nor an account in many projects is read party by party.
 pub(crate) fn party_of(
     sys: &dyn Host,
     project: &str,
     role: &str,
     who: &str,
 ) -> Result<bool, String> {
-    for x in all_ends(sys, who, "partyIn")? {
+    for x in access::linking(sys, project, "parties", who, "partyIn")? {
         if let Some(v) = get_live(sys, &x)?
             && one_ref(&v, "partyProject").as_deref() == Some(project)
             && one_ref(&v, "role").as_deref() == Some(role)
@@ -663,12 +669,13 @@ pub(crate) fn settle_party(
         && !for_folder
         && let (Some(p), Some(role)) = (&project, &role)
     {
-        settle_role_for(sys, p, role, &other)?;
+        let by_person = host.me() != sys.me();
+        settle_role_for(sys, p, role, &other, on == "link" && by_person)?;
         if on == "link"
             && let Some(w) = &who
             && *w != other
         {
-            settle_role_for(sys, p, role, w)?;
+            settle_role_for(sys, p, role, w, by_person)?;
         }
         return folders::settle_folders(sys, p);
     }
@@ -707,7 +714,9 @@ pub(crate) fn settle_legacy(
     }
     if let Some(role) = read_role(sys, &id)? {
         match who {
-            Some(w) if key == KEY_MEMBER => settle_role_for(sys, project, &role, w)?,
+            // only the module's account changes the deprecated end (converting): the repair sets
+            // the group's profiles in the core of the project
+            Some(w) if key == KEY_MEMBER => settle_role_for(sys, project, &role, w, false)?,
             _ => settle_role(sys, project, &role)?,
         }
     }
@@ -752,8 +761,11 @@ pub(crate) fn check_project_parties(
     required: &[String],
     only: Option<&[String]>,
 ) -> Result<(), String> {
-    let (rows, named) = split_parties(sys, project)?;
     let all_folders = folders::folders(sys, project)?;
+    let (rows, named) = match only {
+        None => split_parties(sys, project)?,
+        Some(changed) => touched_parties(sys, project, required, changed)?,
+    };
     folders::check_folder_parties(sys, project, &all_folders, named)?;
     // a transaction hook only reads: without the role in the catalog (a tenant that has not run
     // the module's setup since), only the deprecated end names the manager
@@ -765,6 +777,7 @@ pub(crate) fn check_project_parties(
         return Ok(());
     };
     let mut roles: Vec<String> = vec![manager.clone()];
+    // the rows hold every party of the roles with a rule (`touched_parties`) or of all roles
     for r in required
         .iter()
         .cloned()
@@ -830,6 +843,57 @@ pub(crate) fn check_project_parties(
     Ok(())
 }
 
+/// The parties a change of parties touches, split as `split_parties`: the changed parties of the
+/// project, and every party of the project in the manager role, the roles with a minimum and the
+/// roles of cardinality one among the changed (read through `linking`, so a role's parties in
+/// other projects and the project's other parties are not read). A party deleted or moved away
+/// leaves its role to the roles with a rule: an at-most-one rule cannot break by it.
+fn touched_parties(
+    sys: &dyn Host,
+    project: &str,
+    required: &[String],
+    changed: &[String],
+) -> Result<(Vec<PartyRow>, Vec<folders::FolderParty>), String> {
+    let (mut own, mut named): (Vec<PartyRow>, Vec<folders::FolderParty>) = (vec![], vec![]);
+    let mut seen: Vec<String> = vec![];
+    let mut add = |id: &str, v: &Value, own: &mut Vec<PartyRow>, named: &mut Vec<_>| {
+        if seen.iter().any(|x| x == id) {
+            return;
+        }
+        seen.push(id.to_string());
+        let (role, who) = (one_ref(v, "role"), one_ref(v, "who"));
+        match one_ref(v, "folder") {
+            None => own.push((id.to_string(), role, who)),
+            Some(f) => named.push((id.to_string(), role, who, f)),
+        }
+    };
+    let mut roles: Vec<String> = required.to_vec();
+    if let Some(m) = find_role(sys, KEY_MANAGER)? {
+        roles.push(m);
+    }
+    for id in changed {
+        if let Some(v) = get_live(sys, id)?
+            && one_ref(&v, "partyProject").as_deref() == Some(project)
+        {
+            if let Some(r) = one_ref(&v, "role")
+                && !roles.contains(&r)
+                && read_role(sys, &r)?.is_some_and(|x| x.one)
+            {
+                roles.push(r);
+            }
+            add(id, &v, &mut own, &mut named);
+        }
+    }
+    for r in &roles {
+        for id in access::linking(sys, project, "parties", r, "roleParties")? {
+            if let Some(v) = get_live(sys, &id)? {
+                add(&id, &v, &mut own, &mut named);
+            }
+        }
+    }
+    Ok((own, named))
+}
+
 fn manager_count(project: &str, managers: usize, parties: usize) -> String {
     error(
         "projects.manager_count",
@@ -851,8 +915,10 @@ pub fn check_parties(host: &dyn Host, params: &Value) -> Result<Value, String> {
         )
     })?;
     let kind = params["type"].as_str().unwrap_or("");
-    let mut projects: Vec<String> = vec![];
-    // for changed parties, only their own `who` is asked whether it is an account or a group
+    // each project with whether it is checked in full: a project created or linked, a folder
+    // changed. A change of parties (the parties themselves, or the project only as their whole,
+    // `part`) is checked for what it touches: the changed parties and the roles with a rule
+    let mut projects: Vec<(String, bool)> = vec![];
     let mut changed: Vec<String> = vec![];
     for c in list {
         if c["deleted"] == true {
@@ -875,19 +941,27 @@ pub fn check_parties(host: &dyn Host, params: &Value) -> Result<Value, String> {
             }
             _ => Some(id.to_string()),
         };
-        if let Some(p) = project
-            && !projects.contains(&p)
-        {
-            projects.push(p);
+        let full = match kind {
+            PARTY => false,
+            PROJECT => c["kinds"]
+                .as_array()
+                .is_none_or(|k| k.iter().any(|x| x != "part")),
+            _ => true,
+        };
+        if let Some(p) = project {
+            match projects.iter_mut().find(|(x, _)| *x == p) {
+                Some(e) => e.1 |= full,
+                None => projects.push((p, full)),
+            }
         }
     }
     if projects.is_empty() {
         return Ok(json!({}));
     }
     let required = required_roles(host)?;
-    for p in projects {
+    for (p, full) in projects {
         if get_live(host, &p)?.is_some() {
-            let only = (kind == PARTY).then_some(changed.as_slice());
+            let only = (!full).then_some(changed.as_slice());
             check_project_parties(host, &p, &required, only)?;
         }
     }

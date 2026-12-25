@@ -5581,8 +5581,9 @@ fn an_attempt_counts_by_minutes_so_a_failed_run_is_always_followed_by_one_that_e
 
 /// Host calls one run of the schedule may make in the stand-in before it ends with
 /// `module.timeout`: the kernel gives module code 10 s per call, the reads and the hooks of its
-/// writes included, and the 0.5.0 project with 160 members made 3600 calls and more per run.
-const RUN_CALLS_MAX: usize = 2000;
+/// writes included, and a call takes the kernel some milliseconds (the 0.5.0 project with 160
+/// members once made 3600 calls and more per run, and ran into the limit).
+const RUN_CALLS_MAX: usize = 1000;
 
 #[test]
 fn a_project_of_0_5_0_with_160_members_converts_in_runs_far_below_the_time_limit() {
@@ -5613,7 +5614,79 @@ fn a_project_of_0_5_0_with_160_members_converts_in_runs_far_below_the_time_limit
     assert!(f.refs(&p, "projectMembers").is_empty(), "converted");
     assert_eq!(f.refs(&p, "parties").len(), 161, "manager and 160 members");
     assert!(max <= RUN_CALLS_MAX, "a run made {max} calls");
-    assert!(runs <= 12, "{runs} runs, a few minutes");
+    assert!(runs <= 20, "{runs} runs, some minutes");
+}
+
+#[test]
+fn a_converted_project_with_160_members_is_repaired_in_pages_also_with_the_time_up_at_once() {
+    use super::repair::{HARD_UP_AT, TIME_UP_AT};
+    let f = Fake::new();
+    let (p, _) = built_legacy(&f);
+    for i in 0..159 {
+        let a = format!("acc{i:03}");
+        f.put(&a, obj("base:PersonAccount", "room-root", json!({})));
+        f.link("projects:Project.projectMembers", &p, &a);
+    }
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    drain(&f);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    let members = f.find(&p, "members").unwrap();
+    assert_eq!(f.members(&members).len(), 160);
+    f.admin();
+    for (time, hard) in [(None, None), (Some(0), Some(0)), (Some(50), Some(150))] {
+        TIME_UP_AT.with(|c| c.set(time));
+        HARD_UP_AT.with(|c| c.set(hard));
+        let mut params = json!({ "project": p });
+        let (mut calls, mut max) = (0, 0);
+        let done = loop {
+            calls += 1;
+            let before = f.state.borrow().reads;
+            let out = repair(&f, params.clone()).unwrap();
+            max = max.max(f.state.borrow().reads - before);
+            if out["done"] == true || calls > 1000 {
+                break out["done"] == true;
+            }
+            assert!(
+                !out["cursor"].is_null(),
+                "{time:?}: call {calls} without done or cursor"
+            );
+            params["cursor"] = out["cursor"].clone();
+        };
+        TIME_UP_AT.with(|c| c.set(None));
+        HARD_UP_AT.with(|c| c.set(None));
+        eprintln!("time {time:?} hard {hard:?}: {calls} calls, at most {max} reads");
+        assert!(done, "{time:?}: done");
+        assert!(max <= 600, "{time:?}: {max} reads in one call");
+        assert_eq!(f.members(&members).len(), 160, "nothing lost");
+    }
+}
+
+#[test]
+fn naming_an_account_in_a_project_costs_the_same_however_many_projects_it_is_in() {
+    let f = Fake::new();
+    let make = |f: &Fake| {
+        let before = f.state.borrow().reads;
+        dispatch(
+            &f.caller(),
+            "createProject",
+            &json!({ "name": "P", "projectManager": "me", "projectMembers": ["ann"] }),
+        )
+        .unwrap();
+        f.state.borrow().reads - before
+    };
+    f.put("ann", obj("base:PersonAccount", "room-root", json!({})));
+    let early: Vec<usize> = (0..3).map(|_| make(&f)).collect();
+    for _ in 0..300 {
+        make(&f);
+    }
+    let late = make(&f);
+    eprintln!("reads of createProject: first {early:?}, after 300 projects {late}");
+    assert!(
+        late <= early[2] + 20,
+        "{late} reads after 300 projects, {} before",
+        early[2]
+    );
 }
 
 /// `drain_until` the queue is empty; the answers of the runs that did not fail.
@@ -7882,7 +7955,18 @@ fn party_list(f: &Fake, p: &str) -> Vec<(String, Option<String>)> {
 fn check_parties_of(f: &Fake, p: &str) -> Result<Value, String> {
     let caller = f.caller();
     let sys = caller.system().unwrap();
-    dispatch(sys.as_ref(), "checkParties", &tx(PROJECT, p, &["part"]))
+    // as the kernel after a change of parties: the project as their whole, and the parties
+    dispatch(sys.as_ref(), "checkParties", &tx(PROJECT, p, &["part"]))?;
+    let changed: Vec<Value> = f
+        .refs(p, "parties")
+        .iter()
+        .map(|x| json!({ "id": x, "kinds": ["create"], "deleted": false, "by": ["me", CARRIER] }))
+        .collect();
+    dispatch(
+        sys.as_ref(),
+        "checkParties",
+        &json!({ "phase": "transaction", "type": PARTY, "changed": changed, "page": 0, "pages": 1 }),
+    )
 }
 
 /// The party of `p` in `key` naming `who`.
