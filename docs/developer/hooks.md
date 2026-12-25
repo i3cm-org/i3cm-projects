@@ -549,7 +549,9 @@ so the failed runs never come three in a row.
    which takes the run back and counts toward the generator's rest. So a work run has a budget of
    its own (`QUEUE_BUDGET`, 200 writes; `repairAccess` keeps `BUDGET`, 50) and, once it wrote,
    starts no further unit after 4 s (`TIME_LIMIT`, counted from the start of the run), whatever
-   is left of the budget. The time is asked only at the start of a unit: a unit that reserved its
+   is left of the budget; a call that wrote nothing yet starts none after 7 s (`HARD_LIMIT`):
+   units that only read move the position on, so the next call goes on after them. The time is
+   asked only at the start of a unit: a unit that reserved its
    writes (a room and the placements it relies on) always runs to its end. A party's hooks settle
    only the account or group it names, read from that side (`partyIn`, `groupMemberships`), and
    the conversion asks the same side whether a party names an account already; so a party costs

@@ -43,6 +43,10 @@ pub const QUEUE_BUDGET: usize = 200;
 /// reads and the hooks of its writes included (`module.timeout`, which takes the call back and
 /// counts as a failed run of a schedule).
 pub const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+/// Time after which a call starts no further unit even if it wrote nothing yet: a run of units
+/// that only read (a large project that fits) is cut there. Safe, since every such unit moves the
+/// position on, so the next call goes on after it.
+pub const HARD_LIMIT: std::time::Duration = std::time::Duration::from_secs(7);
 
 /// The reconciliation counts in tenths of a write: a write is 10, a read 1, a unit looked at 2
 /// (a project or step that needs nothing costs a fifth of a write besides its reads).
@@ -56,6 +60,8 @@ const RESERVE_READS: usize = 20;
 thread_local! {
     /// In tests: the time of a call counts as up once it spent this much (tenths of a write).
     pub(crate) static TIME_UP_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The same for `HARD_LIMIT`.
+    pub(crate) static HARD_UP_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// The answer of a write that would go past the budget; never leaves this module.
@@ -331,9 +337,9 @@ impl<'a> Rec<'a> {
         self.in_unit = true;
         self.first = self.units == 0;
         self.unit_wrote = false;
-        // past `TIME_LIMIT` no further unit starts once the call wrote (so every call gets on);
-        // one begun runs to its end
-        let out = if !self.first && self.wrote && self.time_up() {
+        // past `TIME_LIMIT` no further unit starts once the call wrote (so every call gets on),
+        // past `HARD_LIMIT` none at all; one begun runs to its end
+        let out = if !self.first && self.time_up() && (self.wrote || self.hard_up()) {
             Err(STOP.into())
         } else {
             self.spend(QUIET).and_then(|()| f(self))
@@ -362,6 +368,15 @@ impl<'a> Rec<'a> {
             return self.spent >= at;
         }
         self.started.elapsed() > TIME_LIMIT
+    }
+
+    /// Whether the call ran past `HARD_LIMIT`. The tests set the point in spent tenths instead.
+    fn hard_up(&self) -> bool {
+        #[cfg(test)]
+        if let Some(at) = HARD_UP_AT.with(std::cell::Cell::get) {
+            return self.spent >= at;
+        }
+        self.started.elapsed() > HARD_LIMIT
     }
 
     /// A project or step left out with its error; the run goes on.

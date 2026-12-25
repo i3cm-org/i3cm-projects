@@ -772,7 +772,10 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   that is named in 300 projects becomes a party of one more (a `projects:Party` created and linked
   at `partyProject`, `role` and `who` by plain order as `owner`); record the time of the call. Its hooks read the account's side (`partyIn`,
   `groupMemberships`), so it grows with the number of projects the account is in; expected well
-  below the kernel's 10 s.
+  below the kernel's 10 s. And a pure reading run: `repairAccess` for a large project that fits
+  already (P9 after `done`, or a project with 100 steps); record the time of each call and
+  whether it answers `done` in one call or stops with a `cursor` (a call that wrote nothing
+  starts no unit after 7 s).
 - C115. A project whose room `tadmin` hung outside `projects` (Pdrift) is not queued: the module's
   account holds its rights on `NeedsRepair` in `projects` only, and the upgrade asks before it
   writes, so it lists Pdrift in `failedItems` (`projects.out_of_reach`) and the sync goes through

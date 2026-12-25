@@ -4929,6 +4929,56 @@ fn repair_access_counts_then_rebuilds_a_deleted_lead_group() {
 }
 
 #[test]
+fn a_call_that_only_reads_is_cut_at_the_hard_limit_and_goes_on_from_its_position() {
+    use super::repair::{HARD_UP_AT, TIME_UP_AT};
+    let setup = || {
+        let f = Fake::new();
+        let (p, _) = built(&f);
+        for i in 0..8 {
+            op(
+                &f,
+                "addStep",
+                json!({ "project": p, "name": format!("S{i}"), "start": "2026-12-06", "finish": "2026-12-07" }),
+            )
+            .unwrap();
+        }
+        f.admin();
+        (f, p)
+    };
+    // the project fits: one call reads it all and is done
+    let (f, p) = setup();
+    let before = mark(&f);
+    assert_eq!(
+        repair(&f, json!({ "project": p })).unwrap()["done"],
+        json!(true)
+    );
+    assert_eq!(writes(&f, before), 0, "nothing to write");
+    // past the time limit with nothing written, the units go on up to the hard limit, then the
+    // call stops with a position, and the calls after it go on from there
+    let (f, p) = setup();
+    TIME_UP_AT.with(|c| c.set(Some(0)));
+    HARD_UP_AT.with(|c| c.set(Some(30)));
+    let mut params = json!({ "project": p });
+    let mut calls = 0;
+    let done = loop {
+        calls += 1;
+        let out = repair(&f, params.clone()).unwrap();
+        if out["done"] == true || calls > 100 {
+            break out["done"] == true;
+        }
+        assert!(
+            !out["cursor"].is_null(),
+            "call {calls} stopped with a position"
+        );
+        params["cursor"] = out["cursor"].clone();
+    };
+    TIME_UP_AT.with(|c| c.set(None));
+    HARD_UP_AT.with(|c| c.set(None));
+    assert!(done, "done");
+    assert!(calls > 1, "the hard limit cut the reading");
+}
+
+#[test]
 fn time_running_out_within_a_unit_never_cuts_it_between_its_reserved_writes() {
     use super::repair::TIME_UP_AT;
     for at in [0, 5, 10, 20, 30, 40, 60, 80, 120] {
