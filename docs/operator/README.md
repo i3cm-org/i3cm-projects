@@ -73,7 +73,8 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
   carries `NeedsRepair` until then and cannot be closed.
 - A failed attempt counts in `failures` and `lastError`. A refused order takes back everything its
   run wrote, the count included, so the count is written by the run after it: an attempt whose
-  mark is older than 150 s did not finish (within that window the next run simply tries again). The error of such a run is in the kernel's record of the
+  mark lies two or more minutes back did not finish (the run in the minute after the mark is the
+  one that works). The error of such a run is in the kernel's record of the
   schedule's runs, not in `lastError`. A project or step left out (`projects.out_of_reach`, a step
   that breaks a schedule rule) counts as a failure with its error in `lastError`. After 5 failures
   in a row the queue leaves the project: it keeps `NeedsRepair` (`findingState` `pending`), and
@@ -110,6 +111,17 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
   back below `projects` and have an administrator of projects run `repairAccess` for it. `roles`
   names module roles the upgrade could not create (`missing`) or found outside `projects/roles`
   (`outside`).
+- **When the repair schedule rests.** The kernel lets a schedule's generator rest after three
+  failed runs in a row, and then the repair queue stops for every project. The module passes over
+  projects out of reach and counts a failed attempt in the run after it, so its own causes do not
+  bring that about; a `before` hook of another module that refuses every write to one project
+  does. To recognise it: `GET /v1/generators` shows the generator `schedule:repairQueue` of
+  `projects` with `state: resting`, a `notice` with the last error and `failures` 3; the generator's
+  own view (`GET /v1/generators/{id}`, with its last runs) names the error and, in its `params`, the
+  project. Mend the cause if you can, or take that project out of the queue by hand: run
+  `repairAccess` for it as an administrator of projects (with `project`, repeated while it answers
+  a `cursor`), or detach its `projects:NeedsRepair` as the tenant administrator. Then resume the
+  generator with `POST /v1/generators/{id}/resume`.
 - **When the module answers `module.upgrade_pending` after an upgrade.** The kernel holds a module
   whose sync failed, for that tenant, until a later sync succeeds (the kernel's operator guide,
   "When a sync fails"). Read the server log for `module sync failed`: it names the tenant, the

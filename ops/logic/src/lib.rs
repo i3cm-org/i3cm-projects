@@ -49,7 +49,7 @@ pub use parties::{
 };
 pub use remove::{READ_BUDGET, remove_step};
 pub use repair::{
-    ATTEMPT_WINDOW_SECS, BUDGET, FAILURE_LIMIT, repair_access, repair_queue, retry_repair,
+    ATTEMPT_MINUTE_SECS, BUDGET, FAILURE_LIMIT, repair_access, repair_queue, retry_repair,
     upgrade_access,
 };
 use state::archived;

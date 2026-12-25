@@ -672,6 +672,16 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   step's dates by plain order is not refused by the module (the kernel's rights on the step decide:
   report what came).
 
+- C120. A finding with a deadline. Give P3 a finding (as in C108); as `owner` attach
+  `tasks:Deadline` to P3 (record what tasks allows), and with tasks from 0.8 also let it carry
+  `tasks:Open` (tasks attaches it to an open task with a role); `settleFinding` by `padmin` →
+  `removed: true`, and P3 carries neither `tasks:Task` nor `tasks:Deadline` nor `tasks:Open`
+  (tasks takes `Open` and `Escalation` off itself after `tasks:Task` goes; the module takes
+  `Deadline` off first). Without that the kernel answers `type.precondition`.
+- C121. A cancelled project keeps its plan also at removal: `removeStep` on a step of a cancelled
+  P → `projects.state_conflict`; changing the step's dates by plain order → as the kernel's rights
+  on the step allow.
+
 ### Repair queue (0.6.0)
 
 Setup: a tenant with the 0.5.0 package and stock: P5 with `status` `on_hold`, `projectManager`
@@ -696,7 +706,7 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   kernel makes the generator on its next scheduler pass after the module is synced and active
   (passes come every 20 s), not in the sync itself: right after the upgrade `GET /v1/generators`
   may still be empty; wait 30 s and ask again. Two runs
-  in a row (within 150 s): the first answers `phase: marked` and writes `attemptAt` on P5; the second
+  in a row (in two following minutes): the first answers `phase: marked` and writes `attemptAt` on P5; the second
   `phase: done` (or `section`): P5 carries `OnHold` and no `status`, a manager party for `me` and
   three member parties, no `projectManager` or `projectMembers` links, its groups unchanged, the
   document in "General", no `NeedsRepair`. Then P6: `Archived`, no `removal`, and a `tasks:Task`
@@ -711,8 +721,9 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   `projectMembers`), whose groups `tadmin` then empties by hand (ending the memberships) so that
   the repair has 30 memberships to make again. Make one write of its work fail (for
   example a lock held on one of its steps). Run twice: the work run fails and the kernel takes it
-  back (P5 unchanged, `attemptAt` still the first mark). Release the lock, run again after more
-  than 150 s → `phase: failed`, `failures: 1`, `lastError` names the mark; then two runs →
+  back (P5 unchanged, `attemptAt` still the first mark). A held lock passes uncounted by the
+  generator (the kernel leaves the occurrence open), so prefer a refusal by another means if one
+  is at hand. Release the lock, run again two or more minutes after the mark → `phase: failed`, `failures: 1`, `lastError` names the mark; then two runs →
   `section` or `done`; repeat until done. Expected: the same parties, groups and memberships as a
   run without the lock, no party twice.
 - C112. A project out of reach, and the failure limit. First: P5 queued and marked

@@ -40,8 +40,8 @@ Three ways were open:
    and run again ends in the same state. `repairAccess` stays the way by hand and runs the same
    steps.
 3. A refused order takes back the whole run, so a failure is counted over two orders: one run
-   marks the attempt (`attemptAt`), the next does the work; a run that finds a mark older than
-   150 s counts the attempt as failed (`failures`, `lastError`) and marks the next one. A project
+   marks the attempt (`attemptAt`), the run in the next minute of the schedule does the work; a run
+   two or more minutes after the mark counts the attempt as failed (`failures`, `lastError`) and marks the next one. A project
    or step left out counts the same way, with its error. The count is an order of its own that
    writes only `NeedsRepair`; the finding at the limit follows in runs of its own, so a finding
    that cannot be written does not take the count back. The module's own writes to a project under

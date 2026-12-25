@@ -2034,7 +2034,7 @@ fn raise_point(view: &Value, id: &str, key: &str, text: &str) -> Vec<Value> {
 /// The ends of `tasks:Task` at a project that carries it as its finding: those the task holds and
 /// those other tasks hold to it (as their parent, series or current occurrence). Someone may have
 /// set a person to edit the finding or named assignees.
-const TASK_ENDS: [&str; 10] = [
+pub(crate) const TASK_ENDS: [&str; 10] = [
     "assignees",
     "editor",
     "parent",
@@ -2047,14 +2047,23 @@ const TASK_ENDS: [&str; 10] = [
     "currentOf",
 ];
 
-/// Taking the finding off the project: every link at an end of `tasks:Task` goes first, in the
-/// same order. The kernel keeps no link of a type an object no longer carries
-/// (`reference.type_lost`); the module's account holds `write` on `tasks:Task` for it.
-pub(crate) fn finding_detach_ops(id: &str) -> Vec<Value> {
+/// The type of `tasks` that requires `tasks:Task` and that `tasks` does not take off with it:
+/// someone may have given the finding a deadline. (`tasks:Open` and `tasks:Escalation`, of later
+/// versions of `tasks`, its own account takes off in its hook after `tasks:Task` goes.)
+pub(crate) const DEADLINE: &str = "tasks:Deadline";
+
+/// Taking the finding off the project: every link at an end of `tasks:Task` goes first, and a
+/// `tasks:Deadline`, in the same order. The kernel keeps no link of a type an object no longer
+/// carries (`reference.type_lost`), and no type whose required type went (`type.precondition`);
+/// the module's account holds `write` on `tasks:Task` and `delete` on `tasks:Deadline` for it.
+pub(crate) fn finding_detach_ops(view: &Value, id: &str) -> Vec<Value> {
     let mut ops: Vec<Value> = TASK_ENDS
         .iter()
         .map(|end| json!({ "op": "unlink", "id": id, "end": end }))
         .collect();
+    if carries(view, DEADLINE) {
+        ops.push(json!({ "op": "detach", "id": id, "type": DEADLINE }));
+    }
     ops.push(json!({ "op": "detach", "id": id, "type": TASK }));
     ops
 }
@@ -2073,7 +2082,7 @@ fn clear_point(view: &Value, id: &str, key: &str) -> Vec<Value> {
         return vec![];
     }
     if points.is_empty() {
-        return finding_detach_ops(id);
+        return finding_detach_ops(view, id);
     }
     vec![
         json!({ "op": "update", "id": id, "types": { TASK: { "description": finding_text(&points) } } }),
@@ -2224,9 +2233,12 @@ fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
 /// Failed attempts after which the queue leaves a project to people: it keeps `NeedsRepair` and
 /// gets the point `repair` in its finding, until `repairAccess` or `retryRepair`.
 pub const FAILURE_LIMIT: i64 = 5;
-/// How long after its mark an attempt may run: a run finds the mark of the run before; a mark
-/// older than this belongs to an attempt whose run did not finish (the kernel rolled it back).
-pub const ATTEMPT_WINDOW_SECS: i64 = 150;
+/// The schedule's period in seconds (`FREQ=MINUTELY`). An attempt belongs to the minute after its
+/// mark: a run in the mark's own minute waits, a run in the next minute works, and a run two or
+/// more minutes after the mark counts the attempt as failed (its run was taken back). So after a
+/// failed run the next one always ends well, however late within its minute the mark was written,
+/// and the kernel never sees three failed runs in a row (it lets the generator rest then).
+pub const ATTEMPT_MINUTE_SECS: i64 = 60;
 /// `repairReason` of the upgrade; the second also links what `concerns` names at `attachments`
 /// (an upgrade from before 0.5.0).
 pub const REASON_UPGRADE: &str = "upgrade";
@@ -2242,12 +2254,6 @@ fn needs(view: &Value, key: &str) -> Option<Value> {
     attr(view, NEEDS_REPAIR, key).cloned()
 }
 
-fn seconds_between(earlier: &str, later: &str) -> Option<i64> {
-    let a = chrono::DateTime::parse_from_rfc3339(earlier).ok()?;
-    let b = chrono::DateTime::parse_from_rfc3339(later).ok()?;
-    Some((b - a).num_seconds())
-}
-
 /// The error id of an error, or its first characters.
 fn error_name(e: &str) -> String {
     serde_json::from_str::<Value>(e)
@@ -2257,7 +2263,11 @@ fn error_name(e: &str) -> String {
 }
 
 /// A failed attempt: `failures` counted up, `lastError` set, in an order of its own that writes
-/// only `NeedsRepair` (nothing else can make it fail); `mark` starts the next attempt at once. At
+/// only `NeedsRepair`. The module's own rules let it pass, and the run asked `may` for the project
+/// first; a `before` hook of another module on the project can still refuse it. Then the run
+/// fails, and if that hook refuses every write to the project, so does every later run, and the
+/// kernel lets the generator rest: an administrator resumes it and repairs that project with
+/// `repairAccess` (see the operator guide); `mark` starts the next attempt at once. At
 /// the limit the mark goes and `findingState` becomes `pending`: the finding follows in later runs,
 /// so that a finding that cannot be written does not take the count back.
 fn count_failure(
@@ -2312,8 +2322,12 @@ fn finding_run(sys: &dyn Host, view: &Value, id: &str) -> Result<Value, String> 
         )?;
         return Ok(json!({ "project": id, "phase": "marked" }));
     };
-    if !within_window(&mark, &now) {
-        return give_up("the finding could not be written; its run was taken back".into());
+    match attempt(&mark, &now) {
+        Attempt::Wait => return Ok(json!({ "project": id, "phase": "waiting" })),
+        Attempt::Stale => {
+            return give_up("the finding could not be written; its run was taken back".into());
+        }
+        Attempt::Work => {}
     }
     let failures = needs(view, "failures")
         .and_then(|v| v.as_i64())
@@ -2328,47 +2342,97 @@ fn finding_run(sys: &dyn Host, view: &Value, id: &str) -> Result<Value, String> 
     Ok(json!({ "project": id, "phase": "finding" }))
 }
 
-/// Whether a mark written at `mark` belongs to the run before `now`.
-fn within_window(mark: &str, now: &str) -> bool {
-    seconds_between(mark, now).is_some_and(|s| (0..=ATTEMPT_WINDOW_SECS).contains(&s))
+/// What a run at `now` does with an attempt marked at `mark`, by whole minutes of the schedule.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Attempt {
+    /// the mark's own minute: the run that marked it, or a second run within the minute
+    Wait,
+    /// the minute after the mark
+    Work,
+    /// two minutes or more after the mark, or a mark that cannot be read: its run was taken back
+    Stale,
 }
 
-/// Projects of a filter the queue looks at in one run, to pass over those out of reach.
-const QUEUE_LOOK: u32 = 50;
+pub(crate) fn attempt(mark: &str, now: &str) -> Attempt {
+    let minute = |t: &str| {
+        chrono::DateTime::parse_from_rfc3339(t)
+            .ok()
+            .map(|d| d.timestamp().div_euclid(ATTEMPT_MINUTE_SECS))
+    };
+    match (minute(mark), minute(now)) {
+        (Some(m), Some(n)) if n == m => Attempt::Wait,
+        (Some(m), Some(n)) if n == m + 1 => Attempt::Work,
+        _ => Attempt::Stale,
+    }
+}
+
+/// Projects of a filter the queue reads per page, to pass over those out of reach.
+const QUEUE_PAGE: u32 = 50;
+/// Projects out of reach one run passes over at most, over all pages and filters; beyond them the
+/// run answers `more` and the next run starts from the first again (each `may` is a call).
+pub const QUEUE_LOOK_MAX: u64 = 500;
+
+/// What a run of the queue passed over.
+#[derive(Default)]
+struct Look {
+    /// the first of them (at most `MAX_LISTED`)
+    listed: Vec<Value>,
+    /// how many, each once
+    count: u64,
+    seen: BTreeSet<String>,
+    /// the run stopped at `QUEUE_LOOK_MAX`
+    more: bool,
+}
 
 /// The first project of a named filter, by ID, that the module's account writes `NeedsRepair`
-/// of (`may`, `write` and `delete`); those passed over go into `skipped` (at most `MAX_LISTED`,
-/// each once).
+/// of (`may`, `write` and `delete`), read page by page after the last ID; those passed over go
+/// into `look`, up to `QUEUE_LOOK_MAX` in one run.
 fn first_reachable(
     sys: &dyn Host,
     filter: &str,
-    skipped: &mut Vec<Value>,
+    look: &mut Look,
 ) -> Result<Option<String>, String> {
-    let found = sys.query(
-        PROJECT,
-        &json!({ "where": format!("@projects:{filter}"), "limit": QUEUE_LOOK }),
-    )?;
-    for item in found["items"].as_array().into_iter().flatten() {
-        let Some(id) = item["id"].as_str() else {
-            continue;
-        };
-        if sys.may(id, &format!("write@{NEEDS_REPAIR}"))?
-            && sys.may(id, &format!("delete@{NEEDS_REPAIR}"))?
-        {
-            return Ok(Some(id.to_string()));
+    let mut after = String::new();
+    loop {
+        let mut q = json!({ "where": format!("@projects:{filter}"), "limit": QUEUE_PAGE });
+        if !after.is_empty() {
+            q["after"] = json!(after);
         }
-        if skipped.len() < MAX_LISTED && !skipped.iter().any(|s| s["project"] == id) {
-            skipped.push(json!({ "project": id, "errorId": "projects.out_of_reach" }));
+        let found = sys.query(PROJECT, &q)?;
+        let items = found["items"].as_array().cloned().unwrap_or_default();
+        for item in &items {
+            let Some(id) = item["id"].as_str() else {
+                continue;
+            };
+            after = id.to_string();
+            if sys.may(id, &format!("write@{NEEDS_REPAIR}"))?
+                && sys.may(id, &format!("delete@{NEEDS_REPAIR}"))?
+            {
+                return Ok(Some(id.to_string()));
+            }
+            if look.seen.insert(id.to_string()) {
+                look.count += 1;
+                if look.listed.len() < MAX_LISTED {
+                    look.listed
+                        .push(json!({ "project": id, "errorId": "projects.out_of_reach" }));
+                }
+            }
+            if look.count >= QUEUE_LOOK_MAX {
+                look.more = true;
+                return Ok(None);
+            }
+        }
+        if items.len() < QUEUE_PAGE as usize {
+            return Ok(None);
         }
     }
-    Ok(None)
 }
 
 /// Schedule `repairQueue` (every minute, as the module's account): one project carrying
 /// `NeedsRepair` per run, in one order. A refused order takes back everything its run wrote, so
 /// an attempt takes two runs:
 /// - a run that finds no mark marks the attempt (`attemptAt`);
-/// - a run that finds the mark of the run before (at most `ATTEMPT_WINDOW_SECS` old) does the
+/// - a run in the minute after the mark (`attempt`, by whole minutes of the schedule) does the
 ///   work: the conversion and the full reconciliation, as far as the budget goes. Done, it takes
 ///   `NeedsRepair` off and the point `repair` out of the finding; not done, it keeps the position
 ///   in `position` for the next attempt. Either way the failures go back to none. After a failure
@@ -2400,16 +2464,17 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     // passed over: a refused write would fail the run, and the kernel lets a schedule whose runs
     // fail three times in a row rest, for every project. Its failure cannot be counted either
     // (that is a write to it as well); the answer lists it, and an administrator mends it
-    let mut out_of_reach = vec![];
+    let mut look = Look::default();
     let mut id = None;
     for filter in ["repairInProgress", "repairFindings", "repairQueue"] {
-        id = first_reachable(sys, filter, &mut out_of_reach)?;
-        if id.is_some() {
+        id = first_reachable(sys, filter, &mut look)?;
+        if id.is_some() || look.more {
             break;
         }
     }
     let Some(id) = id else {
-        return Ok(json!({ "project": null, "outOfReach": out_of_reach }));
+        return Ok(json!({ "project": null, "outOfReach": look.listed,
+            "outOfReachCount": look.count, "more": look.more }));
     };
     let Some(view) = get_live(sys, &id)? else {
         return Ok(json!({ "project": null }));
@@ -2427,11 +2492,15 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
         )?;
         return Ok(json!({ "project": id, "phase": "marked" }));
     };
-    if !within_window(&mark, &now) {
-        let e = format!(
-            "the attempt marked at {mark} did not finish; its run was taken back (the schedule's run names the error)"
-        );
-        return count_failure(sys, &view, &id, &e, true);
+    match attempt(&mark, &now) {
+        Attempt::Wait => return Ok(json!({ "project": id, "phase": "waiting" })),
+        Attempt::Stale => {
+            let e = format!(
+                "the attempt marked at {mark} did not finish; its run was taken back (the schedule's run names the error)"
+            );
+            return count_failure(sys, &view, &id, &e, true);
+        }
+        Attempt::Work => {}
     }
     let relink = relinks(&view);
     let pos = needs(&view, "position")
@@ -2557,7 +2626,7 @@ pub fn settle_finding(host: &dyn Host, params: &Value) -> Result<Value, String> 
     // and the finding goes all the same
     let points: Vec<String> = finding_points(&view).into_iter().map(|(k, _)| k).collect();
     refuse_unreached(sys.as_ref(), project, &format!("delete@{TASK}"))?;
-    let mut ops = finding_detach_ops(project);
+    let mut ops = finding_detach_ops(&view, project);
     // a repair still open (the queue gave up): the finding state goes with the finding, so that
     // the queue raises none again; NeedsRepair stays for retryRepair or repairAccess
     let needs_repair = carries(&view, NEEDS_REPAIR);

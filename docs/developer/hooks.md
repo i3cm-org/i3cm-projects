@@ -530,9 +530,11 @@ counting writes to it as well; it waits until its room hangs below `projects` ag
 for another reason (a hook of another module, a lock) is followed by one that counts it (step 3),
 so the failed runs never come three in a row.
 
-1. A run that finds no `attemptAt` writes it (`phase: marked`).
-2. A run that finds `attemptAt` written at most 150 s before (`ATTEMPT_WINDOW_SECS`: the run
-   before, with room for a late run) does the work: the conversion (below) and the full
+1. A run that finds no `attemptAt` writes it (`phase: marked`). The attempt belongs to the
+   minute after the mark, counted in whole minutes of the schedule (`ATTEMPT_MINUTE_SECS`): a run
+   in the mark's own minute does nothing (`phase: waiting`), however late in that minute the mark
+   was written.
+2. A run in the minute after the mark does the work: the conversion (below) and the full
    reconciliation of `repairAccess` ([operations.md](operations.md#repairaccess)), with the room
    "General" and moving what lies of its own in the project room and is not of the plan into it,
    from `position`, within the budget. Done, it takes `NeedsRepair` off and the point `repair` out
@@ -540,10 +542,11 @@ so the failed runs never come three in a row.
    and clears `attemptAt`, `failures` and `lastError` (`phase: section`); the next attempt goes on
    from there. After a failure (`failures` above 0) it works in smaller pieces, one party per unit
    and a fifth of the budget, so that a project slow for its size is not given up.
-3. A run that finds an older `attemptAt` counts the attempt as failed, since its run did not
+3. A run two or more minutes after the mark counts the attempt as failed, since its run did not
    finish (`failures` + 1, `lastError` names the mark; the error itself is in the kernel's record
-   of the run), and marks the next attempt (`phase: failed`). Within the window a run taken back
-   is simply tried again by the next run, uncounted. A work run that left out the project or a
+   of the run), and marks the next attempt (`phase: failed`). So each work run that was taken back
+   is followed by one that ends well, and the kernel never sees three failed runs in a row from
+   the module's own causes. A work run that left out the project or a
    step (`projects.out_of_reach`, a step that breaks a schedule rule) or failed with an error of
    the module or of a read counts the same way, with that error in `lastError`. Counting writes
    only `NeedsRepair`, in an order of its own.

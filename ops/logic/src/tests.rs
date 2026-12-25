@@ -12,6 +12,7 @@
 //! archived project), so that an agent holding a profile's right and a person without it can be
 //! told apart.
 
+use super::repair::DEADLINE;
 use super::*;
 use std::cell::RefCell;
 
@@ -84,6 +85,9 @@ fn reference(name: &str) -> (&'static str, &'static str, bool) {
         "dms:Document.concerns" => ("concerns", "documents", false),
         "tasks:Task.concerns" => ("concerns", "relatedTasks", false),
         "tasks:Task.parent" => ("parent", "subtasks", true),
+        "tasks:Task.series" => ("series", "occurrences", false),
+        "tasks:Task.current" => ("current", "currentOf", false),
+        "tasks:Task.escalateTo" => ("escalateTo", "escalationTasks", false),
         "tasks:Task.editor" => ("editor", "taskEdits", false),
         "tasks:Task.assignees" => ("assignees", "assignedTasks", false),
         "base:GroupMembership.group" => ("group", "memberships", false),
@@ -435,16 +439,8 @@ fn a_project_requires_only_its_room_so_that_projects_of_earlier_builds_pass_the_
 }
 
 /// The ends of `tasks:Task` the kernel checks when the type is taken off a project.
-fn repair_task_ends() -> [&'static str; 7] {
-    [
-        "assignees",
-        "editor",
-        "parent",
-        "series",
-        "current",
-        "concerns",
-        "escalateTo",
-    ]
+fn repair_task_ends() -> [&'static str; 10] {
+    super::repair::TASK_ENDS
 }
 
 #[test]
@@ -502,6 +498,10 @@ fn a_cancelled_project_keeps_its_plan_and_one_on_hold_does_not() {
     assert_eq!(error_id(&e), "projects.state_conflict");
     let steps = f.refs(&p, "steps");
     assert_eq!(steps.len(), 2);
+    // nor is a step removed
+    let e = op(&f, "removeStep", json!({ "id": s2 })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.state_conflict");
+    assert_eq!(f.refs(&p, "steps").len(), 2);
 }
 
 #[test]
@@ -524,6 +524,45 @@ fn an_invited_agent_in_the_park_room_holds_resumes_and_reopens_a_project() {
     assert!(!f.obj(&p).has(ON_HOLD));
     // archiving it the kernel refuses for such an agent (`grant.reserved`: the block is an
     // assignment the module makes for it), which the stand-in does not model
+}
+
+#[test]
+fn a_finding_with_a_deadline_and_every_end_linked_is_taken_off() {
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    finding_on(
+        &f,
+        &p,
+        "open",
+        "- [removal] An earlier build had begun to remove this project.",
+    );
+    f.put("other", obj(TASK, "room-root", json!({})));
+    for (r, to) in [
+        ("tasks:Task.editor", "ann"),
+        ("tasks:Task.assignees", "lee"),
+        ("tasks:Task.escalateTo", "lee"),
+        ("tasks:Task.series", "other"),
+        ("tasks:Task.current", "other"),
+        ("tasks:Task.concerns", "other"),
+    ] {
+        f.link(r, &p, to);
+    }
+    // another task under the finding, in a series of it, its current occurrence
+    f.link("tasks:Task.parent", "other", &p);
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(&p)
+        .unwrap()
+        .types
+        .push((DEADLINE.into(), false));
+    f.set(&p, DEADLINE, "due", json!("2026-12-31T12:00:00Z"));
+    f.admin();
+    dispatch(&f.caller(), "settleFinding", &json!({ "project": p })).unwrap();
+    assert!(!f.obj(&p).has(TASK) && !f.obj(&p).has(DEADLINE));
+    for end in repair_task_ends() {
+        assert!(f.refs(&p, end).is_empty(), "{end}");
+    }
 }
 
 #[test]
@@ -1549,6 +1588,15 @@ impl Handle<'_> {
                                 "integrity.violated",
                                 json!({ "violations": [{ "error_id": "reference.type_lost",
                                     "object": id, "end": end, "type": t }] }),
+                            ));
+                        }
+                        // as the kernel: no type stays whose required type went
+                        // (`type.precondition`): `tasks:Deadline` requires `tasks:Task`
+                        if t == TASK && o.has(DEADLINE) {
+                            return Err(kernel_error(
+                                "integrity.violated",
+                                json!({ "violations": [{ "error_id": "type.precondition",
+                                    "object": id, "type": DEADLINE, "requires": [TASK] }] }),
                             ));
                         }
                         o.types.retain(|(x, _)| *x != t);
@@ -5079,8 +5127,10 @@ fn drain_until(
     stop: impl Fn(&Result<Value, String>) -> bool,
 ) -> Vec<Result<Value, String>> {
     let mut runs = vec![];
-    for _ in 0..2000 {
-        later(f, 60);
+    for k in 0..2000u32 {
+        // one run each minute of the schedule, at a varying second within it (the kernel's pass
+        // comes every 20 s, and a pass may run late)
+        next_minute(f, i64::from(k * 37 % 60));
         let (objects, next) = {
             let st = f.state.borrow();
             (st.objects.clone(), st.next)
@@ -5187,6 +5237,57 @@ fn a_project_hung_out_between_mark_and_work_is_passed_over_and_the_schedule_neve
 }
 
 #[test]
+fn more_than_a_page_of_projects_out_of_reach_does_not_starve_one_in_reach() {
+    let f = Fake::new();
+    f.admin();
+    f.put("room-out", room_obj("room-root"));
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    // 60 projects whose rooms hang outside, all before the one in reach by ID
+    for i in 0..60 {
+        let (id, room) = (format!("!a{i:03}"), format!("room-a{i:03}"));
+        f.room(&room, "room-out");
+        f.put(&id, obj(PROJECT, &room, json!({ "name": id })));
+        f.link("projects:Project.room", &id, &room);
+        f.state
+            .borrow_mut()
+            .objects
+            .get_mut(&id)
+            .unwrap()
+            .types
+            .push((NEEDS_REPAIR.into(), false));
+        f.set(&id, NEEDS_REPAIR, "repairReason", json!("test"));
+    }
+    let (p, _) = built(&f);
+    assert!(
+        p.as_str() > "!a059",
+        "the reachable project comes last by ID"
+    );
+    sys.order(&attach(NEEDS_REPAIR, &p)).unwrap();
+    let h = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+        made: Default::default(),
+    };
+    let out = dispatch(&h, "repairQueue", &json!({})).unwrap();
+    assert_eq!(out["project"], json!(p), "{out}");
+    assert_eq!(out["phase"], "marked");
+    // with nothing in reach, the answer counts what it passed over
+    {
+        let mut st = f.state.borrow_mut();
+        let o = st.objects.get_mut(&p).unwrap();
+        o.types.retain(|(t, _)| t != NEEDS_REPAIR);
+        o.attrs.remove(NEEDS_REPAIR);
+    }
+    let out = dispatch(&h, "repairQueue", &json!({})).unwrap();
+    assert_eq!(out["project"], Value::Null);
+    assert_eq!(out["outOfReachCount"], json!(60));
+    assert_eq!(out["outOfReach"].as_array().unwrap().len(), MAX_LISTED);
+    assert_eq!(out["more"], false);
+}
+
+#[test]
 fn the_stand_in_lets_the_schedule_rest_after_three_failed_runs() {
     let f = Fake::new();
     f.admin();
@@ -5205,6 +5306,81 @@ fn the_stand_in_lets_the_schedule_rest_after_three_failed_runs() {
         "the third failure in a row rests the generator"
     );
     assert!(f.state.borrow().generator_resting);
+}
+
+/// Sets the stand-in's clock to `second` within the next minute.
+fn next_minute(f: &Fake, second: i64) {
+    let now = Handle {
+        fake: f,
+        carrier: true,
+        clerk: false,
+        made: Default::default(),
+    }
+    .now();
+    let t = chrono::DateTime::parse_from_rfc3339(&now)
+        .unwrap()
+        .timestamp();
+    let next = (t.div_euclid(60) + 1) * 60 + second;
+    let t = chrono::DateTime::from_timestamp(next, 0).unwrap();
+    f.state.borrow_mut().clock = Some(t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+}
+
+#[test]
+fn an_attempt_counts_by_minutes_so_a_failed_run_is_always_followed_by_one_that_ends_well() {
+    use super::repair::{Attempt, attempt};
+    assert_eq!(
+        attempt("2026-12-01T10:00:59Z", "2026-12-01T10:00:59Z"),
+        Attempt::Wait
+    );
+    assert_eq!(
+        attempt("2026-12-01T10:00:59Z", "2026-12-01T10:01:00Z"),
+        Attempt::Work
+    );
+    assert_eq!(
+        attempt("2026-12-01T10:00:00Z", "2026-12-01T10:01:59Z"),
+        Attempt::Work
+    );
+    assert_eq!(
+        attempt("2026-12-01T10:00:59Z", "2026-12-01T10:02:00Z"),
+        Attempt::Stale
+    );
+    assert_eq!(attempt("bad", "2026-12-01T10:02:00Z"), Attempt::Stale);
+    // a mark written late in its minute, and a work run that fails every time: each failed run is
+    // followed by one that counts it, up to the limit, and the generator never rests
+    let f = Fake::new();
+    f.admin();
+    let (p, s) = built(&f);
+    // as in the test of a run taken back: the unit writes the step's read room, then fails
+    let read = f.refs(&s, "attachedRoom")[0].clone();
+    f.unlink(&s, "attachedRoom", &read);
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap();
+    next_minute(&f, 58);
+    let sys = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+        made: Default::default(),
+    };
+    assert_eq!(
+        dispatch(&sys, "repairQueue", &json!({})).unwrap()["phase"],
+        "marked"
+    );
+    let lead = f.find(&s, "lead").unwrap();
+    f.state.borrow_mut().broken_reads.insert(lead);
+    let runs = drain_until(&f, |r| r.as_ref().is_ok_and(|o| o["phase"] == "given_up"));
+    let mut errs_in_a_row = 0;
+    for r in &runs {
+        errs_in_a_row = if r.is_err() { errs_in_a_row + 1 } else { 0 };
+        assert!(errs_in_a_row < 2, "two failed runs in a row: {runs:?}");
+    }
+    assert!(
+        runs.iter().any(|r| r.is_err()),
+        "the work runs fail: {runs:?}"
+    );
 }
 
 /// `drain_until` the queue is empty; the answers of the runs that did not fail.
@@ -5522,8 +5698,11 @@ fn a_queue_run_taken_back_and_run_again_ends_in_the_same_state() {
     assert!(runs.last().unwrap().is_err());
     f.state.borrow_mut().broken_writes.clear();
     let runs = drain(&f);
-    // the run after the one taken back lies within the window of the mark: it works again
-    assert!(runs.iter().all(|r| r["phase"] != "failed"), "{runs:?}");
+    // the run after the one taken back lies two minutes after the mark: it counts the attempt,
+    // and the next works again
+    assert_eq!(runs[0]["phase"], "failed", "{runs:?}");
+    assert_eq!(runs[0]["failures"], json!(1));
+    assert!(runs[1..].iter().all(|r| r["phase"] != "failed"), "{runs:?}");
     assert_upgraded(&f);
     assert!(!f.obj("q").has(NEEDS_REPAIR));
     // the same objects, rooms, links and values as a run without the break
@@ -9918,7 +10097,7 @@ fn check_plan_lets_the_module_account_repair_a_project_whose_room_drifted() {
 }
 
 #[test]
-fn a_run_late_by_two_minutes_still_works_on_its_mark() {
+fn a_run_two_minutes_after_the_mark_counts_it_and_the_next_one_works() {
     let f = Fake::new();
     f.project_named("q", "on_hold");
     let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
@@ -9933,17 +10112,30 @@ fn a_run_late_by_two_minutes_still_works_on_its_mark() {
         dispatch(&sys, "repairQueue", &json!({})).unwrap()["phase"],
         json!("marked")
     );
+    // a run that came late by a minute cannot tell its mark from one whose run was taken back
     later(&f, 120);
     assert_eq!(
         dispatch(&sys, "repairQueue", &json!({})).unwrap()["phase"],
-        json!("done")
+        json!("failed")
     );
+    // after a failure it works in smaller pieces: sections, then done, nothing failed again
+    let mut phases = vec![];
+    for _ in 0..20 {
+        later(&f, 60);
+        let phase = dispatch(&sys, "repairQueue", &json!({})).unwrap()["phase"].clone();
+        phases.push(phase.clone());
+        if phase == "done" {
+            break;
+        }
+    }
+    assert_eq!(phases.last(), Some(&json!("done")), "{phases:?}");
+    assert!(!phases.contains(&json!("failed")), "{phases:?}");
     assert!(f.obj("q").has(ON_HOLD));
     // a mark older than the window counts as a failed attempt
     f.project_named("r", "active");
     dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
     dispatch(&sys, "repairQueue", &json!({})).unwrap();
-    later(&f, ATTEMPT_WINDOW_SECS + 1);
+    later(&f, 2 * ATTEMPT_MINUTE_SECS);
     let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
     assert_eq!(
         (out["phase"].clone(), out["failures"].clone()),
@@ -10169,7 +10361,7 @@ fn a_unit_that_wrote_and_then_failed_is_taken_back_and_counted_by_its_old_mark()
     assert!(last.is_err(), "{runs:?}");
     assert!(f.refs(&s, "attachedRoom").is_empty(), "taken back");
     // runs later than the window count it by the old mark
-    later(&f, ATTEMPT_WINDOW_SECS);
+    later(&f, ATTEMPT_MINUTE_SECS);
     let runs = drain_until(&f, |r| r.as_ref().is_ok_and(|o| o["phase"] == "failed"));
     assert_eq!(runs.last().unwrap().as_ref().unwrap()["failures"], json!(1));
     f.state.borrow_mut().broken_reads.clear();

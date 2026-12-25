@@ -120,7 +120,7 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived"], room: "projects" },
     { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects" },
-    { sign: "+", art: ["delete"], types: ["tasks:Task"], room: "projects" },
+    { sign: "+", art: ["delete"], types: ["tasks:Task", "tasks:Deadline"], room: "projects" },
     { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
   /**
    * Only for the module's account `clerk`, which never grants. Operations use it, after checking

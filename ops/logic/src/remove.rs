@@ -856,6 +856,17 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // refuses every right below, which would answer `projects.not_permitted`; and before the
     // cursor is read, so that any cursor gets the same answer
     state::refuse_closed(&project_id, &step)?;
+    // a cancelled project keeps its plan, as `guardPlan` keeps it for links to the project
+    if let Some(p) = get_live(host, &project_id)?
+        && state::states(&p).contains(CANCELLED)
+    {
+        return Err(error(
+            "projects.state_conflict",
+            "a cancelled project keeps its plan",
+            json!({ "id": project_id, "state": "cancelled" }),
+            "plan the work in a copy of the project",
+        ));
+    }
     let (phase, expected_mark) = Phase::decode(params)?;
     // the right of the profiles projects:manager and projects:admin; the hook guardDelete refuses
     // deleting the step directly, so this operation is the way for whoever holds it. Write on the
