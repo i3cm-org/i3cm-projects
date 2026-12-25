@@ -171,8 +171,13 @@ export const placements = [
  * right covers yet, after checking the caller's right: removeStep (`delete` on the step),
  * removeFolder (`delete` on the folder), repairAccess (`create` on RoleKind in `projects/roles`,
  * which only projects:admin holds). The kernel refuses module code acting for an invited agent to
- * create assignments, memberships or tokens, so repairAccess run by such an agent stops where it
- * would create one. The account `clerk`, which never grants, does in some operations, after they
+ * create or end assignments, memberships or tokens (404 grant.reserved, reason delegated), and the
+ * whole order goes back. So such an agent, whatever rights were copied to it, does not create
+ * projects, add, move or remove steps, name a step's lead, create or remove folders that have
+ * groups, fill or empty a role with access, hand a project over, archive or reopen it, nor take
+ * Archived off directly; repairAccess run by it stops where it would write an assignment or a
+ * membership. It holds, resumes and cancels projects, files items, adds dependencies, changes
+ * dates and closes projects within the rights copied to it. The account `clerk`, which never grants, does in some operations, after they
  * checked the caller, what the kernel offers the caller no right for (see its profile):
  * reopenProject and resumeProject end the block of an archived project for its manager or an
  * administrator of projects, the profiles that hold `delete` on Archived and OnHold; closeProject

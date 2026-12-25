@@ -558,11 +558,11 @@ count as refused.
   works, with `heldBy` left empty (up to 0.6.0-alpha `rights.denied`, `art: read`, `type:
   base:Carrier`: the module linked `heldBy` to the agent's account, which its account does not
   read; linking a lookup end needs read on the target), `addStep` → `grant.reserved` (the step's group). With P archived (by
-  `padmin`) it calls `reopenProject` → works through the clerk (it holds `delete` on `Archived`
-  through the copy of `projects:admin`); it takes `Archived` off by a plain order → refused with
-  `integrity.violated` (`reference.type_lost` at `archivedBy`), as for everyone but the module.
-  `repairAccess` on P by it → counts (`count: true`) and ends what is too much; a call that would
-  create an assignment or membership → `grant.reserved`. `helper` (no copy of `projects:admin`)
+  `padmin`) it calls `reopenProject` → `grant.reserved` (`reason: delegated`, `type:
+  base:Assignment`: ending the block is ending an assignment for it), and P stays archived; it
+  takes `Archived` off by a plain order → `grant.reserved` as well. `repairAccess` on P by it →
+  counts (`count: true`); a call that would create or end an assignment or membership →
+  `grant.reserved`, nothing of that call written. `helper` (no copy of `projects:admin`)
   calling `repairAccess` → `projects.not_permitted`. Report what came.
 - C102. The clerk. `owner` files a document of their own to P (`fileItem`) → the placement in
   "General" is the clerk's; `owner` placing it there by a plain order → `rights.denied`. `owner`
@@ -609,14 +609,16 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   it gets `object.not_found` from the operations; `outsider` detaching `Archived` from P2 by plain
   order → `projects.not_permitted` or `rights.denied`, never `projects.closed` (`guardState` reads
   the project with the writer's handle before it says why). Moving P2's room or placing P2 in
-  another room of `projects` → works (placements stay free). Deleting `ann`'s account → refused
-  (`object.frozen`: a party points to it; known limit). `padmin` calls `removeStep` on a step of P2,
+  another room of `projects` → works (placements stay free). `tadmin` deletes the account of
+  `gone`, a member only P2 names → 200: frozen references no longer protect their targets (a
+  kernel change on purpose), so the closed P2 then names a deleted account; record what its
+  party shows. Use an account no other check needs. `padmin` calls `removeStep` on a step of P2,
   without and with a `cursor` → `projects.closed` each time, whatever the cursor says: for a
   caller who reads the step the closed project is refused before the cursor is read, so a made-up
   cursor (`0123456789abcdef:continue`, `…:move:x:0`) gets `projects.closed` as well, not
   `projects.bad_params`; nothing is moved out of the step's rooms and the project's versions stay as they were.
   `tadmin` deletes a role of the tenant that P2 uses only at a folder entry (`accessRole`, no party
-  has it; add the entry before C105) → `object.frozen`; deleting a role a party of P2 has →
+  has it; add the entry before C105) → 200, and the entry then names a deleted role; deleting a role a party of P2 has →
   refused (`projects.role_in_use`, or `object.frozen` if the kernel checks that first).
 - C107. A freeze by plain order: `tadmin` (holding `*` through `base:admin`) freezes P (archived, not
   closed) → `projects.use_operation`; a step of P → `projects.freeze_with_project`; the role
@@ -641,7 +643,9 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   that `owner` invited (no copy of the manager's profile, which comes from a group) → refused
   (`object.not_found` or `projects.not_permitted`). With a further archived project P10 the
   `padmin` agent calls `removeStep` on a step and `removeFolder` on an empty folder of a project
-  that is not archived → both work; `mem` calling them → `projects.not_permitted`; `owner` calling
+  that is not archived → `removeStep` gets `grant.reserved` where the step's group `lead` and
+  its memberships end (record which), and the step stays; `removeFolder` of a folder without
+  groups works; `mem` calling them → `projects.not_permitted`; `owner` calling
   them on an archived project → `projects.not_permitted` (the block names `delete`), `padmin`, who
   takes no part, → works for `removeStep`, `projects.not_permitted` for `removeFolder` (not in an
   archived project). `owner` deletes a step of P10 and a folder of P10 by plain order (also after
@@ -651,24 +655,26 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   `projects:admin` and for a person holding `projects:admin` only at P10's project room; the latter
   repairs P10 (`repairAccess` with `project`) and gets `projects.not_permitted` without a project.
   The `padmin` agent calls `retryRepair` on a project the queue gave up on (as in C112) →
-  `queued: true`; the agent that `owner` invited and `ann` → `projects.not_permitted`.
+  `queued: true`; the agent that `owner` invited and `ann16` (a member of P4, an account of this
+  check alone) → `projects.not_permitted`.
   `tadmin` (`base:admin`) closes an archived project through `closeProject` → works (deliberate).
 - C117. Taking a state type off with its link, and the clerk declared. `owner` puts P on hold and
   calls `cancelProject` → works (the operation declares the clerk; before, the kernel answered
   `module.impersonate_denied`); the kernel log shows the clerk's unlink of `heldBy` and its
   detach of `OnHold`, then the caller's attach of `Cancelled`. `padmin` invites an agent in mode
-  `own`, archives P (as `padmin`), and the agent calls `reopenProject` → works through the clerk;
-  `projectState` → not archived, `archivedBy` empty. The same with an agent of `padmin` in mode
+  `own`, archives P (as `padmin`), and the agent calls `reopenProject` → `grant.reserved`
+  (`reason: delegated`; the block would end for it), and P stays archived. The same with an agent of `padmin` in mode
   `read` → `rights.denied` or `projects.not_permitted`.
 - C118. A finding with an editor. Take a project with a finding that is not archived: the
   finding of C112 (P5, given up) does; on an archived project (P3, P6) the block denies people
   every write, `owner` and `padmin` included (`rights.denied`, as the fourth probe saw), so there
-  link as `tadmin` (`base:admin`). Link `tasks:Task.editor` of the project to `ann` and
+  link as `tadmin` (`base:admin`). Link `tasks:Task.editor` of the project to `ann18` (an
+  account of this check alone) and
   `assignees` to `mem`, by plain order, as `owner` (the manager writes `tasks:Task` in the project
   room); if that is refused too, record the error's `params` (the end and the art) and link as
   `tadmin`, and record what tasks allows; `settleFinding` by `padmin` → `removed: true`; the
   project no longer carries `tasks:Task`,
-  and `ann` no longer lists it at `taskEdits`. Without the unlinks the kernel would refuse with
+  and `ann18` no longer lists it at `taskEdits`. Without the unlinks the kernel would refuse with
   `reference.type_lost`.
 - C119. The plan of a project on hold stays open, of a cancelled one it is kept. `owner` holds P,
   then `addStep` and `addDependency` → work, and a step moved into P by `moveStep` → works.
@@ -699,7 +705,8 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
 - C122. Nothing to take off. P is not on hold and not archived: `resumeProject` and
   `reopenProject` by `owner` (its manager), by `padmin` and by an agent `padmin` invited answer
   `changed: false`; by `mem` and by an agent `owner` invited → `projects.not_permitted`; by
-  `outsider` → `object.not_found`. The invited agent is asked through `may` with `write` on the
+  `outsider` → `object.not_found`. (0.6.0 answered `projects.not_permitted` to `padmin`'s agent;
+  from 0.6.1 it answers `changed: false`, nothing being written for it.) The invited agent is asked through `may` with `write` on the
   project, as the module does not read its account; so an administrator's agent answers as its
   person does, and a manager's agent, which holds no copy of the manager's group, does not.
 - C123. NeedsRepair by hand. `padmin` attaches `NeedsRepair` to P with only `repairReason` →
@@ -807,7 +814,8 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   kernel's 10 s, none above some 5 s (a work run starts no unit after 3 s or 250 reads; the
   stand-in counts at most some 280 calls of the kernel per run for 160 members, the hooks
   included), no `module.timeout` in the generator's runs and no `module.trap` in `checkParties`,
-  the generator `active` throughout, and P9 `done` in some forty work runs, one each minute;
+  the generator `active` throughout, and P9 `done` in some forty to sixty work runs, one each minute (the ninth probe counted 58: allow
+  some 90 minutes);
   `position` is `core` while the conversion runs, and the last runs page through the memberships
   (`f:…` and `g:…`; never `null` with `section`). If a run still hits the 10 s, it is taken back and the next
   attempts work in smaller pieces (one party per unit, a fifth of the budget): record it with the

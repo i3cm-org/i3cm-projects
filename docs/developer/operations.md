@@ -122,22 +122,28 @@ memberships, assignments and rooms it deletes; the project is never deleted.
 **Agents.** No operation asks whether the caller is a person
 ([decision 0023](../decisions/0023-profile-rights-instead-of-human-only-operations.md)): each asks
 for a right of the caller's profiles, and whoever holds it runs the operation. An agent a person
-invited holds only copies of that person's assignments: with a copy of `projects:admin` it closes,
-reopens and resumes archived projects, removes steps and folders and repairs access; the manager's
+invited holds only copies of that person's assignments: with a copy of `projects:admin` it closes
+and resumes archived projects, retries repairs and counts with `repairAccess`; the manager's
 profile comes from a group and is never copied. Module code acting for an invited agent creates
-no assignment or membership (`grant.reserved`), so `repairAccess` by such an agent stops where it
-would create one. Taking `Archived` off by a plain order stays open to whoever holds `delete` on
-it there, an invited agent with a copy of `projects:admin` included; the module does not close
-that (see decisions 0020 and 0023). An agent account a tenant administrator made, named in a project's role,
+and ends no assignment, membership or token: the kernel refuses with `grant.reserved` (404,
+`params.reason` `delegated`, `params.type` the kind it would have written), and the whole order
+goes back, so nothing of it is left half done. That is known behaviour, not a check of the
+module: whatever rights were copied to it, such an agent does not archive or reopen a project
+(the block is an assignment), nor take `Archived` off by a plain order, nor create a project,
+add, move or remove a step (its group `lead`), name a step's lead, create or remove a folder that
+has groups, fill or empty a role with access, or hand a project over; `repairAccess` by it stops
+where it would write an assignment or a membership. An agent account a tenant administrator made, named in a project's role,
 works like a person in that role: as manager it names parties, hands the project over, adds steps
 and changes the project's state. The kernel itself keeps invited agents from granting: it never
 puts a delegated account into a group, never copies the assignments the module made, and refuses
-module code acting for a delegated account to create an assignment or membership
-(`grant.reserved`). As a rule, an invited agent fails at every order whose hook creates an
-assignment or a membership: creating a project, `addStep`, `moveStep`, naming a step's lead,
-creating a folder or a folder entry, naming someone in a role with access, `handOverProject`,
-archiving (the block), whatever profile it holds. It can file items, hold a project and change
-dates within the rights copied to it. An agent account of another module gets nothing from a profile that places, removes
+module code acting for a delegated account to create or end an assignment or membership
+(`grant.reserved`). As a rule, an invited agent fails at every order whose hook or operation
+creates or ends an assignment or a membership: creating a project, `addStep`, `moveStep`,
+`removeStep`, naming a step's lead, creating a folder or a folder entry, `removeFolder` for a
+folder with groups, naming or unnaming someone in a role with access, `handOverProject`,
+archiving and reopening (the block), whatever profile it holds. It can file items, hold, resume
+and cancel a project, add dependencies, change dates and, with a copy of `projects:admin`, close
+an archived project, within the rights copied to it. An agent account of another module gets nothing from a profile that places, removes
 or grants, and no membership from this module (`grant.agent_reserved`). Decision 0020 replaces
 [decision 0013](../decisions/0013-granting-operations-only-on-a-persons-request.md).
 
@@ -399,8 +405,9 @@ of people only `projects:admin` holds (without a mask; an invited agent through 
 person's assignment). It lies outside every project room, so the block of an archived project does
 not stop it, and it is asked the same way with a project and without one. With `project` the caller
 must also read the project, and an administrator of that project alone (`projects:admin` without
-a mask at the project's room or a room above it) passes as well. An invited agent counts and ends what is too much, but a call that
-would create an assignment or a membership stops with the kernel's `grant.reserved`.
+a mask at the project's room or a room above it) passes as well. An invited agent counts (`count: true`); a call that would create or
+end an assignment or a membership stops with the kernel's `grant.reserved`, and nothing of that
+call is written.
 The module's hooks write only the difference a single change asks for, so drift does not heal by
 itself: a group deleted by hand, a room hung elsewhere, a member added past the module.
 `repairAccess` finds and repairs it.

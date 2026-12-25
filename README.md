@@ -63,6 +63,9 @@ German and English (`de`, `en`).
   attached by hand must name every attribute (`projects.needs_repair_incomplete`).
 - `resumeProject` and `reopenProject` with nothing to take off refuse whoever may not take the
   state off; an administrator's agent answers as its person does.
+- Documented: an agent a person invited changes no access. Where module code would create or end
+  an assignment, membership or block for it (archiving, reopening, steps, parties with access,
+  handing over, repairs), the kernel refuses with `grant.reserved` and the whole order goes back.
 
 ### Changes in 0.6.0
 

@@ -87,11 +87,12 @@ operation asks for a right.
 - An unmasked copy of `projects:admin` held by an agent's account counts where the module asks
   whether an account administers projects (it reads the assignments of the profile, the copy
   among them), as the kernel's `may` already says for that account.
-- An agent holding a copy of `projects:admin` closes, reopens and resumes archived projects,
-  removes steps and folders and repairs access. An agent of a manager holds none of these rights:
+- An agent holding a copy of `projects:admin` closes and resumes archived projects and retries
+  repairs; reopening, archiving, removing steps and repairs that write access the kernel refuses
+  it (below). An agent of a manager holds none of these rights:
   the manager's profile comes from a group, which is never copied.
-- `repairAccess` by an invited agent counts and ends what is too much, but a call that would create
-  an assignment or a membership stops with the kernel's `grant.reserved`. The kernel's catalog
+- `repairAccess` by an invited agent counts, but a call that would create or end an assignment or
+  a membership stops with the kernel's `grant.reserved`. The kernel's catalog
   check warns `operation.grants_without_human` for `createProject`, `removeStep`, `removeFolder`, `repairAccess`,
   `retryRepair` and `settleFinding`, which act as `system` without `humanOnly`; the kernel refuses the grants such an
   operation would make for an invited agent itself.
@@ -108,9 +109,11 @@ operation asks for a right.
 - The unit tests model the kernel's snapshot of a caller's rights (fixed when a call starts) only
   for a party of a project the caller created in the same call; that a caller keeps its rights
   after unlinking itself within a call they do not model (runtime checks C87, C104).
-- Still open, as in 0020: an invited agent holding a copy of `projects:admin` can take `Archived`
-  off directly, and `settleAccess` then ends the block; the kernel checks `grant.reserved` only when
-  something is created, not when a block ends. Whether it should is a question to the kernel.
+- Settled by the kernel since 0.13.0-alpha.4: module code acting for an invited agent neither
+  creates nor ends an assignment, membership or token (`grant.reserved`, `reason: delegated`),
+  and the whole order goes back. So such an agent no longer reopens an archived project, nor takes
+  `Archived` off directly, nor archives one, nor changes access in any other way; the module adds
+  no check of its own for it (operations.md, "Agents").
 - The unit tests model the rights the operations ask for after the profiles (manager through the
   group, admin by assignment at the project's room or above, also through a group, masks, the
   block, `freeze` passing from the project to its parts); not modelled are the fixed rooms of a
