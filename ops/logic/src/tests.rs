@@ -205,6 +205,16 @@ impl Obj {
 
 #[derive(Default)]
 struct State {
+    /// Orders refused so far: the kernel aborts the whole order of a call in which one was
+    /// refused, even when the module goes on and answers success.
+    refused_orders: u32,
+    /// Accounts in the park room of `base` (invited agents'): the module's carriers do not read
+    /// them, and linking one at a lookup end needs read on it (the account itself needs none).
+    park: BTreeSet<String>,
+    /// The schedule's generator as the kernel keeps it: failed runs in a row, and whether it rests
+    /// (three in a row; errors that pass, such as `lock.held`, do not count).
+    generator_failures: u32,
+    generator_resting: bool,
     /// Whether the module's account may not create roles in `projects/roles` (`may` says false).
     roles_closed: bool,
     objects: BTreeMap<String, Obj>,
@@ -492,6 +502,28 @@ fn a_cancelled_project_keeps_its_plan_and_one_on_hold_does_not() {
     assert_eq!(error_id(&e), "projects.state_conflict");
     let steps = f.refs(&p, "steps");
     assert_eq!(steps.len(), 2);
+}
+
+#[test]
+fn an_invited_agent_in_the_park_room_holds_resumes_and_reopens_a_project() {
+    // the agent's account lies where the module's accounts do not read it; its copied assignments
+    // give it the rights of the inviting manager
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.put("bot", obj("base:AgentAccount", "room-root", json!({})));
+    op(&f, "handOverProject", json!({ "project": p, "to": "bot" })).unwrap();
+    f.state.borrow_mut().park.insert("bot".into());
+    f.state.borrow_mut().caller_as = Some("bot".into());
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    assert!(f.obj(&p).has(ON_HOLD));
+    assert!(
+        f.refs(&p, "heldBy").is_empty(),
+        "not linked: the module does not read the account"
+    );
+    op(&f, "resumeProject", json!({ "project": p })).unwrap();
+    assert!(!f.obj(&p).has(ON_HOLD));
+    // archiving it the kernel refuses for such an agent (`grant.reserved`: the block is an
+    // assignment the module makes for it), which the stand-in does not model
 }
 
 #[test]
@@ -1348,6 +1380,12 @@ impl Handle<'_> {
                 );
                 // the holder's end is data, for a part the whole's end as well
                 let (_, _, part) = reference(op["reference"].as_str().unwrap());
+                if self.carrier && self.fake.state.borrow().park.contains(&to) {
+                    return Err(kernel_error(
+                        "rights.denied",
+                        json!({ "art": "read", "type": "base:Carrier" }),
+                    ));
+                }
                 if self.fake.obj(&from).frozen {
                     return Err(kernel_error("object.frozen", json!({ "id": from })));
                 }
@@ -1375,6 +1413,17 @@ impl Handle<'_> {
             }
             "update" => {
                 let id = s("id").unwrap();
+                // as the kernel: the module's account writes NeedsRepair only in `projects`
+                if self.carrier
+                    && op["types"].get(NEEDS_REPAIR).is_some()
+                    && self.fake.exists(&id)
+                    && !self.fake.system_reaches(&id)
+                {
+                    return Err(kernel_error(
+                        "rights.denied",
+                        json!({ "id": id, "art": "write", "type": NEEDS_REPAIR }),
+                    ));
+                }
                 if !self.carrier && self.fake.state.borrow().read_only.contains(&id) {
                     return Err(kernel_error(
                         "rights.denied",
@@ -1837,6 +1886,9 @@ impl Host for Handle<'_> {
     fn get(&self, id: &str) -> Result<Value, String> {
         self.tick();
         let s = self.fake.state.borrow();
+        if self.carrier && s.park.contains(id) {
+            return Err(not_found(id));
+        }
         if s.broken_reads.contains(id) {
             return Err(kernel_error("store.unavailable", json!({ "id": id })));
         }
@@ -1883,6 +1935,9 @@ impl Host for Handle<'_> {
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
         self.tick();
         let s = self.fake.state.borrow();
+        if self.carrier && s.park.contains(id) {
+            return Err(not_found(id));
+        }
         let o = s.objects.get(id).ok_or_else(|| not_found(id))?;
         Ok(o.refs
             .get(end)
@@ -1897,115 +1952,121 @@ impl Host for Handle<'_> {
     }
 
     fn order(&self, ops: &Value) -> Result<Value, String> {
-        self.fake
-            .state
-            .borrow_mut()
-            .log
-            .push((self.carrier, ops.clone()));
-        {
-            let mut st = self.fake.state.borrow_mut();
-            let who = if self.clerk {
-                "clerk"
-            } else if self.carrier {
-                "system"
-            } else {
-                "caller"
-            };
-            let depth = st.depth;
-            st.writes.push((who, depth, ops.clone()));
-        }
-        let mut created = Map::new();
-        let list = if ops.is_object() { &ops["ops"] } else { ops };
-        let all = list.as_array().unwrap();
-        // as tasks (`tasks.status_reserved`): nobody, the carriers included, closes a task with a
-        // role; the module that attached it detaches it
-        for o in all {
-            let status = o["types"][TASK]["status"].as_str();
-            let id = o["id"].as_str().unwrap_or("");
-            if o["op"] == "update"
-                && matches!(status, Some("done" | "cancelled"))
-                && self.fake.exists(id)
+        let out = (|| -> Result<Value, String> {
+            self.fake
+                .state
+                .borrow_mut()
+                .log
+                .push((self.carrier, ops.clone()));
             {
-                let role = self.fake.attr(id, TASK, "role");
-                let role = o["types"][TASK].get("role").cloned().unwrap_or(role);
-                if role.as_str().is_some_and(|r| !r.is_empty()) {
-                    return Err(json!({ "error_id": "tasks.status_reserved", "status": 422,
+                let mut st = self.fake.state.borrow_mut();
+                let who = if self.clerk {
+                    "clerk"
+                } else if self.carrier {
+                    "system"
+                } else {
+                    "caller"
+                };
+                let depth = st.depth;
+                st.writes.push((who, depth, ops.clone()));
+            }
+            let mut created = Map::new();
+            let list = if ops.is_object() { &ops["ops"] } else { ops };
+            let all = list.as_array().unwrap();
+            // as tasks (`tasks.status_reserved`): nobody, the carriers included, closes a task with a
+            // role; the module that attached it detaches it
+            for o in all {
+                let status = o["types"][TASK]["status"].as_str();
+                let id = o["id"].as_str().unwrap_or("");
+                if o["op"] == "update"
+                    && matches!(status, Some("done" | "cancelled"))
+                    && self.fake.exists(id)
+                {
+                    let role = self.fake.attr(id, TASK, "role");
+                    let role = o["types"][TASK].get("role").cloned().unwrap_or(role);
+                    if role.as_str().is_some_and(|r| !r.is_empty()) {
+                        return Err(json!({ "error_id": "tasks.status_reserved", "status": 422,
                         "params": { "id": id, "status": status } })
-                    .to_string());
+                        .to_string());
+                    }
                 }
             }
-        }
-        // as the kernel: an expected version is compared only for an object the order writes
-        // (updates or deletes), against its version before the order; one that differs refuses
-        // the whole order. An object with a version gets a new one once the order went through,
-        // so a later order of the same call that expects the version read before is refused
-        let written: BTreeSet<String> = all
-            .iter()
-            .filter(|o| o["op"] == "update" || o["op"] == "delete")
-            .filter_map(|o| o["id"].as_str().map(String::from))
-            .collect();
-        let expect: Vec<(String, Value)> = ops["expectVersions"]
-            .as_object()
-            .map(|m| {
-                m.iter()
-                    .filter(|(k, _)| written.contains(*k))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (id, want) in &expect {
-            let current = self
-                .fake
-                .state
-                .borrow()
-                .objects
-                .get(id)
-                .and_then(|o| o.version);
-            if let Some(c) = current
-                && want.as_u64() != Some(c)
+            // as the kernel: an expected version is compared only for an object the order writes
+            // (updates or deletes), against its version before the order; one that differs refuses
+            // the whole order. An object with a version gets a new one once the order went through,
+            // so a later order of the same call that expects the version read before is refused
+            let written: BTreeSet<String> = all
+                .iter()
+                .filter(|o| o["op"] == "update" || o["op"] == "delete")
+                .filter_map(|o| o["id"].as_str().map(String::from))
+                .collect();
+            let expect: Vec<(String, Value)> = ops["expectVersions"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter(|(k, _)| written.contains(*k))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (id, want) in &expect {
+                let current = self
+                    .fake
+                    .state
+                    .borrow()
+                    .objects
+                    .get(id)
+                    .and_then(|o| o.version);
+                if let Some(c) = current
+                    && want.as_u64() != Some(c)
+                {
+                    return Err(kernel_error(
+                        "version.changed",
+                        json!({ "id": id, "expected": want.to_string(), "current": c.to_string() }),
+                    ));
+                }
+            }
+            // as the kernel: an assignment only alone in its order, with its holder link
+            if all
+                .iter()
+                .any(|o| o["op"] == "create" && o["types"].get("base:Assignment").is_some())
+                && (all.len() != 2 || all[1]["reference"] != "base:Assignment.holder")
             {
-                return Err(kernel_error(
-                    "version.changed",
-                    json!({ "id": id, "expected": want.to_string(), "current": c.to_string() }),
+                return Err(error(
+                    "assignment.alone",
+                    "an assignment is created alone",
+                    json!({}),
+                    "",
                 ));
             }
-        }
-        // as the kernel: an assignment only alone in its order, with its holder link
-        if all
-            .iter()
-            .any(|o| o["op"] == "create" && o["types"].get("base:Assignment").is_some())
-            && (all.len() != 2 || all[1]["reference"] != "base:Assignment.holder")
-        {
-            return Err(error(
-                "assignment.alone",
-                "an assignment is created alone",
-                json!({}),
-                "",
-            ));
-        }
-        for op in all {
-            if op["id"]
-                .as_str()
-                .is_some_and(|id| self.fake.state.borrow().broken_writes.contains(id))
-            {
-                return Err(kernel_error("store.refused", json!({ "id": op["id"] })));
+            for op in all {
+                if op["id"]
+                    .as_str()
+                    .is_some_and(|id| self.fake.state.borrow().broken_writes.contains(id))
+                {
+                    return Err(kernel_error("store.refused", json!({ "id": op["id"] })));
+                }
+                if let Some((hook, p)) = self.before_hook(op, &created) {
+                    self.run_hook(hook, p)?;
+                }
+                self.apply(op, &mut created)?;
+                if let Some(p) = self.after_hook(op, &created) {
+                    self.run_hook("settleAccess", p)?;
+                }
             }
-            if let Some((hook, p)) = self.before_hook(op, &created) {
-                self.run_hook(hook, p)?;
+            for id in &written {
+                if let Some(o) = self.fake.state.borrow_mut().objects.get_mut(id)
+                    && let Some(v) = o.version.as_mut()
+                {
+                    *v += 1;
+                }
             }
-            self.apply(op, &mut created)?;
-            if let Some(p) = self.after_hook(op, &created) {
-                self.run_hook("settleAccess", p)?;
-            }
+            Ok(Value::Object(created))
+        })();
+        if out.is_err() {
+            self.fake.state.borrow_mut().refused_orders += 1;
         }
-        for id in &written {
-            if let Some(o) = self.fake.state.borrow_mut().objects.get_mut(id)
-                && let Some(v) = o.version.as_mut()
-            {
-                *v += 1;
-            }
-        }
-        Ok(Value::Object(created))
+        out
     }
 
     fn me(&self) -> String {
@@ -5030,11 +5091,44 @@ fn drain_until(
             clerk: false,
             made: Default::default(),
         };
+        let refused = f.state.borrow().refused_orders;
         let out = dispatch(&sys, "repairQueue", &json!({}));
-        if out.is_err() {
+        // a refused order aborts the run, whatever the module answers
+        let out = match out {
+            Ok(_) if f.state.borrow().refused_orders > refused => Err(kernel_error(
+                "order.aborted",
+                json!({ "after": "a refused order" }),
+            )),
+            out => out,
+        };
+        {
             let mut st = f.state.borrow_mut();
-            st.objects = objects;
-            st.next = next;
+            if out.is_err() {
+                st.objects = objects;
+                st.next = next;
+            }
+            // as the kernel's generator: three failed runs in a row and it rests
+            const PASSING: [&str; 5] = [
+                "lock.held",
+                "lock.expired",
+                "version.changed",
+                "order.retry",
+                "tenant.busy",
+            ];
+            match &out {
+                Ok(_) => st.generator_failures = 0,
+                Err(e) if PASSING.contains(&error_id(e).as_str()) => {}
+                Err(_) => {
+                    st.generator_failures += 1;
+                    if st.generator_failures >= 3 {
+                        st.generator_resting = true;
+                    }
+                }
+            }
+            assert!(
+                !st.generator_resting,
+                "the generator rests after three failed runs: {out:?}"
+            );
         }
         let end = out.as_ref().is_ok_and(|o| o["project"].is_null());
         let stopped = stop(&out);
@@ -5046,6 +5140,71 @@ fn drain_until(
         }
     }
     panic!("the queue never empties");
+}
+
+#[test]
+fn a_project_hung_out_between_mark_and_work_is_passed_over_and_the_schedule_never_rests() {
+    let f = Fake::new();
+    f.admin();
+    let (p, _) = built(&f);
+    let caller = f.caller();
+    caller
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap();
+    // the first run marks the attempt
+    let runs = drain_until(&f, |_| true);
+    assert_eq!(runs[0].as_ref().unwrap()["phase"], "marked");
+    // the tenant administrator hangs the project room outside `projects`
+    f.put("room-out", room_obj("room-root"));
+    let room = f.refs(&p, "room")[0].clone();
+    f.rehang(&room, "room-out");
+    // every later run passes it over without writing (drain_until asserts the generator never
+    // rests: three failed runs in a row would stop the queue for every project)
+    for _ in 0..5 {
+        let refused = f.state.borrow().refused_orders;
+        assert!(drain_until(&f, |_| true).is_empty(), "no project worked on");
+        assert_eq!(f.state.borrow().refused_orders, refused, "nothing refused");
+    }
+    let sys = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+        made: Default::default(),
+    };
+    let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    assert_eq!(out["project"], Value::Null);
+    assert_eq!(out["outOfReach"][0]["project"], json!(p));
+    assert_eq!(out["outOfReach"][0]["errorId"], "projects.out_of_reach");
+    // retryRepair says so before it writes
+    let e = dispatch(&f.caller(), "retryRepair", &json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.out_of_reach");
+    // hung back, the old mark counts as a failed attempt, and the queue goes on to the end
+    f.rehang(&room, "room-projects");
+    drain(&f);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+#[test]
+fn the_stand_in_lets_the_schedule_rest_after_three_failed_runs() {
+    let f = Fake::new();
+    f.admin();
+    let (p, _) = built(&f);
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap();
+    f.state.borrow_mut().generator_failures = 2;
+    // a run that fails: a broken read of the project
+    f.state.borrow_mut().broken_reads.insert(p.clone());
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drain_until(&f, |_| true)));
+    assert!(
+        out.is_err(),
+        "the third failure in a row rests the generator"
+    );
+    assert!(f.state.borrow().generator_resting);
 }
 
 /// `drain_until` the queue is empty; the answers of the runs that did not fail.

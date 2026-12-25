@@ -235,7 +235,10 @@ pub(crate) fn by_end(t: &str) -> Option<&'static str> {
 /// After a state type was attached (hook `settleAccess`, phase `after`): its `by` names the account
 /// that attached it, linked by the module's account. A change the module's carriers wrote names
 /// nobody: their operations and hooks act on someone's behalf, and the clerk never attaches.
-/// A `by` linked already stays.
+/// A `by` linked already stays. An account the module's account does not read (an invited agent's,
+/// in the park room of `base`) is not linked: linking a lookup end needs read on its target, so the
+/// kernel would refuse the link and with it the agent's whole order; the version of the project
+/// names its author all the same.
 pub(crate) fn settle_by(host: &dyn Host, sys: &dyn Host, t: &str, id: &str) -> Result<(), String> {
     let Some(end) = by_end(t) else {
         return Ok(());
@@ -248,6 +251,9 @@ pub(crate) fn settle_by(host: &dyn Host, sys: &dyn Host, t: &str, id: &str) -> R
         return Ok(());
     };
     if !carries(&p, t) || !all_ends(sys, id, end)?.is_empty() {
+        return Ok(());
+    }
+    if get_live(sys, &writer)?.is_none() {
         return Ok(());
     }
     sys.order(

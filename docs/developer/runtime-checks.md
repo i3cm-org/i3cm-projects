@@ -429,7 +429,9 @@ These need a kernel with transaction hooks.
   administrator → `projects.cancel_final` each time. `holdProject` → `projects.state_conflict`.
 - C74. `guardState` asks the writer: `mem` attaches `projects:OnHold` to P by plain order →
   refused (the kernel's `rights.denied` if `member` lacks `create` there, else
-  `projects.not_permitted`); `owner` attaches it → works; `owner` detaches it by plain order →
+  `projects.not_permitted`); `owner` attaches it with `heldSince` only → works, and `settleAccess`
+  links `heldBy` to `owner`; with `heldBy` in the same order → `rights.denied` (the link needs
+  `write` on `OnHold`, which no profile of people holds); `owner` detaches it by plain order →
   `integrity.violated` with `reference.type_lost` at `heldBy` (unlinking it in the same order needs
   `write` on `OnHold`, which `owner` lacks: `rights.denied`); `resumeProject` → works. `owner` attaches
   `projects:NeedsRepair` → `projects.not_permitted`; `padmin` → works, and P cannot be frozen
@@ -551,8 +553,11 @@ count as refused.
   (from `guardState`, `reopenProject`, `resumeProject`), for every invited agent; now it asks
   the kernel's `may` for such a writer instead (its copied assignments give the rights of the same
   profiles), so `pagent` gets no `object.not_found` for P it reads. An invited agent of
-  `padmin` calls `archiveProject` on P → refused with `grant.reserved` (the block),
-  `holdProject` → works, `addStep` → `grant.reserved` (the step's group). With P archived (by
+  `padmin` calls `archiveProject` on P → refused with `grant.reserved` (the block: an assignment
+  module code makes for an order of the agent; the kernel's `check_delegated`), `holdProject` →
+  works, with `heldBy` left empty (up to 0.6.0-alpha `rights.denied`, `art: read`, `type:
+  base:Carrier`: the module linked `heldBy` to the agent's account, which its account does not
+  read; linking a lookup end needs read on the target), `addStep` → `grant.reserved` (the step's group). With P archived (by
   `padmin`) it calls `reopenProject` → works through the clerk (it holds `delete` on `Archived`
   through the copy of `projects:admin`); it takes `Archived` off by a plain order → refused with
   `integrity.violated` (`reference.type_lost` at `archivedBy`), as for everyone but the module.
@@ -606,8 +611,10 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   the project with the writer's handle before it says why). Moving P2's room or placing P2 in
   another room of `projects` → works (placements stay free). Deleting `ann`'s account → refused
   (`object.frozen`: a party points to it; known limit). `padmin` calls `removeStep` on a step of P2,
-  without and with a `cursor` of an earlier call (`move:…`, `continue`) → `projects.closed` each
-  time; nothing is moved out of the step's rooms and the project's versions stay as they were.
+  without and with a `cursor` → `projects.closed` each time, whatever the cursor says: for a
+  caller who reads the step the closed project is refused before the cursor is read, so a made-up
+  cursor (`0123456789abcdef:continue`, `…:move:x:0`) gets `projects.closed` as well, not
+  `projects.bad_params`; nothing is moved out of the step's rooms and the project's versions stay as they were.
   `tadmin` deletes a role of the tenant that P2 uses only at a folder entry (`accessRole`, no party
   has it; add the entry before C105) → `object.frozen`; deleting a role a party of P2 has →
   refused (`projects.role_in_use`, or `object.frozen` if the kernel checks that first).
@@ -685,7 +692,10 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   and record its hits: `@projects:repairQueue` lists P5 to P7 (by ID), `@projects:repairInProgress`
   none, `@projects:repairFindings` none; after the first run `repairInProgress` lists P5 only. A
   filter that lists more, fewer or P8 fails the check.
-- C110. The schedule: `GET` the module's schedules lists `repairQueue` (`FREQ=MINUTELY`). Two runs
+- C110. The schedule: `GET` the module's schedules lists `repairQueue` (`FREQ=MINUTELY`). The
+  kernel makes the generator on its next scheduler pass after the module is synced and active
+  (passes come every 20 s), not in the sync itself: right after the upgrade `GET /v1/generators`
+  may still be empty; wait 30 s and ask again. Two runs
   in a row (within 150 s): the first answers `phase: marked` and writes `attemptAt` on P5; the second
   `phase: done` (or `section`): P5 carries `OnHold` and no `status`, a manager party for `me` and
   three member parties, no `projectManager` or `projectMembers` links, its groups unchanged, the
@@ -693,19 +703,32 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   part with `role` `projects:admin`, status `open`, origin `projects` and the line `- [removal] …`;
   check that a holder of the role sees it in the views of `tasks`. P7: `Cancelled`. After all,
   the next run answers `{project: null}`. Record the kernel's record of each run.
-- C111. Abort and restart: queue P5 again (attach `NeedsRepair` as `padmin`), give it 30 members
-  by `projectMembers` past the module (as `tadmin`), and make one write of its work fail (for
+- C111. Abort and restart: queue P5 again (attach `NeedsRepair` as `padmin`) with enough work
+  for several sections. On 0.6.0 the deprecated `projectMembers` cannot be linked past the module
+  (`settleAccess` refuses it, `art: appoint`), so take the work from one of two places: stock of
+  0.5.0 (run A: a project of the stock with 30 `projectMembers`, linked before the upgrade), or a
+  project made through the module (`createProject` by `owner` with 30 accounts in
+  `projectMembers`), whose groups `tadmin` then empties by hand (ending the memberships) so that
+  the repair has 30 memberships to make again. Make one write of its work fail (for
   example a lock held on one of its steps). Run twice: the work run fails and the kernel takes it
   back (P5 unchanged, `attemptAt` still the first mark). Release the lock, run again after more
   than 150 s → `phase: failed`, `failures: 1`, `lastError` names the mark; then two runs →
   `section` or `done`; repeat until done. Expected: the same parties, groups and memberships as a
   run without the lock, no party twice.
-- C112. The failure limit: hang the room of P5 (queued again) outside `projects` as `tadmin`. Run
-  the schedule until it answers `given_up`: `failures` 5, `lastError` `projects.out_of_reach`,
-  `findingState` `pending`; the next two runs answer `marked` and `finding`, and the finding names
-  `- [repair] …`; further runs leave P5 alone; the
-  kernel's failure list (`GET /v1/failures`) holds nothing for P5 (module code cannot write there).
-  Hang the room back; `retryRepair` on P5 as `padmin` → `queued: true`; two runs → `done`,
+- C112. A project out of reach, and the failure limit. First: P5 queued and marked
+  (`phase: marked`), then `tadmin` hangs P5's room outside `projects`. The following runs pass P5
+  over: they answer another project or `{project: null, outOfReach: [{project: P5, errorId:
+  projects.out_of_reach}]}`, write nothing to P5 (the module's account no longer writes its
+  `NeedsRepair`, so no failure can be counted there), and every run succeeds:
+  `GET /v1/generators` shows the generator `active` with `failures: 0` throughout (the kernel lets
+  a generator rest after three failed runs in a row, for every project). `retryRepair` on P5 →
+  `projects.out_of_reach`. Hang the room back: the next run counts the old mark (`failed`,
+  `failures: 1`), and the queue goes on. Second, the limit: hang the room of one step of P5
+  outside `projects` (the project stays in reach). Run the schedule until it answers `given_up`:
+  `failures` 5, `lastError` `projects.out_of_reach`, `findingState` `pending`; the next two runs
+  answer `marked` and `finding`, and the finding names `- [repair] …`; further runs leave P5 alone;
+  the generator stays `active` (a refused run, if any, is followed by one that counts it). Hang the
+  step room back; `retryRepair` on P5 as `padmin` → `queued: true`; two runs → `done`,
   `NeedsRepair` and the finding gone. Repeat with `repairAccess` instead of `retryRepair` → same
   end. A settled finding, then closing: give P3 (archived, as in C108) a finding through a
   conversion with a removal begun; `closeProject` → `projects.open_finding` naming

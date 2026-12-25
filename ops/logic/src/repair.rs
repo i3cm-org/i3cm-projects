@@ -423,6 +423,20 @@ fn out_of_reach(project: &str, step: Option<&str>, id: &str, room: &str) -> Stri
     )
 }
 
+/// Refuses before writing when the module's account may not do `art` on the project (its room
+/// hangs outside `projects`): the order would be refused and say less.
+fn refuse_unreached(sys: &dyn Host, project: &str, art: &str) -> Result<(), String> {
+    if sys.may(project, art)? {
+        return Ok(());
+    }
+    Err(error(
+        "projects.out_of_reach",
+        "the module's account no longer reaches the project",
+        json!({ "project": project, "art": art }),
+        "ask the tenant administrator to hang the project room back below projects, then try again",
+    ))
+}
+
 fn is_error(e: &str, id: &str) -> bool {
     serde_json::from_str::<Value>(e).is_ok_and(|v| v["error_id"] == id)
 }
@@ -2319,13 +2333,35 @@ fn within_window(mark: &str, now: &str) -> bool {
     seconds_between(mark, now).is_some_and(|s| (0..=ATTEMPT_WINDOW_SECS).contains(&s))
 }
 
-/// The first project of a named filter, by ID.
-fn first_of(sys: &dyn Host, filter: &str) -> Result<Option<String>, String> {
+/// Projects of a filter the queue looks at in one run, to pass over those out of reach.
+const QUEUE_LOOK: u32 = 50;
+
+/// The first project of a named filter, by ID, that the module's account writes `NeedsRepair`
+/// of (`may`, `write` and `delete`); those passed over go into `skipped` (at most `MAX_LISTED`,
+/// each once).
+fn first_reachable(
+    sys: &dyn Host,
+    filter: &str,
+    skipped: &mut Vec<Value>,
+) -> Result<Option<String>, String> {
     let found = sys.query(
         PROJECT,
-        &json!({ "where": format!("@projects:{filter}"), "limit": 1 }),
+        &json!({ "where": format!("@projects:{filter}"), "limit": QUEUE_LOOK }),
     )?;
-    Ok(found["items"][0]["id"].as_str().map(String::from))
+    for item in found["items"].as_array().into_iter().flatten() {
+        let Some(id) = item["id"].as_str() else {
+            continue;
+        };
+        if sys.may(id, &format!("write@{NEEDS_REPAIR}"))?
+            && sys.may(id, &format!("delete@{NEEDS_REPAIR}"))?
+        {
+            return Ok(Some(id.to_string()));
+        }
+        if skipped.len() < MAX_LISTED && !skipped.iter().any(|s| s["project"] == id) {
+            skipped.push(json!({ "project": id, "errorId": "projects.out_of_reach" }));
+        }
+    }
+    Ok(None)
 }
 
 /// Schedule `repairQueue` (every minute, as the module's account): one project carrying
@@ -2360,15 +2396,20 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
             "leave it to the schedule; for one project run repairAccess or retryRepair",
         ));
     }
-    let id = match first_of(sys, "repairInProgress")? {
-        Some(id) => Some(id),
-        None => match first_of(sys, "repairFindings")? {
-            Some(id) => Some(id),
-            None => first_of(sys, "repairQueue")?,
-        },
-    };
+    // a project the module's account no longer writes (its room hangs outside `projects`) is
+    // passed over: a refused write would fail the run, and the kernel lets a schedule whose runs
+    // fail three times in a row rest, for every project. Its failure cannot be counted either
+    // (that is a write to it as well); the answer lists it, and an administrator mends it
+    let mut out_of_reach = vec![];
+    let mut id = None;
+    for filter in ["repairInProgress", "repairFindings", "repairQueue"] {
+        id = first_reachable(sys, filter, &mut out_of_reach)?;
+        if id.is_some() {
+            break;
+        }
+    }
     let Some(id) = id else {
-        return Ok(json!({ "project": null }));
+        return Ok(json!({ "project": null, "outOfReach": out_of_reach }));
     };
     let Some(view) = get_live(sys, &id)? else {
         return Ok(json!({ "project": null }));
@@ -2473,6 +2514,7 @@ pub fn retry_repair(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !carries(&view, NEEDS_REPAIR) {
         return Ok(json!({ "project": project, "queued": false }));
     }
+    refuse_unreached(sys.as_ref(), project, &format!("write@{NEEDS_REPAIR}"))?;
     sys.order(
         &json!([{ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
         "attemptAt": null, "failures": null, "lastError": null, "findingState": null } } }]),
@@ -2514,6 +2556,7 @@ pub fn settle_finding(host: &dyn Host, params: &Value) -> Result<Value, String> 
     // the points as the description names them; a changed or emptied text names fewer or none,
     // and the finding goes all the same
     let points: Vec<String> = finding_points(&view).into_iter().map(|(k, _)| k).collect();
+    refuse_unreached(sys.as_ref(), project, &format!("delete@{TASK}"))?;
     let mut ops = finding_detach_ops(project);
     // a repair still open (the queue gave up): the finding state goes with the finding, so that
     // the queue raises none again; NeedsRepair stays for retryRepair or repairAccess

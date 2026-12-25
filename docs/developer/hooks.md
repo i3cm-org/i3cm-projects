@@ -518,7 +518,17 @@ work, one project per run, in one order. It takes, by ID, first a project with a
 on; then a project whose finding is still to be written (`repairFindings`); then the queue
 (`repairQueue`: `NeedsRepair` attached, fewer than 5 `failures`). A refused order takes back
 everything a run wrote (the kernel aborts the whole order at its end, also when the code goes
-on), so an attempt takes two runs:
+on), so an attempt takes two runs. The kernel counts a run that ends in an error (also one whose
+code answered success after a refused order) as a failure of the schedule's generator, and lets
+the generator rest after three in a row (`state: resting`, until an administrator resumes it):
+then the queue stops for every project. Only `lock.held`, `lock.expired`, `version.changed`,
+`order.retry` and `tenant.busy` pass uncounted. So no run may fail for one project again and
+again: a run takes the first project of the queue whose `NeedsRepair` the module's account may
+write and delete (`may`), and passes over the others (at most 50 looked at per run), listing them
+in `outOfReach` with `projects.out_of_reach`. Nothing can be counted at such a project, since
+counting writes to it as well; it waits until its room hangs below `projects` again. A run refused
+for another reason (a hook of another module, a lock) is followed by one that counts it (step 3),
+so the failed runs never come three in a row.
 
 1. A run that finds no `attemptAt` writes it (`phase: marked`).
 2. A run that finds `attemptAt` written at most 150 s before (`ATTEMPT_WINDOW_SECS`: the run
@@ -546,7 +556,7 @@ on), so an attempt takes two runs:
    the queue until an administrator of projects runs `retryRepair` or a complete `repairAccess`.
 
 The answer is `{project, phase}` (with `position`, `failures`, `lastError` where they apply), or
-`{project: null}` when nothing waits. A call by an account that may not create rooms in
+`{project: null, outOfReach}` when nothing it reaches waits. A call by an account that may not create rooms in
 `projects`, as the module's account may, is refused with `projects.not_permitted` before
 anything is written: a request of a person runs nothing here. (A tenant administrator holds that
 right through `base:admin`; such a call acts in that administrator's identity, and every write is
