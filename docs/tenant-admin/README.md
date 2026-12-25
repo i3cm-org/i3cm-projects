@@ -130,7 +130,7 @@ no operation asks whether the caller is a person
 ([decision 0023](../decisions/0023-profile-rights-instead-of-human-only-operations.md)): each asks
 for a right of a profile, and an agent a person invited holds it only through a copy of that
 person's assignment. With a copy of `admin` such an agent closes and resumes archived projects,
-retries repairs and counts with `repairAccess`; an agent of a manager holds none of these, since
+retries repairs, takes findings off (`settleFinding`) and counts with `repairAccess`; an agent of a manager holds none of these, since
 the manager's profile comes from a group. A tenant administrator whose `base:admin` holds `freeze` on every type closes
 projects as well, deliberately. `closeProject` (the manager or `admin`, who hold `freeze`) closes an archived project for good: it is
 frozen with its parts and shows the state of that moment; work goes on in a copy. Nothing else
@@ -140,9 +140,10 @@ through its groups, which you keep: a membership or assignment you end there sta
 longer be deleted, nor a role one of its parties has (`projects.role_in_use`). A role used only
 at a folder entry, or an account, that only a closed project names can be deleted (the kernel's frozen references no longer protect their targets); the closed
 project then names a deleted target. The kernel keeps agents a person invited from changing
-access: module code acting for one creates and ends no assignment, membership or token (404
-`grant.reserved`, `reason` `delegated`), and the whole order goes back. So they fail at every
-order that would create or end one (creating projects, adding, moving and removing steps, naming
+access: module code acting for one creates and ends no assignment, group, membership or token and
+moves no room (404 `grant.reserved`, `reason` `delegated`), and that call's order goes back. So they fail at every
+order that would create or end one (creating projects, adding, moving and removing steps, creating
+and removing folders, naming
 or unnaming someone in a role with access, handing a project over, archiving and reopening,
 taking `Archived` off directly, repairs that would write access), whatever rights were copied to
 them. Taking `OnHold` or `Archived`

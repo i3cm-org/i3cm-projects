@@ -643,9 +643,12 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   that `owner` invited (no copy of the manager's profile, which comes from a group) → refused
   (`object.not_found` or `projects.not_permitted`). With a further archived project P10 the
   `padmin` agent calls `removeStep` on a step and `removeFolder` on an empty folder of a project
-  that is not archived → `removeStep` gets `grant.reserved` where the step's group `lead` and
-  its memberships end (record which), and the step stays; `removeFolder` of a folder without
-  groups works; `mem` calling them → `projects.not_permitted`; `owner` calling
+  that is not archived → both `grant.reserved` (`reason: delegated`): the step's group `lead`,
+  its memberships and the assignments at its rooms would end, and every folder room holds an
+  assignment of the project's group `manager`. The step stays; record what the earlier sections
+  of `removeStep` left behind (its dependencies gone, its content moved to "General"),
+  which a person's fresh `removeStep` finishes. Creating a folder as that agent →
+  `grant.reserved` as well; `mem` calling them → `projects.not_permitted`; `owner` calling
   them on an archived project → `projects.not_permitted` (the block names `delete`), `padmin`, who
   takes no part, → works for `removeStep`, `projects.not_permitted` for `removeFolder` (not in an
   archived project). `owner` deletes a step of P10 and a folder of P10 by plain order (also after
@@ -655,7 +658,7 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   `projects:admin` and for a person holding `projects:admin` only at P10's project room; the latter
   repairs P10 (`repairAccess` with `project`) and gets `projects.not_permitted` without a project.
   The `padmin` agent calls `retryRepair` on a project the queue gave up on (as in C112) →
-  `queued: true`; the agent that `owner` invited and `ann16` (a member of P4, an account of this
+  `queued: true`, and `settleFinding` on a project with a finding → `removed: true`; the agent that `owner` invited and `ann16` (a member of P4, an account of this
   check alone) → `projects.not_permitted`.
   `tadmin` (`base:admin`) closes an archived project through `closeProject` → works (deliberate).
 - C117. Taking a state type off with its link, and the clerk declared. `owner` puts P on hold and
@@ -814,7 +817,7 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   kernel's 10 s, none above some 5 s (a work run starts no unit after 3 s or 250 reads; the
   stand-in counts at most some 280 calls of the kernel per run for 160 members, the hooks
   included), no `module.timeout` in the generator's runs and no `module.trap` in `checkParties`,
-  the generator `active` throughout, and P9 `done` in some forty to sixty work runs, one each minute (the ninth probe counted 58: allow
+  the generator `active` throughout, and P9 `done` in some forty to sixty work runs, one each minute (one run counted 58: allow
   some 90 minutes);
   `position` is `core` while the conversion runs, and the last runs page through the memberships
   (`f:…` and `g:…`; never `null` with `section`). If a run still hits the 10 s, it is taken back and the next

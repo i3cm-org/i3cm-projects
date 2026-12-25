@@ -171,12 +171,14 @@ export const placements = [
  * right covers yet, after checking the caller's right: removeStep (`delete` on the step),
  * removeFolder (`delete` on the folder), repairAccess (`create` on RoleKind in `projects/roles`,
  * which only projects:admin holds). The kernel refuses module code acting for an invited agent to
- * create or end assignments, memberships or tokens (404 grant.reserved, reason delegated), and the
- * whole order goes back. So such an agent, whatever rights were copied to it, does not create
- * projects, add, move or remove steps, name a step's lead, create or remove folders that have
- * groups, fill or empty a role with access, hand a project over, archive or reopen it, nor take
- * Archived off directly; repairAccess run by it stops where it would write an assignment or a
- * membership. It holds, resumes and cancels projects, files items, adds dependencies, changes
+ * create or end assignments, groups, memberships or tokens and to move rooms (404 grant.reserved,
+ * reason delegated), and the whole order goes back. So such an agent, whatever rights were copied
+ * to it, does not create projects, add, move or remove steps, name a step's lead, create or remove
+ * folders (every folder room holds an assignment of the project's group manager), fill or empty a
+ * role with access, hand a project over, archive or reopen it, nor take Archived off directly;
+ * repairAccess run by it stops where it would write an assignment or a membership. Each call is
+ * one order: an operation that runs in several calls (removeStep, repairAccess with a cursor)
+ * keeps what its earlier calls wrote. It holds, resumes and cancels projects, files items, adds dependencies, changes
  * dates and closes projects within the rights copied to it. The account `clerk`, which never grants, does in some operations, after they
  * checked the caller, what the kernel offers the caller no right for (see its profile):
  * reopenProject and resumeProject end the block of an archived project for its manager or an

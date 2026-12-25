@@ -123,24 +123,30 @@ memberships, assignments and rooms it deletes; the project is never deleted.
 ([decision 0023](../decisions/0023-profile-rights-instead-of-human-only-operations.md)): each asks
 for a right of the caller's profiles, and whoever holds it runs the operation. An agent a person
 invited holds only copies of that person's assignments: with a copy of `projects:admin` it closes
-and resumes archived projects, retries repairs and counts with `repairAccess`; the manager's
+and resumes archived projects, retries repairs (`retryRepair`), takes findings off
+(`settleFinding`) and counts with `repairAccess`; the manager's
 profile comes from a group and is never copied. Module code acting for an invited agent creates
-and ends no assignment, membership or token: the kernel refuses with `grant.reserved` (404,
-`params.reason` `delegated`, `params.type` the kind it would have written), and the whole order
-goes back, so nothing of it is left half done. That is known behaviour, not a check of the
-module: whatever rights were copied to it, such an agent does not archive or reopen a project
-(the block is an assignment), nor take `Archived` off by a plain order, nor create a project,
-add, move or remove a step (its group `lead`), name a step's lead, create or remove a folder that
-has groups, fill or empty a role with access, or hand a project over; `repairAccess` by it stops
-where it would write an assignment or a membership. An agent account a tenant administrator made, named in a project's role,
+and ends no assignment, group, membership or token and moves no room: the kernel refuses with
+`grant.reserved` (404, `params.reason` `delegated`, `params.type` the kind it would have written:
+`base:Assignment`, `base:Group`, `base:GroupMembership`, `token` or `base:Room`), and that call's
+order goes back. That is known behaviour, not a check of the module: whatever rights were copied
+to it, such an agent does not archive or reopen a project (the block is an assignment, and the
+project room moves), nor take `Archived` off by a plain order, nor create a project, add, move or
+remove a step (its group `lead`, its rooms), name a step's lead, create or remove a folder (every
+folder room holds an assignment of the project's group `manager`), fill or empty a role with
+access, or hand a project over; `repairAccess` by it stops where it would write an assignment or
+a membership. Each call is one order: an operation that runs in several calls keeps what its
+earlier calls wrote. So `removeStep` by an invited agent can leave the step without its
+dependencies and with its content already moved to the project's room "General" before the call that deletes
+the step is refused, and `repairAccess` with a `cursor` keeps the sections it finished; a person
+finishes the step with a fresh `removeStep`, and the module does not ask up front. An agent account a tenant administrator made, named in a project's role,
 works like a person in that role: as manager it names parties, hands the project over, adds steps
 and changes the project's state. The kernel itself keeps invited agents from granting: it never
 puts a delegated account into a group, never copies the assignments the module made, and refuses
 module code acting for a delegated account to create or end an assignment or membership
 (`grant.reserved`). As a rule, an invited agent fails at every order whose hook or operation
 creates or ends an assignment or a membership: creating a project, `addStep`, `moveStep`,
-`removeStep`, naming a step's lead, creating a folder or a folder entry, `removeFolder` for a
-folder with groups, naming or unnaming someone in a role with access, `handOverProject`,
+`removeStep`, naming a step's lead, creating a folder or a folder entry, `removeFolder`, naming or unnaming someone in a role with access, `handOverProject`,
 archiving and reopening (the block), whatever profile it holds. It can file items, hold, resume
 and cancel a project, add dependencies, change dates and, with a copy of `projects:admin`, close
 an archived project, within the rights copied to it. An agent account of another module gets nothing from a profile that places, removes
