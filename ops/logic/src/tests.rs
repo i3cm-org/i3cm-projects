@@ -12,8 +12,58 @@
 //! archived project), so that an agent holding a profile's right and a person without it can be
 //! told apart.
 
+use super::repair::DEADLINE;
 use super::*;
 use std::cell::RefCell;
+
+thread_local! {
+    /// The operations running, innermost last: a hook runs as an operation of its own.
+    static RUNNING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The module's `dispatch`, as the kernel calls it: while it runs, the fake knows the operation,
+/// and `system()` and `clerk()` are refused unless module.ts declares the carrier for it
+/// (`impersonates`), as the kernel refuses them (`module.impersonate_denied`).
+fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, String> {
+    RUNNING.with(|r| r.borrow_mut().push(op.to_string()));
+    let out = super::dispatch(host, op, params);
+    RUNNING.with(|r| r.borrow_mut().pop());
+    out
+}
+
+/// The carriers module.ts declares for operation `op` (`impersonates: [...]`).
+fn declared_carriers(op: &str) -> Vec<String> {
+    let src = include_str!("../../../i3cm/module.ts");
+    let key = format!("{{ name: \"{op}\"");
+    let Some(line) = src.lines().find(|l| l.trim_start().starts_with(&key)) else {
+        return vec![];
+    };
+    let Some(rest) = line.split("impersonates: [").nth(1) else {
+        return vec![];
+    };
+    rest.split(']')
+        .next()
+        .unwrap_or("")
+        .split(',')
+        .map(|x| x.trim().trim_matches('"').to_string())
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
+/// Refuses a carrier the running operation does not declare; outside an operation (a test
+/// writing as a carrier directly) anything goes.
+fn impersonate(carrier: &str) -> Result<(), String> {
+    let Some(op) = RUNNING.with(|r| r.borrow().last().cloned()) else {
+        return Ok(());
+    };
+    if declared_carriers(&op).iter().any(|c| c == carrier) {
+        return Ok(());
+    }
+    Err(kernel_error(
+        "module.impersonate_denied",
+        json!({ "op": format!("projects:{op}"), "carrier": format!("projects:{carrier}") }),
+    ))
+}
 use std::collections::BTreeMap;
 
 /// Reference name → (end at the holder, end at the target, part of the target?).
@@ -35,6 +85,11 @@ fn reference(name: &str) -> (&'static str, &'static str, bool) {
         "dms:Document.concerns" => ("concerns", "documents", false),
         "tasks:Task.concerns" => ("concerns", "relatedTasks", false),
         "tasks:Task.parent" => ("parent", "subtasks", true),
+        "tasks:Task.series" => ("series", "occurrences", false),
+        "tasks:Task.current" => ("current", "currentOf", false),
+        "tasks:Task.escalateTo" => ("escalateTo", "escalationTasks", false),
+        "tasks:Task.editor" => ("editor", "taskEdits", false),
+        "tasks:Task.assignees" => ("assignees", "assignedTasks", false),
         "base:GroupMembership.group" => ("group", "memberships", false),
         "base:GroupMembership.member" => ("member", "groupMemberships", false),
         "base:Assignment.holder" => ("holder", "assignments", false),
@@ -116,6 +171,8 @@ struct Obj {
     rule: Vec<String>,
     /// `_version` as `get` shows it, where a test sets one.
     version: Option<u64>,
+    /// As the kernel: the values of a type taken off, which come back when it is attached again.
+    ghosts: BTreeMap<String, Map<String, Value>>,
 }
 
 impl Obj {
@@ -154,6 +211,18 @@ impl Obj {
 
 #[derive(Default)]
 struct State {
+    /// Orders refused so far: the kernel aborts the whole order of a call in which one was
+    /// refused, even when the module goes on and answers success.
+    refused_orders: u32,
+    /// Accounts in the park room of `base` (invited agents'): the module's carriers do not read
+    /// them, and linking one at a lookup end needs read on it (the account itself needs none).
+    park: BTreeSet<String>,
+    /// The schedule's generator as the kernel keeps it: failed runs in a row, and whether it rests
+    /// (three in a row; errors that pass, such as `lock.held`, do not count).
+    generator_failures: u32,
+    generator_resting: bool,
+    /// Whether the module's account may not create roles in `projects/roles` (`may` says false).
+    roles_closed: bool,
     objects: BTreeMap<String, Obj>,
     next: u32,
     /// Objects the caller may not write (nor delete).
@@ -193,6 +262,8 @@ struct State {
     /// Whether the caller holds `freeze` on every type (as `base:admin` does); the module's
     /// profiles give it to the manager and administrators of projects on projects only.
     may_freeze: bool,
+    /// The caller holds base:admin (the tenant administrator): it keeps the catalog of roles.
+    tenant_admin: bool,
     /// The time the clock shows, where a test moves it on (else `NOW`).
     clock: Option<String>,
 }
@@ -284,14 +355,261 @@ struct Handle<'a> {
     carrier: bool,
     /// Whether that carrier is `projects:clerk`.
     clerk: bool,
+    /// Projects this handle created as the caller, within one operation call. As the kernel: the
+    /// caller's rights are fixed when the call starts, so rights the hooks grant on such a project
+    /// (the manager's group) act only in a later call. The stand-in models that snapshot only for
+    /// creating a party of such a project; rights the caller loses within a call (unlinking itself)
+    /// it does not model.
+    made: std::cell::RefCell<BTreeSet<String>>,
 }
 
 fn not_found(id: &str) -> String {
     json!({ "error_id": "object.not_found", "params": { "id": id } }).to_string()
 }
 
+/// A value as the kernel stores it: an attribute of type `Text` (the description of a task) given
+/// as a string is read back as `{content, format}`.
+fn stored(t: &str, k: &str, v: &Value) -> Value {
+    match v {
+        Value::String(c) if t == TASK && k == "description" => {
+            json!({ "content": c, "format": "MD" })
+        }
+        v => v.clone(),
+    }
+}
+
+/// Whether the object's types have the end: those of groups and carriers checked, the others
+/// taken as present.
+fn carries_end(o: &Obj, end: &str) -> bool {
+    let carrier = o.types.iter().any(|(t, _)| {
+        t == "base:Group"
+            || t == "base:Carrier"
+            || (t.starts_with("base:") && t.ends_with("Account"))
+    });
+    match end {
+        "memberships" => o.has("base:Group"),
+        "groupMemberships" | "assignments" | "managedProjects" | "projectMemberships" => carrier,
+        _ => true,
+    }
+}
+
 fn kernel_error(id: &str, params: Value) -> String {
     json!({ "error_id": id, "params": params }).to_string()
+}
+
+/// The required references of `projects:Project` (`name!: Ref<…>` in the types), which the kernel
+/// counts at the end of an order that changed a project's types, the upgrade's included.
+fn required_project_ends() -> Vec<&'static str> {
+    required_ends("Project")
+}
+
+/// The required references (`name!: Ref<…>`) of the class `class` in the types.
+fn required_ends(class: &str) -> Vec<&'static str> {
+    let src = include_str!("../../../i3cm/types/projects.ts");
+    let Some(start) = src.find(&format!("export class {class} {{")) else {
+        return vec![];
+    };
+    let body = &src[start..];
+    let body = &body[..body.find("\n}").unwrap_or(body.len())];
+    body.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let (name, rest) = l.split_once("!:")?;
+            rest.trim_start()
+                .starts_with("Ref<")
+                .then(|| name.rsplit(' ').next().unwrap_or(name))
+        })
+        .collect()
+}
+
+#[test]
+fn a_project_requires_only_its_room_so_that_projects_of_earlier_builds_pass_the_upgrade() {
+    // a required end a new version adds breaks every project of an earlier build at its first
+    // change, the upgrade's NeedsRepair included: the module's rooms beyond the project room are
+    // optional, and the repair makes them
+    assert_eq!(required_project_ends(), vec!["room"]);
+    // every required end is one 0.5.0 had already, or one of a type 0.5.0 did not know (Folder,
+    // FolderAccess), so that no object of 0.5.0 lacks one
+    let all: Vec<String> = [
+        "Project",
+        "Step",
+        "Dependency",
+        "OnHold",
+        "Cancelled",
+        "Archived",
+        "NeedsRepair",
+        "RoleKind",
+        "Party",
+        "Folder",
+        "FolderAccess",
+    ]
+    .iter()
+    .flat_map(|c| {
+        required_ends(c)
+            .into_iter()
+            .map(move |e| format!("{c}.{e}"))
+    })
+    .collect();
+    assert_eq!(
+        all,
+        [
+            "Project.room",
+            "Step.stepProject",
+            "Step.room",
+            "Dependency.successor",
+            "Dependency.predecessor",
+            "Party.partyProject",
+            "Party.role",
+            "Folder.folderProject",
+            "Folder.room",
+            "FolderAccess.accessFolder",
+            "FolderAccess.accessRole",
+        ]
+    );
+}
+
+/// The ends of `tasks:Task` the kernel checks when the type is taken off a project.
+fn repair_task_ends() -> [&'static str; 10] {
+    super::repair::TASK_ENDS
+}
+
+#[test]
+fn a_finding_with_an_editor_is_taken_off_with_its_links() {
+    // the manager names someone to work on the finding; settleFinding takes it off all the same
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    finding_on(
+        &f,
+        &p,
+        "open",
+        "- [removal] An earlier build had begun to remove this project.",
+    );
+    f.link("tasks:Task.editor", &p, "ann");
+    f.link("tasks:Task.assignees", &p, "lee");
+    // as the kernel: taking the type off with the links left is refused
+    let caller = f.caller();
+    let e = caller
+        .system()
+        .unwrap()
+        .order(&json!([{ "op": "detach", "id": p, "type": TASK }]))
+        .unwrap_err();
+    assert!(e.contains("reference.type_lost"), "{e}");
+    f.admin();
+    dispatch(&f.caller(), "settleFinding", &json!({ "project": p })).unwrap();
+    assert!(!f.obj(&p).has(TASK));
+    assert!(f.refs(&p, "editor").is_empty() && f.refs(&p, "assignees").is_empty());
+    assert!(f.refs("ann", "taskEdits").is_empty());
+}
+
+#[test]
+fn a_cancelled_project_keeps_its_plan_and_one_on_hold_does_not() {
+    let f = Fake::new();
+    let (p, s1) = built(&f);
+    let add = |f: &Fake, name: &str| {
+        op(
+            f,
+            "addStep",
+            json!({ "project": p, "name": name, "start": "2026-12-06", "finish": "2026-12-07" }),
+        )
+    };
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    let s2 = add(&f, "On hold").unwrap()["step"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    op(
+        &f,
+        "addDependency",
+        json!({ "predecessor": s1, "successor": s2 }),
+    )
+    .unwrap();
+    op(&f, "cancelProject", json!({ "project": p })).unwrap();
+    let e = add(&f, "Cancelled").unwrap_err();
+    assert_eq!(error_id(&e), "projects.state_conflict");
+    let steps = f.refs(&p, "steps");
+    assert_eq!(steps.len(), 2);
+    // nor is a step removed
+    let e = op(&f, "removeStep", json!({ "id": s2 })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.state_conflict");
+    assert_eq!(f.refs(&p, "steps").len(), 2);
+    // nor moved out: the state answers before the step's dependencies do
+    let (q, _) = built(&f);
+    let e = op(&f, "moveStep", json!({ "step": s2, "project": q })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.state_conflict");
+}
+
+#[test]
+fn an_invited_agent_in_the_park_room_holds_resumes_and_reopens_a_project() {
+    // the agent's account lies where the module's accounts do not read it; its copied assignments
+    // give it the rights of the inviting manager
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.put("bot", obj("base:AgentAccount", "room-root", json!({})));
+    op(&f, "handOverProject", json!({ "project": p, "to": "bot" })).unwrap();
+    f.state.borrow_mut().park.insert("bot".into());
+    f.state.borrow_mut().caller_as = Some("bot".into());
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    assert!(f.obj(&p).has(ON_HOLD));
+    assert!(
+        f.refs(&p, "heldBy").is_empty(),
+        "not linked: the module does not read the account"
+    );
+    op(&f, "resumeProject", json!({ "project": p })).unwrap();
+    assert!(!f.obj(&p).has(ON_HOLD));
+    // archiving it the kernel refuses for such an agent (`grant.reserved`: the block is an
+    // assignment the module makes for it), which the stand-in does not model
+}
+
+#[test]
+fn a_finding_with_a_deadline_and_every_end_linked_is_taken_off() {
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    finding_on(
+        &f,
+        &p,
+        "open",
+        "- [removal] An earlier build had begun to remove this project.",
+    );
+    f.put("other", obj(TASK, "room-root", json!({})));
+    for (r, to) in [
+        ("tasks:Task.editor", "ann"),
+        ("tasks:Task.assignees", "lee"),
+        ("tasks:Task.escalateTo", "lee"),
+        ("tasks:Task.series", "other"),
+        ("tasks:Task.current", "other"),
+        ("tasks:Task.concerns", "other"),
+    ] {
+        f.link(r, &p, to);
+    }
+    // another task under the finding, in a series of it, its current occurrence
+    f.link("tasks:Task.parent", "other", &p);
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(&p)
+        .unwrap()
+        .types
+        .push((DEADLINE.into(), false));
+    f.set(&p, DEADLINE, "due", json!("2026-12-31T12:00:00Z"));
+    f.admin();
+    dispatch(&f.caller(), "settleFinding", &json!({ "project": p })).unwrap();
+    assert!(!f.obj(&p).has(TASK) && !f.obj(&p).has(DEADLINE));
+    for end in repair_task_ends() {
+        assert!(f.refs(&p, end).is_empty(), "{end}");
+    }
+}
+
+#[test]
+fn an_operation_gets_only_the_carriers_it_declares() {
+    let f = Fake::new();
+    RUNNING.with(|r| r.borrow_mut().push("holdProject".into()));
+    let caller = f.caller();
+    let e = caller.clerk().err().unwrap();
+    assert_eq!(error_id(&e), "module.impersonate_denied");
+    assert!(caller.system().is_err());
+    RUNNING.with(|r| r.borrow_mut().pop());
+    assert_eq!(declared_carriers("cancelProject"), vec!["clerk"]);
+    assert_eq!(declared_carriers("guardState"), vec!["system", "clerk"]);
 }
 
 fn room_obj(parent: &str) -> Obj {
@@ -504,9 +822,14 @@ impl Fake {
             })
         };
         match kind {
-            "create" if ty == Some(ROLE_KIND) && id == "room-roles" => {
-                Some(self.holds_profile_at(&carriers, access::PROFILE_ADMIN, &self.rooms_above(id)))
-            }
+            "create" if ty == Some(ROLE_KIND) && id == "room-roles" => Some(
+                self.state.borrow().tenant_admin
+                    || self.holds_profile_at(
+                        &carriers,
+                        access::PROFILE_ADMIN,
+                        &self.rooms_above(id),
+                    ),
+            ),
             "freeze" => {
                 let project = self.project_of(id)?;
                 let base_admin = self.state.borrow().may_freeze;
@@ -550,6 +873,7 @@ impl Fake {
             fake: self,
             carrier: false,
             clerk: false,
+            made: Default::default(),
         }
     }
 
@@ -644,6 +968,33 @@ impl Fake {
     }
 
     /// Hangs a room below another parent, with its parent link.
+    /// Whether the room lies in `projects` or below it.
+    fn under_projects(&self, room: &str) -> bool {
+        let mut r = room.to_string();
+        for _ in 0..32 {
+            if r == "room-projects" {
+                return true;
+            }
+            if !self.exists(&r) {
+                return false;
+            }
+            r = self.obj(&r).room;
+            if r.is_empty() {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Whether the module's account reaches the object: it lies in a room of `projects` of its
+    /// own. The profile of `system` holds its rights on NeedsRepair there only.
+    fn system_reaches(&self, id: &str) -> bool {
+        self.obj(id)
+            .placements()
+            .iter()
+            .any(|r| self.under_projects(r))
+    }
+
     fn rehang(&self, room: &str, parent: &str) {
         let old = self.obj(room).room;
         if self.refs(room, "parent").contains(&old) {
@@ -972,6 +1323,13 @@ impl Handle<'_> {
                 }
             }
             "detach" => [ON_HOLD, ARCHIVED].contains(&op["type"].as_str().unwrap_or("")),
+            // `write` on the state types it takes off, for their `by` link
+            "unlink" => {
+                self.fake.exists(id)
+                    && [("heldBy", ON_HOLD), ("archivedBy", ARCHIVED)]
+                        .iter()
+                        .any(|(e, t)| op["end"] == *e && self.fake.obj(id).has(t))
+            }
             "freeze" => self.fake.exists(id) && clerk_freezes(&self.fake.obj(id)),
             "update" => op["types"]
                 .as_object()
@@ -1074,6 +1432,20 @@ impl Handle<'_> {
                     None => vec![module_room(op["room"].as_str().unwrap())],
                 };
                 let (t, a) = op["types"].as_object().unwrap().iter().next().unwrap();
+                if !self.carrier
+                    && t == PARTY
+                    && op["sameRoomsAs"]
+                        .as_str()
+                        .is_some_and(|m| self.made.borrow().contains(&resolve(created, m)))
+                {
+                    return Err(kernel_error(
+                        "rights.denied",
+                        json!({ "art": "create", "type": PARTY, "op_index": 0 }),
+                    ));
+                }
+                if !self.carrier && t == PROJECT {
+                    self.made.borrow_mut().insert(id.clone());
+                }
                 let mut o = obj(t, &rooms[0], a.clone());
                 o.more = rooms[1..].to_vec();
                 self.fake.put(&id, o);
@@ -1086,6 +1458,12 @@ impl Handle<'_> {
                 );
                 // the holder's end is data, for a part the whole's end as well
                 let (_, _, part) = reference(op["reference"].as_str().unwrap());
+                if self.carrier && self.fake.state.borrow().park.contains(&to) {
+                    return Err(kernel_error(
+                        "rights.denied",
+                        json!({ "art": "read", "type": "base:Carrier" }),
+                    ));
+                }
                 if self.fake.obj(&from).frozen {
                     return Err(kernel_error("object.frozen", json!({ "id": from })));
                 }
@@ -1096,9 +1474,16 @@ impl Handle<'_> {
                     .link(op["reference"].as_str().unwrap(), &from, &to);
             }
             "unlink" => {
-                let (id, end, target) = (s("id").unwrap(), s("end").unwrap(), s("target").unwrap());
-                self.fake.refuse_frozen_link(&id, &end, &target)?;
-                self.fake.unlink(&id, &end, &target);
+                let (id, end) = (s("id").unwrap(), s("end").unwrap());
+                // without a target: every link at the end, none an error
+                let targets = match s("target") {
+                    Some(t) => vec![t],
+                    None => self.fake.refs(&id, &end),
+                };
+                for target in targets {
+                    self.fake.refuse_frozen_link(&id, &end, &target)?;
+                    self.fake.unlink(&id, &end, &target);
+                }
                 // a part that would then lie in no room refuses the order
                 if !self.fake.obj(&id).is_room() && self.fake.placed(&id).is_empty() {
                     return Err(kernel_error("object.last_room", json!({ "id": id })));
@@ -1106,6 +1491,17 @@ impl Handle<'_> {
             }
             "update" => {
                 let id = s("id").unwrap();
+                // as the kernel: the module's account writes NeedsRepair only in `projects`
+                if self.carrier
+                    && op["types"].get(NEEDS_REPAIR).is_some()
+                    && self.fake.exists(&id)
+                    && !self.fake.system_reaches(&id)
+                {
+                    return Err(kernel_error(
+                        "rights.denied",
+                        json!({ "id": id, "art": "write", "type": NEEDS_REPAIR }),
+                    ));
+                }
                 if !self.carrier && self.fake.state.borrow().read_only.contains(&id) {
                     return Err(kernel_error(
                         "rights.denied",
@@ -1120,7 +1516,7 @@ impl Handle<'_> {
                 for (t, vals) in op["types"].as_object().unwrap() {
                     let part = o.attrs.entry(t.clone()).or_default();
                     for (k, v) in vals.as_object().unwrap() {
-                        part.insert(k.clone(), v.clone());
+                        part.insert(k.clone(), stored(t, k, v));
                     }
                 }
             }
@@ -1159,6 +1555,14 @@ impl Handle<'_> {
             "attach" | "detach" => {
                 let (id, t) = (s("id").unwrap(), s("type").unwrap());
                 let attach = op["op"] == "attach";
+                // as the kernel: the module's account holds NeedsRepair only in `projects`
+                if self.carrier && t == NEEDS_REPAIR && !self.fake.system_reaches(&id) {
+                    let art = if attach { "create" } else { "delete" };
+                    return Err(kernel_error(
+                        "rights.denied",
+                        json!({ "id": id, "art": art, "type": t }),
+                    ));
+                }
                 if !self.carrier && self.fake.state.borrow().read_only.contains(&id) {
                     let art = if attach { "create" } else { "delete" };
                     return Err(kernel_error(
@@ -1179,22 +1583,67 @@ impl Handle<'_> {
                         return Err(kernel_error("type.not_attached", json!({ "type": t })));
                     }
                     (true, false) => {
+                        // as the kernel at the end of an order that changed the object's types:
+                        // every required end of a project is filled (the ends `!:` in the types)
+                        let required: Vec<&str> = o
+                            .types
+                            .iter()
+                            .filter_map(|(x, _)| x.strip_prefix("projects:"))
+                            .flat_map(required_ends)
+                            .collect();
+                        if let Some(end) = required
+                            .into_iter()
+                            .find(|e| o.refs.get(*e).is_none_or(|l| l.is_empty()))
+                        {
+                            return Err(kernel_error(
+                                "integrity.violated",
+                                json!({ "violations": [{ "error_id": "cardinality.violated",
+                                    "object": id, "end": end, "count": 0, "min": 1 }] }),
+                            ));
+                        }
                         o.types.push((t.clone(), false));
-                        let values = op["values"].as_object().cloned().unwrap_or_default();
+                        let mut values = o.ghosts.remove(&t).unwrap_or_default();
+                        for (k, v) in op["values"].as_object().into_iter().flatten() {
+                            values.insert(k.clone(), stored(&t, k, v));
+                        }
                         o.attrs.insert(t, values);
                     }
                     (false, true) => {
-                        o.types.retain(|(x, _)| *x != t);
-                        o.attrs.remove(&t);
-                        // the links held at the detached type's end go with it
+                        // as the kernel: an object keeps no link of a type it no longer carries
+                        // (`reference.type_lost`); the link at the type's `by` end goes first
                         let end = match t.as_str() {
                             ON_HOLD => Some("heldBy"),
                             CANCELLED => Some("cancelledBy"),
                             ARCHIVED => Some("archivedBy"),
                             _ => None,
                         };
-                        if let Some(end) = end {
-                            o.refs.remove(end);
+                        let ends: Vec<&str> = if t == TASK {
+                            repair_task_ends().to_vec()
+                        } else {
+                            end.into_iter().collect()
+                        };
+                        if let Some(end) = ends
+                            .into_iter()
+                            .find(|e| o.refs.get(*e).is_some_and(|l| !l.is_empty()))
+                        {
+                            return Err(kernel_error(
+                                "integrity.violated",
+                                json!({ "violations": [{ "error_id": "reference.type_lost",
+                                    "object": id, "end": end, "type": t }] }),
+                            ));
+                        }
+                        // as the kernel: no type stays whose required type went
+                        // (`type.precondition`): `tasks:Deadline` requires `tasks:Task`
+                        if t == TASK && o.has(DEADLINE) {
+                            return Err(kernel_error(
+                                "integrity.violated",
+                                json!({ "violations": [{ "error_id": "type.precondition",
+                                    "object": id, "type": DEADLINE, "requires": [TASK] }] }),
+                            ));
+                        }
+                        o.types.retain(|(x, _)| *x != t);
+                        if let Some(old) = o.attrs.remove(&t) {
+                            o.ghosts.insert(t.clone(), old);
                         }
                     }
                 }
@@ -1529,6 +1978,9 @@ impl Host for Handle<'_> {
     fn get(&self, id: &str) -> Result<Value, String> {
         self.tick();
         let s = self.fake.state.borrow();
+        if self.carrier && s.park.contains(id) {
+            return Err(not_found(id));
+        }
         if s.broken_reads.contains(id) {
             return Err(kernel_error("store.unavailable", json!({ "id": id })));
         }
@@ -1575,7 +2027,14 @@ impl Host for Handle<'_> {
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
         self.tick();
         let s = self.fake.state.borrow();
+        if self.carrier && s.park.contains(id) {
+            return Err(not_found(id));
+        }
         let o = s.objects.get(id).ok_or_else(|| not_found(id))?;
+        // as the kernel: an end the object's types lack is an error, not an empty list
+        if !carries_end(o, end) {
+            return Err(kernel_error("reference.unknown_end", json!({ "end": end })));
+        }
         Ok(o.refs
             .get(end)
             .map(|v| {
@@ -1589,115 +2048,121 @@ impl Host for Handle<'_> {
     }
 
     fn order(&self, ops: &Value) -> Result<Value, String> {
-        self.fake
-            .state
-            .borrow_mut()
-            .log
-            .push((self.carrier, ops.clone()));
-        {
-            let mut st = self.fake.state.borrow_mut();
-            let who = if self.clerk {
-                "clerk"
-            } else if self.carrier {
-                "system"
-            } else {
-                "caller"
-            };
-            let depth = st.depth;
-            st.writes.push((who, depth, ops.clone()));
-        }
-        let mut created = Map::new();
-        let list = if ops.is_object() { &ops["ops"] } else { ops };
-        let all = list.as_array().unwrap();
-        // as tasks (`tasks.status_reserved`): nobody, the carriers included, closes a task with a
-        // role; the module that attached it detaches it
-        for o in all {
-            let status = o["types"][TASK]["status"].as_str();
-            let id = o["id"].as_str().unwrap_or("");
-            if o["op"] == "update"
-                && matches!(status, Some("done" | "cancelled"))
-                && self.fake.exists(id)
+        let out = (|| -> Result<Value, String> {
+            self.fake
+                .state
+                .borrow_mut()
+                .log
+                .push((self.carrier, ops.clone()));
             {
-                let role = self.fake.attr(id, TASK, "role");
-                let role = o["types"][TASK].get("role").cloned().unwrap_or(role);
-                if role.as_str().is_some_and(|r| !r.is_empty()) {
-                    return Err(json!({ "error_id": "tasks.status_reserved", "status": 422,
+                let mut st = self.fake.state.borrow_mut();
+                let who = if self.clerk {
+                    "clerk"
+                } else if self.carrier {
+                    "system"
+                } else {
+                    "caller"
+                };
+                let depth = st.depth;
+                st.writes.push((who, depth, ops.clone()));
+            }
+            let mut created = Map::new();
+            let list = if ops.is_object() { &ops["ops"] } else { ops };
+            let all = list.as_array().unwrap();
+            // as tasks (`tasks.status_reserved`): nobody, the carriers included, closes a task with a
+            // role; the module that attached it detaches it
+            for o in all {
+                let status = o["types"][TASK]["status"].as_str();
+                let id = o["id"].as_str().unwrap_or("");
+                if o["op"] == "update"
+                    && matches!(status, Some("done" | "cancelled"))
+                    && self.fake.exists(id)
+                {
+                    let role = self.fake.attr(id, TASK, "role");
+                    let role = o["types"][TASK].get("role").cloned().unwrap_or(role);
+                    if role.as_str().is_some_and(|r| !r.is_empty()) {
+                        return Err(json!({ "error_id": "tasks.status_reserved", "status": 422,
                         "params": { "id": id, "status": status } })
-                    .to_string());
+                        .to_string());
+                    }
                 }
             }
-        }
-        // as the kernel: an expected version is compared only for an object the order writes
-        // (updates or deletes), against its version before the order; one that differs refuses
-        // the whole order. An object with a version gets a new one once the order went through,
-        // so a later order of the same call that expects the version read before is refused
-        let written: BTreeSet<String> = all
-            .iter()
-            .filter(|o| o["op"] == "update" || o["op"] == "delete")
-            .filter_map(|o| o["id"].as_str().map(String::from))
-            .collect();
-        let expect: Vec<(String, Value)> = ops["expectVersions"]
-            .as_object()
-            .map(|m| {
-                m.iter()
-                    .filter(|(k, _)| written.contains(*k))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (id, want) in &expect {
-            let current = self
-                .fake
-                .state
-                .borrow()
-                .objects
-                .get(id)
-                .and_then(|o| o.version);
-            if let Some(c) = current
-                && want.as_u64() != Some(c)
+            // as the kernel: an expected version is compared only for an object the order writes
+            // (updates or deletes), against its version before the order; one that differs refuses
+            // the whole order. An object with a version gets a new one once the order went through,
+            // so a later order of the same call that expects the version read before is refused
+            let written: BTreeSet<String> = all
+                .iter()
+                .filter(|o| o["op"] == "update" || o["op"] == "delete")
+                .filter_map(|o| o["id"].as_str().map(String::from))
+                .collect();
+            let expect: Vec<(String, Value)> = ops["expectVersions"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter(|(k, _)| written.contains(*k))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (id, want) in &expect {
+                let current = self
+                    .fake
+                    .state
+                    .borrow()
+                    .objects
+                    .get(id)
+                    .and_then(|o| o.version);
+                if let Some(c) = current
+                    && want.as_u64() != Some(c)
+                {
+                    return Err(kernel_error(
+                        "version.changed",
+                        json!({ "id": id, "expected": want.to_string(), "current": c.to_string() }),
+                    ));
+                }
+            }
+            // as the kernel: an assignment only alone in its order, with its holder link
+            if all
+                .iter()
+                .any(|o| o["op"] == "create" && o["types"].get("base:Assignment").is_some())
+                && (all.len() != 2 || all[1]["reference"] != "base:Assignment.holder")
             {
-                return Err(kernel_error(
-                    "version.changed",
-                    json!({ "id": id, "expected": want.to_string(), "current": c.to_string() }),
+                return Err(error(
+                    "assignment.alone",
+                    "an assignment is created alone",
+                    json!({}),
+                    "",
                 ));
             }
-        }
-        // as the kernel: an assignment only alone in its order, with its holder link
-        if all
-            .iter()
-            .any(|o| o["op"] == "create" && o["types"].get("base:Assignment").is_some())
-            && (all.len() != 2 || all[1]["reference"] != "base:Assignment.holder")
-        {
-            return Err(error(
-                "assignment.alone",
-                "an assignment is created alone",
-                json!({}),
-                "",
-            ));
-        }
-        for op in all {
-            if op["id"]
-                .as_str()
-                .is_some_and(|id| self.fake.state.borrow().broken_writes.contains(id))
-            {
-                return Err(kernel_error("store.refused", json!({ "id": op["id"] })));
+            for op in all {
+                if op["id"]
+                    .as_str()
+                    .is_some_and(|id| self.fake.state.borrow().broken_writes.contains(id))
+                {
+                    return Err(kernel_error("store.refused", json!({ "id": op["id"] })));
+                }
+                if let Some((hook, p)) = self.before_hook(op, &created) {
+                    self.run_hook(hook, p)?;
+                }
+                self.apply(op, &mut created)?;
+                if let Some(p) = self.after_hook(op, &created) {
+                    self.run_hook("settleAccess", p)?;
+                }
             }
-            if let Some((hook, p)) = self.before_hook(op, &created) {
-                self.run_hook(hook, p)?;
+            for id in &written {
+                if let Some(o) = self.fake.state.borrow_mut().objects.get_mut(id)
+                    && let Some(v) = o.version.as_mut()
+                {
+                    *v += 1;
+                }
             }
-            self.apply(op, &mut created)?;
-            if let Some(p) = self.after_hook(op, &created) {
-                self.run_hook("settleAccess", p)?;
-            }
+            Ok(Value::Object(created))
+        })();
+        if out.is_err() {
+            self.fake.state.borrow_mut().refused_orders += 1;
         }
-        for id in &written {
-            if let Some(o) = self.fake.state.borrow_mut().objects.get_mut(id)
-                && let Some(v) = o.version.as_mut()
-            {
-                *v += 1;
-            }
-        }
-        Ok(Value::Object(created))
+        out
     }
 
     fn me(&self) -> String {
@@ -1844,6 +2309,13 @@ impl Host for Handle<'_> {
             return Ok(right && !open);
         }
         if self.carrier {
+            drop(s);
+            if art.ends_with(&format!("@{NEEDS_REPAIR}")) {
+                return Ok(self.fake.system_reaches(id));
+            }
+            if art == format!("create@{ROLE_KIND}") && self.fake.state.borrow().roles_closed {
+                return Ok(false);
+            }
             return Ok(true);
         }
         // rooms in the module's rooms: the module's account creates them, no person
@@ -1902,6 +2374,7 @@ impl Host for Handle<'_> {
     }
 
     fn system(&self) -> Result<Box<dyn Host + '_>, String> {
+        impersonate("system")?;
         {
             let mut st = self.fake.state.borrow_mut();
             let d = st.depth;
@@ -1911,10 +2384,12 @@ impl Host for Handle<'_> {
             fake: self.fake,
             carrier: true,
             clerk: false,
+            made: Default::default(),
         }))
     }
 
     fn clerk(&self) -> Result<Box<dyn Host + '_>, String> {
+        impersonate("clerk")?;
         {
             let mut st = self.fake.state.borrow_mut();
             let d = st.depth;
@@ -1924,6 +2399,7 @@ impl Host for Handle<'_> {
             fake: self.fake,
             carrier: true,
             clerk: true,
+            made: Default::default(),
         }))
     }
 
@@ -2039,30 +2515,65 @@ fn create_project_makes_both_rooms_and_moves_the_project_into_its_room() {
     assert_eq!(f.refs(&read, "parent"), vec!["room-attached"]);
     // a new project has no status: its progress is computed, its state is the types attached
     assert_eq!(f.attr(p, PROJECT, "status"), Value::Null);
-    // the project and the parties it names in the caller's identity; rooms, groups and moves
-    // only in the hooks, as the module's account
+    // the project in the caller's identity; the parties it names as the module's account, since
+    // the rights the hooks just granted the caller act only from its next call; rooms, groups
+    // and moves in the hooks
     let own = f.own_writes();
     assert_eq!(own.len(), 2, "{own:?}");
-    assert!(own.iter().all(|(w, _)| *w == "caller"), "{own:?}");
-    assert_eq!(own[0].1, vec!["create"]);
-    assert_eq!(own[1].1, vec!["create", "link", "link", "link"]);
+    assert_eq!(own[0], ("caller", vec!["create".to_string()]));
+    assert_eq!(
+        own[1],
+        (
+            "system",
+            ["create", "link", "link", "link"]
+                .map(String::from)
+                .to_vec()
+        )
+    );
+    let parties: Vec<String> = f
+        .state
+        .borrow()
+        .objects
+        .iter()
+        .filter(|(_, o)| o.has(PARTY))
+        .map(|(id, _)| id.clone())
+        .collect();
     assert!(
-        f.state
-            .borrow()
-            .writes
+        parties
             .iter()
-            .filter(|(w, _, _)| *w != "caller")
-            .all(|(w, d, _)| *w == "system" && *d > 0),
-        "the module's account writes in hooks only"
+            .any(|x| f.refs(x, "partyProject") == vec![p.to_string()]
+                && f.refs(x, "who") == vec!["ann".to_string()]),
+        "ann is a party of the project"
     );
     // the end state keeps the room rules and the manager rule
     check(&f, &tx(PROJECT, p, &["create", "link"])).unwrap();
 }
 
 #[test]
-fn create_project_builds_groups_memberships_and_assignments() {
+fn the_caller_cannot_write_parties_of_the_project_it_creates_in_the_same_call() {
+    // as the kernel: the rights of a call are fixed when it starts; the manager's group the hook
+    // gives the caller acts only in its next call
     let f = Fake::new();
     f.put("ann", Obj::default());
+    let h = f.caller();
+    let out = h
+        .order(&json!([{ "op": "create", "ref": "p", "room": ROOM_PROJECTS, "types": { PROJECT: { "name": "A" } } }]))
+        .unwrap();
+    let p = out["p"].as_str().unwrap().to_string();
+    let e = h
+        .order(&json!([{ "op": "create", "ref": "x", "sameRoomsAs": p, "types": { PARTY: {} } }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "rights.denied");
+    // in a later call it may
+    f.caller()
+        .order(&json!([{ "op": "create", "ref": "y", "sameRoomsAs": p, "types": { PARTY: {} } }]))
+        .unwrap();
+}
+
+#[test]
+fn create_project_builds_groups_memberships_and_assignments() {
+    let f = Fake::new();
+    f.put("ann", obj("base:PersonAccount", "room-root", json!({})));
     let out = dispatch(
         &f.caller(),
         "createProject",
@@ -3522,6 +4033,103 @@ fn check_plan_manager_rule_asks_every_writer_but_the_modules_account() {
     check(&f, &later).unwrap();
 }
 
+/// `id`, a person's account holding `projects:admin` itself, assigned at `projects`.
+fn admin_person(f: &Fake, id: &str) {
+    person(f, id);
+    let a = format!("asg-admin-{id}");
+    f.put(
+        &a,
+        obj(
+            "base:Assignment",
+            "room-projects",
+            json!({ "profile": "projects:admin" }),
+        ),
+    );
+    f.link("base:Assignment.holder", &a, id);
+}
+
+#[test]
+fn two_administrators_assigned_as_persons_each_act_as_one() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.admin();
+    admin_person(&f, "bob");
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap();
+    // the second administrator: the first one's assignment, held by a person, is passed over
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let out = dispatch(&f.caller(), "retryRepair", &json!({ "project": p })).unwrap();
+    assert_eq!(out["queued"], json!(true));
+    repair(&f, json!({ "project": p })).unwrap();
+    // a member is no administrator
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = dispatch(&f.caller(), "retryRepair", &json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+}
+
+#[test]
+fn a_member_resuming_a_project_is_not_permitted() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = op(&f, "resumeProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+}
+
+#[test]
+fn an_administrator_creates_a_project_for_another_manager() {
+    let f = Fake::new();
+    admin_person(&f, "bob");
+    person(&f, "lee");
+    // through the operation, as bob, naming lee
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let p = dispatch(
+        &f.caller(),
+        "createProject",
+        &json!({ "name": "For Lee", "projectManager": "lee" }),
+    )
+    .unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.state.borrow_mut().caller_as = None;
+    let manager = f.find(&p, "manager").unwrap();
+    assert_eq!(f.members(&manager), vec!["lee"]);
+    // by plain order: the manager rule asks bob, who administers projects
+    let mut h = tx(PROJECT, &p, &["create", "link"]);
+    h["changed"][0]["by"] = json!("bob");
+    check(&f, &h).unwrap();
+    // and a person who neither manages nor administers is refused
+    person(&f, "eve");
+    h["changed"][0]["by"] = json!("eve");
+    let e = check(&f, &h).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+}
+
+#[test]
+fn a_party_naming_no_account_in_a_role_with_access_is_refused_as_such() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.put(
+        "pat",
+        obj("base:Person", "room-root", json!({ "lastName": "Doe" })),
+    );
+    let member = role_of(&f, KEY_MEMBER);
+    // the hooks pass over it (it holds no membership); the parties' check refuses it
+    f.caller()
+        .order(&party(&f, &p, &member, Some("pat")))
+        .unwrap();
+    let e = check_parties_of(&f, &p).unwrap_err();
+    assert_eq!(error_id(&e), "projects.party_needs_account");
+    // the repair passes over it as well
+    f.admin();
+    repair(&f, json!({ "project": p })).unwrap();
+}
+
 #[test]
 fn attaching_the_type_counts_as_creating_it() {
     let f = Fake::new();
@@ -4444,6 +5052,168 @@ fn repair_access_counts_then_rebuilds_a_deleted_lead_group() {
 }
 
 #[test]
+fn the_upgrade_queues_a_project_afresh_whatever_an_earlier_needs_repair_left() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.admin();
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    sys.order(&json!([{ "op": "attach", "id": p, "type": NEEDS_REPAIR, "values": {
+        "repairReason": "by hand", "failures": 4, "lastError": "old", "attemptAt": "2026-01-01T00:00:00Z",
+        "position": "s:x", "findingState": "failed" } }]))
+    .unwrap();
+    sys.order(&json!([{ "op": "detach", "id": p, "type": NEEDS_REPAIR }]))
+        .unwrap();
+    // the stand-in brings the old values back, as the kernel does
+    sys.order(&attach(NEEDS_REPAIR, &p)).unwrap();
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "failures"), json!(4));
+    sys.order(&json!([{ "op": "detach", "id": p, "type": NEEDS_REPAIR }]))
+        .unwrap();
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "repairReason"), json!("upgrade"));
+    for k in [
+        "failures",
+        "lastError",
+        "attemptAt",
+        "position",
+        "findingState",
+    ] {
+        assert_eq!(f.attr(&p, NEEDS_REPAIR, k), Value::Null, "{k}");
+    }
+}
+
+#[test]
+fn a_call_cut_in_the_core_goes_on_and_finishes() {
+    use super::repair::{HARD_UP_AT, TIME_UP_AT};
+    // a project of 0.5.0 converted already and one that fits: the core is all that is left, and
+    // with the time up at once each call still gets through it
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.admin();
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap();
+    TIME_UP_AT.with(|c| c.set(Some(0)));
+    HARD_UP_AT.with(|c| c.set(Some(0)));
+    let mut params = json!({ "project": p });
+    let mut done = false;
+    for _ in 0..50 {
+        let out = repair(&f, params.clone()).unwrap();
+        if out["done"] == true {
+            done = true;
+            break;
+        }
+        assert!(
+            !out["cursor"].is_null(),
+            "a call stopped in the core: {out}"
+        );
+        params["cursor"] = out["cursor"].clone();
+    }
+    assert!(done, "repairAccess done");
+    // the queue the same: every run gets on, and the project leaves the queue
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap();
+    let runs = drain_until(&f, |_| false);
+    TIME_UP_AT.with(|c| c.set(None));
+    HARD_UP_AT.with(|c| c.set(None));
+    assert!(!f.obj(&p).has(NEEDS_REPAIR), "done: {runs:?}");
+}
+
+#[test]
+fn a_call_that_only_reads_is_cut_at_the_hard_limit_and_goes_on_from_its_position() {
+    use super::repair::{HARD_UP_AT, TIME_UP_AT};
+    let setup = || {
+        let f = Fake::new();
+        let (p, _) = built(&f);
+        for i in 0..1 {
+            op(
+                &f,
+                "addStep",
+                json!({ "project": p, "name": format!("S{i}"), "start": "2026-12-06", "finish": "2026-12-07" }),
+            )
+            .unwrap();
+        }
+        f.admin();
+        (f, p)
+    };
+    // the project fits: one call reads it all and is done
+    let (f, p) = setup();
+    let before = mark(&f);
+    let r0 = f.state.borrow().reads;
+    let out = repair(&f, json!({ "project": p })).unwrap();
+    let r1 = f.state.borrow().reads;
+    assert_eq!(out["done"], json!(true), "{out} calls {}", r1 - r0);
+    assert_eq!(writes(&f, before), 0, "nothing to write");
+    // past the time limit with nothing written, the units go on up to the hard limit, then the
+    // call stops with a position, and the calls after it go on from there
+    let (f, p) = setup();
+    TIME_UP_AT.with(|c| c.set(Some(0)));
+    HARD_UP_AT.with(|c| c.set(Some(30)));
+    let mut params = json!({ "project": p });
+    let mut calls = 0;
+    let done = loop {
+        calls += 1;
+        let out = repair(&f, params.clone()).unwrap();
+        if out["done"] == true || calls > 100 {
+            break out["done"] == true;
+        }
+        assert!(
+            !out["cursor"].is_null(),
+            "call {calls} stopped with a position"
+        );
+        params["cursor"] = out["cursor"].clone();
+    };
+    TIME_UP_AT.with(|c| c.set(None));
+    HARD_UP_AT.with(|c| c.set(None));
+    assert!(done, "done");
+    assert!(calls > 1, "the hard limit cut the reading");
+}
+
+#[test]
+fn time_running_out_within_a_unit_never_cuts_it_between_its_reserved_writes() {
+    use super::repair::TIME_UP_AT;
+    for at in [0, 5, 10, 20, 30, 40, 60, 80, 120] {
+        let f = Fake::new();
+        let (p, s) = built(&f);
+        f.admin();
+        // the step's room hung elsewhere and the step placed there: one unit, placement and room
+        f.room("room-o", "room-projects");
+        let step_room = f.refs(&s, "room")[0].clone();
+        f.rehang(&step_room, "room-o");
+        f.place(&s, "room-o");
+        let room = f.refs(&p, "room")[0].clone();
+        TIME_UP_AT.with(|c| c.set(Some(at)));
+        let mut params = json!({ "project": p });
+        let mut done = false;
+        for _ in 0..50 {
+            let out = repair(&f, params.clone());
+            let out = out.unwrap_or_else(|e| panic!("time up at {at}: {e}"));
+            // after every call: both written or neither
+            let hung = f.refs(&step_room, "parent") == vec![room.clone()];
+            let placed = !f.obj(&s).placements().contains(&"room-o".to_string());
+            assert_eq!(hung, placed, "time up at {at}: the unit was cut in two");
+            if out["done"] == true {
+                done = true;
+                break;
+            }
+            params["cursor"] = out["cursor"].clone();
+        }
+        TIME_UP_AT.with(|c| c.set(None));
+        assert!(done, "time up at {at}: never done");
+        assert_eq!(f.refs(&step_room, "parent"), vec![room.clone()]);
+        assert_eq!(f.obj(&s).placements(), vec![room]);
+    }
+}
+
+#[test]
 fn repair_access_ends_what_is_too_much_and_sets_rooms_and_placements_right() {
     let f = Fake::new();
     let (p, s) = built(&f);
@@ -4649,6 +5419,7 @@ fn later(f: &Fake, secs: i64) {
         fake: f,
         carrier: true,
         clerk: false,
+        made: Default::default(),
     }
     .now();
     let t = chrono::DateTime::parse_from_rfc3339(&now).unwrap() + chrono::Duration::seconds(secs);
@@ -4663,8 +5434,10 @@ fn drain_until(
     stop: impl Fn(&Result<Value, String>) -> bool,
 ) -> Vec<Result<Value, String>> {
     let mut runs = vec![];
-    for _ in 0..2000 {
-        later(f, 60);
+    for k in 0..2000u32 {
+        // one run each minute of the schedule, at a varying second within it (the kernel's pass
+        // comes every 20 s, and a pass may run late)
+        next_minute(f, i64::from(k * 37 % 60));
         let (objects, next) = {
             let st = f.state.borrow();
             (st.objects.clone(), st.next)
@@ -4673,12 +5446,51 @@ fn drain_until(
             fake: f,
             carrier: true,
             clerk: false,
+            made: Default::default(),
         };
+        let refused = f.state.borrow().refused_orders;
+        let calls = f.state.borrow().reads;
         let out = dispatch(&sys, "repairQueue", &json!({}));
-        if out.is_err() {
+        // a refused order aborts the run, whatever the module answers; a run past the time limit
+        // ends with module.timeout
+        let out = match out {
+            Ok(_) if f.state.borrow().refused_orders > refused => Err(kernel_error(
+                "order.aborted",
+                json!({ "after": "a refused order" }),
+            )),
+            _ if f.state.borrow().reads - calls > RUN_CALLS_MAX => {
+                Err(kernel_error("module.timeout", json!({})))
+            }
+            out => out,
+        };
+        {
             let mut st = f.state.borrow_mut();
-            st.objects = objects;
-            st.next = next;
+            if out.is_err() {
+                st.objects = objects;
+                st.next = next;
+            }
+            // as the kernel's generator: three failed runs in a row and it rests
+            const PASSING: [&str; 5] = [
+                "lock.held",
+                "lock.expired",
+                "version.changed",
+                "order.retry",
+                "tenant.busy",
+            ];
+            match &out {
+                Ok(_) => st.generator_failures = 0,
+                Err(e) if PASSING.contains(&error_id(e).as_str()) => {}
+                Err(_) => {
+                    st.generator_failures += 1;
+                    if st.generator_failures >= 3 {
+                        st.generator_resting = true;
+                    }
+                }
+            }
+            assert!(
+                !st.generator_resting,
+                "the generator rests after three failed runs: {out:?}"
+            );
         }
         let end = out.as_ref().is_ok_and(|o| o["project"].is_null());
         let stopped = stop(&out);
@@ -4690,6 +5502,382 @@ fn drain_until(
         }
     }
     panic!("the queue never empties");
+}
+
+#[test]
+fn a_project_hung_out_between_mark_and_work_is_passed_over_and_the_schedule_never_rests() {
+    let f = Fake::new();
+    f.admin();
+    let (p, _) = built(&f);
+    let caller = f.caller();
+    caller
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap();
+    // the first run marks the attempt
+    let runs = drain_until(&f, |_| true);
+    assert_eq!(runs[0].as_ref().unwrap()["phase"], "marked");
+    // the tenant administrator hangs the project room outside `projects`
+    f.put("room-out", room_obj("room-root"));
+    let room = f.refs(&p, "room")[0].clone();
+    f.rehang(&room, "room-out");
+    // every later run passes it over without writing (drain_until asserts the generator never
+    // rests: three failed runs in a row would stop the queue for every project)
+    for _ in 0..5 {
+        let refused = f.state.borrow().refused_orders;
+        assert!(drain_until(&f, |_| true).is_empty(), "no project worked on");
+        assert_eq!(f.state.borrow().refused_orders, refused, "nothing refused");
+    }
+    let sys = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+        made: Default::default(),
+    };
+    let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    assert_eq!(out["project"], Value::Null);
+    assert_eq!(out["outOfReach"][0]["project"], json!(p));
+    assert_eq!(out["outOfReach"][0]["errorId"], "projects.out_of_reach");
+    // retryRepair says so before it writes
+    let e = dispatch(&f.caller(), "retryRepair", &json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.out_of_reach");
+    // hung back, the old mark counts as a failed attempt, and the queue goes on to the end
+    f.rehang(&room, "room-projects");
+    drain(&f);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+#[test]
+fn more_than_a_page_of_projects_out_of_reach_does_not_starve_one_in_reach() {
+    let f = Fake::new();
+    f.admin();
+    f.put("room-out", room_obj("room-root"));
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    // 60 projects whose rooms hang outside, all before the one in reach by ID
+    for i in 0..60 {
+        let (id, room) = (format!("!a{i:03}"), format!("room-a{i:03}"));
+        f.room(&room, "room-out");
+        f.put(&id, obj(PROJECT, &room, json!({ "name": id })));
+        f.link("projects:Project.room", &id, &room);
+        f.state
+            .borrow_mut()
+            .objects
+            .get_mut(&id)
+            .unwrap()
+            .types
+            .push((NEEDS_REPAIR.into(), false));
+        f.set(&id, NEEDS_REPAIR, "repairReason", json!("test"));
+    }
+    let (p, _) = built(&f);
+    assert!(
+        p.as_str() > "!a059",
+        "the reachable project comes last by ID"
+    );
+    sys.order(&attach(NEEDS_REPAIR, &p)).unwrap();
+    let h = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+        made: Default::default(),
+    };
+    let out = dispatch(&h, "repairQueue", &json!({})).unwrap();
+    assert_eq!(out["project"], json!(p), "{out}");
+    assert_eq!(out["phase"], "marked");
+    // with nothing in reach, the answer counts what it passed over
+    {
+        let mut st = f.state.borrow_mut();
+        let o = st.objects.get_mut(&p).unwrap();
+        o.types.retain(|(t, _)| t != NEEDS_REPAIR);
+        o.attrs.remove(NEEDS_REPAIR);
+    }
+    let out = dispatch(&h, "repairQueue", &json!({})).unwrap();
+    assert_eq!(out["project"], Value::Null);
+    assert_eq!(out["outOfReachCount"], json!(60));
+    assert_eq!(out["outOfReach"].as_array().unwrap().len(), MAX_LISTED);
+    assert_eq!(out["more"], false);
+}
+
+#[test]
+fn the_stand_in_lets_the_schedule_rest_after_three_failed_runs() {
+    let f = Fake::new();
+    f.admin();
+    let (p, _) = built(&f);
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap();
+    f.state.borrow_mut().generator_failures = 2;
+    // a run that fails: a broken read of the project
+    f.state.borrow_mut().broken_reads.insert(p.clone());
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drain_until(&f, |_| true)));
+    assert!(
+        out.is_err(),
+        "the third failure in a row rests the generator"
+    );
+    assert!(f.state.borrow().generator_resting);
+}
+
+/// Sets the stand-in's clock to `second` within the next minute.
+fn next_minute(f: &Fake, second: i64) {
+    let now = Handle {
+        fake: f,
+        carrier: true,
+        clerk: false,
+        made: Default::default(),
+    }
+    .now();
+    let t = chrono::DateTime::parse_from_rfc3339(&now)
+        .unwrap()
+        .timestamp();
+    let next = (t.div_euclid(60) + 1) * 60 + second;
+    let t = chrono::DateTime::from_timestamp(next, 0).unwrap();
+    f.state.borrow_mut().clock = Some(t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+}
+
+#[test]
+fn an_attempt_counts_by_minutes_so_a_failed_run_is_always_followed_by_one_that_ends_well() {
+    use super::repair::{Attempt, attempt};
+    assert_eq!(
+        attempt("2026-12-01T10:00:59Z", "2026-12-01T10:00:59Z"),
+        Attempt::Wait
+    );
+    assert_eq!(
+        attempt("2026-12-01T10:00:59Z", "2026-12-01T10:01:00Z"),
+        Attempt::Work
+    );
+    assert_eq!(
+        attempt("2026-12-01T10:00:00Z", "2026-12-01T10:01:59Z"),
+        Attempt::Work
+    );
+    assert_eq!(
+        attempt("2026-12-01T10:00:59Z", "2026-12-01T10:02:00Z"),
+        Attempt::Stale
+    );
+    assert_eq!(attempt("bad", "2026-12-01T10:02:00Z"), Attempt::Stale);
+    // a mark written late in its minute, and a work run that fails every time: each failed run is
+    // followed by one that counts it, up to the limit, and the generator never rests
+    let f = Fake::new();
+    f.admin();
+    let (p, s) = built(&f);
+    // as in the test of a run taken back: the unit writes the step's read room, then fails
+    let read = f.refs(&s, "attachedRoom")[0].clone();
+    f.unlink(&s, "attachedRoom", &read);
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap();
+    next_minute(&f, 58);
+    let sys = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+        made: Default::default(),
+    };
+    assert_eq!(
+        dispatch(&sys, "repairQueue", &json!({})).unwrap()["phase"],
+        "marked"
+    );
+    let lead = f.find(&s, "lead").unwrap();
+    f.state.borrow_mut().broken_reads.insert(lead);
+    let runs = drain_until(&f, |r| r.as_ref().is_ok_and(|o| o["phase"] == "given_up"));
+    let mut errs_in_a_row = 0;
+    for r in &runs {
+        errs_in_a_row = if r.is_err() { errs_in_a_row + 1 } else { 0 };
+        assert!(errs_in_a_row < 2, "two failed runs in a row: {runs:?}");
+    }
+    assert!(
+        runs.iter().any(|r| r.is_err()),
+        "the work runs fail: {runs:?}"
+    );
+}
+
+/// Host calls one run of the schedule may make in the stand-in before it ends with
+/// `module.timeout`: the kernel gives module code 10 s per call, the reads and the hooks of its
+/// writes included, and a call takes the kernel some milliseconds (the 0.5.0 project with 160
+/// members once made 3600 calls and more per run, and ran into the limit).
+const RUN_CALLS_MAX: usize = 1000;
+
+#[test]
+fn a_project_of_0_5_0_with_160_members_converts_in_runs_far_below_the_time_limit() {
+    let f = Fake::new();
+    let (p, _) = built_legacy(&f);
+    for i in 0..159 {
+        let a = format!("acc{i:03}");
+        f.put(&a, obj("base:PersonAccount", "room-root", json!({})));
+        f.link("projects:Project.projectMembers", &p, &a);
+    }
+    assert_eq!(f.refs(&p, "projectMembers").len(), 160);
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    let mut per_run = vec![];
+    let mut runs = 0;
+    loop {
+        let before = f.state.borrow().reads;
+        let out = drain_until(&f, |_| true);
+        per_run.push(f.state.borrow().reads - before);
+        runs += 1;
+        if out.is_empty() || runs > 200 {
+            break;
+        }
+        assert!(out[0].is_ok(), "run {runs}: {:?}", out[0]);
+        let o = out[0].as_ref().unwrap();
+        if o["phase"] == "section" {
+            // a section always names where it stands, `core` while the conversion runs
+            assert!(o["position"].is_string(), "run {runs}: {o}");
+        }
+    }
+    let max = per_run.iter().max().copied().unwrap_or(0);
+    eprintln!("runs {runs}, calls per run max {max}, all {per_run:?}");
+    assert!(f.refs(&p, "projectMembers").is_empty(), "converted");
+    assert_eq!(f.refs(&p, "parties").len(), 161, "manager and 160 members");
+    assert!(max <= RUN_CALLS_MAX, "a run made {max} calls");
+    assert!(runs <= 45, "{runs} runs, some minutes");
+}
+
+/// The kernel's calls of `checkParties` for one order of the conversion: the project linked to
+/// new parties and unlinked at its deprecated end (both ends of a link are noted), and the parties
+/// created. Returns the reads they made.
+fn conversion_checks(f: &Fake, p: &str, parties: &[String]) -> usize {
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    let before = f.state.borrow().reads;
+    dispatch(
+        sys.as_ref(),
+        "checkParties",
+        &tx(PROJECT, p, &["link", "unlink", "part"]),
+    )
+    .unwrap();
+    let changed: Vec<Value> = parties
+        .iter()
+        .map(|x| json!({ "id": x, "kinds": ["create", "link"], "deleted": false, "by": CARRIER }))
+        .collect();
+    dispatch(
+        sys.as_ref(),
+        "checkParties",
+        &json!({ "phase": "transaction", "type": PARTY, "changed": changed, "page": 0, "pages": 1 }),
+    )
+    .unwrap();
+    f.state.borrow().reads - before
+}
+
+#[test]
+fn the_parties_check_of_a_conversion_order_costs_the_same_in_a_large_project() {
+    let run = |members: usize| {
+        let f = Fake::new();
+        let (p, _) = built_legacy(&f);
+        for i in 0..members {
+            let a = format!("acc{i:03}");
+            f.put(&a, obj("base:PersonAccount", "room-root", json!({})));
+            f.link("projects:Project.projectMembers", &p, &a);
+        }
+        let params =
+            json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+        dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+        for _ in 0..200 {
+            if drain_until(&f, |_| true).is_empty() {
+                break;
+            }
+        }
+        let parties = f.refs(&p, "parties");
+        assert_eq!(parties.len(), members + 2, "converted");
+        let last: Vec<String> = parties.iter().rev().take(3).cloned().collect();
+        conversion_checks(&f, &p, &last)
+    };
+    let (small, large) = (run(2), run(159));
+    eprintln!("checkParties of a conversion order: {small} reads with 4 parties, {large} with 161");
+    assert!(large <= small + 10, "{small} against {large}");
+    assert!(large <= 60, "{large} reads");
+}
+
+#[test]
+fn a_converted_project_with_160_members_is_repaired_in_pages_also_with_the_time_up_at_once() {
+    use super::repair::{HARD_UP_AT, TIME_UP_AT};
+    let f = Fake::new();
+    let (p, _) = built_legacy(&f);
+    for i in 0..159 {
+        let a = format!("acc{i:03}");
+        f.put(&a, obj("base:PersonAccount", "room-root", json!({})));
+        f.link("projects:Project.projectMembers", &p, &a);
+    }
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    drain(&f);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    let members = f.find(&p, "members").unwrap();
+    assert_eq!(f.members(&members).len(), 160);
+    f.admin();
+    let modes = [
+        (None, None, false),
+        (Some(0), Some(0), false),
+        (Some(50), Some(150), false),
+        (None, None, true),
+        (Some(0), Some(0), true),
+    ];
+    for (round, (time, hard, count)) in modes.into_iter().enumerate() {
+        // three memberships no party names: a page cut between two items still ends them
+        if !count {
+            for i in 0..3 {
+                person(&f, &format!("stray{round}{i}"));
+                f.member_of(&format!("stray{round}{i}"), &members);
+            }
+        }
+        TIME_UP_AT.with(|c| c.set(time));
+        HARD_UP_AT.with(|c| c.set(hard));
+        let mut params = json!({ "project": p, "count": count });
+        let (mut calls, mut max) = (0, 0);
+        let done = loop {
+            calls += 1;
+            let before = f.state.borrow().reads;
+            let out = repair(&f, params.clone()).unwrap();
+            max = max.max(f.state.borrow().reads - before);
+            if out["done"] == true || calls > 1000 {
+                break out["done"] == true;
+            }
+            assert!(
+                !out["cursor"].is_null(),
+                "{time:?}: call {calls} without done or cursor"
+            );
+            params["cursor"] = out["cursor"].clone();
+        };
+        TIME_UP_AT.with(|c| c.set(None));
+        HARD_UP_AT.with(|c| c.set(None));
+        eprintln!("time {time:?} hard {hard:?} count {count}: {calls} calls, at most {max} reads");
+        assert!(done, "{time:?}: done");
+        // `READ_MAX` and what the unit begun before reads up to its next item
+        assert!(max <= 300, "{time:?} {count}: {max} reads in one call");
+        assert_eq!(f.members(&members).len(), 160, "nothing lost");
+    }
+}
+
+#[test]
+fn naming_an_account_in_a_project_costs_the_same_however_many_projects_it_is_in() {
+    let f = Fake::new();
+    let make = |f: &Fake| {
+        let before = f.state.borrow().reads;
+        dispatch(
+            &f.caller(),
+            "createProject",
+            &json!({ "name": "P", "projectManager": "me", "projectMembers": ["ann"] }),
+        )
+        .unwrap();
+        f.state.borrow().reads - before
+    };
+    f.put("ann", obj("base:PersonAccount", "room-root", json!({})));
+    let early: Vec<usize> = (0..3).map(|_| make(&f)).collect();
+    for _ in 0..300 {
+        make(&f);
+    }
+    let late = make(&f);
+    eprintln!("reads of createProject: first {early:?}, after 300 projects {late}");
+    assert!(
+        late <= early[2] + 20,
+        "{late} reads after 300 projects, {} before",
+        early[2]
+    );
 }
 
 /// `drain_until` the queue is empty; the answers of the runs that did not fail.
@@ -4704,6 +5892,115 @@ fn drain(f: &Fake) -> Vec<Value> {
 /// moved to another project with its step room still below the old project's room and itself
 /// still lying there, a step without a step room, a dependency in the old room, a step room of a
 /// deleted step, and a document filed into a project room.
+#[test]
+fn the_upgrade_leaves_out_a_project_out_of_reach_and_never_holds_the_module() {
+    let f = Fake::new();
+    stock_040(&f);
+    // a project whose room hangs outside `projects`, first by ID
+    f.put("room-out", room_obj("room-root"));
+    f.room("room-a", "room-out");
+    f.put(
+        "a",
+        obj(
+            PROJECT,
+            "room-a",
+            json!({ "name": "A", "status": "active" }),
+        ),
+    );
+    f.link("projects:Project.room", "a", "room-a");
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    let out = dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    assert_eq!(out["failed"], json!(1), "{out}");
+    assert_eq!(
+        out["failedItems"],
+        json!([{ "project": "a", "errorId": "projects.out_of_reach" }])
+    );
+    assert!(!f.obj("a").has(NEEDS_REPAIR));
+    assert!(f.obj("q").has(NEEDS_REPAIR), "the others are queued");
+}
+
+#[test]
+fn the_upgrade_reports_roles_it_may_not_create_and_goes_on() {
+    let f = Fake::new();
+    stock_040(&f);
+    // the catalog lacks the module's roles, and the module's account may not create them
+    let roles: Vec<String> = f
+        .state
+        .borrow()
+        .objects
+        .iter()
+        .filter(|(_, o)| o.has(ROLE_KIND))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for r in &roles {
+        f.state.borrow_mut().objects.remove(r);
+    }
+    f.state.borrow_mut().roles_closed = true;
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    let out = dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    assert_eq!(out["roles"]["created"], json!(0), "{out}");
+    assert_eq!(
+        out["roles"]["missing"],
+        json!([
+            "projects:manager",
+            "projects:member",
+            "projects:contributor"
+        ])
+    );
+    assert!(
+        f.obj("q").has(NEEDS_REPAIR),
+        "the projects are queued all the same"
+    );
+    // allowed again: the next upgrade creates them
+    f.state.borrow_mut().roles_closed = false;
+    let out = dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    assert_eq!(out["roles"]["created"], json!(3));
+    assert_eq!(out["roles"]["missing"], json!([]));
+    assert_eq!(out["roles"]["outside"], json!([]));
+}
+
+#[test]
+fn the_upgrade_passes_projects_of_0_5_0_without_their_general_room_and_the_repair_makes_it() {
+    // 0.5.0 knew no room "General": its projects lack `generalRoom` until the repair makes it
+    let f = Fake::new();
+    f.admin();
+    let (p, _) = built(&f);
+    let general = f.refs(&p, "generalRoom")[0].clone();
+    f.unlink(&p, "generalRoom", &general);
+    // the kernel would refuse the upgrade's NeedsRepair if `generalRoom` were required
+    upgrade(&f, None);
+    assert!(f.obj(&p).has(NEEDS_REPAIR), "queued for the repair");
+    repair(&f, json!({ "project": p })).unwrap();
+    assert_eq!(f.refs(&p, "generalRoom").len(), 1);
+    // the fake counts required ends as the kernel does: a project without its room (no build
+    // makes one) takes no NeedsRepair
+    let room = f.refs(&p, "room")[0].clone();
+    f.unlink(&p, "room", &room);
+    let caller = f.caller();
+    let e = caller
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap_err();
+    assert!(e.contains("cardinality.violated"), "{e}");
+}
+
+#[test]
+fn every_state_type_with_a_by_end_is_taken_off_with_its_link() {
+    // the kernel keeps no link of a type an object no longer carries (`reference.type_lost`)
+    for t in [ON_HOLD, ARCHIVED, CANCELLED] {
+        let ops = state::detach_ops(t, "p");
+        let end = state::by_end(t).unwrap();
+        assert_eq!(
+            ops[0],
+            json!({ "op": "unlink", "id": "p", "end": end }),
+            "{t}"
+        );
+        assert_eq!(ops[1]["op"], "detach", "{t}");
+    }
+    assert_eq!(state::detach_ops(NEEDS_REPAIR, "p").len(), 1);
+}
+
 fn stock_040(f: &Fake) {
     for who in ["ann", "lee"] {
         f.put(who, obj("base:PersonAccount", "room-root", json!({})));
@@ -4745,6 +6042,9 @@ fn stock_040(f: &Fake) {
     f.link("projects:Step.stepProject", "s2", "q");
     f.dependency("dep", "s1", "s2", 0);
     f.state.borrow_mut().objects.get_mut("dep").unwrap().room = "room-p0".into();
+    // a project of 0.4.0 whose room was never placed below `projects` as later builds do: it
+    // lies in the module room itself (the project room is required in every version)
+    f.room("room-pr", "room-projects");
     f.put(
         "pr",
         obj(
@@ -4753,6 +6053,7 @@ fn stock_040(f: &Fake) {
             json!({ "name": "R", "status": "planned" }),
         ),
     );
+    f.link("projects:Project.room", "pr", "room-pr");
     f.room("room-gone", "room-q");
     f.put("filed", obj(DOCUMENT, "room-q", json!({ "title": "Spec" })));
 }
@@ -4894,8 +6195,11 @@ fn a_queue_run_taken_back_and_run_again_ends_in_the_same_state() {
     assert!(runs.last().unwrap().is_err());
     f.state.borrow_mut().broken_writes.clear();
     let runs = drain(&f);
-    // the run after the one taken back lies within the window of the mark: it works again
-    assert!(runs.iter().all(|r| r["phase"] != "failed"), "{runs:?}");
+    // the run after the one taken back lies two minutes after the mark: it counts the attempt,
+    // and the next works again
+    assert_eq!(runs[0]["phase"], "failed", "{runs:?}");
+    assert_eq!(runs[0]["failures"], json!(1));
+    assert!(runs[1..].iter().all(|r| r["phase"] != "failed"), "{runs:?}");
     assert_upgraded(&f);
     assert!(!f.obj("q").has(NEEDS_REPAIR));
     // the same objects, rooms, links and values as a run without the break
@@ -4949,7 +6253,7 @@ fn the_queue_counts_failures_over_two_runs_and_leaves_the_project_to_people_at_t
     assert_eq!(f.attr("q", TASK, "role"), json!("projects:admin"));
     assert_eq!(f.attr("q", TASK, "status"), json!("open"));
     assert!(
-        f.attr("q", TASK, "description")
+        f.attr("q", TASK, "description")["content"]
             .as_str()
             .unwrap()
             .starts_with("- [repair] ")
@@ -5091,7 +6395,7 @@ fn conversion_reports_a_removal_in_progress_as_finding() {
     assert!(f.exists("q"), "the removal is not continued");
     assert_eq!(f.attr("q", TASK, "role"), json!("projects:admin"));
     assert!(
-        f.attr("q", TASK, "description")
+        f.attr("q", TASK, "description")["content"]
             .as_str()
             .unwrap()
             .starts_with("- [removal] ")
@@ -5298,8 +6602,16 @@ fn the_queue_leaves_out_projects_and_steps_out_of_reach_and_leaves_them_to_peopl
     f.put("room-out", room_obj("room-root"));
     f.rehang("room-s1", "room-out");
     f.rehang("room-x", "room-out");
-    upgrade_result(&f).unwrap();
-    for p in ["x", "q"] {
+    let out = upgrade_result(&f).unwrap();
+    // x the module's account does not reach: the upgrade leaves it out and lists it, so that it
+    // never holds the module; q's step is out of reach, and the queue leaves q to people
+    assert_eq!(
+        out["failedItems"],
+        json!([{ "project": "x", "errorId": "projects.out_of_reach" }])
+    );
+    assert!(!f.obj("x").has(NEEDS_REPAIR));
+    {
+        let p = "q";
         assert_eq!(
             f.attr(p, NEEDS_REPAIR, "failures"),
             json!(FAILURE_LIMIT),
@@ -6530,15 +7842,39 @@ fn a_direct_state_change_needs_the_manager_or_an_admin() {
         assert_eq!(error_id(&e), "projects.not_permitted", "{name}");
     }
     assert!(state_types(&f, &p).is_empty());
-    // with nothing to take off, they change nothing, for anyone who reads the project
+    // with nothing to take off, they are refused all the same: only who could take it off is
+    // told that nothing changes
     for name in ["resumeProject", "reopenProject"] {
-        let out = op(&f, name, json!({ "project": p })).unwrap();
-        assert_eq!(out["changed"], false, "{name}");
+        let e = op(&f, name, json!({ "project": p })).unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{name}");
     }
-    // the manager may
+    // the manager may; taking it off directly the kernel refuses while `heldBy` names who held
+    // it (`reference.type_lost`): resumeProject unlinks it in the same order, as the clerk
     f.state.borrow_mut().caller_as = None;
     f.caller().order(&attach(ON_HOLD, &p)).unwrap();
-    f.caller().order(&detach(ON_HOLD, &p)).unwrap();
+    assert_eq!(f.refs(&p, "heldBy"), vec!["me".to_string()]);
+    let e = f.caller().order(&detach(ON_HOLD, &p)).unwrap_err();
+    assert_eq!(error_id(&e), "integrity.violated");
+    assert!(e.contains("reference.type_lost"), "{e}");
+    assert!(f.obj(&p).has(ON_HOLD));
+    op(&f, "resumeProject", json!({ "project": p })).unwrap();
+    assert!(!f.obj(&p).has(ON_HOLD));
+    assert!(f.refs(&p, "heldBy").is_empty());
+}
+
+#[test]
+fn the_tenant_administrator_takes_needs_repair_off_as_documented() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap();
+    // a caller with base:admin and no projects:admin: it keeps the catalog of roles
+    f.state.borrow_mut().tenant_admin = true;
+    f.caller().order(&detach(NEEDS_REPAIR, &p)).unwrap();
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
 #[test]
@@ -6670,14 +8006,19 @@ fn cancelled_is_not_attached_directly_to_a_project_on_hold() {
     let e = f.caller().order(&attach(CANCELLED, &p)).unwrap_err();
     assert_eq!(error_id(&e), "projects.state_conflict");
     assert!(e.contains("cancelProject"), "{e}");
-    // the operation ends the hold first and then cancels, in one order of the caller
+    // the operation ends the hold first, as the clerk with `heldBy` (the kernel keeps no link of
+    // a type taken off), and then cancels as the caller
     f.forget_writes();
     op(&f, "cancelProject", json!({ "project": p })).unwrap();
     assert_eq!(state_types(&f, &p), vec![CANCELLED]);
     assert_eq!(
         f.own_writes(),
-        vec![("caller", vec!["detach".to_string(), "attach".to_string()])]
+        vec![
+            ("clerk", vec!["unlink".to_string(), "detach".to_string()]),
+            ("caller", vec!["attach".to_string()])
+        ]
     );
+    assert!(f.refs(&p, "heldBy").is_empty());
     // who cancelled is linked by the hook
     assert_eq!(f.refs(&p, "cancelledBy"), vec!["me"]);
 }
@@ -6806,7 +8147,18 @@ fn party_list(f: &Fake, p: &str) -> Vec<(String, Option<String>)> {
 fn check_parties_of(f: &Fake, p: &str) -> Result<Value, String> {
     let caller = f.caller();
     let sys = caller.system().unwrap();
-    dispatch(sys.as_ref(), "checkParties", &tx(PROJECT, p, &["part"]))
+    // as the kernel after a change of parties: the project as their whole, and the parties
+    dispatch(sys.as_ref(), "checkParties", &tx(PROJECT, p, &["part"]))?;
+    let changed: Vec<Value> = f
+        .refs(p, "parties")
+        .iter()
+        .map(|x| json!({ "id": x, "kinds": ["create"], "deleted": false, "by": ["me", CARRIER] }))
+        .collect();
+    dispatch(
+        sys.as_ref(),
+        "checkParties",
+        &json!({ "phase": "transaction", "type": PARTY, "changed": changed, "page": 0, "pages": 1 }),
+    )
 }
 
 /// The party of `p` in `key` naming `who`.
@@ -8307,10 +9659,8 @@ fn agent_with_manager_role_may_grant_access() {
     assert_eq!(f.members(&f.find(&s, LEAD).unwrap()), vec!["max"]);
     op(&f, "holdProject", json!({ "project": p })).unwrap();
     assert_eq!(f.refs(&p, "heldBy"), vec!["bot"], "who put it on hold");
-    // it takes OnHold off directly, and resumes, archives and reopens through the operations as a
-    // person would: nothing asks whether the caller is a person
-    f.caller().order(&detach(ON_HOLD, &p)).unwrap();
-    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    // it resumes, archives and reopens through the operations as a person would: nothing asks
+    // whether the caller is a person
     op(&f, "resumeProject", json!({ "project": p })).unwrap();
     op(&f, "archiveProject", json!({ "project": p })).unwrap();
     assert!(blocked(&f, &p));
@@ -8352,7 +9702,10 @@ fn reopen_acts_as_the_clerk_only_after_checking_the_caller() {
     f.state.borrow_mut().caller_as = None;
     f.forget_writes();
     op(&f, "reopenProject", json!({ "project": p })).unwrap();
-    assert_eq!(f.own_writes(), vec![("clerk", vec!["detach".to_string()])]);
+    assert_eq!(
+        f.own_writes(),
+        vec![("clerk", vec!["unlink".to_string(), "detach".to_string()])]
+    );
     assert!(!blocked(&f, &p));
     assert!(f.refs(&p, "archivedBy").is_empty());
 }
@@ -8423,11 +9776,11 @@ fn linking_another_who_replaces_the_earlier_one_after_the_check() {
 fn operations_ask_only_for_the_carriers_they_declare() {
     // as module.ts declares them: no carrier, or the clerk; `system` only in hooks
     let declared: &[(&str, &[&str])] = &[
-        ("createProject", &[]),
+        ("createProject", &["system"]),
         ("addStep", &[]),
         ("addDependency", &[]),
         ("holdProject", &[]),
-        ("cancelProject", &[]),
+        ("cancelProject", &["clerk"]),
         ("archiveProject", &[]),
         ("resumeProject", &["clerk"]),
         ("reopenProject", &["clerk"]),
@@ -8450,6 +9803,10 @@ fn operations_ask_only_for_the_carriers_they_declare() {
             .as_str()
             .unwrap()
             .to_string();
+        // cancelling a project on hold: the clerk ends the hold
+        if *name == "cancelProject" {
+            op(&f, "holdProject", json!({ "project": p })).unwrap();
+        }
         if *name == "resumeProject" || *name == "reopenProject" {
             op(&f, "holdProject", json!({ "project": p })).unwrap();
             op(&f, "archiveProject", json!({ "project": p })).unwrap();
@@ -8520,8 +9877,8 @@ fn the_clerk_takes_off_and_updates_only_in_reopen_resume_and_close() {
             }
             for o in ops {
                 let ok = o == "place"
-                    || (["reopenProject", "resumeProject"].contains(&name)
-                        && (o == "detach" || o == "update"));
+                    || (["reopenProject", "resumeProject", "cancelProject"].contains(&name)
+                        && (o == "unlink" || o == "detach" || o == "update"));
                 assert!(ok, "{name}: the clerk wrote {o}");
             }
         }
@@ -8709,10 +10066,10 @@ fn frozen_project_takes_no_needs_repair() {
     let caller = f.caller();
     let s = caller.system().unwrap();
     let e = s.order(&attach(NEEDS_REPAIR, &p)).unwrap_err();
-    assert_eq!(error_id(&e), "object.frozen");
+    assert_eq!(error_id(&e), "projects.closed", "guardState says why");
     // nor taken off, even by the module's account
     let e = s.order(&detach(ARCHIVED, &p)).unwrap_err();
-    assert_eq!(error_id(&e), "object.frozen");
+    assert_eq!(error_id(&e), "projects.closed");
 }
 
 #[test]
@@ -8739,8 +10096,9 @@ fn a_closed_project_refuses_reopening_and_further_work() {
         .is_err()
     );
     assert_eq!(f.refs(&p, "steps"), steps);
+    // the module says why before it asks for the right, which the freeze takes away
     let e = op(&f, "handOverProject", json!({ "project": p, "to": "lee" })).unwrap_err();
-    assert_eq!(error_id(&e), "object.frozen");
+    assert_eq!(error_id(&e), "projects.closed");
     // nobody deletes what a closed project points to at its data ends: a party's `who`
     let e = f
         .caller()
@@ -9263,7 +10621,7 @@ fn check_plan_lets_the_module_account_repair_a_project_whose_room_drifted() {
 }
 
 #[test]
-fn a_run_late_by_two_minutes_still_works_on_its_mark() {
+fn a_run_two_minutes_after_the_mark_counts_it_and_the_next_one_works() {
     let f = Fake::new();
     f.project_named("q", "on_hold");
     let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
@@ -9272,22 +10630,36 @@ fn a_run_late_by_two_minutes_still_works_on_its_mark() {
         fake: &f,
         carrier: true,
         clerk: false,
+        made: Default::default(),
     };
     assert_eq!(
         dispatch(&sys, "repairQueue", &json!({})).unwrap()["phase"],
         json!("marked")
     );
+    // a run that came late by a minute cannot tell its mark from one whose run was taken back
     later(&f, 120);
     assert_eq!(
         dispatch(&sys, "repairQueue", &json!({})).unwrap()["phase"],
-        json!("done")
+        json!("failed")
     );
+    // after a failure it works in smaller pieces: sections, then done, nothing failed again
+    let mut phases = vec![];
+    for _ in 0..20 {
+        later(&f, 60);
+        let phase = dispatch(&sys, "repairQueue", &json!({})).unwrap()["phase"].clone();
+        phases.push(phase.clone());
+        if phase == "done" {
+            break;
+        }
+    }
+    assert_eq!(phases.last(), Some(&json!("done")), "{phases:?}");
+    assert!(!phases.contains(&json!("failed")), "{phases:?}");
     assert!(f.obj("q").has(ON_HOLD));
     // a mark older than the window counts as a failed attempt
     f.project_named("r", "active");
     dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
     dispatch(&sys, "repairQueue", &json!({})).unwrap();
-    later(&f, ATTEMPT_WINDOW_SECS + 1);
+    later(&f, 2 * ATTEMPT_MINUTE_SECS);
     let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
     assert_eq!(
         (out["phase"].clone(), out["failures"].clone()),
@@ -9305,6 +10677,7 @@ fn a_marked_project_comes_first_so_its_mark_does_not_grow_old() {
         fake: &f,
         carrier: true,
         clerk: false,
+        made: Default::default(),
     };
     dispatch(&sys, "repairQueue", &json!({})).unwrap();
     // a project with a lower ID joins the queue meanwhile
@@ -9364,6 +10737,7 @@ fn a_finding_that_cannot_be_written_leaves_the_count_and_says_so() {
         fake: &f,
         carrier: true,
         clerk: false,
+        made: Default::default(),
     };
     let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
     assert_eq!(out["phase"], json!("finding_failed"));
@@ -9432,6 +10806,7 @@ fn after_a_failure_the_queue_works_in_smaller_pieces() {
         fake: &f,
         carrier: true,
         clerk: false,
+        made: Default::default(),
     };
     dispatch(&sys, "repairQueue", &json!({})).unwrap();
     later(&f, 60);
@@ -9510,7 +10885,7 @@ fn a_unit_that_wrote_and_then_failed_is_taken_back_and_counted_by_its_old_mark()
     assert!(last.is_err(), "{runs:?}");
     assert!(f.refs(&s, "attachedRoom").is_empty(), "taken back");
     // runs later than the window count it by the old mark
-    later(&f, ATTEMPT_WINDOW_SECS);
+    later(&f, ATTEMPT_MINUTE_SECS);
     let runs = drain_until(&f, |r| r.as_ref().is_ok_and(|o| o["phase"] == "failed"));
     assert_eq!(runs.last().unwrap().as_ref().unwrap()["failures"], json!(1));
     f.state.borrow_mut().broken_reads.clear();
@@ -9537,7 +10912,7 @@ fn finding_on(f: &Fake, p: &str, status: &str, points: &str) {
         ("origin", json!("projects")),
         ("description", json!(points)),
     ] {
-        f.set(p, TASK, k, v);
+        f.set(p, TASK, k, stored(TASK, k, &v));
     }
 }
 

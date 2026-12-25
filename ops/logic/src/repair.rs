@@ -27,7 +27,7 @@ use super::*;
 use access::{
     GENERAL, GROUP, MANAGER, MEMBERS, MODULE_PROFILES, PROFILE_ADMIN, PROFILE_ARCHIVED,
     PROFILE_ATTACHED_READER, PROFILE_LEAD, PROFILE_MANAGER, PROFILE_MEMBER, PROFILE_PLAN_READER,
-    assignment_ops, assignments, carriers_of, group_name, holds_at, membership_ops, memberships,
+    assignment_ops, assignments, group_name, membership_ops, memberships,
 };
 use remove::is_plan_or_access;
 use std::collections::BTreeMap;
@@ -35,6 +35,26 @@ use std::collections::BTreeMap;
 /// Most writes one call of `removeStep`, `repairAccess` or one section of
 /// `upgradeAccess` may cause (a starting value until measured on a kernel).
 pub const BUDGET: usize = 50;
+/// Writes one work run of the schedule `repairQueue` may cause: more than a call of `repairAccess`,
+/// since an attempt takes a run of its own each minute, and a party costs few reads since its hooks
+/// settle only the account it names.
+pub const QUEUE_BUDGET: usize = 200;
+/// Time after which a call starts no further unit once it wrote (or counts only): the kernel ends
+/// module code after 10 s, the reads and the hooks of its writes included (`module.timeout`, which
+/// takes the call back and counts as a failed run of a schedule). A call aims at 5 s at most, half
+/// of that: a unit begun before runs on for a second or so.
+pub const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Time after which a call starts no further unit even if it wrote nothing yet: a run of units
+/// that only read (a large project that fits) is cut there. Safe, since every such unit moves the
+/// position on, so the next call goes on after it.
+pub const HARD_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+/// Reads after which a call starts no further unit, whatever the budget of writes says: a read is
+/// a tenth of a write in the budget, but takes the kernel 12 to 15 ms, so a call that reads much
+/// is cut here, at some 3 to 4 s, before the clock does it.
+pub const READ_MAX: usize = 250;
+/// The memberships one page of `Pos::Fill` or `Pos::Trim` looks at: each costs up to some seven
+/// reads, and a page is cut between two of them once the call is past its limits.
+const MEMBER_PAGE: u32 = 10;
 
 /// The reconciliation counts in tenths of a write: a write is 10, a read 1, a unit looked at 2
 /// (a project or step that needs nothing costs a fifth of a write besides its reads).
@@ -43,6 +63,14 @@ const READ: usize = 1;
 const QUIET: usize = 2;
 /// Room for the reads between reserving writes and making them.
 const RESERVE_READS: usize = 20;
+
+#[cfg(test)]
+thread_local! {
+    /// In tests: the time of a call counts as up once it spent this much (tenths of a write).
+    pub(crate) static TIME_UP_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The same for `HARD_LIMIT`.
+    pub(crate) static HARD_UP_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
 
 /// The answer of a write that would go past the budget; never leaves this module.
 const STOP: &str = "\u{1}projects.section_full";
@@ -166,10 +194,24 @@ struct Rec<'a> {
     closed: bool,
     /// Parties a unit of the conversion creates at most.
     chunk: usize,
+    /// When the call began, for `TIME_LIMIT`.
+    started: std::time::Instant,
+    /// Reads of the call so far (in the units of `spend`), for `READ_MAX`.
+    reads: usize,
+    /// Per call: the key of a role (its ID to `key`), and the module role of a key.
+    role_keys: BTreeMap<String, Option<String>>,
+    key_roles: BTreeMap<String, Option<String>>,
+    /// Per call: memberships (group, member) created or, counting, counted.
+    made: BTreeSet<(String, String)>,
 }
 
 impl<'a> Rec<'a> {
     fn new(sys: &'a dyn Host, dry: bool) -> Self {
+        Self::since(sys, dry, std::time::Instant::now())
+    }
+
+    /// As `new`, the call having begun at `started` (for `TIME_LIMIT`).
+    fn since(sys: &'a dyn Host, dry: bool, started: std::time::Instant) -> Self {
         Rec {
             sys,
             dry,
@@ -194,17 +236,24 @@ impl<'a> Rec<'a> {
             reach: BTreeMap::new(),
             closed: false,
             chunk: CONVERT_CHUNK,
+            started,
+            reads: 0,
+            role_keys: BTreeMap::new(),
+            key_roles: BTreeMap::new(),
+            made: BTreeSet::new(),
         }
     }
 
     /// Spend `n` tenths of a read or a unit, or stop here: inside a unit that is not the first of
     /// the call, before the budget (or what the unit reserved) would be passed. Outside units
-    /// nothing stops.
+    /// nothing stops. The time is asked at the start of a unit only (`unit`), so that a unit that
+    /// reserved its writes is never cut short between them.
     fn spend(&mut self, n: usize) -> Result<(), String> {
         if self.in_unit && !self.first && self.over(n) {
             return Err(STOP.into());
         }
         self.spent += n;
+        self.reads += n;
         Ok(())
     }
 
@@ -283,6 +332,54 @@ impl<'a> Rec<'a> {
         Ok(self.view(room)?.and_then(|v| one_ref(&v, "parent")))
     }
 
+    /// The key of a role, read once per call.
+    fn role_key(&mut self, role: &str) -> Result<Option<String>, String> {
+        if let Some(k) = self.role_keys.get(role) {
+            return Ok(k.clone());
+        }
+        let k = self
+            .view(role)?
+            .and_then(|r| attr_str(&r, ROLE_KIND, "key").map(String::from));
+        self.role_keys.insert(role.to_string(), k.clone());
+        Ok(k)
+    }
+
+    /// The module role of a key, looked up once per call.
+    fn key_role(&mut self, key: &str) -> Result<Option<String>, String> {
+        if let Some(r) = self.key_roles.get(key) {
+            return Ok(r.clone());
+        }
+        self.read()?;
+        let r = parties::find_role(self.sys, key)?;
+        self.key_roles.insert(key.to_string(), r.clone());
+        Ok(r)
+    }
+
+    /// The memberships of `member` in `group`, read through both sides' IDs (two reads).
+    fn memberships_of(&mut self, group: &str, member: &str) -> Result<Vec<String>, String> {
+        if dry_id(group) || dry_id(member) {
+            return Ok(vec![]);
+        }
+        self.spend(2 * READ)?;
+        access::linking(self.sys, group, "memberships", member, "groupMemberships")
+    }
+
+    /// A page of `MEMBER_PAGE` IDs at an end, from `offset`.
+    fn page(&mut self, id: &str, end: &str, offset: usize) -> Result<Vec<String>, String> {
+        if dry_id(id) {
+            return Ok(vec![]);
+        }
+        self.read()?;
+        self.sys.ends(id, end, offset as u32, MEMBER_PAGE)
+    }
+
+    /// Whether a page of memberships stops before its next item, `done` items in: once the call
+    /// is past its limits, after the first item at the earliest (so that every call gets on).
+    /// Safe, since such a page returns where it stopped as its position.
+    fn cut_page(&self, done: usize) -> bool {
+        done > 0 && self.past_limits()
+    }
+
     fn memberships(&mut self, group: &str) -> Result<Vec<(String, String)>, String> {
         if dry_id(group) {
             return Ok(vec![]);
@@ -308,7 +405,13 @@ impl<'a> Rec<'a> {
         self.in_unit = true;
         self.first = self.units == 0;
         self.unit_wrote = false;
-        let out = self.spend(QUIET).and_then(|()| f(self));
+        // past `TIME_LIMIT` no further unit starts once the call wrote (so every call gets on),
+        // past `HARD_LIMIT` or `READ_MAX` none at all; one begun runs to its end
+        let out = if !self.first && self.past_limits() {
+            Err(STOP.into())
+        } else {
+            self.spend(QUIET).and_then(|()| f(self))
+        };
         if out.as_ref().is_ok() || out.as_ref().is_err_and(|e| e == STOP) {
             self.unit_wrote = false;
         }
@@ -324,6 +427,30 @@ impl<'a> Rec<'a> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether the call is past its limits: `TIME_LIMIT` once it wrote or when it only counts
+    /// (units that only read move the position on), `HARD_LIMIT` in any case, or `READ_MAX`.
+    fn past_limits(&self) -> bool {
+        (self.time_up() && (self.wrote || self.dry || self.hard_up())) || self.reads >= READ_MAX
+    }
+
+    /// Whether the call ran past `TIME_LIMIT`. The tests set the point in spent tenths instead.
+    fn time_up(&self) -> bool {
+        #[cfg(test)]
+        if let Some(at) = TIME_UP_AT.with(std::cell::Cell::get) {
+            return self.spent >= at;
+        }
+        self.started.elapsed() > TIME_LIMIT
+    }
+
+    /// Whether the call ran past `HARD_LIMIT`. The tests set the point in spent tenths instead.
+    fn hard_up(&self) -> bool {
+        #[cfg(test)]
+        if let Some(at) = HARD_UP_AT.with(std::cell::Cell::get) {
+            return self.spent >= at;
+        }
+        self.started.elapsed() > HARD_LIMIT
     }
 
     /// A project or step left out with its error; the run goes on.
@@ -420,6 +547,24 @@ fn out_of_reach(project: &str, step: Option<&str>, id: &str, room: &str) -> Stri
         "a room of the project lies outside the module room projects, where the module's account cannot move or remove anything",
         json!({ "project": project, "step": step, "id": id, "room": room }),
         "ask the tenant administrator to hang the room back below projects (or to end the placement there), then run repairAccess for the project",
+    )
+}
+
+/// Refuses before writing when the module's account may not do `art` on the project (its room
+/// hangs outside `projects`): the order would be refused and say less.
+fn refuse_unreached(sys: &dyn Host, project: &str, art: &str) -> Result<(), String> {
+    if sys.may(project, art)? {
+        return Ok(());
+    }
+    Err(unreached(project, art))
+}
+
+fn unreached(project: &str, art: &str) -> String {
+    error(
+        "projects.out_of_reach",
+        "the module's account no longer reaches the project",
+        json!({ "project": project, "art": art }),
+        "ask the tenant administrator to hang the project room back below projects, then try again",
     )
 }
 
@@ -760,24 +905,12 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
     let members = sync_group(rec, id, MEMBERS, &room)?;
     let manager = sync_group(rec, id, MANAGER, &room)?;
     let participants = sync_group(rec, id, PARTICIPANTS, &room)?;
-    for (group, end, key) in [
-        (&members, "projectMembers", KEY_MEMBER),
-        (&manager, "projectManager", KEY_MANAGER),
-    ] {
-        if let Some(g) = group {
-            let mut want = rec.ends(id, end)?;
-            for w in party_whos(rec, id, key)? {
-                if !want.contains(&w) {
-                    want.push(w);
-                }
-            }
-            sync_members(rec, g, &room, &want)?;
-        }
-    }
+    // the memberships of `members` and `manager` follow in units of their own (`Pos::Fill`,
+    // `Pos::Trim`), a page each: a large project would not fit one call
     if let Some(g) = &participants {
-        let want: Vec<String> = members.iter().chain(manager.iter()).cloned().collect();
-        let current = rec.memberships(g)?;
-        add_members(rec, g, &room, &want, &current)?;
+        for w in members.iter().chain(manager.iter()) {
+            ensure_membership(rec, g, w, &room)?;
+        }
     }
     if let Some(g) = &members {
         sync_assignments(
@@ -814,24 +947,135 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
     }))
 }
 
-/// Who fills the module's role `key` in the project through a party.
-fn party_whos(rec: &mut Rec, id: &str, key: &str) -> Result<Vec<String>, String> {
-    let mut out = vec![];
-    for party in rec.ends(id, "parties")? {
-        let Some(v) = rec.view(&party)? else {
-            continue;
+/// A membership of `member` in `group`, created unless there is one; none at a closed project,
+/// where one ended by hand stays ended. Counted once per call and pair.
+fn ensure_membership(rec: &mut Rec, group: &str, member: &str, room: &str) -> Result<(), String> {
+    if rec.closed {
+        return Ok(());
+    }
+    let pair = (group.to_string(), member.to_string());
+    if rec.made.contains(&pair) {
+        return Ok(());
+    }
+    match rec.memberships_of(group, member) {
+        Ok(found) if !found.is_empty() => return Ok(()),
+        Ok(_) => {}
+        // not an account or a group (a party may name anything): it holds no membership, and
+        // the parties' check refuses a role with access filled so
+        Err(e) if is_error(&e, "reference.unknown_end") => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    rec.write(Value::Array(membership_ops(group, member, room)))?;
+    rec.n.created += 1;
+    rec.made.insert(pair);
+    Ok(())
+}
+
+/// The ends whose targets `Pos::Fill` makes members, by stage: the project's parties, then the
+/// deprecated `projectMembers` and `projectManager`.
+const FILL_ENDS: [&str; 3] = ["parties", "projectMembers", "projectManager"];
+
+/// One page of `Pos::Fill`: whom the page names gets its membership in `members` or `manager`.
+/// Returns how many IDs the page held (0: the stage is done), or how many it went through before
+/// the call's limits cut it.
+fn fill_unit(
+    rec: &mut Rec,
+    ctx: &Ctx,
+    id: &str,
+    stage: usize,
+    offset: usize,
+) -> Result<usize, String> {
+    let page = rec.page(id, FILL_ENDS[stage], offset)?;
+    for (done, x) in page.iter().enumerate() {
+        if rec.cut_page(done) {
+            return Ok(done);
+        }
+        let (group, who) = match stage {
+            0 => {
+                let Some(v) = rec.view(x)? else {
+                    continue;
+                };
+                if one_ref(&v, "folder").is_some() {
+                    continue;
+                }
+                let (Some(role), Some(who)) = (one_ref(&v, "role"), one_ref(&v, "who")) else {
+                    continue;
+                };
+                let group = match rec.role_key(&role)?.as_deref() {
+                    Some(KEY_MEMBER) => &ctx.members,
+                    Some(KEY_MANAGER) => &ctx.manager,
+                    _ => continue,
+                };
+                (group, who)
+            }
+            1 => (&ctx.members, x.clone()),
+            _ => (&ctx.manager, x.clone()),
         };
-        let (Some(role), Some(who)) = (one_ref(&v, "role"), one_ref(&v, "who")) else {
-            continue;
-        };
-        let is_key = rec
-            .view(&role)?
-            .is_some_and(|r| attr_str(&r, ROLE_KIND, "key") == Some(key));
-        if is_key && !out.contains(&who) {
-            out.push(who);
+        if let Some(g) = group {
+            ensure_membership(rec, g, &who, &ctx.room)?;
         }
     }
-    Ok(out)
+    Ok(page.len())
+}
+
+/// Whether `who` belongs in the group of the module role `key`: a party of the project in that
+/// role names it (read through both sides' IDs), or the deprecated end of the role does.
+fn wanted_in(rec: &mut Rec, project: &str, key: &str, who: &str) -> Result<bool, String> {
+    if let Some(role) = rec.key_role(key)? {
+        rec.spend(3 * READ)?;
+        if parties::party_of(rec.sys, project, &role, who)? {
+            return Ok(true);
+        }
+    }
+    let legacy = if key == KEY_MANAGER {
+        "managedProjects"
+    } else {
+        "projectMemberships"
+    };
+    Ok(rec.ends(who, legacy)?.iter().any(|p| p == project))
+}
+
+/// One page of `Pos::Trim` for the group of `key`: memberships of anyone not wanted there, and
+/// second ones of the same member, end. Returns the memberships kept (the next offset moves by
+/// those) and whether the page was empty.
+fn trim_unit(
+    rec: &mut Rec,
+    project: &str,
+    group: &str,
+    key: &str,
+    offset: usize,
+) -> Result<(usize, bool), String> {
+    let page = rec.page(group, "memberships", offset)?;
+    let mut kept = 0;
+    for (done, m) in page.iter().enumerate() {
+        // cut between two memberships: the next page starts after those kept so far
+        if rec.cut_page(done) {
+            return Ok((kept, false));
+        }
+        // a membership the module's account cannot read is not its to end: it stays
+        let Some(v) = rec.view(m)? else {
+            kept += 1;
+            continue;
+        };
+        let keep = match one_ref(&v, "member") {
+            Some(w) => {
+                let first = rec.memberships_of(group, &w)?.first() == Some(m);
+                first && wanted_in(rec, project, key, &w)?
+            }
+            None => false,
+        };
+        if keep {
+            kept += 1;
+            continue;
+        }
+        if rec.dry {
+            kept += 1;
+        } else {
+            rec.write(json!([{ "op": "delete", "id": m }]))?;
+        }
+        rec.n.ended += 1;
+    }
+    Ok((kept, page.is_empty()))
 }
 
 /// The context of a project whose core unit ran in an earlier call. `None` when the project is
@@ -1024,6 +1268,12 @@ fn is_lead_of_project(rec: &mut Rec, group: &str, project: &str) -> Result<bool,
 enum Pos {
     /// The project's core is next.
     Core,
+    /// The memberships of `members` and `manager` from what names them: stage 0 the parties,
+    /// 1 `projectMembers`, 2 `projectManager`, from this offset.
+    Fill(usize, usize),
+    /// The memberships of `members` (0) and `manager` (1) against what names them, from this
+    /// offset among those kept.
+    Trim(usize, usize),
     /// The project's attachments, after this item.
     Attach(Option<String>),
     /// The steps by ID, after this step.
@@ -1039,16 +1289,18 @@ enum Pos {
 }
 
 impl Pos {
-    fn encode(&self) -> Option<String> {
+    fn encode(&self) -> String {
         let opt = |o: &Option<String>| o.clone().unwrap_or_default();
-        Some(match self {
-            Pos::Core => return None,
+        match self {
+            Pos::Core => "core".into(),
+            Pos::Fill(st, n) => format!("f:{st}|{n}"),
+            Pos::Trim(g, n) => format!("g:{g}|{n}"),
             Pos::Attach(a) => format!("a:{}", opt(a)),
             Pos::Steps(a) => format!("s:{}", opt(a)),
             Pos::StepAttach(s, a) => format!("t:{s}|{}", opt(a)),
             Pos::Clean(n) => format!("c:{n}"),
             Pos::Count(h, k, at) => format!("k:{h}|{k}|{at}"),
-        })
+        }
     }
 
     fn decode(s: Option<&str>) -> Option<Pos> {
@@ -1056,6 +1308,9 @@ impl Pos {
             return Some(Pos::Core);
         };
         let some = |x: &str| (!x.is_empty()).then(|| x.to_string());
+        if s == "core" {
+            return Some(Pos::Core);
+        }
         let (tag, rest) = s.split_once(':')?;
         Some(match tag {
             "a" => Pos::Attach(some(rest)),
@@ -1065,6 +1320,17 @@ impl Pos {
                 Pos::StepAttach(step.to_string(), some(item))
             }
             "c" => Pos::Clean(rest.parse().ok()?),
+            "f" | "g" => {
+                let (a, n) = rest.split_once('|')?;
+                let (a, n) = (a.parse::<usize>().ok()?, n.parse::<usize>().ok()?);
+                if tag == "f" && a < 3 {
+                    Pos::Fill(a, n)
+                } else if tag == "g" && a < 2 {
+                    Pos::Trim(a, n)
+                } else {
+                    return None;
+                }
+            }
             "k" => {
                 let mut it = rest.splitn(3, '|');
                 let holder = it.next()?.to_string();
@@ -1188,7 +1454,7 @@ fn reconcile_project(
     let mut ctx: Option<Ctx> = None;
     let mut steps: Option<Vec<String>> = None;
     loop {
-        rec.at = pos.encode().unwrap_or_else(|| "core".into());
+        rec.at = pos.encode();
         rec.at_step = match &pos {
             Pos::StepAttach(s, _) => Some(s.clone()),
             _ => None,
@@ -1207,6 +1473,13 @@ fn reconcile_project(
                     return Ok(Some(pos));
                 }
                 let mut out = None;
+                // the core has no position of its own: a call cut here before it wrote would
+                // start here again. It reads a bounded amount (rooms, groups, assignments; the
+                // memberships follow in pages), so while the call wrote nothing it counts as the
+                // first unit of the call, which neither budget nor time stops
+                if !rec.wrote {
+                    rec.units = 0;
+                }
                 let done = match rec.unit(|rec| {
                     out = sync_project(rec, id)?;
                     Ok(())
@@ -1225,7 +1498,55 @@ fn reconcile_project(
                     return Ok(None);
                 };
                 ctx = Some(c);
-                Pos::Attach(None)
+                Pos::Fill(0, 0)
+            }
+            Pos::Fill(stage, offset) => {
+                let (stage, offset) = (*stage, *offset);
+                let c = ctx.as_ref().expect("context of the project");
+                let mut n = 0;
+                if !rec.unit(|rec| {
+                    n = fill_unit(rec, c, id, stage, offset)?;
+                    Ok(())
+                })? {
+                    return Ok(Some(pos));
+                }
+                match (n, stage) {
+                    (0, 2) => Pos::Trim(0, 0),
+                    (0, _) => Pos::Fill(stage + 1, 0),
+                    _ => Pos::Fill(stage, offset + n),
+                }
+            }
+            Pos::Trim(g, offset) => {
+                let (g, offset) = (*g, *offset);
+                let c = ctx.as_ref().expect("context of the project");
+                let (group, key) = if g == 0 {
+                    (c.members.clone(), KEY_MEMBER)
+                } else {
+                    (c.manager.clone(), KEY_MANAGER)
+                };
+                let next = |g: usize| {
+                    if g == 0 {
+                        Pos::Trim(1, 0)
+                    } else {
+                        Pos::Attach(None)
+                    }
+                };
+                match group {
+                    None => next(g),
+                    Some(group) => {
+                        let mut out = (0, true);
+                        if !rec.unit(|rec| {
+                            out = trim_unit(rec, id, &group, key, offset)?;
+                            Ok(())
+                        })? {
+                            return Ok(Some(pos));
+                        }
+                        match out {
+                            (_, true) => next(g),
+                            (kept, false) => Pos::Trim(g, offset + kept),
+                        }
+                    }
+                }
             }
             Pos::Attach(at) => {
                 let read = ctx.as_ref().map(|c| c.read.clone()).unwrap_or_default();
@@ -1563,7 +1884,7 @@ fn scan_encode(at: &(usize, String)) -> String {
 
 /// Whether the caller holds `create` on `projects:RoleKind` in `projects/roles`: of the profiles of
 /// people only projects:admin holds it.
-fn keeps_roles(host: &dyn Host, sys: &dyn Host) -> Result<bool, String> {
+pub(crate) fn keeps_roles(host: &dyn Host, sys: &dyn Host) -> Result<bool, String> {
     let roles = need_module_room(sys, parties::ROOM_ROLES)?;
     host.may(&roles, &format!("create@{}", parties::ROLE_KIND))
 }
@@ -1574,12 +1895,16 @@ fn keeps_roles(host: &dyn Host, sys: &dyn Host) -> Result<bool, String> {
 /// rights of projects:admin; neither asks whether the caller is a person.
 fn may_repair(host: &dyn Host, sys: &dyn Host, project: &str) -> Result<(), String> {
     get_kind(host, project, PROJECT, "project")?;
+    // the caller reads the project and the module's account does not: its room hangs outside
+    // `projects` (a caller who does not read it learns nothing: `object.not_found` above)
+    if get_live(sys, project)?.is_none() {
+        return Err(unreached(project, "read"));
+    }
     if keeps_roles(host, sys)? {
         return Ok(());
     }
-    let carriers = carriers_of(sys, &host.me())?;
     let room = one_ref(&sys.get(project)?, "room");
-    if room.is_none() || !holds_at(sys, &carriers, PROFILE_ADMIN, room)? {
+    if room.is_none() || !access::holds_profile(sys, &host.me(), PROFILE_ADMIN, room)? {
         return Err(not_admin(Some(project)));
     }
     Ok(())
@@ -1713,8 +2038,8 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     out.insert("done".into(), json!(next.is_none()));
     let cursor = match next {
         None => None,
-        Some(p) if left_out => Some(format!("!{}", p.encode().unwrap_or_default())),
-        Some(p) => p.encode(),
+        Some(p) if left_out => Some(format!("!{}", p.encode())),
+        Some(p) => Some(p.encode()),
     };
     out.insert("cursor".into(), json!(cursor));
     Ok(Value::Object(out))
@@ -1796,6 +2121,15 @@ fn next_project(sys: &dyn Host, after: Option<&str>) -> Result<Option<String>, S
         .map(String::from))
 }
 
+/// A project the upgrade leaves out because the module's account may not attach or write
+/// `NeedsRepair` there: counted in `failed`, listed with `projects.out_of_reach`.
+fn out_of_reach_upgrade(failed: &mut u64, items: &mut Vec<Value>, project: &str) {
+    *failed += 1;
+    if items.len() < MAX_LISTED {
+        items.push(json!({ "project": project, "errorId": "projects.out_of_reach" }));
+    }
+}
+
 /// Projects one section of `upgradeAccess` looks at at most.
 const UPGRADE_LOOKS: usize = 200;
 
@@ -1811,8 +2145,15 @@ const UPGRADE_LOOKS: usize = 200;
 /// still in the form of an earlier build is listed in `closedUnconverted` (at most 50): neither the
 /// conversion nor a finding can reach it. Answers `{"more": true, "state": {...}}` between
 /// sections and at the end `{projects, queued, alreadyQueued, closed, closedUnconverted,
-/// closedUnconvertedCount, failed, failedItems}`; a project it cannot read is left out and listed in `failedItems`. Run again from
-/// the start, it ends in the same state.
+/// closedUnconvertedCount, failed, failedItems, roles}`; a project it cannot read is left out and
+/// listed in `failedItems`, and so is one the module's account may not attach `NeedsRepair` to
+/// (`projects.out_of_reach`: its room hangs outside `projects`), asked with `may` before anything
+/// is written; the module's roles are created only where `may` allows it (`roles`: created,
+/// missing, outside `projects/roles`). The hook sends no order the kernel could refuse for
+/// rights: a refused order takes back the whole upgrade, and the kernel then holds the module
+/// (`module.upgrade_pending`). `may` answers for rights only; an order refused for another reason
+/// (a lock held, a hook of another module) still holds it. Run again from the start, it ends in
+/// the same state.
 pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // a lifecycle hook runs as the module's carrier already
     let boxed;
@@ -1828,10 +2169,12 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
     } else {
         REASON_UPGRADE
     };
-    // the module's roles first, once: every later section finds them
-    if state.is_null() {
-        parties::ensure_roles(sys)?;
-    }
+    // the module's roles first, once: every later section finds them; reported, never refused
+    let roles = if state.is_null() {
+        parties::ensure_roles_reported(sys)?
+    } else {
+        state["roles"].clone()
+    };
     let count = |k: &str| state[k].as_u64().unwrap_or(0);
     let mut unconverted_count = count("closedUnconvertedCount");
     let mut requeued = count("requeued");
@@ -1855,6 +2198,7 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
                 "after": after, "projects": projects, "queued": queued, "alreadyQueued": already,
                 "closed": closed, "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "requeued": requeued, "failed": failed,
                 "failedItems": failed_items,
+                "roles": roles,
             } }));
         }
         looks += 1;
@@ -1886,7 +2230,9 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
                     .and_then(Value::as_i64)
                     .is_some_and(|n| n >= FAILURE_LIMIT)
                     || attr(&v, NEEDS_REPAIR, "findingState").is_some();
-                if gave_up {
+                if gave_up && !sys.may(&project, &format!("write@{NEEDS_REPAIR}"))? {
+                    out_of_reach_upgrade(&mut failed, &mut failed_items, &project);
+                } else if gave_up {
                     sys.order(
                         &json!([{ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
                         "failures": null, "findingState": null, "attemptAt": null } } }]),
@@ -1894,10 +2240,17 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
                     requeued += 1;
                     writes += 1;
                 }
+            } else if !sys.may(&project, &format!("create@{NEEDS_REPAIR}"))? {
+                // a refused order would take back the whole upgrade and hold the module: a
+                // project the module's account does not reach (its room hangs outside
+                // `projects`) is left out and listed
+                out_of_reach_upgrade(&mut failed, &mut failed_items, &project);
             } else {
+                // the kernel brings back the values of a type attached before: every attribute
+                // is set, so that no old mark, count or position comes back with it
                 sys.order(
                     &json!([{ "op": "attach", "id": project, "type": NEEDS_REPAIR,
-                    "values": { "repairReason": reason } }]),
+                    "values": fresh_needs_repair(reason) }]),
                 )?;
                 queued += 1;
                 writes += 1;
@@ -1908,15 +2261,20 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
     Ok(json!({
         "projects": projects, "queued": queued, "alreadyQueued": already, "closed": closed,
         "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "requeued": requeued, "failed": failed, "failedItems": failed_items,
+        "roles": roles,
     }))
 }
 
 // ---------- converting the form of an earlier build ----------
 
 /// Parties a unit of the conversion creates at most.
-const CONVERT_CHUNK: usize = 5;
+const CONVERT_CHUNK: usize = 3;
 /// What the hooks write for one party created (memberships of the role's group), as counted.
 const PARTY_HOOK_WRITES: usize = 3;
+/// What the hooks read for one party created and its deprecated link ended (some 40 calls of the
+/// kernel, measured on the stand-in): counted toward `READ_MAX`, which the hooks' reads, made
+/// inside the order, would not reach otherwise.
+const PARTY_HOOK_READS: usize = 40;
 /// The finding a project carries: a `tasks:Task` part with the role `projects:admin`.
 const FINDING_ORIGIN: &str = "projects";
 const FINDING_SUBJECT: &str = "Project needs an administrator of projects";
@@ -1927,7 +2285,9 @@ const POINT_REMOVAL_TEXT: &str = "An earlier build had begun to remove this proj
 
 /// The project's points of its finding, by key, from the description of its `tasks:Task` part.
 fn finding_points(view: &Value) -> Vec<(String, String)> {
-    attr_str(view, TASK, "description")
+    // `description` is a `Text`: the kernel reads it back as `{content, format}`
+    let d = attr(view, TASK, "description");
+    d.and_then(|d| d.as_str().or_else(|| d["content"].as_str()))
         .unwrap_or("")
         .lines()
         .filter_map(|l| {
@@ -1990,6 +2350,43 @@ fn raise_point(view: &Value, id: &str, key: &str, text: &str) -> Vec<Value> {
     }
 }
 
+/// The ends of `tasks:Task` at a project that carries it as its finding: those the task holds and
+/// those other tasks hold to it (as their parent, series or current occurrence). Someone may have
+/// set a person to edit the finding or named assignees.
+pub(crate) const TASK_ENDS: [&str; 10] = [
+    "assignees",
+    "editor",
+    "parent",
+    "series",
+    "current",
+    "concerns",
+    "escalateTo",
+    "subtasks",
+    "occurrences",
+    "currentOf",
+];
+
+/// The type of `tasks` that requires `tasks:Task` and that `tasks` does not take off with it:
+/// someone may have given the finding a deadline. (`tasks:Open` and `tasks:Escalation`, of later
+/// versions of `tasks`, its own account takes off in its hook after `tasks:Task` goes.)
+pub(crate) const DEADLINE: &str = "tasks:Deadline";
+
+/// Taking the finding off the project: every link at an end of `tasks:Task` goes first, and a
+/// `tasks:Deadline`, in the same order. The kernel keeps no link of a type an object no longer
+/// carries (`reference.type_lost`), and no type whose required type went (`type.precondition`);
+/// the module's account holds `write` on `tasks:Task` and `delete` on `tasks:Deadline` for it.
+pub(crate) fn finding_detach_ops(view: &Value, id: &str) -> Vec<Value> {
+    let mut ops: Vec<Value> = TASK_ENDS
+        .iter()
+        .map(|end| json!({ "op": "unlink", "id": id, "end": end }))
+        .collect();
+    if carries(view, DEADLINE) {
+        ops.push(json!({ "op": "detach", "id": id, "type": DEADLINE }));
+    }
+    ops.push(json!({ "op": "detach", "id": id, "type": TASK }));
+    ops
+}
+
 /// The operations that take the point `key` out of the project's finding; the finding goes when
 /// no point is left. A description someone changed so that it no longer names the point is left
 /// as it is: the finding then stays until `settleFinding`, which takes it off whatever it says.
@@ -2004,7 +2401,7 @@ fn clear_point(view: &Value, id: &str, key: &str) -> Vec<Value> {
         return vec![];
     }
     if points.is_empty() {
-        return vec![json!({ "op": "detach", "id": id, "type": TASK })];
+        return finding_detach_ops(view, id);
     }
     vec![
         json!({ "op": "update", "id": id, "types": { TASK: { "description": finding_text(&points) } } }),
@@ -2097,7 +2494,7 @@ fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
             let stronger = t == ON_HOLD && [CANCELLED, ARCHIVED].iter().any(|x| carries(&v, x));
             if !stronger {
                 if t == CANCELLED && carries(&v, ON_HOLD) {
-                    ops.push(json!({ "op": "detach", "id": id, "type": ON_HOLD }));
+                    ops.extend(state::detach_ops(ON_HOLD, id));
                 }
                 ops.extend(state::attach_ops(t, id, &now, None));
             }
@@ -2117,17 +2514,16 @@ fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
         }
         let role = parties::module_role(rec.sys, key)?;
         rec.read()?;
-        let present: Vec<String> = parties::parties(rec.sys, id)?
-            .into_iter()
-            .filter(|(_, r, _)| r.as_deref() == Some(role.as_str()))
-            .filter_map(|(_, _, w)| w)
-            .collect();
         let room = one_ref(&v, "room");
         let mut ops = vec![];
         let mut seen: Vec<&String> = vec![];
         let mut hooks = 0;
         for w in named.iter().take(rec.chunk) {
-            if !present.contains(w) && !seen.contains(&w) {
+            // whether a party names it already, read from its side: a large project's parties
+            // are not read again for every unit
+            rec.read()?;
+            let present = parties::party_of(rec.sys, id, &role, w)?;
+            if !present && !seen.contains(&w) {
                 let x = local("party", id);
                 ops.push(match &room {
                     Some(r) => json!({ "op": "create", "ref": x, "room": r, "types": { PARTY: {} } }),
@@ -2140,6 +2536,7 @@ fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
                 );
                 rec.n.created += 1;
                 hooks += PARTY_HOOK_WRITES;
+                rec.reads += PARTY_HOOK_READS;
             }
             seen.push(w);
             ops.push(json!({ "op": "unlink", "id": id, "end": end, "target": w }));
@@ -2155,9 +2552,19 @@ fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
 /// Failed attempts after which the queue leaves a project to people: it keeps `NeedsRepair` and
 /// gets the point `repair` in its finding, until `repairAccess` or `retryRepair`.
 pub const FAILURE_LIMIT: i64 = 5;
-/// How long after its mark an attempt may run: a run finds the mark of the run before; a mark
-/// older than this belongs to an attempt whose run did not finish (the kernel rolled it back).
-pub const ATTEMPT_WINDOW_SECS: i64 = 150;
+/// The schedule's period in seconds (`FREQ=MINUTELY`). An attempt belongs to the minute after its
+/// mark: a run in the mark's own minute waits, a run in the next minute works, and a run two or
+/// more minutes after the mark counts the attempt as failed (its run was taken back). So after a
+/// failed run the next one always ends well, however late within its minute the mark was written,
+/// and the kernel never sees three failed runs in a row (it lets the generator rest then).
+pub const ATTEMPT_MINUTE_SECS: i64 = 60;
+/// Every attribute of a fresh `NeedsRepair`: the kernel brings back the values of a type that
+/// was attached to the object before, so an attachment names them all.
+pub(crate) fn fresh_needs_repair(reason: &str) -> Value {
+    json!({ "repairReason": reason, "failures": null, "lastError": null, "attemptAt": null,
+        "position": null, "findingState": null })
+}
+
 /// `repairReason` of the upgrade; the second also links what `concerns` names at `attachments`
 /// (an upgrade from before 0.5.0).
 pub const REASON_UPGRADE: &str = "upgrade";
@@ -2173,12 +2580,6 @@ fn needs(view: &Value, key: &str) -> Option<Value> {
     attr(view, NEEDS_REPAIR, key).cloned()
 }
 
-fn seconds_between(earlier: &str, later: &str) -> Option<i64> {
-    let a = chrono::DateTime::parse_from_rfc3339(earlier).ok()?;
-    let b = chrono::DateTime::parse_from_rfc3339(later).ok()?;
-    Some((b - a).num_seconds())
-}
-
 /// The error id of an error, or its first characters.
 fn error_name(e: &str) -> String {
     serde_json::from_str::<Value>(e)
@@ -2188,7 +2589,11 @@ fn error_name(e: &str) -> String {
 }
 
 /// A failed attempt: `failures` counted up, `lastError` set, in an order of its own that writes
-/// only `NeedsRepair` (nothing else can make it fail); `mark` starts the next attempt at once. At
+/// only `NeedsRepair`. The module's own rules let it pass, and the run asked `may` for the project
+/// first; a `before` hook of another module on the project can still refuse it. Then the run
+/// fails, and if that hook refuses every write to the project, so does every later run, and the
+/// kernel lets the generator rest: an administrator resumes it and repairs that project with
+/// `repairAccess` (see the operator guide); `mark` starts the next attempt at once. At
 /// the limit the mark goes and `findingState` becomes `pending`: the finding follows in later runs,
 /// so that a finding that cannot be written does not take the count back.
 fn count_failure(
@@ -2243,8 +2648,12 @@ fn finding_run(sys: &dyn Host, view: &Value, id: &str) -> Result<Value, String> 
         )?;
         return Ok(json!({ "project": id, "phase": "marked" }));
     };
-    if !within_window(&mark, &now) {
-        return give_up("the finding could not be written; its run was taken back".into());
+    match attempt(&mark, &now) {
+        Attempt::Wait => return Ok(json!({ "project": id, "phase": "waiting" })),
+        Attempt::Stale => {
+            return give_up("the finding could not be written; its run was taken back".into());
+        }
+        Attempt::Work => {}
     }
     let failures = needs(view, "failures")
         .and_then(|v| v.as_i64())
@@ -2259,25 +2668,97 @@ fn finding_run(sys: &dyn Host, view: &Value, id: &str) -> Result<Value, String> 
     Ok(json!({ "project": id, "phase": "finding" }))
 }
 
-/// Whether a mark written at `mark` belongs to the run before `now`.
-fn within_window(mark: &str, now: &str) -> bool {
-    seconds_between(mark, now).is_some_and(|s| (0..=ATTEMPT_WINDOW_SECS).contains(&s))
+/// What a run at `now` does with an attempt marked at `mark`, by whole minutes of the schedule.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Attempt {
+    /// the mark's own minute: the run that marked it, or a second run within the minute
+    Wait,
+    /// the minute after the mark
+    Work,
+    /// two minutes or more after the mark, or a mark that cannot be read: its run was taken back
+    Stale,
 }
 
-/// The first project of a named filter, by ID.
-fn first_of(sys: &dyn Host, filter: &str) -> Result<Option<String>, String> {
-    let found = sys.query(
-        PROJECT,
-        &json!({ "where": format!("@projects:{filter}"), "limit": 1 }),
-    )?;
-    Ok(found["items"][0]["id"].as_str().map(String::from))
+pub(crate) fn attempt(mark: &str, now: &str) -> Attempt {
+    let minute = |t: &str| {
+        chrono::DateTime::parse_from_rfc3339(t)
+            .ok()
+            .map(|d| d.timestamp().div_euclid(ATTEMPT_MINUTE_SECS))
+    };
+    match (minute(mark), minute(now)) {
+        (Some(m), Some(n)) if n == m => Attempt::Wait,
+        (Some(m), Some(n)) if n == m + 1 => Attempt::Work,
+        _ => Attempt::Stale,
+    }
+}
+
+/// Projects of a filter the queue reads per page, to pass over those out of reach.
+const QUEUE_PAGE: u32 = 50;
+/// Projects out of reach one run passes over at most, over all pages and filters; beyond them the
+/// run answers `more` and the next run starts from the first again (each `may` is a call).
+pub const QUEUE_LOOK_MAX: u64 = 500;
+
+/// What a run of the queue passed over.
+#[derive(Default)]
+struct Look {
+    /// the first of them (at most `MAX_LISTED`)
+    listed: Vec<Value>,
+    /// how many, each once
+    count: u64,
+    seen: BTreeSet<String>,
+    /// the run stopped at `QUEUE_LOOK_MAX`
+    more: bool,
+}
+
+/// The first project of a named filter, by ID, that the module's account writes `NeedsRepair`
+/// of (`may`, `write` and `delete`), read page by page after the last ID; those passed over go
+/// into `look`, up to `QUEUE_LOOK_MAX` in one run.
+fn first_reachable(
+    sys: &dyn Host,
+    filter: &str,
+    look: &mut Look,
+) -> Result<Option<String>, String> {
+    let mut after = String::new();
+    loop {
+        let mut q = json!({ "where": format!("@projects:{filter}"), "limit": QUEUE_PAGE });
+        if !after.is_empty() {
+            q["after"] = json!(after);
+        }
+        let found = sys.query(PROJECT, &q)?;
+        let items = found["items"].as_array().cloned().unwrap_or_default();
+        for item in &items {
+            let Some(id) = item["id"].as_str() else {
+                continue;
+            };
+            after = id.to_string();
+            if sys.may(id, &format!("write@{NEEDS_REPAIR}"))?
+                && sys.may(id, &format!("delete@{NEEDS_REPAIR}"))?
+            {
+                return Ok(Some(id.to_string()));
+            }
+            if look.seen.insert(id.to_string()) {
+                look.count += 1;
+                if look.listed.len() < MAX_LISTED {
+                    look.listed
+                        .push(json!({ "project": id, "errorId": "projects.out_of_reach" }));
+                }
+            }
+            if look.count >= QUEUE_LOOK_MAX {
+                look.more = true;
+                return Ok(None);
+            }
+        }
+        if items.len() < QUEUE_PAGE as usize {
+            return Ok(None);
+        }
+    }
 }
 
 /// Schedule `repairQueue` (every minute, as the module's account): one project carrying
 /// `NeedsRepair` per run, in one order. A refused order takes back everything its run wrote, so
 /// an attempt takes two runs:
 /// - a run that finds no mark marks the attempt (`attemptAt`);
-/// - a run that finds the mark of the run before (at most `ATTEMPT_WINDOW_SECS` old) does the
+/// - a run in the minute after the mark (`attempt`, by whole minutes of the schedule) does the
 ///   work: the conversion and the full reconciliation, as far as the budget goes. Done, it takes
 ///   `NeedsRepair` off and the point `repair` out of the finding; not done, it keeps the position
 ///   in `position` for the next attempt. Either way the failures go back to none. After a failure
@@ -2295,6 +2776,8 @@ fn first_of(sys: &dyn Host, filter: &str) -> Result<Option<String>, String> {
 /// Answers `{project, phase}` (`phase`: `marked`, `section`, `done`, `failed`, `given_up`,
 /// `finding`, `finding_failed`), or `{project: null}` when no project waits.
 pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
+    // the time of the run counts from here: finding the project and the roles take some of it
+    let started = std::time::Instant::now();
     let sys = host;
     let top = need_module_room(sys, ROOM_PROJECTS)?;
     if !sys.may(&top, "create@base:Room")? {
@@ -2305,15 +2788,21 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
             "leave it to the schedule; for one project run repairAccess or retryRepair",
         ));
     }
-    let id = match first_of(sys, "repairInProgress")? {
-        Some(id) => Some(id),
-        None => match first_of(sys, "repairFindings")? {
-            Some(id) => Some(id),
-            None => first_of(sys, "repairQueue")?,
-        },
-    };
+    // a project the module's account no longer writes (its room hangs outside `projects`) is
+    // passed over: a refused write would fail the run, and the kernel lets a schedule whose runs
+    // fail three times in a row rest, for every project. Its failure cannot be counted either
+    // (that is a write to it as well); the answer lists it, and an administrator mends it
+    let mut look = Look::default();
+    let mut id = None;
+    for filter in ["repairInProgress", "repairFindings", "repairQueue"] {
+        id = first_reachable(sys, filter, &mut look)?;
+        if id.is_some() || look.more {
+            break;
+        }
+    }
     let Some(id) = id else {
-        return Ok(json!({ "project": null }));
+        return Ok(json!({ "project": null, "outOfReach": look.listed,
+            "outOfReachCount": look.count, "more": look.more }));
     };
     let Some(view) = get_live(sys, &id)? else {
         return Ok(json!({ "project": null }));
@@ -2331,11 +2820,15 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
         )?;
         return Ok(json!({ "project": id, "phase": "marked" }));
     };
-    if !within_window(&mark, &now) {
-        let e = format!(
-            "the attempt marked at {mark} did not finish; its run was taken back (the schedule's run names the error)"
-        );
-        return count_failure(sys, &view, &id, &e, true);
+    match attempt(&mark, &now) {
+        Attempt::Wait => return Ok(json!({ "project": id, "phase": "waiting" })),
+        Attempt::Stale => {
+            let e = format!(
+                "the attempt marked at {mark} did not finish; its run was taken back (the schedule's run names the error)"
+            );
+            return count_failure(sys, &view, &id, &e, true);
+        }
+        Attempt::Work => {}
     }
     let relink = relinks(&view);
     let pos = needs(&view, "position")
@@ -2343,7 +2836,7 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
         .and_then(|p| Pos::decode(Some(&p)))
         .unwrap_or(Pos::Core);
     parties::ensure_roles(sys)?;
-    let mut rec = Rec::new(sys, false);
+    let mut rec = Rec::since(sys, false, started);
     if needs(&view, "failures")
         .and_then(|v| v.as_i64())
         .unwrap_or(0)
@@ -2351,6 +2844,8 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     {
         rec.chunk = 1;
         rec.limit = BUDGET / 5 * WRITE;
+    } else {
+        rec.limit = QUEUE_BUDGET * WRITE;
     }
     let out = reconcile_project(&mut rec, &id, pos, true, relink);
     let next = match out {
@@ -2371,8 +2866,9 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     }
     match next {
         Some(p) => {
+            // the next section is the next attempt, marked now: the run of the next minute works
             sys.order(&json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: {
-                "attemptAt": null, "failures": null, "lastError": null, "position": p.encode() } } }]))?;
+                "attemptAt": now, "failures": null, "lastError": null, "position": p.encode() } } }]))?;
             Ok(json!({ "project": id, "phase": "section", "position": p.encode() }))
         }
         None => {
@@ -2418,6 +2914,7 @@ pub fn retry_repair(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !carries(&view, NEEDS_REPAIR) {
         return Ok(json!({ "project": project, "queued": false }));
     }
+    refuse_unreached(sys.as_ref(), project, &format!("write@{NEEDS_REPAIR}"))?;
     sys.order(
         &json!([{ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
         "attemptAt": null, "failures": null, "lastError": null, "findingState": null } } }]),
@@ -2459,7 +2956,8 @@ pub fn settle_finding(host: &dyn Host, params: &Value) -> Result<Value, String> 
     // the points as the description names them; a changed or emptied text names fewer or none,
     // and the finding goes all the same
     let points: Vec<String> = finding_points(&view).into_iter().map(|(k, _)| k).collect();
-    let mut ops = vec![json!({ "op": "detach", "id": project, "type": TASK })];
+    refuse_unreached(sys.as_ref(), project, &format!("delete@{TASK}"))?;
+    let mut ops = finding_detach_ops(&view, project);
     // a repair still open (the queue gave up): the finding state goes with the finding, so that
     // the queue raises none again; NeedsRepair stays for retryRepair or repairAccess
     let needs_repair = carries(&view, NEEDS_REPAIR);

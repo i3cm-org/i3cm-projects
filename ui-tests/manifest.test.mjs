@@ -82,6 +82,12 @@ test("settleAccess links who attached a state type", () => {
   }
 });
 
+test("exactly the operations that act through the clerk declare it", () => {
+  // the kernel refuses a carrier the running operation does not declare (module.impersonate_denied)
+  const viaClerk = operations.filter((o) => !o.hookOnly && (o.impersonates ?? []).includes("clerk")).map((o) => o.name).sort();
+  assert.deepEqual(viaClerk, ["cancelProject", "closeProject", "fileItem", "handOverProject", "moveStep", "reopenProject", "resumeProject"]);
+});
+
 test("no user profile places or removes; the clerk places only documents, tasks and steps", () => {
   for (const p of profiles) {
     if (["system", "clerk"].includes(p.name)) continue;
@@ -119,14 +125,14 @@ test("hook handlers are hook-only and each has a hook; requests reach only the o
   for (const h of hooks) assert.ok(operations.some((o) => o.name === h.op), `hook op ${h.op} is not an operation`);
 });
 
-test("the granting account acts in hooks and in five operations; no operation asks for a person; the clerk never grants", () => {
+test("the granting account acts in hooks and in six operations; no operation asks for a person; the clerk never grants", () => {
   // removeStep, removeFolder and repairAccess act through `system` on rooms, groups, assignments
   // and content in ways no direct right covers yet, retryRepair on NeedsRepair, settleFinding on
   // the finding (tasks lets nobody close a task with a role), each after asking
   // the caller's right; every other operation writes as the caller, or through the clerk where the
   // kernel offers the caller no right. Whoever holds the right of a profile runs the operation, a
   // person or an agent alike
-  const viaSystem = ["removeStep", "removeFolder", "repairAccess", "retryRepair", "settleFinding"];
+  const viaSystem = ["createProject", "removeStep", "removeFolder", "repairAccess", "retryRepair", "settleFinding"];
   for (const o of operations) {
     const imp = o.impersonates ?? [];
     if (!o.hookOnly) assert.equal(imp.includes("system"), viaSystem.includes(o.name), `${o.name}: impersonates system`);
@@ -140,7 +146,7 @@ test("the granting account acts in hooks and in five operations; no operation as
     assert.equal(r.sign, "+", "clerk: plus rights only");
     assert.ok(!r.art.includes("grant") && !r.art.includes("*"), "clerk grants");
     assert.ok(!r.art.includes("create"), "clerk creates");
-    if (r.art.includes("write")) assert.deepEqual(r.types, ["projects:Project"], "clerk writes only projects");
+    if (r.art.includes("write")) assert.deepEqual(r.types, ["projects:Project", "projects:OnHold", "projects:Archived"], "clerk writes only projects, and holds and archives for their `by` link");
     if (r.art.includes("freeze")) assert.deepEqual(r.types, ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], "clerk freezes only projects");
     if (r.art.includes("delete")) assert.deepEqual(r.types, ["projects:OnHold", "projects:Archived"], "clerk takes off only holds and archives");
   }

@@ -57,6 +57,10 @@ German and English (`de`, `en`).
 
 ### Changes in 0.6.0 (in development)
 
+- `createProject` writes the parties it names (another manager, members) as the module's account:
+  the kernel fixes a call's rights when it starts, so the caller's new manager rights act only
+  from its next call. The upgrade asks before every write and leaves out, and lists, a project
+  whose room hangs outside `projects`, so that it never holds the module.
 - Folders divide a project, each with a room of its own and access rules per role (plus rights
   only); content without a folder lies in the project's room "General". `removeFolder` removes
   an empty folder or moves its content to "General". The upgrade moves what lies of its own in a

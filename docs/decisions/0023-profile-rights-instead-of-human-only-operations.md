@@ -84,12 +84,15 @@ operation asks for a right.
 
 ## Consequences
 
+- An unmasked copy of `projects:admin` held by an agent's account counts where the module asks
+  whether an account administers projects (it reads the assignments of the profile, the copy
+  among them), as the kernel's `may` already says for that account.
 - An agent holding a copy of `projects:admin` closes, reopens and resumes archived projects,
   removes steps and folders and repairs access. An agent of a manager holds none of these rights:
   the manager's profile comes from a group, which is never copied.
 - `repairAccess` by an invited agent counts and ends what is too much, but a call that would create
   an assignment or a membership stops with the kernel's `grant.reserved`. The kernel's catalog
-  check warns `operation.grants_without_human` for `removeStep`, `removeFolder`, `repairAccess`,
+  check warns `operation.grants_without_human` for `createProject`, `removeStep`, `removeFolder`, `repairAccess`,
   `retryRepair` and `settleFinding`, which act as `system` without `humanOnly`; the kernel refuses the grants such an
   operation would make for an invited agent itself.
 - The kernel's catalog check warns `profile.user_moves` for `projects:manager` and
@@ -102,6 +105,9 @@ operation asks for a right.
 - A part of another module (`@partOf`) at a project or a step is frozen with it. `guardFreeze`
   sees only the module's own types, so it neither refuses nor checks such a part; what keeps a
   part from being frozen on its own is the other module's rights, not this module.
+- The unit tests model the kernel's snapshot of a caller's rights (fixed when a call starts) only
+  for a party of a project the caller created in the same call; that a caller keeps its rights
+  after unlinking itself within a call they do not model (runtime checks C87, C104).
 - Still open, as in 0020: an invited agent holding a copy of `projects:admin` can take `Archived`
   off directly, and `settleAccess` then ends the block; the kernel checks `grant.reserved` only when
   something is created, not when a block ends. Whether it should is a question to the kernel.

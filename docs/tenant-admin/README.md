@@ -141,8 +141,12 @@ through its groups, which you keep: a membership or assignment you end there sta
 account it names and the items attached to it can no longer be deleted. The kernel keeps agents a person invited from granting: they fail at every
 order that would create an assignment or membership (creating projects and steps, naming someone
 in a role with access, archiving), whatever rights were copied to them. An invited agent of a
-holder of `projects:admin` can still take `Archived` off a project by a plain order, which ends the
-block; invite agents of such holders in mode `read` where that matters.
+holder of `projects:admin` can still reopen a project with `reopenProject`, which ends the block;
+invite agents of such holders in mode `read` where that matters. Taking `OnHold` or `Archived`
+off by a plain order works for nobody but the module: the kernel keeps no link of a type an
+object no longer carries, so `heldBy` or `archivedBy` has to go in the same order, and unlinking
+them needs `write` on the state type, which no profile of people holds. People use
+`resumeProject`, `reopenProject` and `cancelProject`.
 
 ## Rooms
 

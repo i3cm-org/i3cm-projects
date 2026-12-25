@@ -120,14 +120,16 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived"], room: "projects" },
     { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"], room: "projects" },
-    { sign: "+", art: ["delete"], types: ["tasks:Task"], room: "projects" },
+    { sign: "+", art: ["delete"], types: ["tasks:Task", "tasks:Deadline"], room: "projects" },
     { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
   /**
    * Only for the module's account `clerk`, which never grants. Operations use it, after checking
    * the caller, for the few things the kernel offers the caller no right or check for: placing a
    * document or task into a project's room "General" or a step room (fileItem) and a step into
    * the project room it moves to (moveStep), and taking Archived or OnHold off an archived
-   * project, whose block stops its manager (reopenProject, resumeProject), and freezing an
+   * project, whose block stops its manager (reopenProject, resumeProject), taking OnHold or
+   * Archived off for the state operations with the link at its `by` end, which needs `write` on
+   * the type (resumeProject, reopenProject, cancelProject), and freezing an
    * archived project (closeProject, after checking that the caller holds `freeze` on it; the hook
    * guardFreeze lets only the clerk freeze a project, so there is one way for everyone). It reads
    * everything in the module's rooms and every type in the root room, for the checks.
@@ -136,7 +138,7 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read"], types: ["*"], room: "projects" },
     { sign: "+", art: ["place"], types: ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline", "projects:Step"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived"], room: "projects" },
-    { sign: "+", art: ["write"], types: ["projects:Project"], room: "projects" },
+    { sign: "+", art: ["write"], types: ["projects:Project", "projects:OnHold", "projects:Archived"], room: "projects" },
     { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
 ];
@@ -176,8 +178,9 @@ export const placements = [
  * administrator of projects, the profiles that hold `delete` on Archived and OnHold; closeProject
  * freezes for whoever holds `freeze` on the project.
  * - createProject, addStep, addDependency: as the caller; the hook settleAccess builds the rooms,
- *   groups and assignments of a new project or step in the same order, and the parties a new
- *   project names are written by the caller once it manages the project.
+ *   groups and assignments of a new project or step in the same order. The parties a new project
+ *   names are written by `system`: the kernel fixes a call's rights when it starts, so the
+ *   manager's group the caller has just got acts only from its next call.
  * - moveStep: the clerk places the step in the new project room; the caller relinks it (guardPlan);
  *   the hook settleAccess moves its placements, rooms and group.
  * - removeStep (`delete` on the step): refuses while frozen items are attached through concerns; this check
@@ -273,7 +276,7 @@ export const placements = [
  *   is not closed, in sections; repairQueue does the rest after the upgrade.
  */
 export const operations: OperationDef[] = [
-  { name: "createProject" },
+  { name: "createProject", impersonates: ["system"] },
   { name: "addStep" },
   { name: "addDependency" },
   { name: "moveStep", impersonates: ["clerk"] },
@@ -282,7 +285,7 @@ export const operations: OperationDef[] = [
   { name: "archiveProject" },
   { name: "holdProject" },
   { name: "resumeProject", impersonates: ["clerk"] },
-  { name: "cancelProject" },
+  { name: "cancelProject", impersonates: ["clerk"] },
   { name: "reopenProject", impersonates: ["clerk"] },
   { name: "closeProject", impersonates: ["clerk"] },
   { name: "handOverProject", impersonates: ["clerk"] },

@@ -26,13 +26,18 @@ export class Project {
   @indexed status?: Enum<"planned" | "active" | "on_hold" | "done" | "cancelled" | "archived">;
   /** The project room; set by the module only. */
   room!: Ref<Room, "roomProject", "0..1">;
-  /** The read room of the project below `projects/attached`; set by the module only. */
-  attachedRoom!: Ref<Room, "attachedOfProject", "0..1">;
+  /**
+   * The read room of the project below `projects/attached`; set by the module only. Optional: a
+   * project of an earlier build lacks it until the repair makes it, and a required end would make
+   * the kernel refuse every write to such a project, the upgrade included.
+   */
+  attachedRoom?: Ref<Room, "attachedOfProject", "0..1">;
   /**
    * The room "General" below the project room, for what belongs to the project but to no folder:
-   * where roles with access `write` file documents and tasks. Set by the module only.
+   * where roles with access `write` file documents and tasks. Set by the module only; optional
+   * for the same reason as `attachedRoom`.
    */
-  generalRoom!: Ref<Room, "generalOfProject", "0..1">;
+  generalRoom?: Ref<Room, "generalOfProject", "0..1">;
   /**
    * Deprecated: the manager is the party in the role `projects:manager`. Projects of earlier builds
    * keep the link until they are converted; until then it counts as a manager party.
@@ -82,8 +87,8 @@ export class Step {
   stepLead?: Ref<Carrier, "ledSteps">;
   /** The step room; set by the module only. */
   room!: Ref<Room, "roomStep", "0..1">;
-  /** The read room of the step; set by the module only. */
-  attachedRoom!: Ref<Room, "attachedOfStep", "0..1">;
+  /** The read room of the step; set by the module only, optional as at the project. */
+  attachedRoom?: Ref<Room, "attachedOfStep", "0..1">;
   /** Items shared with the step for reading, as at the project. */
   attachments?: Ref<AnyObject, "attachedToSteps">[];
 }

@@ -124,33 +124,38 @@ pub(crate) fn membership_ops(group: &str, member: &str, room: &str) -> Vec<Value
     ]
 }
 
-/// The memberships of `member` in `group`. Read from the side that holds few: the group's side for
-/// `members`, `manager` and a step's `lead` (a person may belong to many groups), the member's side
-/// for `participants` (it holds one membership per step, its members belong to few groups).
+/// The IDs at `end_a` of `a` that are also at `end_b` of `b`, in the order of `a`'s end: the
+/// objects that link the two (a membership of a member in a group, a party of a project naming an
+/// account). Two reads of IDs, whatever the size of either side, and no object read.
+pub(crate) fn linking(
+    sys: &dyn Host,
+    a: &str,
+    end_a: &str,
+    b: &str,
+    end_b: &str,
+) -> Result<Vec<String>, String> {
+    let theirs: BTreeSet<String> = all_ends(sys, b, end_b)?.into_iter().collect();
+    Ok(all_ends(sys, a, end_a)?
+        .into_iter()
+        .filter(|x| theirs.contains(x))
+        .collect())
+}
+
+/// The memberships of `member` in `group`: those both sides name (`linking`), so that neither a
+/// large group nor a member of many groups is read object by object. `by_member` is kept for the
+/// callers; both sides are read the same way.
 fn memberships_of(
     sys: &dyn Host,
     group: &str,
     member: &str,
-    by_member: bool,
+    _by_member: bool,
 ) -> Result<Vec<String>, String> {
-    if !by_member {
-        return Ok(memberships(sys, group)?
-            .into_iter()
-            .filter(|(_, m)| m == member)
-            .map(|(id, _)| id)
-            .collect());
-    }
-    let mut out = vec![];
-    for m in all_ends(sys, member, "groupMemberships")? {
-        if get_live(sys, &m)?
-            .and_then(|v| one_ref(&v, "group"))
-            .as_deref()
-            == Some(group)
-        {
-            out.push(m);
-        }
-    }
-    Ok(out)
+    linking(sys, group, "memberships", member, "groupMemberships")
+}
+
+/// Whether `account` is a member of `group` itself (not through another group).
+pub(crate) fn direct_member(sys: &dyn Host, account: &str, group: &str) -> Result<bool, String> {
+    Ok(!memberships_of(sys, group, account, true)?.is_empty())
 }
 
 /// Make `member` a member of `group` unless it is one; the membership lies in the group's room.
@@ -170,7 +175,12 @@ pub(crate) fn ensure_member(
 }
 
 /// End every membership of `member` in `group`; none is no error. Returns how many it ended.
-fn end_member(sys: &dyn Host, group: &str, member: &str, by_member: bool) -> Result<usize, String> {
+pub(crate) fn end_member(
+    sys: &dyn Host,
+    group: &str,
+    member: &str,
+    by_member: bool,
+) -> Result<usize, String> {
     let ops: Vec<Value> = memberships_of(sys, group, member, by_member)?
         .into_iter()
         .map(|id| json!({ "op": "delete", "id": id }))
@@ -633,7 +643,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         (Some(PROJECT), "link" | "unlink", "projectMembers" | "projectManager", Some(_)) => {
             check_appoint(host, sys.as_ref(), id, None, end)?;
-            parties::settle_legacy(sys.as_ref(), id, end, on)?;
+            parties::settle_legacy(sys.as_ref(), id, end, on, other)?;
         }
         (Some(PARTY), "link" | "unlink", "partyProject" | "role" | "who", Some(other)) => {
             parties::settle_party(host, sys.as_ref(), id, on, end, other)?;
@@ -747,21 +757,25 @@ pub(crate) fn check_appoint(
 ) -> Result<(), String> {
     let step = step_id.is_some();
     let me = host.me();
-    if me == sys.me() || manager_or_admin(sys, &me, project)? {
+    if me == sys.me() {
         return Ok(());
     }
+    // the cheap answers first: a project being built, a manager group without members
     match find_group(sys, project, MANAGER)? {
         // a project that is gone or not built yet has no group to grant through; a built one
         // without its manager group (moved or deleted by hand) does not open the door
         None if get_live(sys, project)?.is_none_or(|p| one_ref(&p, "room").is_none()) => {
             return Ok(());
         }
-        Some(g) if memberships(sys, &g)?.is_empty() => return Ok(()),
+        Some(g) if sys.ends(&g, "memberships", 0, 1)?.is_empty() => return Ok(()),
         _ => {}
+    }
+    if manager_or_admin(sys, &me, project)? {
+        return Ok(());
     }
     if step
         && let Some(members) = find_group(sys, project, MEMBERS)?
-        && carriers_of(sys, &me)?.contains(&members)
+        && member_of(sys, &me, &members)?
     {
         return Ok(());
     }
@@ -771,7 +785,7 @@ pub(crate) fn check_appoint(
             attr(&p, PROJECT, "leadMayHandOver").and_then(Value::as_bool) == Some(true)
         })
         && let Some(lead) = find_group(sys, s, LEAD)?
-        && carriers_of(sys, &me)?.contains(&lead)
+        && member_of(sys, &me, &lead)?
     {
         return Ok(());
     }
@@ -833,6 +847,12 @@ pub fn guard_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// `MAX_GROUPS`), the account itself first.
 pub(crate) fn carriers_of(sys: &dyn Host, account: &str) -> Result<Vec<String>, String> {
     let mut seen = vec![account.to_string()];
+    // an account the module's carriers cannot read (an invited agent's lies in the park room of
+    // `base`): no group adds it (the kernel refuses that for a delegated account), and its
+    // assignments are not read here; the callers ask `may` for it instead (`role_or_right`)
+    if get_live(sys, account)?.is_none() {
+        return Ok(seen);
+    }
     let mut queue = VecDeque::from([account.to_string()]);
     while let Some(c) = queue.pop_front() {
         for m in all_ends(sys, &c, "groupMemberships")? {
@@ -870,17 +890,92 @@ fn rooms_above(sys: &dyn Host, room: Option<String>) -> Result<Vec<String>, Stri
     Ok(out)
 }
 
-/// Whether one of `carriers` holds the profile `profile` so that it acts at the project: an
-/// assignment without a mask (an agent's read-only copy grants no more than reading) at the
-/// project's room or a room above it.
-fn holds(
+/// Whether `account` is `holder` or belongs to it, itself or through groups that are members of
+/// it, at any depth (at most `MAX_GROUPS` groups looked through, as for `carriers_of`). Read from
+/// the holder's side: the account's own groups (one or more per project it takes part in) are not
+/// read, so the cost follows the group, not the account. A holder that is not a group (a person's
+/// account, or anything else a party may name) has no members; an account the module's carriers
+/// cannot read (an invited agent's) belongs to no group the module could see.
+pub(crate) fn member_of(sys: &dyn Host, account: &str, holder: &str) -> Result<bool, String> {
+    if account == holder {
+        return Ok(true);
+    }
+    if get_live(sys, account)?.is_none() {
+        return Ok(false);
+    }
+    let is_group = |id: &str| -> Result<bool, String> {
+        Ok(get_live(sys, id)?.is_some_and(|v| carries(&v, GROUP)))
+    };
+    if !is_group(holder)? {
+        return Ok(false);
+    }
+    let mut queue = VecDeque::from([holder.to_string()]);
+    let mut seen: BTreeSet<String> = BTreeSet::from([holder.to_string()]);
+    while let Some(g) = queue.pop_front() {
+        if direct_member(sys, account, &g)? {
+            return Ok(true);
+        }
+        // the groups among the members: a miss reads the group's memberships and their members
+        for (_, m) in memberships(sys, &g)? {
+            if seen.contains(&m) || !is_group(&m)? {
+                continue;
+            }
+            if seen.len() >= MAX_GROUPS {
+                return Err(error(
+                    "projects.too_many_groups",
+                    "the group holds more groups than the module looks through",
+                    json!({ "max": MAX_GROUPS, "group": holder }),
+                    "ask the tenant administrator to simplify the groups",
+                ));
+            }
+            seen.insert(m.clone());
+            queue.push_back(m);
+        }
+    }
+    Ok(false)
+}
+
+/// The most assignments of one profile the kernel's query by value answers; with as many, some
+/// may be missing, and the check goes through the account's groups instead.
+const QUERY_EQUALS_MAX: usize = 200;
+
+/// Whether `account` holds `profile` without a mask at `room` or a room above it, itself or
+/// through a group: read from the assignments of the profile (few: an administrator's), not from
+/// the account's groups.
+pub(crate) fn holds_profile(
     sys: &dyn Host,
-    carriers: &[String],
+    account: &str,
     profile: &str,
-    project: &str,
+    room: Option<String>,
 ) -> Result<bool, String> {
-    let room = get_live(sys, project)?.and_then(|v| one_ref(&v, "room"));
-    holds_at(sys, carriers, profile, room)
+    let found = sys.query(ASSIGNMENT, &json!({ "equals": { "profile": profile } }))?;
+    let ids: Vec<String> = found
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x["id"].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.len() >= QUERY_EQUALS_MAX {
+        return holds_at(sys, &carriers_of(sys, account)?, profile, room);
+    }
+    let above = rooms_above(sys, room)?;
+    for a in ids {
+        let Some(v) = get_live(sys, &a)? else {
+            continue;
+        };
+        let masked = attr_str(&v, ASSIGNMENT, "mask").is_some_and(|m| !m.is_empty());
+        if masked || !room_of(&v).is_some_and(|r| above.contains(&r)) {
+            continue;
+        }
+        if let Some(h) = one_ref(&v, "holder")
+            && member_of(sys, account, &h)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether one of `carriers` holds `profile` without a mask at `room` or a room above it.
@@ -892,6 +987,9 @@ pub(crate) fn holds_at(
 ) -> Result<bool, String> {
     let above = rooms_above(sys, room)?;
     for c in carriers {
+        if get_live(sys, c)?.is_none() {
+            continue;
+        }
         for a in all_ends(sys, c, "assignments")? {
             let Some(v) = get_live(sys, &a)? else {
                 continue;
@@ -912,18 +1010,45 @@ pub(crate) fn holds_at(
 /// belongs to a group named there (also through groups), or holds `projects:admin`. Read as the carrier on the state of the open
 /// order: rights the order itself grants do not count for the caller until it ends.
 pub(crate) fn manages(sys: &dyn Host, account: &str, project: &str) -> Result<bool, String> {
-    let carriers = carriers_of(sys, account)?;
-    let named = parties::manager_whos(sys, project)?;
-    Ok(
-        named.iter().any(|m| carriers.contains(m))
-            || holds(sys, &carriers, PROFILE_ADMIN, project)?,
-    )
+    for m in parties::manager_whos(sys, project)? {
+        if member_of(sys, account, &m)? {
+            return Ok(true);
+        }
+    }
+    administers(sys, account, project)
+}
+
+/// Whether the writer `host` may do `art` on the project as its role allows: the project's manager
+/// or an administrator of projects (`admin_only`: an administrator), read as `sys`. For an account
+/// the module's carriers cannot read, an invited agent's, the kernel's answer to `may` for the
+/// writer itself stands in: its copied assignments give the right of the same profiles.
+///
+/// This rests on one premise: an account the module's carriers cannot read is an invited agent's
+/// (the kernel keeps delegated accounts in the park room of `base`, which the module's profiles do
+/// not reach). Any other account the module cannot read is answered the same way, by `may`; for an
+/// archived project, whose block stops its manager's `may`, such an account then gets no clerk path.
+pub(crate) fn role_or_right(
+    sys: &dyn Host,
+    host: &dyn Host,
+    project: &str,
+    art: &str,
+    admin_only: bool,
+) -> Result<bool, String> {
+    let me = host.me();
+    if get_live(sys, &me)?.is_none() {
+        return host.may(project, art);
+    }
+    if admin_only {
+        administers(sys, &me, project)
+    } else {
+        manager_or_admin(sys, &me, project)
+    }
 }
 
 /// Whether `account` holds `projects:admin` so that it acts at the project.
 pub(crate) fn administers(sys: &dyn Host, account: &str, project: &str) -> Result<bool, String> {
-    let carriers = carriers_of(sys, account)?;
-    holds(sys, &carriers, PROFILE_ADMIN, project)
+    let room = get_live(sys, project)?.and_then(|v| one_ref(&v, "room"));
+    holds_profile(sys, account, PROFILE_ADMIN, room)
 }
 
 /// Whether `account` belongs to the project's group `manager` (also through groups), or holds
@@ -934,13 +1059,14 @@ pub(crate) fn manager_or_admin(
     account: &str,
     project: &str,
 ) -> Result<bool, String> {
-    let carriers = carriers_of(sys, account)?;
+    // read from the group's and the profile's side: the account's groups (one or more per
+    // project it takes part in) are not read
     if let Some(g) = find_group(sys, project, MANAGER)?
-        && carriers.contains(&g)
+        && member_of(sys, account, &g)?
     {
         return Ok(true);
     }
-    holds(sys, &carriers, PROFILE_ADMIN, project)
+    administers(sys, account, project)
 }
 
 /// The manager rule, on the end state of an order that created the project (phase `transaction`,

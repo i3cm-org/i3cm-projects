@@ -67,14 +67,19 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
   attempt (`attemptAt`); the next run does the work: it converts a project of an earlier build
   (a removal begun, the deprecated `status`, `projectManager` and `projectMembers`), then
   reconciles it in full as `repairAccess` does, as far as the write budget goes. A project that
-  does not fit goes on in later attempts from the position kept in `position`. Done, it takes
+  does not fit goes on in later attempts from the position kept in `position`, one each minute
+  (a section marks the next attempt). A work run stops starting new work after 3 s, well below
+  the kernel's 10 s per call (`module.timeout`). Done, it takes
   `NeedsRepair` off. Each project therefore takes two minutes or more; a tenant with many projects
   is converted over hours, and the hooks of the new version handle both forms meanwhile. A project
   carries `NeedsRepair` until then and cannot be closed.
 - A failed attempt counts in `failures` and `lastError`. A refused order takes back everything its
   run wrote, the count included, so the count is written by the run after it: an attempt whose
-  mark is older than 150 s did not finish (within that window the next run simply tries again). The error of such a run is in the kernel's record of the
-  schedule's runs, not in `lastError`. A project or step left out (`projects.out_of_reach`, a step
+  mark lies two or more minutes back did not finish (the run in the minute after the mark is the
+  one that works). The error of such a run is in the kernel's record of the
+  schedule's runs, not in `lastError`. The same `lastError` ("did not finish") appears when no run
+  came in the minute after the mark at all, for example while the scheduler was down: the attempt
+  is counted all the same, and the next one goes on. A project or step left out (`projects.out_of_reach`, a step
   that breaks a schedule rule) counts as a failure with its error in `lastError`. After 5 failures
   in a row the queue leaves the project: it keeps `NeedsRepair` (`findingState` `pending`), and
   the next two runs write its finding (a `tasks:Task` part of the project with the role
@@ -104,7 +109,37 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
   closedUnconvertedCount, failed, failedItems}`; `failedItems` lists projects it could not read.
   The kernel keeps what the sync reported per module; read the answer of the upgrade hook there
   (the operator's module sync report, see the kernel's operator guide), in particular
-  `closedUnconvertedCount` (all of them) and `closedUnconverted` (the first 50 IDs).
+  `closedUnconvertedCount` (all of them) and `closedUnconverted` (the first 50 IDs), and
+  `failedItems`: a project whose room hangs outside `projects` is listed there with
+  `projects.out_of_reach` and left out, so that the upgrade never holds the module; hang its room
+  back below `projects` and have an administrator of projects run `repairAccess` for it. `roles`
+  names module roles the upgrade could not create (`missing`) or found outside `projects/roles`
+  (`outside`).
+- **When the repair schedule rests.** The kernel lets a schedule's generator rest after three
+  failed runs in a row, and then the repair queue stops for every project. The module passes over
+  projects out of reach and counts a failed attempt in the run after it, so its own causes do not
+  bring that about; a `before` hook of another module that refuses every write to one project
+  does. To recognise it: `GET /v1/generators` shows the generator `schedule:repairQueue` of
+  `projects` with `state: resting`, a `notice` with the last error and `failures` 3; the generator's
+  own view (`GET /v1/generators/{id}`, with its last runs) names the error and, in its `params`, the
+  project. Mend the cause if you can, or take that project out of the queue by hand: run
+  `repairAccess` for it as an administrator of projects (with `project`, repeated while it answers
+  a `cursor`), or detach its `projects:NeedsRepair` as the tenant administrator or an
+  administrator of projects. To queue a project again by hand, attach `projects:NeedsRepair`
+  naming every attribute (`repairReason`, and `attemptAt`, `failures`, `lastError`, `position`,
+  `findingState` as `null`): the kernel brings back the values a type had when it was attached to
+  the object before, an old mark or count included. Then resume the
+  generator with `POST /v1/generators/{id}/resume`.
+- **When the module answers `module.upgrade_pending` after an upgrade.** The kernel holds a module
+  whose sync failed, for that tenant, until a later sync succeeds (the kernel's operator guide,
+  "When a sync fails"). Read the server log for `module sync failed`: it names the tenant, the
+  error and its `params` (for example `rights.denied` with the `op` and `type`; an
+  `integrity.violated` with `cardinality.violated` at `projects:Project.generalRoom` came from
+  0.6.0-alpha builds, which required that room of projects made before it; update to a later
+  build). Mend the cause
+  (for an object out of reach: hang its room back below `projects`), then repeat the sync with
+  `POST /v1/operator/modules/sync`, or restart the server; the upgrade runs again from the start
+  and ends in the same state. Reads go on meanwhile.
 
 What the conversion and the reconciliation do, project by project (each step finds what is done,
 so a run taken back or cut short and run again ends in the same state):

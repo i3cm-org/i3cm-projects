@@ -165,9 +165,16 @@ fn begin(host: &dyn Host, params: &Value) -> Result<(String, Value), String> {
 /// ending that block is what the clerk is for. An agent a person invited passes with a copy of
 /// that person's projects:admin. `guardState` lets the clerk pass for that reason; nothing else
 /// writes state types as the clerk.
-fn clerk_for<'h>(host: &'h dyn Host, id: &str, what: &str) -> Result<Box<dyn Host + 'h>, String> {
+fn clerk_for<'h>(
+    host: &'h dyn Host,
+    id: &str,
+    what: &str,
+    t: &str,
+) -> Result<Box<dyn Host + 'h>, String> {
     let clerk = host.clerk()?;
-    if !access::manager_or_admin(clerk.as_ref(), &host.me(), id)? {
+    // the caller's role, read as the clerk (the block of an archived project stops the manager
+    // from `may`); for an invited agent, whose account the module cannot read, `may`
+    if !access::role_or_right(clerk.as_ref(), host, id, &format!("delete@{t}"), false)? {
         return Err(error(
             "projects.not_permitted",
             &format!("only the project's manager or an administrator of projects {what} it"),
@@ -203,6 +210,18 @@ pub(crate) fn attach_ops(t: &str, id: &str, now: &str, why: Option<String>) -> V
     vec![json!({ "op": "attach", "id": id, "type": t, "values": values })]
 }
 
+/// Taking state type `t` off: the link at its `by` end goes first, in the same order. The kernel
+/// refuses an end state in which an object keeps a link of a type it no longer carries
+/// (`reference.type_lost`). Unlinking needs `write` on the type, which the module's carriers hold.
+pub(crate) fn detach_ops(t: &str, id: &str) -> Vec<Value> {
+    let mut ops = vec![];
+    if let Some(end) = by_end(t) {
+        ops.push(json!({ "op": "unlink", "id": id, "end": end }));
+    }
+    ops.push(json!({ "op": "detach", "id": id, "type": t }));
+    ops
+}
+
 /// The end at a project that names who attached state type `t`.
 pub(crate) fn by_end(t: &str) -> Option<&'static str> {
     match t {
@@ -216,7 +235,10 @@ pub(crate) fn by_end(t: &str) -> Option<&'static str> {
 /// After a state type was attached (hook `settleAccess`, phase `after`): its `by` names the account
 /// that attached it, linked by the module's account. A change the module's carriers wrote names
 /// nobody: their operations and hooks act on someone's behalf, and the clerk never attaches.
-/// A `by` linked already stays.
+/// A `by` linked already stays. An account the module's account does not read (an invited agent's,
+/// in the park room of `base`) is not linked: linking a lookup end needs read on its target, so the
+/// kernel would refuse the link and with it the agent's whole order; the version of the project
+/// names its author all the same.
 pub(crate) fn settle_by(host: &dyn Host, sys: &dyn Host, t: &str, id: &str) -> Result<(), String> {
     let Some(end) = by_end(t) else {
         return Ok(());
@@ -229,6 +251,9 @@ pub(crate) fn settle_by(host: &dyn Host, sys: &dyn Host, t: &str, id: &str) -> R
         return Ok(());
     };
     if !carries(&p, t) || !all_ends(sys, id, end)?.is_empty() {
+        return Ok(());
+    }
+    if get_live(sys, &writer)?.is_none() {
         return Ok(());
     }
     sys.order(
@@ -290,9 +315,11 @@ pub fn hold_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// `resumeProject`: `project`, optional `expectVersions`. Takes `OnHold` off (and a deprecated
-/// `status` `on_hold`) as the caller; on an archived project, whose block stops its manager, as the
-/// module's carrier `projects:clerk` after checking the caller. A project not on hold stays as it
-/// is.
+/// `status` `on_hold`) as the module's carrier `projects:clerk`, after checking that the caller may
+/// (its right to take `OnHold` off, or on an archived project, whose block stops its manager, that
+/// it manages the project or administers projects). The clerk unlinks `heldBy` in the same order:
+/// that needs `write` on `OnHold`, which no profile of people holds. A project not on hold stays as
+/// it is.
 pub fn resume_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let (id, p) = begin(host, params)?;
     let mut st = states(&p);
@@ -301,27 +328,26 @@ pub fn resume_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     }
     if !st.contains(ON_HOLD) {
         expected(params, &[])?;
+        // nothing to take off, but only for whoever could: a participant is not told otherwise
+        clerk_for(host, &id, "resumes", ON_HOLD)?;
         return Ok(answer(&id, &st, false));
     }
     let mut ops = vec![];
     if carries(&p, ON_HOLD) {
-        ops.push(json!({ "op": "detach", "id": id, "type": ON_HOLD }));
+        ops.extend(detach_ops(ON_HOLD, &id));
     }
     if attr_str(&p, PROJECT, "status") == Some("on_hold") {
         ops.push(json!({ "op": "update", "id": id, "types": { PROJECT: { "status": null } } }));
     }
-    if st.contains(ARCHIVED) {
-        let clerk = clerk_for(host, &id, "resumes")?;
-        apply(clerk.as_ref(), params, &id, ops)?;
-    } else {
-        apply(host, params, &id, ops)?;
-    }
+    let clerk = clerk_for(host, &id, "resumes", ON_HOLD)?;
+    apply(clerk.as_ref(), params, &id, ops)?;
     st.remove(ON_HOLD);
     Ok(answer(&id, &st, true))
 }
 
-/// `cancelProject`: `project`, optional `reason`, `expectVersions`. Attaches `Cancelled` and ends a
-/// hold, as the caller; refused for an archived project. Nothing takes `Cancelled` off again: work
+/// `cancelProject`: `project`, optional `reason`, `expectVersions`. Attaches `Cancelled` as the
+/// caller; a hold ends first, taken off by the clerk as in `resumeProject` (`heldBy` unlinked in
+/// the same order); refused for an archived project. Nothing takes `Cancelled` off again: work
 /// goes on in a copy. A cancelled project stays as it is.
 pub fn cancel_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let why = reason(params)?;
@@ -340,15 +366,22 @@ pub fn cancel_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         return Ok(answer(&id, &st, false));
     }
     // the hold ends first: `guardState` refuses `Cancelled` on a project on hold
-    let mut ops = vec![];
+    let mut hold = vec![];
     if carries(&p, ON_HOLD) {
-        ops.push(json!({ "op": "detach", "id": id, "type": ON_HOLD }));
+        hold.extend(detach_ops(ON_HOLD, &id));
     }
     if attr_str(&p, PROJECT, "status") == Some("on_hold") {
-        ops.push(json!({ "op": "update", "id": id, "types": { PROJECT: { "status": null } } }));
+        hold.push(json!({ "op": "update", "id": id, "types": { PROJECT: { "status": null } } }));
     }
-    ops.extend(attach_ops(CANCELLED, &id, &host.now(), why));
-    apply(host, params, &id, ops)?;
+    let cancel = attach_ops(CANCELLED, &id, &host.now(), why);
+    if hold.is_empty() {
+        apply(host, params, &id, cancel)?;
+    } else {
+        // the versions expected hold for the first order; the second follows from it
+        let clerk = clerk_for(host, &id, "cancels", ON_HOLD)?;
+        apply(clerk.as_ref(), params, &id, hold)?;
+        host.order(&Value::Array(cancel))?;
+    }
     st.remove(ON_HOLD);
     st.insert(CANCELLED);
     Ok(answer(&id, &st, true))
@@ -394,17 +427,19 @@ pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     let mut st = states(&p);
     if !st.contains(ARCHIVED) {
         expected(params, &[])?;
+        // as `resumeProject`: nothing to take off, answered only to whoever could
+        clerk_for(host, &id, "reopens", ARCHIVED)?;
         let mut out = answer(&id, &st, false);
         out["reopened"] = json!(false);
         return Ok(out);
     }
     refuse_closed(&id, &p)?;
-    let clerk = clerk_for(host, &id, "reopens")?;
+    let clerk = clerk_for(host, &id, "reopens", ARCHIVED)?;
     // the clerk reads every part, also a removal the caller may not see
     let p = clerk.get(&id)?;
     let mut ops = vec![];
     if carries(&p, ARCHIVED) {
-        ops.push(json!({ "op": "detach", "id": id, "type": ARCHIVED }));
+        ops.extend(detach_ops(ARCHIVED, &id));
     }
     let legacy = attr_str(&p, PROJECT, "status") == Some("archived");
     if legacy || attr(&p, PROJECT, "removal").is_some() {
@@ -604,14 +639,20 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     let sys = host.system()?;
     let writer = host.me();
+    // a closed project is frozen: the kernel refuses the change; the answer says why, but only to
+    // a writer who reads the project (read with the writer's own handle): to anyone else it would
+    // tell whether the ID names a closed project, so the rights check below answers them
+    if let Some(p) = get_live(host, id)? {
+        refuse_closed(id, &p)?;
+    }
     // the module's carriers: `system`, and `clerk` in the operations that checked the caller
     // first (taking a state type off an archived project); the clerk holds no right on NeedsRepair
     if writer != sys.me() && writer != host.clerk()?.me() {
-        let allowed = if t == NEEDS_REPAIR {
-            access::administers(sys.as_ref(), &writer, id)?
-        } else {
-            access::manager_or_admin(sys.as_ref(), &writer, id)?
-        };
+        let art = format!("{}@{t}", if on == "create" { "create" } else { "delete" });
+        // NeedsRepair: an administrator of projects, or whoever keeps the catalog of roles (the
+        // tenant administrator through base:admin), who may take a project out of the queue
+        let allowed = (t == NEEDS_REPAIR && super::repair::keeps_roles(host, sys.as_ref())?)
+            || access::role_or_right(sys.as_ref(), host, id, &art, t == NEEDS_REPAIR)?;
         if !allowed {
             let who = if t == NEEDS_REPAIR {
                 "an administrator of projects"
@@ -723,7 +764,15 @@ fn guard_status(host: &dyn Host, params: &Value, on: &str) -> Result<Value, Stri
             "go on in a copy of the project",
         )),
         Some("archived" | "on_hold")
-            if !carrier && !clerk && !access::manager_or_admin(sys.as_ref(), &writer, id)? =>
+            if !carrier
+                && !clerk
+                && !access::role_or_right(
+                    sys.as_ref(),
+                    host,
+                    id,
+                    &format!("write@{PROJECT}"),
+                    false,
+                )? =>
         {
             Err(error(
                 "projects.not_permitted",

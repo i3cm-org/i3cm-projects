@@ -49,7 +49,7 @@ pub use parties::{
 };
 pub use remove::{READ_BUDGET, remove_step};
 pub use repair::{
-    ATTEMPT_WINDOW_SECS, BUDGET, FAILURE_LIMIT, repair_access, repair_queue, retry_repair,
+    ATTEMPT_MINUTE_SECS, BUDGET, FAILURE_LIMIT, repair_access, repair_queue, retry_repair,
     upgrade_access,
 };
 use state::archived;
@@ -407,7 +407,12 @@ fn ids_param(params: &Value, key: &str) -> Result<Vec<String>, String> {
 
 /// Refuse unless the caller may do `art` on `id`.
 fn require(host: &dyn Host, id: &str, art: &str, hint: &str) -> Result<(), String> {
-    if host.may(id, art)? {
+    let art = if art == "write" {
+        write_art(host, id)?
+    } else {
+        art.to_string()
+    };
+    if host.may(id, &art)? {
         return Ok(());
     }
     Err(error(
@@ -416,6 +421,19 @@ fn require(host: &dyn Host, id: &str, art: &str, hint: &str) -> Result<(), Strin
         json!({ "id": id, "art": art }),
         hint,
     ))
+}
+
+/// The right to write a project's or a step's own data: `write@projects:Project` (or `Step`).
+/// A plain `write` asks for each explicit type the object carries, and nobody but the module's
+/// accounts writes the state types (`OnHold`, `Archived`), so it would refuse the manager of a
+/// project on hold.
+fn write_art(host: &dyn Host, id: &str) -> Result<String, String> {
+    let view = get_live(host, id)?;
+    Ok(match view {
+        Some(v) if carries(&v, PROJECT) => format!("write@{PROJECT}"),
+        Some(v) if carries(&v, STEP) => format!("write@{STEP}"),
+        _ => "write".to_string(),
+    })
 }
 
 /// The optional `expectVersions` of an operation, limited to the objects the operation writes
@@ -667,16 +685,19 @@ fn check_step(sys: &dyn Host, id: &str) -> Result<(), String> {
 const MAX_NEW_MEMBERS: usize = 10;
 
 /// `createProject`: `name`, optional `projectManager` (one ID), `projectMembers` (one ID or a list
-/// of at most 10) and `leadMayHandOver` (a boolean). Everything is written as the caller, with the
-/// caller's rights: the project in `projects` (the profile `projects:planner`); the hook
-/// `settleAccess` builds its rooms, groups and assignments in the same order, moves it into its
-/// project room and makes the caller its manager (a default party). The caller, now the manager
-/// (rights a hook grants count in the same order), then writes a party for a `projectManager`
-/// other than itself and for each member (roles `projects:manager` and `projects:member`) in the
-/// project room; a manager named so replaces the default party. On the end state the caller must
-/// manage the project (the manager rule in `checkPlan`) and the parties must fit (`checkParties`);
-/// naming someone in a role with access is checked by `settleAccess` as for any direct write.
-/// Returns `{project, room}`; `room` is the project room, or null for a caller who may not read it.
+/// of at most 10) and `leadMayHandOver` (a boolean). The project is written as the caller, with the
+/// caller's rights, in `projects` (the profile `projects:planner`); the hook `settleAccess` builds
+/// its rooms, groups and assignments in the same order, moves it into its project room and makes
+/// the caller its manager (a default party). The rights of a call are fixed when it starts: the
+/// manager's group the hook gave the caller acts only from the caller's next call. So the module's
+/// account writes the parties for a `projectManager` other than the caller and for each member
+/// (roles `projects:manager` and `projects:member`) in the project room, for the caller who has
+/// just become the manager of the project it created; a manager named so replaces the default
+/// party. The kernel refuses the grants this makes for an invited agent (`grant.reserved`), as it
+/// refuses those of the hooks. The operation reads first, as the module's account, that the
+/// caller manages the new project (`projects.not_permitted` otherwise). On the end state the parties must fit (`checkParties`) and the
+/// manager rule of `checkPlan` holds. Returns `{project, room}`, the room read as the module's
+/// account.
 pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let name =
         param_str(params, "name").ok_or_else(|| bad_params("name", "give the project a name"))?;
@@ -757,9 +778,21 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
                 json!({ "op": "link", "reference": "projects:Party.who", "from": x, "to": who }),
             );
         }
-        host.order(&Value::Array(ops))?;
+        // the caller manages the project it has just created, through a group its rights of this
+        // call do not hold yet: the module's account writes the parties, once it has read that
+        // the caller is the manager (the default party settleAccess gave it)
+        let sys = host.system()?;
+        if !access::manages(sys.as_ref(), &host.me(), &project)? {
+            return Err(error(
+                "projects.not_permitted",
+                "only the manager of the new project names its parties",
+                json!({ "project": project }),
+                "create the project first, then add the parties as its manager",
+            ));
+        }
+        sys.order(&Value::Array(ops))?;
     }
-    let room = get_live(host, &project)?.and_then(|v| one_ref(&v, "room"));
+    let room = get_live(host.system()?.as_ref(), &project)?.and_then(|v| one_ref(&v, "room"));
     Ok(json!({ "project": project, "room": room }))
 }
 
@@ -955,6 +988,12 @@ pub fn move_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             return Err(moving_archived(id));
         }
     }
+    // the state before the plan: a cancelled project answers so before the step's dependencies
+    for (id, p) in [(old_id.as_str(), &old_project), (new_id, &new_project)] {
+        if state::states(p).contains(CANCELLED) {
+            return Err(plan_kept(id));
+        }
+    }
     if !host.ends(step_id, "predecessorLinks", 0, 1)?.is_empty()
         || !host.ends(step_id, "successorLinks", 0, 1)?.is_empty()
     {
@@ -983,6 +1022,28 @@ pub fn move_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// Nothing moves into or out of an archived project: `moveStep` and `guardPlan` refuse it.
+/// A cancelled project keeps its plan: no step comes or goes through `stepProject`, no dependency
+/// changes (`projects.state_conflict`), for anyone but the module's account. A project on hold
+/// keeps its plan open: the hold stops the work, not the planning.
+fn refuse_cancelled_plan(host: &dyn Host, sys: &dyn Host, project: &str) -> Result<(), String> {
+    if host.me() == sys.me() {
+        return Ok(());
+    }
+    if get_live(sys, project)?.is_some_and(|p| state::states(&p).contains(CANCELLED)) {
+        return Err(plan_kept(project));
+    }
+    Ok(())
+}
+
+fn plan_kept(project: &str) -> String {
+    error(
+        "projects.state_conflict",
+        "a cancelled project keeps its plan",
+        json!({ "id": project, "state": "cancelled" }),
+        "plan the work in a copy of the project",
+    )
+}
+
 fn moving_archived(project: &str) -> String {
     error(
         "projects.not_permitted",
@@ -1442,7 +1503,7 @@ fn caller_writes(
     description: &str,
     hint: &str,
 ) -> Result<(), String> {
-    if get_live(sys, project)?.is_none() || host.may(project, "write")? {
+    if get_live(sys, project)?.is_none() || host.may(project, &format!("write@{PROJECT}"))? {
         return Ok(());
     }
     Err(error("projects.not_permitted", description, params, hint))
@@ -1482,6 +1543,7 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 "the caller may not move the step to or from this project",
                 "moving a step to another project needs write on both projects; use moveStep",
             )?;
+            refuse_cancelled_plan(host, sys.as_ref(), project)?;
             // a step that has its rooms already moves: never into or out of an archived project,
             // also not for an administrator of projects (the block stops everyone taking part)
             if host.me() != sys.me()
@@ -1521,6 +1583,7 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     "the caller may not change the project's dependencies",
                     "ask the project's manager to change the dependency",
                 )?;
+                refuse_cancelled_plan(host, sys.as_ref(), &project)?;
             }
         }
         _ => {}
