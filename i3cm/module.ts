@@ -13,7 +13,7 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * lies below `projects/archive` and carries a block on writing for everyone taking part. An
  * archived project can be closed: frozen for good with its parts, through closeProject only.
  */
-export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.6.0", minKernel: "0.13.0" };
+export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.6.1", minKernel: "0.13.0" };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
 
 /*

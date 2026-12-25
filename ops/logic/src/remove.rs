@@ -1092,6 +1092,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 complete = false;
                 break;
             }
+            ops.extend(super::repair::task_off(&sys, d)?);
             ops.push(json!({ "op": "delete", "id": d }));
             written.push(d.clone());
             removed += 1;
@@ -1136,6 +1137,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             tail.push(json!({ "op": "delete", "id": lead }));
             gone.insert(lead);
         }
+        tail.extend(super::repair::task_off(&sys, id)?);
         tail.push(json!({ "op": "delete", "id": id }));
         written.push(id.to_string());
         ops.extend(tail);

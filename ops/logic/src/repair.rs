@@ -430,7 +430,10 @@ impl<'a> Rec<'a> {
     }
 
     /// Whether the call is past its limits: `TIME_LIMIT` once it wrote or when it only counts
-    /// (units that only read move the position on), `HARD_LIMIT` in any case, or `READ_MAX`.
+    /// (units that only read move the position on), `HARD_LIMIT` in any case, or `READ_MAX`. The
+    /// reads that pick up where an earlier call stopped (the project's context: its rooms and
+    /// groups) count toward `READ_MAX` as well, so a call resumed late in a project still ends in
+    /// time.
     fn past_limits(&self) -> bool {
         (self.time_up() && (self.wrote || self.dry || self.hard_up())) || self.reads >= READ_MAX
     }
@@ -961,7 +964,9 @@ fn ensure_membership(rec: &mut Rec, group: &str, member: &str, room: &str) -> Re
         Ok(found) if !found.is_empty() => return Ok(()),
         Ok(_) => {}
         // not an account or a group (a party may name anything): it holds no membership, and
-        // the parties' check refuses a role with access filled so
+        // the parties' check refuses a role with access filled so. The group's side is always one
+        // of the project's groups, which has `memberships`, so the unknown end is the member's
+        // `groupMemberships`
         Err(e) if is_error(&e, "reference.unknown_end") => return Ok(()),
         Err(e) => return Err(e),
     }
@@ -1470,6 +1475,10 @@ fn reconcile_project(
             Pos::Core => {
                 // the form of an earlier build first, each step a unit that finds what is done
                 if !convert(rec, id)? {
+                    // only a unit after the first is ever cut, and a second unit of the
+                    // conversion follows only one that wrote: so the call wrote, and the next
+                    // call finds the conversion further on
+                    debug_assert!(rec.wrote, "the conversion was cut before it wrote");
                     return Ok(Some(pos));
                 }
                 let mut out = None;
@@ -2385,6 +2394,18 @@ pub(crate) fn finding_detach_ops(view: &Value, id: &str) -> Vec<Value> {
     }
     ops.push(json!({ "op": "detach", "id": id, "type": TASK }));
     ops
+}
+
+/// The operations, before deleting `id` in the same order, that take a task someone attached to
+/// it off first: the kernel asks `delete` on every type of an object it deletes, and `tasks` (from
+/// 0.8) gives a task its marker `tasks:Open` and the record `tasks:Escalation`, on which the
+/// module's accounts hold no right. Taken off with `tasks:Task`, they go with it (the account of
+/// `tasks` detaches them in the same order). Nothing for an object without a task.
+pub(crate) fn task_off(sys: &dyn Host, id: &str) -> Result<Vec<Value>, String> {
+    Ok(match get_live(sys, id)? {
+        Some(v) if carries(&v, TASK) => finding_detach_ops(&v, id),
+        _ => vec![],
+    })
 }
 
 /// The operations that take the point `key` out of the project's finding; the finding goes when

@@ -185,6 +185,24 @@ fn clerk_for<'h>(
     Ok(clerk)
 }
 
+/// The check of `resumeProject` and `reopenProject` with nothing to take off: as `clerk_for`, the
+/// project's manager or an administrator of projects, read as the clerk. For an invited agent,
+/// whose account the module cannot read, `may` with `write` on the project: the right to take off
+/// a state type the project does not carry would not say whose agent it is, so a manager's or an
+/// administrator's agent answers as its person does.
+fn may_change(host: &dyn Host, id: &str, what: &str) -> Result<(), String> {
+    let clerk = host.clerk()?;
+    if !access::role_or_right(clerk.as_ref(), host, id, &format!("write@{PROJECT}"), false)? {
+        return Err(error(
+            "projects.not_permitted",
+            &format!("only the project's manager or an administrator of projects {what} it"),
+            json!({ "id": id, "art": what }),
+            "ask the project's manager or an administrator of projects",
+        ));
+    }
+    Ok(())
+}
+
 /// The optional `reason` as text.
 fn reason(params: &Value) -> Result<Option<String>, String> {
     match params.get("reason") {
@@ -329,7 +347,7 @@ pub fn resume_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     if !st.contains(ON_HOLD) {
         expected(params, &[])?;
         // nothing to take off, but only for whoever could: a participant is not told otherwise
-        clerk_for(host, &id, "resumes", ON_HOLD)?;
+        may_change(host, &id, "resumes")?;
         return Ok(answer(&id, &st, false));
     }
     let mut ops = vec![];
@@ -428,7 +446,7 @@ pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     if !st.contains(ARCHIVED) {
         expected(params, &[])?;
         // as `resumeProject`: nothing to take off, answered only to whoever could
-        clerk_for(host, &id, "reopens", ARCHIVED)?;
+        may_change(host, &id, "reopens")?;
         let mut out = answer(&id, &st, false);
         out["reopened"] = json!(false);
         return Ok(out);
@@ -649,10 +667,14 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // first (taking a state type off an archived project); the clerk holds no right on NeedsRepair
     if writer != sys.me() && writer != host.clerk()?.me() {
         let art = format!("{}@{t}", if on == "create" { "create" } else { "delete" });
-        // NeedsRepair: an administrator of projects, or whoever keeps the catalog of roles (the
-        // tenant administrator through base:admin), who may take a project out of the queue
-        let allowed = (t == NEEDS_REPAIR && super::repair::keeps_roles(host, sys.as_ref())?)
-            || access::role_or_right(sys.as_ref(), host, id, &art, t == NEEDS_REPAIR)?;
+        // NeedsRepair: an administrator of projects; besides, whoever keeps the catalog of roles
+        // (the tenant administrator through base:admin) may take it off, so take a project out of
+        // the queue, but not attach it. The rights of people are asked first: the common case
+        // reads no module room
+        let allowed = access::role_or_right(sys.as_ref(), host, id, &art, t == NEEDS_REPAIR)?
+            || (t == NEEDS_REPAIR
+                && on == "delete"
+                && super::repair::keeps_roles(host, sys.as_ref())?);
         if !allowed {
             let who = if t == NEEDS_REPAIR {
                 "an administrator of projects"
@@ -665,6 +687,27 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 json!({ "id": id, "art": if on == "create" { "attach" } else { "detach" }, "type": t }),
                 &format!("ask {who}"),
             ));
+        }
+        // the kernel brings back the values of a type attached before: a NeedsRepair attached by
+        // hand names every attribute, so that no count or position of an earlier queue returns
+        if t == NEEDS_REPAIR && on == "create" {
+            // the kernel passes an attach as `{op: "attach", id, types: {T: values}}`
+            let values = &params["op"]["types"][NEEDS_REPAIR];
+            let fresh = super::repair::fresh_needs_repair("");
+            let missing: Vec<&String> = fresh
+                .as_object()
+                .into_iter()
+                .flat_map(|o| o.keys())
+                .filter(|k| values.get(k.as_str()).is_none())
+                .collect();
+            if !missing.is_empty() {
+                return Err(error(
+                    "projects.needs_repair_incomplete",
+                    "NeedsRepair is attached with every attribute named",
+                    json!({ "id": id, "missing": missing }),
+                    "name repairReason and give failures, lastError, attemptAt, position and findingState as null",
+                ));
+            }
         }
     }
     if on == "create" {

@@ -568,6 +568,7 @@ pub(crate) fn replace_default(
         if let Some(w) = who {
             ops.push(json!({ "op": "unlink", "id": id, "end": "who", "target": w }));
         }
+        ops.extend(super::repair::task_off(sys, &id)?);
         ops.push(json!({ "op": "delete", "id": id }));
         sys.order(&Value::Array(ops))?;
     }

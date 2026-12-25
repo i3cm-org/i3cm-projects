@@ -864,8 +864,10 @@ pub(crate) fn carriers_of(sys: &dyn Host, account: &str) -> Result<Vec<String>, 
                     return Err(error(
                         "projects.too_many_groups",
                         "the account belongs to more groups than the module looks through",
-                        json!({ "max": MAX_GROUPS }),
-                        "ask the tenant administrator to simplify the groups",
+                        json!({ "max": MAX_GROUPS, "account": account }),
+                        &format!(
+                            "ask the tenant administrator to simplify the groups that account {account} belongs to"
+                        ),
                     ));
                 }
                 seen.push(g.clone());
@@ -925,7 +927,9 @@ pub(crate) fn member_of(sys: &dyn Host, account: &str, holder: &str) -> Result<b
                     "projects.too_many_groups",
                     "the group holds more groups than the module looks through",
                     json!({ "max": MAX_GROUPS, "group": holder }),
-                    "ask the tenant administrator to simplify the groups",
+                    &format!(
+                        "ask the tenant administrator to simplify the group {holder}: fewer groups nested in it"
+                    ),
                 ));
             }
             seen.insert(m.clone());

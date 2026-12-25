@@ -185,6 +185,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.too_many_steps"
         | "projects.foreign_room"
         | "projects.too_many_groups"
+        | "projects.needs_repair_incomplete"
         | "projects.party_needs_account" => 422,
         _ => 400,
     }

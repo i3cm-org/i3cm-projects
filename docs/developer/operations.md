@@ -104,6 +104,18 @@ A step that already has its rooms is no longer linked to another project by a pl
 kernel wants `place` in the new project room for it, which only the clerk holds
 ([hooks.md](hooks.md#who-may-appoint)).
 
+**Tasks on what the module deletes.** Anyone who may create `tasks:Task` in a project room may
+attach a task to a step, a dependency, a folder or a party there. The kernel asks `delete` on every
+type of an object it deletes, and `tasks` from 0.8 gives a task its marker `tasks:Open` and the
+record `tasks:Escalation`, on which the module's accounts hold no right (a profile cannot name
+them while `tasks` 0.7 is installed: the kernel refuses a right on an unknown type). So wherever
+the module deletes such an object (`removeStep` for the step and its dependencies, `removeFolder`
+for the folder and its parties, the default party of the manager), the same order first takes the
+task off: every end of `tasks:Task` unlinked, a `tasks:Deadline` and `tasks:Task` detached; the
+account of `tasks` takes the marker and the record off with it. The same holds for the finding,
+which `settleFinding` takes off the project. The module does not look for a task on the groups,
+memberships, assignments and rooms it deletes; the project is never deleted.
+
 **Agents.** No operation asks whether the caller is a person
 ([decision 0023](../decisions/0023-profile-rights-instead-of-human-only-operations.md)): each asks
 for a right of the caller's profiles, and whoever holds it runs the operation. An agent a person
@@ -505,8 +517,10 @@ writes nothing and answers `changed: false`. `expectVersions` may name the proje
 A manager may attach and take off the state types directly as well, by the same orders; the hook
 `guardState` applies the same rules ([hooks.md](hooks.md#project-state)). A call with nothing to
 change answers `changed: false` before any check, also to a caller who only reads the project;
-`resumeProject` and `reopenProject` first ask, as when they change something, whether the caller
-manages the project or administers projects, and refuse anyone else (`projects.not_permitted`).
+`resumeProject` and `reopenProject` first ask whether the caller manages the project or
+administers projects, and refuse anyone else (`projects.not_permitted`); for an invited agent,
+whose account the module does not read, `may` with `write` on the project answers, so an agent
+answers as its person does.
 
 A project of an earlier build may hold its state in the deprecated `status` (`on_hold`,
 `cancelled`, `archived`). It counts as the state type of that name; `resumeProject`, `cancelProject`

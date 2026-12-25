@@ -687,6 +687,31 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   P → `projects.state_conflict`; changing the step's dates by plain order → as the kernel's rights
   on the step allow.
 
+### Parties and state (0.6.1)
+
+- C120. The only manager party leaves P. `owner` unlinks it from P (`partyProject`) while it names
+  `owner` → `projects.party_filled`. Unlinking `who` first and then `partyProject`, in one order →
+  `projects.manager_count` (P would have no manager); nothing written.
+- C121. The only filled party of a role with minimum 1 (`tadmin` adds such a role to the catalog,
+  `owner` fills one party of it in P): `owner` unlinks its `who` → `projects.role_minimum`; naming
+  the successor in the same order → works. A party does not move to another project: placing it
+  elsewhere is refused (record the error); a new party goes there instead.
+- C122. Nothing to take off. P is not on hold and not archived: `resumeProject` and
+  `reopenProject` by `owner` (its manager), by `padmin` and by an agent `owner` invited answer
+  `changed: false`; by `mem` → `projects.not_permitted`; by `outsider` → `object.not_found`.
+  The invited agent is asked through `may` with `write` on the project, as the module does not
+  read its account; so an agent answers as its person does.
+- C123. NeedsRepair by hand. `padmin` attaches `NeedsRepair` to P with only `repairReason` →
+  `projects.needs_repair_incomplete` (`missing` lists the other attributes); with every attribute
+  (the others `null`) → works. `tadmin` (holding `*` through `base:admin`, no `projects:admin`)
+  takes it off → works; `tadmin` attaching it → `projects.not_permitted`.
+
+- C124. Tasks on what the module deletes (with `tasks` 0.8, which marks open tasks with
+  `tasks:Open`): `owner` attaches an open task with an assignee to step S2, to a dependency of S2
+  and to a folder of P. `removeStep` S2 → `done: true`, step and dependency gone; `removeFolder`
+  → works; the finding of P3 with `tasks:Open` → `settleFinding` `removed: true`. With `tasks`
+  0.7 the same works (no marker).
+
 ### Repair queue (0.6.0)
 
 Setup: a tenant with the 0.5.0 package and stock: P5 with `status` `on_hold`, `projectManager`
