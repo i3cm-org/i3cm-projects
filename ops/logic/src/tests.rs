@@ -5133,7 +5133,7 @@ fn a_call_that_only_reads_is_cut_at_the_hard_limit_and_goes_on_from_its_position
     let setup = || {
         let f = Fake::new();
         let (p, _) = built(&f);
-        for i in 0..8 {
+        for i in 0..1 {
             op(
                 &f,
                 "addStep",
@@ -5147,10 +5147,10 @@ fn a_call_that_only_reads_is_cut_at_the_hard_limit_and_goes_on_from_its_position
     // the project fits: one call reads it all and is done
     let (f, p) = setup();
     let before = mark(&f);
-    assert_eq!(
-        repair(&f, json!({ "project": p })).unwrap()["done"],
-        json!(true)
-    );
+    let r0 = f.state.borrow().reads;
+    let out = repair(&f, json!({ "project": p })).unwrap();
+    let r1 = f.state.borrow().reads;
+    assert_eq!(out["done"], json!(true), "{out} calls {}", r1 - r0);
     assert_eq!(writes(&f, before), 0, "nothing to write");
     // past the time limit with nothing written, the units go on up to the hard limit, then the
     // call stops with a position, and the calls after it go on from there
@@ -5724,13 +5724,73 @@ fn a_project_of_0_5_0_with_160_members_converts_in_runs_far_below_the_time_limit
             break;
         }
         assert!(out[0].is_ok(), "run {runs}: {:?}", out[0]);
+        let o = out[0].as_ref().unwrap();
+        if o["phase"] == "section" {
+            // a section always names where it stands, `core` while the conversion runs
+            assert!(o["position"].is_string(), "run {runs}: {o}");
+        }
     }
     let max = per_run.iter().max().copied().unwrap_or(0);
     eprintln!("runs {runs}, calls per run max {max}, all {per_run:?}");
     assert!(f.refs(&p, "projectMembers").is_empty(), "converted");
     assert_eq!(f.refs(&p, "parties").len(), 161, "manager and 160 members");
     assert!(max <= RUN_CALLS_MAX, "a run made {max} calls");
-    assert!(runs <= 20, "{runs} runs, some minutes");
+    assert!(runs <= 45, "{runs} runs, some minutes");
+}
+
+/// The kernel's calls of `checkParties` for one order of the conversion: the project linked to
+/// new parties and unlinked at its deprecated end (both ends of a link are noted), and the parties
+/// created. Returns the reads they made.
+fn conversion_checks(f: &Fake, p: &str, parties: &[String]) -> usize {
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    let before = f.state.borrow().reads;
+    dispatch(
+        sys.as_ref(),
+        "checkParties",
+        &tx(PROJECT, p, &["link", "unlink", "part"]),
+    )
+    .unwrap();
+    let changed: Vec<Value> = parties
+        .iter()
+        .map(|x| json!({ "id": x, "kinds": ["create", "link"], "deleted": false, "by": CARRIER }))
+        .collect();
+    dispatch(
+        sys.as_ref(),
+        "checkParties",
+        &json!({ "phase": "transaction", "type": PARTY, "changed": changed, "page": 0, "pages": 1 }),
+    )
+    .unwrap();
+    f.state.borrow().reads - before
+}
+
+#[test]
+fn the_parties_check_of_a_conversion_order_costs_the_same_in_a_large_project() {
+    let run = |members: usize| {
+        let f = Fake::new();
+        let (p, _) = built_legacy(&f);
+        for i in 0..members {
+            let a = format!("acc{i:03}");
+            f.put(&a, obj("base:PersonAccount", "room-root", json!({})));
+            f.link("projects:Project.projectMembers", &p, &a);
+        }
+        let params =
+            json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+        dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+        for _ in 0..200 {
+            if drain_until(&f, |_| true).is_empty() {
+                break;
+            }
+        }
+        let parties = f.refs(&p, "parties");
+        assert_eq!(parties.len(), members + 2, "converted");
+        let last: Vec<String> = parties.iter().rev().take(3).cloned().collect();
+        conversion_checks(&f, &p, &last)
+    };
+    let (small, large) = (run(2), run(159));
+    eprintln!("checkParties of a conversion order: {small} reads with 4 parties, {large} with 161");
+    assert!(large <= small + 10, "{small} against {large}");
+    assert!(large <= 60, "{large} reads");
 }
 
 #[test]
@@ -5750,10 +5810,24 @@ fn a_converted_project_with_160_members_is_repaired_in_pages_also_with_the_time_
     let members = f.find(&p, "members").unwrap();
     assert_eq!(f.members(&members).len(), 160);
     f.admin();
-    for (time, hard) in [(None, None), (Some(0), Some(0)), (Some(50), Some(150))] {
+    let modes = [
+        (None, None, false),
+        (Some(0), Some(0), false),
+        (Some(50), Some(150), false),
+        (None, None, true),
+        (Some(0), Some(0), true),
+    ];
+    for (round, (time, hard, count)) in modes.into_iter().enumerate() {
+        // three memberships no party names: a page cut between two items still ends them
+        if !count {
+            for i in 0..3 {
+                person(&f, &format!("stray{round}{i}"));
+                f.member_of(&format!("stray{round}{i}"), &members);
+            }
+        }
         TIME_UP_AT.with(|c| c.set(time));
         HARD_UP_AT.with(|c| c.set(hard));
-        let mut params = json!({ "project": p });
+        let mut params = json!({ "project": p, "count": count });
         let (mut calls, mut max) = (0, 0);
         let done = loop {
             calls += 1;
@@ -5771,9 +5845,10 @@ fn a_converted_project_with_160_members_is_repaired_in_pages_also_with_the_time_
         };
         TIME_UP_AT.with(|c| c.set(None));
         HARD_UP_AT.with(|c| c.set(None));
-        eprintln!("time {time:?} hard {hard:?}: {calls} calls, at most {max} reads");
+        eprintln!("time {time:?} hard {hard:?} count {count}: {calls} calls, at most {max} reads");
         assert!(done, "{time:?}: done");
-        assert!(max <= 600, "{time:?}: {max} reads in one call");
+        // `READ_MAX` and what the unit begun before reads up to its next item
+        assert!(max <= 300, "{time:?} {count}: {max} reads in one call");
         assert_eq!(f.members(&members).len(), 160, "nothing lost");
     }
 }
@@ -7767,10 +7842,11 @@ fn a_direct_state_change_needs_the_manager_or_an_admin() {
         assert_eq!(error_id(&e), "projects.not_permitted", "{name}");
     }
     assert!(state_types(&f, &p).is_empty());
-    // with nothing to take off, they change nothing, for anyone who reads the project
+    // with nothing to take off, they are refused all the same: only who could take it off is
+    // told that nothing changes
     for name in ["resumeProject", "reopenProject"] {
-        let out = op(&f, name, json!({ "project": p })).unwrap();
-        assert_eq!(out["changed"], false, "{name}");
+        let e = op(&f, name, json!({ "project": p })).unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{name}");
     }
     // the manager may; taking it off directly the kernel refuses while `heldBy` names who held
     // it (`reference.type_lost`): resumeProject unlinks it in the same order, as the clerk

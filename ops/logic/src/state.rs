@@ -328,6 +328,8 @@ pub fn resume_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     }
     if !st.contains(ON_HOLD) {
         expected(params, &[])?;
+        // nothing to take off, but only for whoever could: a participant is not told otherwise
+        clerk_for(host, &id, "resumes", ON_HOLD)?;
         return Ok(answer(&id, &st, false));
     }
     let mut ops = vec![];
@@ -425,6 +427,8 @@ pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     let mut st = states(&p);
     if !st.contains(ARCHIVED) {
         expected(params, &[])?;
+        // as `resumeProject`: nothing to take off, answered only to whoever could
+        clerk_for(host, &id, "reopens", ARCHIVED)?;
         let mut out = answer(&id, &st, false);
         out["reopened"] = json!(false);
         return Ok(out);

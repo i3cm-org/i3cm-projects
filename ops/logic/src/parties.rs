@@ -919,9 +919,13 @@ pub fn check_parties(host: &dyn Host, params: &Value) -> Result<Value, String> {
         )
     })?;
     let kind = params["type"].as_str().unwrap_or("");
-    // each project with whether it is checked in full: a project created or linked, a folder
-    // changed. A change of parties (the parties themselves, or the project only as their whole,
-    // `part`) is checked for what it touches: the changed parties and the roles with a rule
+    // each project with whether it is checked in full: a project created, a folder changed. A
+    // change of parties (the parties themselves, or the project as their whole, `part`, or at one
+    // of its ends: the kernel notes both ends of a link, so a party linked to it links the project
+    // too) is checked for what it touches: the changed parties and the roles with a rule. The
+    // deprecated ends of the project count toward the manager role, which is always checked, and
+    // the member role, whose rules no one changes; the parties linked are checked by their own
+    // entries
     let mut projects: Vec<(String, bool)> = vec![];
     let mut changed: Vec<String> = vec![];
     for c in list {
@@ -949,7 +953,7 @@ pub fn check_parties(host: &dyn Host, params: &Value) -> Result<Value, String> {
             PARTY => false,
             PROJECT => c["kinds"]
                 .as_array()
-                .is_none_or(|k| k.iter().any(|x| x != "part")),
+                .is_none_or(|k| k.iter().any(|x| x == "create")),
             _ => true,
         };
         if let Some(p) = project {

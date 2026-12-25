@@ -68,7 +68,7 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
   (a removal begun, the deprecated `status`, `projectManager` and `projectMembers`), then
   reconciles it in full as `repairAccess` does, as far as the write budget goes. A project that
   does not fit goes on in later attempts from the position kept in `position`, one each minute
-  (a section marks the next attempt). A work run stops starting new work after 4 s, well below
+  (a section marks the next attempt). A work run stops starting new work after 3 s, well below
   the kernel's 10 s per call (`module.timeout`). Done, it takes
   `NeedsRepair` off. Each project therefore takes two minutes or more; a tenant with many projects
   is converted over hours, and the hooks of the new version handle both forms meanwhile. A project

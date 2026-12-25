@@ -778,17 +778,18 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   `POST /v1/modules/projects/ops/repairQueue` → `projects.not_permitted`, nothing written.
 - C114. Measure a large project: P9 with 160 or 300 `projectMembers` (as 0.5.0 left it) queued.
   Record the time of each work run and the number of runs until `done`. Expected: no run near the
-  kernel's 10 s (a work run starts no unit after 4 s or 600 reads; the stand-in counts at most
-  some 700 calls of the kernel per run for 160 members, the hooks included), no `module.timeout`
-  in the generator's runs and no `module.trap` in `checkParties`, the generator `active`
-  throughout, and P9 `done` in some fifteen work runs, one each minute; the last runs page
-  through the memberships (`position` `f:…` and `g:…`, never `null` with `section`). If a run still hits the 10 s, it is taken back and the next
+  kernel's 10 s, none above some 5 s (a work run starts no unit after 3 s or 250 reads; the
+  stand-in counts at most some 280 calls of the kernel per run for 160 members, the hooks
+  included), no `module.timeout` in the generator's runs and no `module.trap` in `checkParties`,
+  the generator `active` throughout, and P9 `done` in some forty work runs, one each minute;
+  `position` is `core` while the conversion runs, and the last runs page through the memberships
+  (`f:…` and `g:…`; never `null` with `section`). If a run still hits the 10 s, it is taken back and the next
   attempts work in smaller pieces (one party per unit, a fifth of the budget): record it with the
   timings, so that the budget and the chunk can be set from them.
   And a pure reading run: `repairAccess` for a large project that fits
   already (P9 after `done`, or a project with 100 steps); record the time of each call and
-  whether it answers `done` in one call or stops with a `cursor` (a call that wrote nothing
-  starts no unit after 7 s).
+  whether it answers `done` in one call or stops with a `cursor` (a call that only counts starts
+  no unit after 3 s or 250 reads; expected: every call under some 5 s).
 - C114b. An account in many projects: `owner` creates projects with `createProject` naming the
   same account in `projectMembers` (and `owner` as manager) until there are 300, timing each
   call. Expected: the time stays flat (the stand-in counts some 65 calls of the kernel for each

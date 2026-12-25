@@ -39,18 +39,22 @@ pub const BUDGET: usize = 50;
 /// since an attempt takes a run of its own each minute, and a party costs few reads since its hooks
 /// settle only the account it names.
 pub const QUEUE_BUDGET: usize = 200;
-/// Time after which a call starts no further unit: the kernel ends module code after 10 s, the
-/// reads and the hooks of its writes included (`module.timeout`, which takes the call back and
-/// counts as a failed run of a schedule).
-pub const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+/// Time after which a call starts no further unit once it wrote (or counts only): the kernel ends
+/// module code after 10 s, the reads and the hooks of its writes included (`module.timeout`, which
+/// takes the call back and counts as a failed run of a schedule). A call aims at 5 s at most, half
+/// of that: a unit begun before runs on for a second or so.
+pub const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// Time after which a call starts no further unit even if it wrote nothing yet: a run of units
 /// that only read (a large project that fits) is cut there. Safe, since every such unit moves the
 /// position on, so the next call goes on after it.
-pub const HARD_LIMIT: std::time::Duration = std::time::Duration::from_secs(7);
+pub const HARD_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
 /// Reads after which a call starts no further unit, whatever the budget of writes says: a read is
-/// a tenth of a write in the budget, but takes the kernel some milliseconds, so a call that reads
-/// much is cut here before the clock does it (the units are pages, of some 100 reads at most).
-pub const READ_MAX: usize = 600;
+/// a tenth of a write in the budget, but takes the kernel 12 to 15 ms, so a call that reads much
+/// is cut here, at some 3 to 4 s, before the clock does it.
+pub const READ_MAX: usize = 250;
+/// The memberships one page of `Pos::Fill` or `Pos::Trim` looks at: each costs up to some seven
+/// reads, and a page is cut between two of them once the call is past its limits.
+const MEMBER_PAGE: u32 = 10;
 
 /// The reconciliation counts in tenths of a write: a write is 10, a read 1, a unit looked at 2
 /// (a project or step that needs nothing costs a fifth of a write besides its reads).
@@ -360,13 +364,20 @@ impl<'a> Rec<'a> {
         access::linking(self.sys, group, "memberships", member, "groupMemberships")
     }
 
-    /// A page of IDs at an end, from `offset`.
+    /// A page of `MEMBER_PAGE` IDs at an end, from `offset`.
     fn page(&mut self, id: &str, end: &str, offset: usize) -> Result<Vec<String>, String> {
         if dry_id(id) {
             return Ok(vec![]);
         }
         self.read()?;
-        self.sys.ends(id, end, offset as u32, COUNT_PAGE)
+        self.sys.ends(id, end, offset as u32, MEMBER_PAGE)
+    }
+
+    /// Whether a page of memberships stops before its next item, `done` items in: once the call
+    /// is past its limits, after the first item at the earliest (so that every call gets on).
+    /// Safe, since such a page returns where it stopped as its position.
+    fn cut_page(&self, done: usize) -> bool {
+        done > 0 && self.past_limits()
     }
 
     fn memberships(&mut self, group: &str) -> Result<Vec<(String, String)>, String> {
@@ -396,9 +407,7 @@ impl<'a> Rec<'a> {
         self.unit_wrote = false;
         // past `TIME_LIMIT` no further unit starts once the call wrote (so every call gets on),
         // past `HARD_LIMIT` or `READ_MAX` none at all; one begun runs to its end
-        let out = if !self.first
-            && ((self.time_up() && (self.wrote || self.hard_up())) || self.reads >= READ_MAX)
-        {
+        let out = if !self.first && self.past_limits() {
             Err(STOP.into())
         } else {
             self.spend(QUIET).and_then(|()| f(self))
@@ -418,6 +427,12 @@ impl<'a> Rec<'a> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether the call is past its limits: `TIME_LIMIT` once it wrote or when it only counts
+    /// (units that only read move the position on), `HARD_LIMIT` in any case, or `READ_MAX`.
+    fn past_limits(&self) -> bool {
+        (self.time_up() && (self.wrote || self.dry || self.hard_up())) || self.reads >= READ_MAX
     }
 
     /// Whether the call ran past `TIME_LIMIT`. The tests set the point in spent tenths instead.
@@ -961,7 +976,8 @@ fn ensure_membership(rec: &mut Rec, group: &str, member: &str, room: &str) -> Re
 const FILL_ENDS: [&str; 3] = ["parties", "projectMembers", "projectManager"];
 
 /// One page of `Pos::Fill`: whom the page names gets its membership in `members` or `manager`.
-/// Returns how many IDs the page held (0: the stage is done).
+/// Returns how many IDs the page held (0: the stage is done), or how many it went through before
+/// the call's limits cut it.
 fn fill_unit(
     rec: &mut Rec,
     ctx: &Ctx,
@@ -970,7 +986,10 @@ fn fill_unit(
     offset: usize,
 ) -> Result<usize, String> {
     let page = rec.page(id, FILL_ENDS[stage], offset)?;
-    for x in &page {
+    for (done, x) in page.iter().enumerate() {
+        if rec.cut_page(done) {
+            return Ok(done);
+        }
         let (group, who) = match stage {
             0 => {
                 let Some(v) = rec.view(x)? else {
@@ -1028,7 +1047,11 @@ fn trim_unit(
 ) -> Result<(usize, bool), String> {
     let page = rec.page(group, "memberships", offset)?;
     let mut kept = 0;
-    for m in &page {
+    for (done, m) in page.iter().enumerate() {
+        // cut between two memberships: the next page starts after those kept so far
+        if rec.cut_page(done) {
+            return Ok((kept, false));
+        }
         // a membership the module's account cannot read is not its to end: it stays
         let Some(v) = rec.view(m)? else {
             kept += 1;
@@ -1266,10 +1289,10 @@ enum Pos {
 }
 
 impl Pos {
-    fn encode(&self) -> Option<String> {
+    fn encode(&self) -> String {
         let opt = |o: &Option<String>| o.clone().unwrap_or_default();
-        Some(match self {
-            Pos::Core => return None,
+        match self {
+            Pos::Core => "core".into(),
             Pos::Fill(st, n) => format!("f:{st}|{n}"),
             Pos::Trim(g, n) => format!("g:{g}|{n}"),
             Pos::Attach(a) => format!("a:{}", opt(a)),
@@ -1277,7 +1300,7 @@ impl Pos {
             Pos::StepAttach(s, a) => format!("t:{s}|{}", opt(a)),
             Pos::Clean(n) => format!("c:{n}"),
             Pos::Count(h, k, at) => format!("k:{h}|{k}|{at}"),
-        })
+        }
     }
 
     fn decode(s: Option<&str>) -> Option<Pos> {
@@ -1285,6 +1308,9 @@ impl Pos {
             return Some(Pos::Core);
         };
         let some = |x: &str| (!x.is_empty()).then(|| x.to_string());
+        if s == "core" {
+            return Some(Pos::Core);
+        }
         let (tag, rest) = s.split_once(':')?;
         Some(match tag {
             "a" => Pos::Attach(some(rest)),
@@ -1428,7 +1454,7 @@ fn reconcile_project(
     let mut ctx: Option<Ctx> = None;
     let mut steps: Option<Vec<String>> = None;
     loop {
-        rec.at = pos.encode().unwrap_or_else(|| "core".into());
+        rec.at = pos.encode();
         rec.at_step = match &pos {
             Pos::StepAttach(s, _) => Some(s.clone()),
             _ => None,
@@ -2012,8 +2038,8 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     out.insert("done".into(), json!(next.is_none()));
     let cursor = match next {
         None => None,
-        Some(p) if left_out => Some(format!("!{}", p.encode().unwrap_or_default())),
-        Some(p) => p.encode(),
+        Some(p) if left_out => Some(format!("!{}", p.encode())),
+        Some(p) => Some(p.encode()),
     };
     out.insert("cursor".into(), json!(cursor));
     Ok(Value::Object(out))
@@ -2242,7 +2268,7 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
 // ---------- converting the form of an earlier build ----------
 
 /// Parties a unit of the conversion creates at most.
-const CONVERT_CHUNK: usize = 5;
+const CONVERT_CHUNK: usize = 3;
 /// What the hooks write for one party created (memberships of the role's group), as counted.
 const PARTY_HOOK_WRITES: usize = 3;
 /// What the hooks read for one party created and its deprecated link ended (some 40 calls of the

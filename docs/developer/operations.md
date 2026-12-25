@@ -504,7 +504,9 @@ writes nothing and answers `changed: false`. `expectVersions` may name the proje
 
 A manager may attach and take off the state types directly as well, by the same orders; the hook
 `guardState` applies the same rules ([hooks.md](hooks.md#project-state)). A call with nothing to
-change answers `changed: false` before any check, also to a caller who only reads the project.
+change answers `changed: false` before any check, also to a caller who only reads the project;
+`resumeProject` and `reopenProject` first ask, as when they change something, whether the caller
+manages the project or administers projects, and refuse anyone else (`projects.not_permitted`).
 
 A project of an earlier build may hold its state in the deprecated `status` (`on_hold`,
 `cancelled`, `archived`). It counts as the state type of that name; `resumeProject`, `cancelProject`

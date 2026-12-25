@@ -351,13 +351,18 @@ the manager role, only the deprecated `projectManager` counts, and it must name 
   (`projects.party_needs_account`, 422); called for changed parties, it asks this of those
   parties only (the others were checked when they changed).
 
-A project created or linked, or a folder changed, is checked in full, which reads every party of
-the project once. A change of parties (the parties themselves, or the project only as their whole,
-`part`) is checked for what it touches: the changed parties, and every party of the project in
+A project created, or a folder changed, is checked in full, which reads every party of the project
+once. A change of parties (the parties themselves, or the project as their whole, `part`, or
+linked or unlinked: the kernel notes both ends of a link, so a party linked to the project links
+the project too) is checked for what it touches: the changed parties, and every party of the project in
 the manager role, in a role with a minimum and in a role of cardinality one among the changed. These
 are found through the IDs both sides name (the project's `parties` and the role's `roleParties`),
 so neither the project's other parties nor the role's parties in other projects are read. A
-deleted party can break only the manager or a minimum rule, which this covers.
+deleted party can break only the manager or a minimum rule, which this covers. The deprecated
+ends `projectManager` and `projectMembers` count toward the manager role, which is always
+checked, and the member role, whose rules no one changes. So an order of the conversion (three
+parties created, the deprecated end unlinked) costs the check the same some 40 reads in a project
+with 160 parties as in one with four.
 
 The manager hands the project over with `handOverProject`
 ([operations.md](operations.md#overview)), or by the same plain order: link the next manager at
@@ -550,7 +555,7 @@ so the failed runs never come three in a row.
    their assignments and the two groups in `participants`) reads a bounded amount and has no
    position of its own; as long as the call wrote nothing, neither budget nor time stops it, so
    that every call gets past it. The memberships of `members` and `manager` follow in pages of
-   20 with positions of their own: first whom the parties and the deprecated ends name gets a
+   10 with positions of their own: first whom the parties and the deprecated ends name gets a
    membership (`f:`), then each membership is kept only if a party of the role or the deprecated
    end still names its member, and a second one of the same member ends (`g:`); one the module's
    account cannot read stays. A party naming something that is no account or group gets no
@@ -559,7 +564,9 @@ so the failed runs never come three in a row.
    `groupMemberships`), and a party naming an account through the project's `parties` and the
    account's `partyIn`, so neither a large project nor an account in many projects is read
    object by object. Done, it takes `NeedsRepair` off and the point `repair` out
-   of the finding (`phase: done`). Cut short by the budget, it writes the position to `position`,
+   of the finding (`phase: done`). Cut short by the budget, it writes the position to `position`
+   (`core` while the conversion or the core is not done: both find from what exists where they
+   stand),
    clears `failures` and `lastError` and marks the next attempt in `attemptAt` (`phase: section`),
    so that the run of the next minute goes on from there. After a failure (`failures` above 0) it
    works in smaller pieces, one party per unit and a fifth of the budget, so that a project slow
@@ -569,14 +576,18 @@ so the failed runs never come three in a row.
    the same for a schedule run and an operation; past that it ends the call with `module.timeout`,
    which takes the run back and counts toward the generator's rest. So a work run has a budget of
    its own (`QUEUE_BUDGET`, 200 writes; `repairAccess` keeps `BUDGET`, 50) and, once it wrote,
-   starts no further unit after 4 s (`TIME_LIMIT`, counted from the start of the run), whatever
-   is left of the budget; a call that wrote nothing yet starts none after 7 s (`HARD_LIMIT`):
-   units that only read move the position on, so the next call goes on after them. A read is a
-   tenth of a write in the budget but takes the kernel some milliseconds, so a call also starts
-   no unit after 600 reads (`READ_MAX`), with what the hooks read for each party a conversion
-   creates counted as 40. The time is
-   asked only at the start of a unit: a unit that reserved its
-   writes (a room and the placements it relies on) always runs to its end. A party's hooks settle
+   starts no further unit after 3 s (`TIME_LIMIT`, counted from the start of the run), whatever
+   is left of the budget; a call that wrote nothing yet, or one that only counts, starts none
+   after 4 s (`HARD_LIMIT`; counting, after 3 s): units that only read move the position on, so
+   the next call goes on after them. A read is a tenth of a write in the budget but takes the
+   kernel 12 to 15 ms on a test server, so a call also starts no unit after 250 reads
+   (`READ_MAX`, some 3 to 4 s), with what the hooks read for each party a conversion creates
+   counted as 40. A call aims at 5 s at most, half the kernel's limit. The limits are asked at
+   the start of a unit: a unit that reserved its writes (a room and the placements it relies on)
+   always runs to its end. A page of memberships is the exception: it is also cut between two
+   memberships once the call is past a limit, and goes on from there, so it never runs on for
+   long; the stand-in counts at most 250 reads per call for a project with 160 members, counting
+   or writing. A party's hooks settle
    only the account or group it names, through the IDs both sides name, and the conversion asks
    the same way whether a party names an account already; so a party costs the same (some 40
    reads with its hooks) in a project with 160 members as in one with three, and in a project
@@ -587,7 +598,7 @@ so the failed runs never come three in a row.
    (up to 500 groups, as before). A holder that is no group (a person's account) has no members;
    a miss reads the memberships of the groups passed through and their members, so its cost
    follows the size of those groups, not the number of projects the writer takes part in. Such a project of 0.5.0 converts in some
-   fifteen runs, one each minute. A known risk remains: in a project with folders, every change of a
+   forty runs, one each minute (three parties per unit). A known risk remains: in a project with folders, every change of a
    party still settles the folder rooms, which reads all parties of the project; a large project
    with folders costs more per party.
 3. A run two or more minutes after the mark counts the attempt as failed, since its run did not
@@ -628,7 +639,7 @@ continued; (2) the deprecated `status`: the state type of `on_hold`, `cancelled`
 attached (`OnHold` taken off for `Cancelled`; `OnHold` not attached beside `Cancelled` or
 `Archived`; a type the project carries already stays), then `status` cleared; (3)
 `projectManager` and (4) `projectMembers`: a party per account in the role `projects:manager`
-or `projects:member` where none names it, then the link ended, at most 5 parties per unit. The
+or `projects:member` where none names it, then the link ended, at most 3 parties per unit. The
 hooks of the new version treat both forms alike meanwhile. A closed project is not converted.
 Counting mode (`count: true`) leaves the conversion out.
 
