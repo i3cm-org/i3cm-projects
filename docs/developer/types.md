@@ -94,9 +94,9 @@ time and may leave the account out (the project's versions name it in any case).
 
 | Type | Attributes and references | Attached by | Taken off by |
 |---|---|---|---|
-| `projects:OnHold` | `heldSince` (date-time, required), `heldBy` (carrier, end `heldProjects`, optional), `holdReason` (Markdown, optional) | `holdProject`, or directly; only on a project that is neither cancelled nor archived | `resumeProject`, or directly |
+| `projects:OnHold` | `heldSince` (date-time, required), `heldBy` (carrier, end `heldProjects`, optional), `holdReason` (Markdown, optional) | `holdProject`, or directly; only on a project that is neither cancelled nor archived | `resumeProject` (directly only with `heldBy` unlinked in the same order, which needs `write` on the type: only the module's accounts) |
 | `projects:Cancelled` | `cancelledAt`, `cancelledBy` (end `cancelledProjects`), `cancelReason` | `cancelProject` (which ends a hold), or directly; not on an archived project, directly not on one on hold | nobody: work goes on in a copy |
-| `projects:Archived` | `archivedAt`, `archivedBy` (end `archivedProjects`), `archiveReason` | `archiveProject`, or directly | `reopenProject` (the block stops the manager's own `delete`) |
+| `projects:Archived` | `archivedAt`, `archivedBy` (end `archivedProjects`), `archiveReason` | `archiveProject`, or directly | `reopenProject` (the block stops the manager's own `delete`; `archivedBy` goes in the same order, as at `OnHold`) |
 | `projects:NeedsRepair` | `repairReason` (string, required), `failures` (integer), `lastError` (string); `@noFreeze` | an administrator of projects or the module's account | the same |
 
 `state()` is the progress of the steps, overlaid by the state types in this rank: on hold, then

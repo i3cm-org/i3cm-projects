@@ -407,7 +407,12 @@ fn ids_param(params: &Value, key: &str) -> Result<Vec<String>, String> {
 
 /// Refuse unless the caller may do `art` on `id`.
 fn require(host: &dyn Host, id: &str, art: &str, hint: &str) -> Result<(), String> {
-    if host.may(id, art)? {
+    let art = if art == "write" {
+        write_art(host, id)?
+    } else {
+        art.to_string()
+    };
+    if host.may(id, &art)? {
         return Ok(());
     }
     Err(error(
@@ -416,6 +421,19 @@ fn require(host: &dyn Host, id: &str, art: &str, hint: &str) -> Result<(), Strin
         json!({ "id": id, "art": art }),
         hint,
     ))
+}
+
+/// The right to write a project's or a step's own data: `write@projects:Project` (or `Step`).
+/// A plain `write` asks for each explicit type the object carries, and nobody but the module's
+/// accounts writes the state types (`OnHold`, `Archived`), so it would refuse the manager of a
+/// project on hold.
+fn write_art(host: &dyn Host, id: &str) -> Result<String, String> {
+    let view = get_live(host, id)?;
+    Ok(match view {
+        Some(v) if carries(&v, PROJECT) => format!("write@{PROJECT}"),
+        Some(v) if carries(&v, STEP) => format!("write@{STEP}"),
+        _ => "write".to_string(),
+    })
 }
 
 /// The optional `expectVersions` of an operation, limited to the objects the operation writes
@@ -1457,7 +1475,7 @@ fn caller_writes(
     description: &str,
     hint: &str,
 ) -> Result<(), String> {
-    if get_live(sys, project)?.is_none() || host.may(project, "write")? {
+    if get_live(sys, project)?.is_none() || host.may(project, &format!("write@{PROJECT}"))? {
         return Ok(());
     }
     Err(error("projects.not_permitted", description, params, hint))

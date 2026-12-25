@@ -127,7 +127,9 @@ export const profiles: ProfileDef[] = [
    * the caller, for the few things the kernel offers the caller no right or check for: placing a
    * document or task into a project's room "General" or a step room (fileItem) and a step into
    * the project room it moves to (moveStep), and taking Archived or OnHold off an archived
-   * project, whose block stops its manager (reopenProject, resumeProject), and freezing an
+   * project, whose block stops its manager (reopenProject, resumeProject), taking OnHold or
+   * Archived off for the state operations with the link at its `by` end, which needs `write` on
+   * the type (resumeProject, reopenProject, cancelProject), and freezing an
    * archived project (closeProject, after checking that the caller holds `freeze` on it; the hook
    * guardFreeze lets only the clerk freeze a project, so there is one way for everyone). It reads
    * everything in the module's rooms and every type in the root room, for the checks.
@@ -136,7 +138,7 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read"], types: ["*"], room: "projects" },
     { sign: "+", art: ["place"], types: ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline", "projects:Step"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived"], room: "projects" },
-    { sign: "+", art: ["write"], types: ["projects:Project"], room: "projects" },
+    { sign: "+", art: ["write"], types: ["projects:Project", "projects:OnHold", "projects:Archived"], room: "projects" },
     { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
 ];

@@ -2124,7 +2124,7 @@ fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
             let stronger = t == ON_HOLD && [CANCELLED, ARCHIVED].iter().any(|x| carries(&v, x));
             if !stronger {
                 if t == CANCELLED && carries(&v, ON_HOLD) {
-                    ops.push(json!({ "op": "detach", "id": id, "type": ON_HOLD }));
+                    ops.extend(state::detach_ops(ON_HOLD, id));
                 }
                 ops.extend(state::attach_ops(t, id, &now, None));
             }

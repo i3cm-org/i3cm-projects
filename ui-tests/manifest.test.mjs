@@ -140,7 +140,7 @@ test("the granting account acts in hooks and in six operations; no operation ask
     assert.equal(r.sign, "+", "clerk: plus rights only");
     assert.ok(!r.art.includes("grant") && !r.art.includes("*"), "clerk grants");
     assert.ok(!r.art.includes("create"), "clerk creates");
-    if (r.art.includes("write")) assert.deepEqual(r.types, ["projects:Project"], "clerk writes only projects");
+    if (r.art.includes("write")) assert.deepEqual(r.types, ["projects:Project", "projects:OnHold", "projects:Archived"], "clerk writes only projects, and holds and archives for their `by` link");
     if (r.art.includes("freeze")) assert.deepEqual(r.types, ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], "clerk freezes only projects");
     if (r.art.includes("delete")) assert.deepEqual(r.types, ["projects:OnHold", "projects:Archived"], "clerk takes off only holds and archives");
   }

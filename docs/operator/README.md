@@ -113,7 +113,10 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
 - **When the module answers `module.upgrade_pending` after an upgrade.** The kernel holds a module
   whose sync failed, for that tenant, until a later sync succeeds (the kernel's operator guide,
   "When a sync fails"). Read the server log for `module sync failed`: it names the tenant, the
-  error and its `params` (for example `rights.denied` with the `op` and `type`). Mend the cause
+  error and its `params` (for example `rights.denied` with the `op` and `type`; an
+  `integrity.violated` with `cardinality.violated` at `projects:Project.generalRoom` came from
+  0.6.0-alpha builds, which required that room of projects made before it; update to a later
+  build). Mend the cause
   (for an object out of reach: hang its room back below `projects`), then repeat the sync with
   `POST /v1/operator/modules/sync`, or restart the server; the upgrade runs again from the start
   and ends in the same state. Reads go on meanwhile.

@@ -876,12 +876,14 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
             "give the account or group that takes the project over",
         )
     })?;
-    get_kind(host, project, PROJECT, "project")?;
+    // a closed project first, for a caller who reads it: frozen, it refuses every right below
+    let view = get_kind(host, project, PROJECT, "project")?;
+    state::refuse_closed(project, &view)?;
     let expect = expected(params, &[project])?;
     if get_live(host, to)?.is_none() {
         return Err(bad_params("to", "name an account or group you can read"));
     }
-    if !host.may(project, "write")? {
+    if !host.may(project, &format!("write@{PROJECT}"))? {
         return Err(error(
             "projects.not_permitted",
             "only the project's manager or an administrator of projects hands it over",

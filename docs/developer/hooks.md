@@ -485,7 +485,12 @@ account does not reach, its room hung outside `projects`, is left out and listed
 with `projects.out_of_reach`. The module's roles it creates only where `may` allows it; the answer
 `roles` (`{created, missing, outside}`) names the keys still missing and those whose role lies
 outside `projects/roles`. `may` answers for rights only: an order refused for another reason (a
-lock held, a hook of another module) still takes the upgrade back. A project that carries `NeedsRepair` already keeps it; one the
+lock held, a hook of another module) still takes the upgrade back. So does an end state the
+kernel's integrity check refuses: attaching `NeedsRepair` changes the project's types, and the
+kernel then counts every end of the project with a minimum. A reference a later build adds is
+therefore never required (`!`): projects of 0.5.0 have no `generalRoom`, and a required one would
+refuse every project of the stock and hold the module. The module's rooms beyond the project room
+(`attachedRoom`, `generalRoom`) are optional; the repair makes them. A project that carries `NeedsRepair` already keeps it; one the
 queue gave up on (`failures` at the limit, or a `findingState`) goes back into the queue, its
 `failures`, `findingState` and `attemptAt` cleared and counted in `requeued`, since the new version
 may mend the cause.

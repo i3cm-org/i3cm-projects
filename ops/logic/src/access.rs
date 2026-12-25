@@ -833,6 +833,12 @@ pub fn guard_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// `MAX_GROUPS`), the account itself first.
 pub(crate) fn carriers_of(sys: &dyn Host, account: &str) -> Result<Vec<String>, String> {
     let mut seen = vec![account.to_string()];
+    // an account the module's carriers cannot read (an invited agent's lies in the park room of
+    // `base`): no group adds it (the kernel refuses that for a delegated account), and its
+    // assignments are not read here; the callers ask `may` for it instead (`role_or_right`)
+    if get_live(sys, account)?.is_none() {
+        return Ok(seen);
+    }
     let mut queue = VecDeque::from([account.to_string()]);
     while let Some(c) = queue.pop_front() {
         for m in all_ends(sys, &c, "groupMemberships")? {
@@ -892,6 +898,9 @@ pub(crate) fn holds_at(
 ) -> Result<bool, String> {
     let above = rooms_above(sys, room)?;
     for c in carriers {
+        if get_live(sys, c)?.is_none() {
+            continue;
+        }
         for a in all_ends(sys, c, "assignments")? {
             let Some(v) = get_live(sys, &a)? else {
                 continue;
@@ -918,6 +927,28 @@ pub(crate) fn manages(sys: &dyn Host, account: &str, project: &str) -> Result<bo
         named.iter().any(|m| carriers.contains(m))
             || holds(sys, &carriers, PROFILE_ADMIN, project)?,
     )
+}
+
+/// Whether the writer `host` may do `art` on the project as its role allows: the project's manager
+/// or an administrator of projects (`admin_only`: an administrator), read as `sys`. For an account
+/// the module's carriers cannot read, an invited agent's, the kernel's answer to `may` for the
+/// writer itself stands in: its copied assignments give the right of the same profiles.
+pub(crate) fn role_or_right(
+    sys: &dyn Host,
+    host: &dyn Host,
+    project: &str,
+    art: &str,
+    admin_only: bool,
+) -> Result<bool, String> {
+    let me = host.me();
+    if get_live(sys, &me)?.is_none() {
+        return host.may(project, art);
+    }
+    if admin_only {
+        administers(sys, &me, project)
+    } else {
+        manager_or_admin(sys, &me, project)
+    }
 }
 
 /// Whether `account` holds `projects:admin` so that it acts at the project.

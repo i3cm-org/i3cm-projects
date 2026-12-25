@@ -853,6 +853,9 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let (phase, expected_mark) = Phase::decode(params)?;
     let step = get_kind(host, id, STEP, "id")?;
     let project_id = one_ref(&step, "stepProject").ok_or("step has no project")?;
+    // a closed project first, for a caller who reads the step: frozen with the project, the step
+    // refuses every right below, which would answer `projects.not_permitted`
+    state::refuse_closed(&project_id, &step)?;
     // the right of the profiles projects:manager and projects:admin; the hook guardDelete refuses
     // deleting the step directly, so this operation is the way for whoever holds it. Write on the
     // project as well: the removal moves the step's content into the project's room "General"

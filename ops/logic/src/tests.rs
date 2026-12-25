@@ -302,6 +302,32 @@ fn kernel_error(id: &str, params: Value) -> String {
     json!({ "error_id": id, "params": params }).to_string()
 }
 
+/// The required references of `projects:Project` (`name!: Ref<…>` in the types), which the kernel
+/// counts at the end of an order that changed a project's types, the upgrade's included.
+fn required_project_ends() -> Vec<&'static str> {
+    let src = include_str!("../../../i3cm/types/projects.ts");
+    let start = src.find("export class Project {").expect("class Project");
+    let body = &src[start..];
+    let body = &body[..body.find("\n}").unwrap_or(body.len())];
+    body.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let (name, rest) = l.split_once("!:")?;
+            rest.trim_start()
+                .starts_with("Ref<")
+                .then(|| name.rsplit(' ').next().unwrap_or(name))
+        })
+        .collect()
+}
+
+#[test]
+fn a_project_requires_only_its_room_so_that_projects_of_earlier_builds_pass_the_upgrade() {
+    // a required end a new version adds breaks every project of an earlier build at its first
+    // change, the upgrade's NeedsRepair included: the module's rooms beyond the project room are
+    // optional, and the repair makes them
+    assert_eq!(required_project_ends(), vec!["room"]);
+}
+
 fn room_obj(parent: &str) -> Obj {
     Obj {
         room: parent.into(),
@@ -1008,6 +1034,13 @@ impl Handle<'_> {
                 }
             }
             "detach" => [ON_HOLD, ARCHIVED].contains(&op["type"].as_str().unwrap_or("")),
+            // `write` on the state types it takes off, for their `by` link
+            "unlink" => {
+                self.fake.exists(id)
+                    && [("heldBy", ON_HOLD), ("archivedBy", ARCHIVED)]
+                        .iter()
+                        .any(|(e, t)| op["end"] == *e && self.fake.obj(id).has(t))
+            }
             "freeze" => self.fake.exists(id) && clerk_freezes(&self.fake.obj(id)),
             "update" => op["types"]
                 .as_object()
@@ -1146,9 +1179,16 @@ impl Handle<'_> {
                     .link(op["reference"].as_str().unwrap(), &from, &to);
             }
             "unlink" => {
-                let (id, end, target) = (s("id").unwrap(), s("end").unwrap(), s("target").unwrap());
-                self.fake.refuse_frozen_link(&id, &end, &target)?;
-                self.fake.unlink(&id, &end, &target);
+                let (id, end) = (s("id").unwrap(), s("end").unwrap());
+                // without a target: every link at the end, none an error
+                let targets = match s("target") {
+                    Some(t) => vec![t],
+                    None => self.fake.refs(&id, &end),
+                };
+                for target in targets {
+                    self.fake.refuse_frozen_link(&id, &end, &target)?;
+                    self.fake.unlink(&id, &end, &target);
+                }
                 // a part that would then lie in no room refuses the order
                 if !self.fake.obj(&id).is_room() && self.fake.placed(&id).is_empty() {
                     return Err(kernel_error("object.last_room", json!({ "id": id })));
@@ -1237,23 +1277,43 @@ impl Handle<'_> {
                         return Err(kernel_error("type.not_attached", json!({ "type": t })));
                     }
                     (true, false) => {
+                        // as the kernel at the end of an order that changed the object's types:
+                        // every required end of a project is filled (the ends `!:` in the types)
+                        if t == NEEDS_REPAIR
+                            && let Some(end) = required_project_ends()
+                                .into_iter()
+                                .find(|e| o.refs.get(*e).is_none_or(|l| l.is_empty()))
+                        {
+                            return Err(kernel_error(
+                                "integrity.violated",
+                                json!({ "violations": [{ "error_id": "cardinality.violated",
+                                    "object": id, "end": end, "count": 0, "min": 1 }] }),
+                            ));
+                        }
                         o.types.push((t.clone(), false));
                         let values = op["values"].as_object().cloned().unwrap_or_default();
                         o.attrs.insert(t, values);
                     }
                     (false, true) => {
-                        o.types.retain(|(x, _)| *x != t);
-                        o.attrs.remove(&t);
-                        // the links held at the detached type's end go with it
+                        // as the kernel: an object keeps no link of a type it no longer carries
+                        // (`reference.type_lost`); the link at the type's `by` end goes first
                         let end = match t.as_str() {
                             ON_HOLD => Some("heldBy"),
                             CANCELLED => Some("cancelledBy"),
                             ARCHIVED => Some("archivedBy"),
                             _ => None,
                         };
-                        if let Some(end) = end {
-                            o.refs.remove(end);
+                        if let Some(end) = end
+                            && o.refs.get(end).is_some_and(|l| !l.is_empty())
+                        {
+                            return Err(kernel_error(
+                                "integrity.violated",
+                                json!({ "violations": [{ "error_id": "reference.type_lost",
+                                    "object": id, "end": end, "type": t }] }),
+                            ));
                         }
+                        o.types.retain(|(x, _)| *x != t);
+                        o.attrs.remove(&t);
                     }
                 }
             }
@@ -4875,6 +4935,48 @@ fn the_upgrade_reports_roles_it_may_not_create_and_goes_on() {
     assert_eq!(out["roles"]["outside"], json!([]));
 }
 
+#[test]
+fn the_upgrade_passes_projects_of_0_5_0_without_their_general_room_and_the_repair_makes_it() {
+    // 0.5.0 knew no room "General": its projects lack `generalRoom` until the repair makes it
+    let f = Fake::new();
+    f.admin();
+    let (p, _) = built(&f);
+    let general = f.refs(&p, "generalRoom")[0].clone();
+    f.unlink(&p, "generalRoom", &general);
+    // the kernel would refuse the upgrade's NeedsRepair if `generalRoom` were required
+    upgrade(&f, None);
+    assert!(f.obj(&p).has(NEEDS_REPAIR), "queued for the repair");
+    repair(&f, json!({ "project": p })).unwrap();
+    assert_eq!(f.refs(&p, "generalRoom").len(), 1);
+    // the fake counts required ends as the kernel does: a project without its room (no build
+    // makes one) takes no NeedsRepair
+    let room = f.refs(&p, "room")[0].clone();
+    f.unlink(&p, "room", &room);
+    let caller = f.caller();
+    let e = caller
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap_err();
+    assert!(e.contains("cardinality.violated"), "{e}");
+}
+
+#[test]
+fn every_state_type_with_a_by_end_is_taken_off_with_its_link() {
+    // the kernel keeps no link of a type an object no longer carries (`reference.type_lost`)
+    for t in [ON_HOLD, ARCHIVED, CANCELLED] {
+        let ops = state::detach_ops(t, "p");
+        let end = state::by_end(t).unwrap();
+        assert_eq!(
+            ops[0],
+            json!({ "op": "unlink", "id": "p", "end": end }),
+            "{t}"
+        );
+        assert_eq!(ops[1]["op"], "detach", "{t}");
+    }
+    assert_eq!(state::detach_ops(NEEDS_REPAIR, "p").len(), 1);
+}
+
 fn stock_040(f: &Fake) {
     for who in ["ann", "lee"] {
         f.put(who, obj("base:PersonAccount", "room-root", json!({})));
@@ -4916,6 +5018,9 @@ fn stock_040(f: &Fake) {
     f.link("projects:Step.stepProject", "s2", "q");
     f.dependency("dep", "s1", "s2", 0);
     f.state.borrow_mut().objects.get_mut("dep").unwrap().room = "room-p0".into();
+    // a project of 0.4.0 whose room was never placed below `projects` as later builds do: it
+    // lies in the module room itself (the project room is required in every version)
+    f.room("room-pr", "room-projects");
     f.put(
         "pr",
         obj(
@@ -4924,6 +5029,7 @@ fn stock_040(f: &Fake) {
             json!({ "name": "R", "status": "planned" }),
         ),
     );
+    f.link("projects:Project.room", "pr", "room-pr");
     f.room("room-gone", "room-q");
     f.put("filed", obj(DOCUMENT, "room-q", json!({ "title": "Spec" })));
 }
@@ -6714,10 +6820,18 @@ fn a_direct_state_change_needs_the_manager_or_an_admin() {
         let out = op(&f, name, json!({ "project": p })).unwrap();
         assert_eq!(out["changed"], false, "{name}");
     }
-    // the manager may
+    // the manager may; taking it off directly the kernel refuses while `heldBy` names who held
+    // it (`reference.type_lost`): resumeProject unlinks it in the same order, as the clerk
     f.state.borrow_mut().caller_as = None;
     f.caller().order(&attach(ON_HOLD, &p)).unwrap();
-    f.caller().order(&detach(ON_HOLD, &p)).unwrap();
+    assert_eq!(f.refs(&p, "heldBy"), vec!["me".to_string()]);
+    let e = f.caller().order(&detach(ON_HOLD, &p)).unwrap_err();
+    assert_eq!(error_id(&e), "integrity.violated");
+    assert!(e.contains("reference.type_lost"), "{e}");
+    assert!(f.obj(&p).has(ON_HOLD));
+    op(&f, "resumeProject", json!({ "project": p })).unwrap();
+    assert!(!f.obj(&p).has(ON_HOLD));
+    assert!(f.refs(&p, "heldBy").is_empty());
 }
 
 #[test]
@@ -6849,14 +6963,19 @@ fn cancelled_is_not_attached_directly_to_a_project_on_hold() {
     let e = f.caller().order(&attach(CANCELLED, &p)).unwrap_err();
     assert_eq!(error_id(&e), "projects.state_conflict");
     assert!(e.contains("cancelProject"), "{e}");
-    // the operation ends the hold first and then cancels, in one order of the caller
+    // the operation ends the hold first, as the clerk with `heldBy` (the kernel keeps no link of
+    // a type taken off), and then cancels as the caller
     f.forget_writes();
     op(&f, "cancelProject", json!({ "project": p })).unwrap();
     assert_eq!(state_types(&f, &p), vec![CANCELLED]);
     assert_eq!(
         f.own_writes(),
-        vec![("caller", vec!["detach".to_string(), "attach".to_string()])]
+        vec![
+            ("clerk", vec!["unlink".to_string(), "detach".to_string()]),
+            ("caller", vec!["attach".to_string()])
+        ]
     );
+    assert!(f.refs(&p, "heldBy").is_empty());
     // who cancelled is linked by the hook
     assert_eq!(f.refs(&p, "cancelledBy"), vec!["me"]);
 }
@@ -8486,10 +8605,8 @@ fn agent_with_manager_role_may_grant_access() {
     assert_eq!(f.members(&f.find(&s, LEAD).unwrap()), vec!["max"]);
     op(&f, "holdProject", json!({ "project": p })).unwrap();
     assert_eq!(f.refs(&p, "heldBy"), vec!["bot"], "who put it on hold");
-    // it takes OnHold off directly, and resumes, archives and reopens through the operations as a
-    // person would: nothing asks whether the caller is a person
-    f.caller().order(&detach(ON_HOLD, &p)).unwrap();
-    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    // it resumes, archives and reopens through the operations as a person would: nothing asks
+    // whether the caller is a person
     op(&f, "resumeProject", json!({ "project": p })).unwrap();
     op(&f, "archiveProject", json!({ "project": p })).unwrap();
     assert!(blocked(&f, &p));
@@ -8531,7 +8648,10 @@ fn reopen_acts_as_the_clerk_only_after_checking_the_caller() {
     f.state.borrow_mut().caller_as = None;
     f.forget_writes();
     op(&f, "reopenProject", json!({ "project": p })).unwrap();
-    assert_eq!(f.own_writes(), vec![("clerk", vec!["detach".to_string()])]);
+    assert_eq!(
+        f.own_writes(),
+        vec![("clerk", vec!["unlink".to_string(), "detach".to_string()])]
+    );
     assert!(!blocked(&f, &p));
     assert!(f.refs(&p, "archivedBy").is_empty());
 }
@@ -8699,8 +8819,8 @@ fn the_clerk_takes_off_and_updates_only_in_reopen_resume_and_close() {
             }
             for o in ops {
                 let ok = o == "place"
-                    || (["reopenProject", "resumeProject"].contains(&name)
-                        && (o == "detach" || o == "update"));
+                    || (["reopenProject", "resumeProject", "cancelProject"].contains(&name)
+                        && (o == "unlink" || o == "detach" || o == "update"));
                 assert!(ok, "{name}: the clerk wrote {o}");
             }
         }
@@ -8888,10 +9008,10 @@ fn frozen_project_takes_no_needs_repair() {
     let caller = f.caller();
     let s = caller.system().unwrap();
     let e = s.order(&attach(NEEDS_REPAIR, &p)).unwrap_err();
-    assert_eq!(error_id(&e), "object.frozen");
+    assert_eq!(error_id(&e), "projects.closed", "guardState says why");
     // nor taken off, even by the module's account
     let e = s.order(&detach(ARCHIVED, &p)).unwrap_err();
-    assert_eq!(error_id(&e), "object.frozen");
+    assert_eq!(error_id(&e), "projects.closed");
 }
 
 #[test]
@@ -8918,8 +9038,9 @@ fn a_closed_project_refuses_reopening_and_further_work() {
         .is_err()
     );
     assert_eq!(f.refs(&p, "steps"), steps);
+    // the module says why before it asks for the right, which the freeze takes away
     let e = op(&f, "handOverProject", json!({ "project": p, "to": "lee" })).unwrap_err();
-    assert_eq!(error_id(&e), "object.frozen");
+    assert_eq!(error_id(&e), "projects.closed");
     // nobody deletes what a closed project points to at its data ends: a party's `who`
     let e = f
         .caller()

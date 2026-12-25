@@ -426,7 +426,9 @@ These need a kernel with transaction hooks.
   administrator → `projects.cancel_final` each time. `holdProject` → `projects.state_conflict`.
 - C74. `guardState` asks the writer: `mem` attaches `projects:OnHold` to P by plain order →
   refused (the kernel's `rights.denied` if `member` lacks `create` there, else
-  `projects.not_permitted`); `owner` attaches and detaches it → works. `owner` attaches
+  `projects.not_permitted`); `owner` attaches it → works; `owner` detaches it by plain order →
+  `integrity.violated` with `reference.type_lost` at `heldBy` (unlinking it in the same order needs
+  `write` on `OnHold`, which `owner` lacks: `rights.denied`); `resumeProject` → works. `owner` attaches
   `projects:NeedsRepair` → `projects.not_permitted`; `padmin` → works, and P cannot be frozen
   while it hangs.
 - C75. Creating a project with `projects:Archived` in the same create → `projects.state_on_create`.
@@ -528,7 +530,8 @@ count as refused.
   that `owner` manages the new project (C87). `mem` calls each → refused, nothing written.
 - C100. Agents by assignment. `second` hands P over to `bot` → `bot` adds a step, names `outsider`
   as member by a plain order and by `createProject` (with `projects:planner`), puts P on hold
-  (`heldBy` is `bot`), takes OnHold off by a plain order, archives it, and hands it back to
+  (`heldBy` is `bot`), takes it off with `resumeProject` (a plain order is refused as in C74),
+  archives it, and hands it back to
   `owner`. Before handing it back: `bot` puts P on hold and archives it, calls `resumeProject` and
   `reopenProject` → both work through the clerk (`bot` manages P; nothing asks whether it is a
   person); `bot` calls `removeStep` on a step of P → works (`delete` on the step from the manager's
@@ -538,12 +541,18 @@ count as refused.
 - C101. Invited agents. `helper` (with the copy of `owner`'s rights: `planner`, no manager groups)
   calls `createProject` → refused with `grant.reserved` (the hook creates groups and assignments
   for it); `holdProject` on P → most likely `object.not_found` (the module's assignments are not
-  copied, so `helper` does not read P), else `projects.not_permitted`. An invited agent of
+  copied, so `helper` does not read P), else `projects.not_permitted`. Compare the `id` of an
+  `object.not_found` with P and with the agent's own account: an agent's account lies in the park
+  room of `base`, which the module's accounts do not read. Up to 0.6.0-alpha the module looked up
+  the writer's groups there and answered `object.not_found` with the agent's account as `id`
+  (from `guardState`, `reopenProject`, `resumeProject`), for every invited agent; now it asks
+  the kernel's `may` for such a writer instead (its copied assignments give the rights of the same
+  profiles), so `pagent` gets no `object.not_found` for P it reads. An invited agent of
   `padmin` calls `archiveProject` on P → refused with `grant.reserved` (the block),
   `holdProject` → works, `addStep` → `grant.reserved` (the step's group). With P archived (by
   `padmin`) it calls `reopenProject` → works through the clerk (it holds `delete` on `Archived`
-  through the copy of `projects:admin`); it takes `Archived` off by a plain order → goes through
-  and the block ends (`grant.reserved` concerns only creating; known, reported to the kernel).
+  through the copy of `projects:admin`); it takes `Archived` off by a plain order → refused with
+  `integrity.violated` (`reference.type_lost` at `archivedBy`), as for everyone but the module.
   `repairAccess` on P by it → counts (`count: true`) and ends what is too much; a call that would
   create an assignment or membership → `grant.reserved`. `helper` (no copy of `projects:admin`)
   calling `repairAccess` → `projects.not_permitted`. Report what came.
@@ -551,7 +560,9 @@ count as refused.
   "General" is the clerk's; `owner` placing it there by a plain order → `rights.denied`. `owner`
   archives P, then `resumeProject` on P on hold and `reopenProject` → work through the clerk; `mem`
   calling them → `projects.not_permitted`; `owner` taking `Archived` off by a plain order →
-  `rights.denied` (the block). `padmin` reopens P through `reopenProject` → the clerk takes the
+  `rights.denied` (the block) or `integrity.violated` (`reference.type_lost` at `archivedBy`).
+  The clerk unlinks `heldBy` or `archivedBy` in the order that takes the type off (the kernel's
+  log shows both). `padmin` reopens P through `reopenProject` → the clerk takes the
   type off as well (the operation does not ask whether the caller could do it directly). The
   clerk's account cannot get a token (`token.carrier_account`).
 - C103. Moving with archived projects. `padmin` calls `moveStep` S1 to Q with Q archived, and
@@ -582,8 +593,12 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   shows that the block of the archive, which stops `owner`'s writes there, names no `freeze`.
 - C106. After C105: `padmin` calls `reopenProject` → `projects.closed`; `fileItem` to P2 or its
   step → `projects.closed`; `addStep` → refused (`object.frozen`, or a module error before it);
-  `handOverProject` → `object.frozen`; taking `Archived` off by a plain order (`tadmin`) →
-  `object.frozen`; attaching `NeedsRepair` → `object.frozen`. Moving P2's room or placing P2 in
+  `handOverProject` → `projects.closed`; taking `Archived` off by a plain order (`tadmin`) →
+  `projects.closed` (from `guardState`); attaching `NeedsRepair` → `projects.closed`. The module
+  says "closed" before it asks for the right, which the freeze takes away from everyone (else the
+  answer would be `projects.not_permitted`); it says so only to a caller who reads the project, and
+  frozen is part of what that caller reads anyway (`frozen: true`). A caller who does not read
+  it gets `object.not_found`. Moving P2's room or placing P2 in
   another room of `projects` → works (placements stay free). Deleting `ann`'s account → refused
   (`object.frozen`: a party points to it; known limit). `padmin` calls `removeStep` on a step of P2,
   without and with a `cursor` of an earlier call (`move:…`, `continue`) → `projects.closed` each
@@ -599,7 +614,9 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
 - C108. Work still to do: P3 archived with `NeedsRepair` attached; `closeProject` by its manager →
   `object.no_freeze` (`params.type` `projects:NeedsRepair`); by `mem` → `projects.not_permitted`;
   after detaching it → works. A 0.5.0 project with a deprecated `status`, archived →
-  `projects.not_converted`. `repairAccess` on P2 →
+  `projects.not_converted`: only with stock of the upgrade case (run A); on 0.6.0 that form cannot
+  be made past the module (`settleAccess` refuses the deprecated ends, `guardState` the status),
+  so run B leaves it out. `repairAccess` on P2 →
   works and changes no link of P2 (report what it counts). After `tadmin` ended `ann`'s membership
   in P2's group `members` by hand, `repairAccess` on P2 → `created: 0`, and the membership stays
   ended.
