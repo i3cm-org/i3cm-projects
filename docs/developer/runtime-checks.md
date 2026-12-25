@@ -718,17 +718,26 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   part with `role` `projects:admin`, status `open`, origin `projects` and the line `- [removal] …`;
   check that a holder of the role sees it in the views of `tasks`. P7: `Cancelled`. After all,
   the next run answers `{project: null}`. Record the kernel's record of each run.
-- C111. Abort and restart: queue P5 again (attach `NeedsRepair` as `padmin`) with enough work
+- C111. Abort and restart: queue P5 again (attach `NeedsRepair` as `padmin`, naming every
+  attribute: `repairReason` and `attemptAt`, `failures`, `lastError`, `position`, `findingState`
+  as `null`, since the kernel brings back the values of an earlier `NeedsRepair`) with enough work
   for several sections. On 0.6.0 the deprecated `projectMembers` cannot be linked past the module
   (`settleAccess` refuses it, `art: appoint`), so take the work from one of two places: stock of
   0.5.0 (run A: a project of the stock with 30 `projectMembers`, linked before the upgrade), or a
   project made through the module (`createProject` by `owner` with 30 accounts in
   `projectMembers`), whose groups `tadmin` then empties by hand (ending the memberships) so that
   the repair has 30 memberships to make again. Make one write of its work fail (for
-  example a lock held on one of its steps). The repair does not write the steps of P5, so a lock
-  on a step does not make the work run fail; hold the lock on what it writes: the group `members`
-  of P5 (a membership is created and linked to it) or, with run A, on P5 itself (the conversion
-  unlinks `projectMembers` there). Run twice: the work run fails and the kernel takes it
+  example a lock held on one of its steps). Which lock stops a write: the kernel checks a write
+  lock on the objects an operation writes (the holder of a link, the object updated), not on the
+  target of a lookup end, which it only holds (no lease check: someone else's write lock does not
+  stop linking to the object). A new membership is the holder of its links to the group and the
+  member, so a lock on the group `members` or on an account does not stop it (the fifth probe:
+  the run ended `done`, 30 memberships, none twice; the module is right, the expectation was
+  not), and the repair does not write the steps of P5 either. Locks that stop the work run: with
+  run A a write lock on P5 itself (the conversion unlinks `projectMembers` there, P5 is the
+  holder); with the other set-up, `tadmin` adds a membership of `eve` to `members` and puts a
+  delete lock on it (the repair ends that membership; `lock.held` with `mode: delete`). Run
+  twice: the work run fails and the kernel takes it
   back (P5 unchanged, `attemptAt` still the first mark). A held lock passes uncounted by the
   generator (the kernel leaves the occurrence open), so prefer a refusal by another means if one
   is at hand. Release the lock, run again two or more minutes after the mark → `phase: failed`, `failures: 1`, `lastError` names the mark; then two runs →
@@ -743,8 +752,13 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   a generator rest after three failed runs in a row, for every project). `retryRepair` on P5 by
   `tadmin`, or by anyone who still reads P5 → `projects.out_of_reach`; by `padmin`, whose rights
   come from `projects` and who no longer reads P5 → `object.not_found` (nothing is said about a
-  project the caller does not read). Hang the room back: the next run counts the old mark
-  (`failed`, `failures: 1`), and the queue goes on. If `retryRepair` went through first (for
+  project the caller does not read). Hang the room back: the run after it goes by the
+  minutes of the mark. Two or more minutes after the mark it counts the old mark (`failed`,
+  `failures: 1`) and the queue goes on; within the minute after the mark it does the work
+  (`section` or `done`), since the attempt belongs to that minute (the fifth probe, with runs on
+  demand, saw `section` at `c:0` and then `done`: right). After a `section` the next attempt is
+  marked anew; a run two or more minutes later counts it as `failed` ("did not finish") and then
+  works. If `retryRepair` went through first (for
   example by `tadmin` before the room was hung out), it cleared the mark and the count: then the
   queue marks anew and the run after that answers `section` or `done`, with no failure counted. Second, the limit: hang the room of one step of P5
   outside `projects` (the project stays in reach). Run the schedule until it answers `given_up`:

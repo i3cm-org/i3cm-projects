@@ -126,15 +126,7 @@ pub(crate) type FolderParty = (String, Option<String>, Option<String>, String);
 
 /// The live parties of the project named for a folder.
 pub(crate) fn folder_parties(sys: &dyn Host, project: &str) -> Result<Vec<FolderParty>, String> {
-    let mut out = vec![];
-    for id in all_ends(sys, project, "parties")? {
-        if let Some(v) = get_live(sys, &id)?
-            && let Some(f) = one_ref(&v, "folder")
-        {
-            out.push((id, one_ref(&v, "role"), one_ref(&v, "who"), f));
-        }
-    }
-    Ok(out)
+    Ok(parties::split_parties(sys, project)?.1)
 }
 
 fn profile_for(access: &str) -> Option<&'static str> {
@@ -358,6 +350,7 @@ pub(crate) fn check_folder_parties(
     sys: &dyn Host,
     project: &str,
     all: &[FolderRow],
+    named: Vec<FolderParty>,
 ) -> Result<(), String> {
     for f in all {
         if let Some(parent) = &f.parent
@@ -367,7 +360,7 @@ pub(crate) fn check_folder_parties(
         }
     }
     let manager = parties::find_role(sys, KEY_MANAGER)?;
-    for (pid, role, who, folder) in folder_parties(sys, project)? {
+    for (pid, role, who, folder) in named {
         if !all.iter().any(|f| f.id == folder) {
             return Err(foreign_folder(project, &pid, &folder));
         }

@@ -1278,6 +1278,12 @@ fn reconcile_project(
                     return Ok(Some(pos));
                 }
                 let mut out = None;
+                // the core has no position of its own to go on from: a call cut here before it
+                // wrote would start here again, and again. So, as long as the call wrote nothing,
+                // this unit counts as the first of the call, which neither budget nor time stops
+                if !rec.wrote {
+                    rec.units = 0;
+                }
                 let done = match rec.unit(|rec| {
                     out = sync_project(rec, id)?;
                     Ok(())
@@ -1634,7 +1640,7 @@ fn scan_encode(at: &(usize, String)) -> String {
 
 /// Whether the caller holds `create` on `projects:RoleKind` in `projects/roles`: of the profiles of
 /// people only projects:admin holds it.
-fn keeps_roles(host: &dyn Host, sys: &dyn Host) -> Result<bool, String> {
+pub(crate) fn keeps_roles(host: &dyn Host, sys: &dyn Host) -> Result<bool, String> {
     let roles = need_module_room(sys, parties::ROOM_ROLES)?;
     host.may(&roles, &format!("create@{}", parties::ROLE_KIND))
 }
@@ -1997,9 +2003,11 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
                 // `projects`) is left out and listed
                 out_of_reach_upgrade(&mut failed, &mut failed_items, &project);
             } else {
+                // the kernel brings back the values of a type attached before: every attribute
+                // is set, so that no old mark, count or position comes back with it
                 sys.order(
                     &json!([{ "op": "attach", "id": project, "type": NEEDS_REPAIR,
-                    "values": { "repairReason": reason } }]),
+                    "values": fresh_needs_repair(reason) }]),
                 )?;
                 queued += 1;
                 writes += 1;
@@ -2302,6 +2310,13 @@ pub const FAILURE_LIMIT: i64 = 5;
 /// failed run the next one always ends well, however late within its minute the mark was written,
 /// and the kernel never sees three failed runs in a row (it lets the generator rest then).
 pub const ATTEMPT_MINUTE_SECS: i64 = 60;
+/// Every attribute of a fresh `NeedsRepair`: the kernel brings back the values of a type that
+/// was attached to the object before, so an attachment names them all.
+pub(crate) fn fresh_needs_repair(reason: &str) -> Value {
+    json!({ "repairReason": reason, "failures": null, "lastError": null, "attemptAt": null,
+        "position": null, "findingState": null })
+}
+
 /// `repairReason` of the upgrade; the second also links what `concerns` names at `attachments`
 /// (an upgrade from before 0.5.0).
 pub const REASON_UPGRADE: &str = "upgrade";

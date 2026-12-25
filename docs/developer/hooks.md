@@ -348,7 +348,11 @@ the manager role, only the deprecated `projectManager` counts, and it must name 
 - at least `minimum` filled parties of every role with a minimum, in every project
   (`projects.role_minimum`, 409);
 - an account or a group at every filled party of a role with access
-  (`projects.party_needs_account`, 422).
+  (`projects.party_needs_account`, 422); called for changed parties, it asks this of those
+  parties only (the others were checked when they changed).
+
+It reads the parties of a project once per check, so that a large project costs one read per
+party and not one per party and role.
 
 The manager hands the project over with `handOverProject`
 ([operations.md](operations.md#overview)), or by the same plain order: link the next manager at
@@ -537,7 +541,9 @@ so the failed runs never come three in a row.
 2. A run in the minute after the mark does the work: the conversion (below) and the full
    reconciliation of `repairAccess` ([operations.md](operations.md#repairaccess)), with the room
    "General" and moving what lies of its own in the project room and is not of the plan into it,
-   from `position`, within the budget. Done, it takes `NeedsRepair` off and the point `repair` out
+   from `position`, within the budget. The first part, before the plan, has no position of its
+   own; as long as the call wrote nothing, neither budget nor time stops it, so that every call
+   gets past it (otherwise each run would start there again). Done, it takes `NeedsRepair` off and the point `repair` out
    of the finding (`phase: done`). Cut short by the budget, it writes the position to `position`,
    clears `failures` and `lastError` and marks the next attempt in `attemptAt` (`phase: section`),
    so that the run of the next minute goes on from there. After a failure (`failures` above 0) it

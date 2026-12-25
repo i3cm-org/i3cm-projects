@@ -645,7 +645,10 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // first (taking a state type off an archived project); the clerk holds no right on NeedsRepair
     if writer != sys.me() && writer != host.clerk()?.me() {
         let art = format!("{}@{t}", if on == "create" { "create" } else { "delete" });
-        let allowed = access::role_or_right(sys.as_ref(), host, id, &art, t == NEEDS_REPAIR)?;
+        // NeedsRepair: an administrator of projects, or whoever keeps the catalog of roles (the
+        // tenant administrator through base:admin), who may take a project out of the queue
+        let allowed = (t == NEEDS_REPAIR && super::repair::keeps_roles(host, sys.as_ref())?)
+            || access::role_or_right(sys.as_ref(), host, id, &art, t == NEEDS_REPAIR)?;
         if !allowed {
             let who = if t == NEEDS_REPAIR {
                 "an administrator of projects"

@@ -198,15 +198,25 @@ pub(crate) type PartyRow = (String, Option<String>, Option<String>);
 
 /// The live parties of a project, without those named for a folder (`folders::folder_parties`).
 pub(crate) fn parties(sys: &dyn Host, project: &str) -> Result<Vec<PartyRow>, String> {
-    let mut out = vec![];
+    Ok(split_parties(sys, project)?.0)
+}
+
+/// All parties of the project in one pass: those of the project, and those named for a folder.
+pub(crate) fn split_parties(
+    sys: &dyn Host,
+    project: &str,
+) -> Result<(Vec<PartyRow>, Vec<folders::FolderParty>), String> {
+    let (mut own, mut named) = (vec![], vec![]);
     for id in all_ends(sys, project, "parties")? {
-        if let Some(v) = get_live(sys, &id)?
-            && one_ref(&v, "folder").is_none()
-        {
-            out.push((id, one_ref(&v, "role"), one_ref(&v, "who")));
+        if let Some(v) = get_live(sys, &id)? {
+            let (role, who) = (one_ref(&v, "role"), one_ref(&v, "who"));
+            match one_ref(&v, "folder") {
+                None => own.push((id, role, who)),
+                Some(f) => named.push((id, role, who, f)),
+            }
         }
     }
-    Ok(out)
+    Ok((own, named))
 }
 
 /// The deprecated end that counts as parties of the role, if any.
@@ -221,13 +231,23 @@ fn legacy_end(role: &Role) -> Option<&'static str> {
 /// Who fills `role` in the project: the `who` of its filled parties of that role and, for the
 /// manager and member roles, what the deprecated ends still name. Each once.
 pub(crate) fn whos(sys: &dyn Host, project: &str, role: &Role) -> Result<Vec<String>, String> {
+    whos_of(sys, project, role, &parties(sys, project)?)
+}
+
+/// `whos` from the parties of the project read already.
+fn whos_of(
+    sys: &dyn Host,
+    project: &str,
+    role: &Role,
+    rows: &[PartyRow],
+) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = vec![];
-    for (_, r, who) in parties(sys, project)? {
+    for (_, r, who) in rows {
         if r.as_deref() == Some(role.id.as_str())
             && let Some(w) = who
-            && !out.contains(&w)
+            && !out.contains(w)
         {
-            out.push(w);
+            out.push(w.clone());
         }
     }
     if let Some(end) = legacy_end(role) {
@@ -730,10 +750,11 @@ pub(crate) fn check_project_parties(
     sys: &dyn Host,
     project: &str,
     required: &[String],
+    only: Option<&[String]>,
 ) -> Result<(), String> {
-    let rows = parties(sys, project)?;
+    let (rows, named) = split_parties(sys, project)?;
     let all_folders = folders::folders(sys, project)?;
-    folders::check_folder_parties(sys, project, &all_folders)?;
+    folders::check_folder_parties(sys, project, &all_folders, named)?;
     // a transaction hook only reads: without the role in the catalog (a tenant that has not run
     // the module's setup since), only the deprecated end names the manager
     let Some(manager) = find_role(sys, KEY_MANAGER)? else {
@@ -761,7 +782,8 @@ pub(crate) fn check_project_parties(
             .iter()
             .filter(|(_, pr, _)| pr.as_deref() == Some(r.as_str()))
             .collect();
-        let filled = whos(sys, project, &role)?;
+        // from the parties read above: a large project's parties are read once per check
+        let filled = whos_of(sys, project, &role, &rows)?;
         // the deprecated ends count as a party each, where no party names the same
         let legacy = filled
             .iter()
@@ -770,6 +792,9 @@ pub(crate) fn check_project_parties(
         let count = mine.len() + legacy;
         if role.gives_access() || folders::reaches_folder(&all_folders, &r) {
             for (pid, _, who) in &mine {
+                if only.is_some_and(|o| !o.contains(pid)) {
+                    continue;
+                }
                 if let Some(w) = who
                     && !get_live(sys, w)?.is_some_and(|v| is_carrier(&v))
                 {
@@ -827,6 +852,8 @@ pub fn check_parties(host: &dyn Host, params: &Value) -> Result<Value, String> {
     })?;
     let kind = params["type"].as_str().unwrap_or("");
     let mut projects: Vec<String> = vec![];
+    // for changed parties, only their own `who` is asked whether it is an account or a group
+    let mut changed: Vec<String> = vec![];
     for c in list {
         if c["deleted"] == true {
             continue;
@@ -834,6 +861,9 @@ pub fn check_parties(host: &dyn Host, params: &Value) -> Result<Value, String> {
         let Some(id) = c["id"].as_str() else {
             continue;
         };
+        if kind == PARTY {
+            changed.push(id.to_string());
+        }
         let project = match kind {
             PARTY => get_live(host, id)?.and_then(|v| one_ref(&v, "partyProject")),
             folders::FOLDER => folders::project_of_folder(host, id)?,
@@ -857,7 +887,8 @@ pub fn check_parties(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let required = required_roles(host)?;
     for p in projects {
         if get_live(host, &p)?.is_some() {
-            check_project_parties(host, &p, &required)?;
+            let only = (kind == PARTY).then_some(changed.as_slice());
+            check_project_parties(host, &p, &required, only)?;
         }
     }
     Ok(json!({}))

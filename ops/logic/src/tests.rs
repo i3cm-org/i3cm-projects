@@ -171,6 +171,8 @@ struct Obj {
     rule: Vec<String>,
     /// `_version` as `get` shows it, where a test sets one.
     version: Option<u64>,
+    /// As the kernel: the values of a type taken off, which come back when it is attached again.
+    ghosts: BTreeMap<String, Map<String, Value>>,
 }
 
 impl Obj {
@@ -260,6 +262,8 @@ struct State {
     /// Whether the caller holds `freeze` on every type (as `base:admin` does); the module's
     /// profiles give it to the manager and administrators of projects on projects only.
     may_freeze: bool,
+    /// The caller holds base:admin (the tenant administrator): it keeps the catalog of roles.
+    tenant_admin: bool,
     /// The time the clock shows, where a test moves it on (else `NOW`).
     clock: Option<String>,
 }
@@ -803,9 +807,14 @@ impl Fake {
             })
         };
         match kind {
-            "create" if ty == Some(ROLE_KIND) && id == "room-roles" => {
-                Some(self.holds_profile_at(&carriers, access::PROFILE_ADMIN, &self.rooms_above(id)))
-            }
+            "create" if ty == Some(ROLE_KIND) && id == "room-roles" => Some(
+                self.state.borrow().tenant_admin
+                    || self.holds_profile_at(
+                        &carriers,
+                        access::PROFILE_ADMIN,
+                        &self.rooms_above(id),
+                    ),
+            ),
             "freeze" => {
                 let project = self.project_of(id)?;
                 let base_admin = self.state.borrow().may_freeze;
@@ -1578,14 +1587,10 @@ impl Handle<'_> {
                             ));
                         }
                         o.types.push((t.clone(), false));
-                        let values = op["values"]
-                            .as_object()
-                            .map(|m| {
-                                m.iter()
-                                    .map(|(k, v)| (k.clone(), stored(&t, k, v)))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
+                        let mut values = o.ghosts.remove(&t).unwrap_or_default();
+                        for (k, v) in op["values"].as_object().into_iter().flatten() {
+                            values.insert(k.clone(), stored(&t, k, v));
+                        }
                         o.attrs.insert(t, values);
                     }
                     (false, true) => {
@@ -1622,7 +1627,9 @@ impl Handle<'_> {
                             ));
                         }
                         o.types.retain(|(x, _)| *x != t);
-                        o.attrs.remove(&t);
+                        if let Some(old) = o.attrs.remove(&t) {
+                            o.ghosts.insert(t.clone(), old);
+                        }
                     }
                 }
             }
@@ -4929,6 +4936,82 @@ fn repair_access_counts_then_rebuilds_a_deleted_lead_group() {
 }
 
 #[test]
+fn the_upgrade_queues_a_project_afresh_whatever_an_earlier_needs_repair_left() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.admin();
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    sys.order(&json!([{ "op": "attach", "id": p, "type": NEEDS_REPAIR, "values": {
+        "repairReason": "by hand", "failures": 4, "lastError": "old", "attemptAt": "2026-01-01T00:00:00Z",
+        "position": "s:x", "findingState": "failed" } }]))
+    .unwrap();
+    sys.order(&json!([{ "op": "detach", "id": p, "type": NEEDS_REPAIR }]))
+        .unwrap();
+    // the stand-in brings the old values back, as the kernel does
+    sys.order(&attach(NEEDS_REPAIR, &p)).unwrap();
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "failures"), json!(4));
+    sys.order(&json!([{ "op": "detach", "id": p, "type": NEEDS_REPAIR }]))
+        .unwrap();
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "repairReason"), json!("upgrade"));
+    for k in [
+        "failures",
+        "lastError",
+        "attemptAt",
+        "position",
+        "findingState",
+    ] {
+        assert_eq!(f.attr(&p, NEEDS_REPAIR, k), Value::Null, "{k}");
+    }
+}
+
+#[test]
+fn a_call_cut_in_the_core_goes_on_and_finishes() {
+    use super::repair::{HARD_UP_AT, TIME_UP_AT};
+    // a project of 0.5.0 converted already and one that fits: the core is all that is left, and
+    // with the time up at once each call still gets through it
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.admin();
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap();
+    TIME_UP_AT.with(|c| c.set(Some(0)));
+    HARD_UP_AT.with(|c| c.set(Some(0)));
+    let mut params = json!({ "project": p });
+    let mut done = false;
+    for _ in 0..50 {
+        let out = repair(&f, params.clone()).unwrap();
+        if out["done"] == true {
+            done = true;
+            break;
+        }
+        assert!(
+            !out["cursor"].is_null(),
+            "a call stopped in the core: {out}"
+        );
+        params["cursor"] = out["cursor"].clone();
+    }
+    assert!(done, "repairAccess done");
+    // the queue the same: every run gets on, and the project leaves the queue
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap();
+    let runs = drain_until(&f, |_| false);
+    TIME_UP_AT.with(|c| c.set(None));
+    HARD_UP_AT.with(|c| c.set(None));
+    assert!(!f.obj(&p).has(NEEDS_REPAIR), "done: {runs:?}");
+}
+
+#[test]
 fn a_call_that_only_reads_is_cut_at_the_hard_limit_and_goes_on_from_its_position() {
     use super::repair::{HARD_UP_AT, TIME_UP_AT};
     let setup = || {
@@ -7512,6 +7595,21 @@ fn a_direct_state_change_needs_the_manager_or_an_admin() {
     op(&f, "resumeProject", json!({ "project": p })).unwrap();
     assert!(!f.obj(&p).has(ON_HOLD));
     assert!(f.refs(&p, "heldBy").is_empty());
+}
+
+#[test]
+fn the_tenant_administrator_takes_needs_repair_off_as_documented() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap();
+    // a caller with base:admin and no projects:admin: it keeps the catalog of roles
+    f.state.borrow_mut().tenant_admin = true;
+    f.caller().order(&detach(NEEDS_REPAIR, &p)).unwrap();
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
 #[test]

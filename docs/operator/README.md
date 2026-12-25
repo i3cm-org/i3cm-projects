@@ -124,7 +124,11 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
   own view (`GET /v1/generators/{id}`, with its last runs) names the error and, in its `params`, the
   project. Mend the cause if you can, or take that project out of the queue by hand: run
   `repairAccess` for it as an administrator of projects (with `project`, repeated while it answers
-  a `cursor`), or detach its `projects:NeedsRepair` as the tenant administrator. Then resume the
+  a `cursor`), or detach its `projects:NeedsRepair` as the tenant administrator or an
+  administrator of projects. To queue a project again by hand, attach `projects:NeedsRepair`
+  naming every attribute (`repairReason`, and `attemptAt`, `failures`, `lastError`, `position`,
+  `findingState` as `null`): the kernel brings back the values a type had when it was attached to
+  the object before, an old mark or count included. Then resume the
   generator with `POST /v1/generators/{id}/resume`.
 - **When the module answers `module.upgrade_pending` after an upgrade.** The kernel holds a module
   whose sync failed, for that tenant, until a later sync succeeds (the kernel's operator guide,
