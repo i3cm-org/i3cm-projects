@@ -172,6 +172,11 @@ pub(crate) fn settle_folders(sys: &dyn Host, project: &str) -> Result<(), String
     };
     let grow = !state::closed(&p);
     let all = folders(sys, project)?;
+    // without folders there is no folder room to keep in step (every write below is per folder
+    // room); this keeps a change of one party from reading all parties of a large project
+    if all.is_empty() {
+        return Ok(());
+    }
     let named = folder_parties(sys, project)?;
     let is_archived = archived(&p);
     // the groups of the project's roles

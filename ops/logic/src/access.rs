@@ -170,7 +170,12 @@ pub(crate) fn ensure_member(
 }
 
 /// End every membership of `member` in `group`; none is no error. Returns how many it ended.
-fn end_member(sys: &dyn Host, group: &str, member: &str, by_member: bool) -> Result<usize, String> {
+pub(crate) fn end_member(
+    sys: &dyn Host,
+    group: &str,
+    member: &str,
+    by_member: bool,
+) -> Result<usize, String> {
     let ops: Vec<Value> = memberships_of(sys, group, member, by_member)?
         .into_iter()
         .map(|id| json!({ "op": "delete", "id": id }))
@@ -633,7 +638,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         (Some(PROJECT), "link" | "unlink", "projectMembers" | "projectManager", Some(_)) => {
             check_appoint(host, sys.as_ref(), id, None, end)?;
-            parties::settle_legacy(sys.as_ref(), id, end, on)?;
+            parties::settle_legacy(sys.as_ref(), id, end, on, other)?;
         }
         (Some(PARTY), "link" | "unlink", "partyProject" | "role" | "who", Some(other)) => {
             parties::settle_party(host, sys.as_ref(), id, on, end, other)?;

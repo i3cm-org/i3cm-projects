@@ -363,6 +363,17 @@ fn not_found(id: &str) -> String {
     json!({ "error_id": "object.not_found", "params": { "id": id } }).to_string()
 }
 
+/// A value as the kernel stores it: an attribute of type `Text` (the description of a task) given
+/// as a string is read back as `{content, format}`.
+fn stored(t: &str, k: &str, v: &Value) -> Value {
+    match v {
+        Value::String(c) if t == TASK && k == "description" => {
+            json!({ "content": c, "format": "MD" })
+        }
+        v => v.clone(),
+    }
+}
+
 fn kernel_error(id: &str, params: Value) -> String {
     json!({ "error_id": id, "params": params }).to_string()
 }
@@ -502,6 +513,10 @@ fn a_cancelled_project_keeps_its_plan_and_one_on_hold_does_not() {
     let e = op(&f, "removeStep", json!({ "id": s2 })).unwrap_err();
     assert_eq!(error_id(&e), "projects.state_conflict");
     assert_eq!(f.refs(&p, "steps").len(), 2);
+    // nor moved out: the state answers before the step's dependencies do
+    let (q, _) = built(&f);
+    let e = op(&f, "moveStep", json!({ "step": s2, "project": q })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.state_conflict");
 }
 
 #[test]
@@ -1477,7 +1492,7 @@ impl Handle<'_> {
                 for (t, vals) in op["types"].as_object().unwrap() {
                     let part = o.attrs.entry(t.clone()).or_default();
                     for (k, v) in vals.as_object().unwrap() {
-                        part.insert(k.clone(), v.clone());
+                        part.insert(k.clone(), stored(t, k, v));
                     }
                 }
             }
@@ -1563,7 +1578,14 @@ impl Handle<'_> {
                             ));
                         }
                         o.types.push((t.clone(), false));
-                        let values = op["values"].as_object().cloned().unwrap_or_default();
+                        let values = op["values"]
+                            .as_object()
+                            .map(|m| {
+                                m.iter()
+                                    .map(|(k, v)| (k.clone(), stored(&t, k, v)))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         o.attrs.insert(t, values);
                     }
                     (false, true) => {
@@ -5142,13 +5164,18 @@ fn drain_until(
             made: Default::default(),
         };
         let refused = f.state.borrow().refused_orders;
+        let calls = f.state.borrow().reads;
         let out = dispatch(&sys, "repairQueue", &json!({}));
-        // a refused order aborts the run, whatever the module answers
+        // a refused order aborts the run, whatever the module answers; a run past the time limit
+        // ends with module.timeout
         let out = match out {
             Ok(_) if f.state.borrow().refused_orders > refused => Err(kernel_error(
                 "order.aborted",
                 json!({ "after": "a refused order" }),
             )),
+            _ if f.state.borrow().reads - calls > RUN_CALLS_MAX => {
+                Err(kernel_error("module.timeout", json!({})))
+            }
             out => out,
         };
         {
@@ -5381,6 +5408,43 @@ fn an_attempt_counts_by_minutes_so_a_failed_run_is_always_followed_by_one_that_e
         runs.iter().any(|r| r.is_err()),
         "the work runs fail: {runs:?}"
     );
+}
+
+/// Host calls one run of the schedule may make in the stand-in before it ends with
+/// `module.timeout`: the kernel gives module code 10 s per call, the reads and the hooks of its
+/// writes included, and the 0.5.0 project with 160 members made 3600 calls and more per run.
+const RUN_CALLS_MAX: usize = 2000;
+
+#[test]
+fn a_project_of_0_5_0_with_160_members_converts_in_runs_far_below_the_time_limit() {
+    let f = Fake::new();
+    let (p, _) = built_legacy(&f);
+    for i in 0..159 {
+        let a = format!("acc{i:03}");
+        f.put(&a, obj("base:PersonAccount", "room-root", json!({})));
+        f.link("projects:Project.projectMembers", &p, &a);
+    }
+    assert_eq!(f.refs(&p, "projectMembers").len(), 160);
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.5.0", "to": "0.6.0" });
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    let mut per_run = vec![];
+    let mut runs = 0;
+    loop {
+        let before = f.state.borrow().reads;
+        let out = drain_until(&f, |_| true);
+        per_run.push(f.state.borrow().reads - before);
+        runs += 1;
+        if out.is_empty() || runs > 200 {
+            break;
+        }
+        assert!(out[0].is_ok(), "run {runs}: {:?}", out[0]);
+    }
+    let max = per_run.iter().max().copied().unwrap_or(0);
+    eprintln!("runs {runs}, calls per run max {max}, all {per_run:?}");
+    assert!(f.refs(&p, "projectMembers").is_empty(), "converted");
+    assert_eq!(f.refs(&p, "parties").len(), 161, "manager and 160 members");
+    assert!(max <= RUN_CALLS_MAX, "a run made {max} calls");
+    assert!(runs <= 12, "{runs} runs, a few minutes");
 }
 
 /// `drain_until` the queue is empty; the answers of the runs that did not fail.
@@ -5756,7 +5820,7 @@ fn the_queue_counts_failures_over_two_runs_and_leaves_the_project_to_people_at_t
     assert_eq!(f.attr("q", TASK, "role"), json!("projects:admin"));
     assert_eq!(f.attr("q", TASK, "status"), json!("open"));
     assert!(
-        f.attr("q", TASK, "description")
+        f.attr("q", TASK, "description")["content"]
             .as_str()
             .unwrap()
             .starts_with("- [repair] ")
@@ -5898,7 +5962,7 @@ fn conversion_reports_a_removal_in_progress_as_finding() {
     assert!(f.exists("q"), "the removal is not continued");
     assert_eq!(f.attr("q", TASK, "role"), json!("projects:admin"));
     assert!(
-        f.attr("q", TASK, "description")
+        f.attr("q", TASK, "description")["content"]
             .as_str()
             .unwrap()
             .starts_with("- [removal] ")
@@ -10388,7 +10452,7 @@ fn finding_on(f: &Fake, p: &str, status: &str, points: &str) {
         ("origin", json!("projects")),
         ("description", json!(points)),
     ] {
-        f.set(p, TASK, k, v);
+        f.set(p, TASK, k, stored(TASK, k, &v));
     }
 }
 

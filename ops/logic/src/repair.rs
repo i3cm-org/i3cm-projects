@@ -35,6 +35,14 @@ use std::collections::BTreeMap;
 /// Most writes one call of `removeStep`, `repairAccess` or one section of
 /// `upgradeAccess` may cause (a starting value until measured on a kernel).
 pub const BUDGET: usize = 50;
+/// Writes one work run of the schedule `repairQueue` may cause: more than a call of `repairAccess`,
+/// since an attempt takes a run of its own each minute, and a party costs few reads since its hooks
+/// settle only the account it names.
+pub const QUEUE_BUDGET: usize = 200;
+/// Time after which a call starts no further unit: the kernel ends module code after 10 s, the
+/// reads and the hooks of its writes included (`module.timeout`, which takes the call back and
+/// counts as a failed run of a schedule).
+pub const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// The reconciliation counts in tenths of a write: a write is 10, a read 1, a unit looked at 2
 /// (a project or step that needs nothing costs a fifth of a write besides its reads).
@@ -166,6 +174,8 @@ struct Rec<'a> {
     closed: bool,
     /// Parties a unit of the conversion creates at most.
     chunk: usize,
+    /// When the call began, for `TIME_LIMIT`.
+    started: std::time::Instant,
 }
 
 impl<'a> Rec<'a> {
@@ -194,6 +204,7 @@ impl<'a> Rec<'a> {
             reach: BTreeMap::new(),
             closed: false,
             chunk: CONVERT_CHUNK,
+            started: std::time::Instant::now(),
         }
     }
 
@@ -201,7 +212,7 @@ impl<'a> Rec<'a> {
     /// the call, before the budget (or what the unit reserved) would be passed. Outside units
     /// nothing stops.
     fn spend(&mut self, n: usize) -> Result<(), String> {
-        if self.in_unit && !self.first && self.over(n) {
+        if self.in_unit && !self.first && (self.over(n) || self.started.elapsed() > TIME_LIMIT) {
             return Err(STOP.into());
         }
         self.spent += n;
@@ -429,12 +440,16 @@ fn refuse_unreached(sys: &dyn Host, project: &str, art: &str) -> Result<(), Stri
     if sys.may(project, art)? {
         return Ok(());
     }
-    Err(error(
+    Err(unreached(project, art))
+}
+
+fn unreached(project: &str, art: &str) -> String {
+    error(
         "projects.out_of_reach",
         "the module's account no longer reaches the project",
         json!({ "project": project, "art": art }),
         "ask the tenant administrator to hang the project room back below projects, then try again",
-    ))
+    )
 }
 
 fn is_error(e: &str, id: &str) -> bool {
@@ -1588,6 +1603,11 @@ fn keeps_roles(host: &dyn Host, sys: &dyn Host) -> Result<bool, String> {
 /// rights of projects:admin; neither asks whether the caller is a person.
 fn may_repair(host: &dyn Host, sys: &dyn Host, project: &str) -> Result<(), String> {
     get_kind(host, project, PROJECT, "project")?;
+    // the caller reads the project and the module's account does not: its room hangs outside
+    // `projects` (a caller who does not read it learns nothing: `object.not_found` above)
+    if get_live(sys, project)?.is_none() {
+        return Err(unreached(project, "read"));
+    }
     if keeps_roles(host, sys)? {
         return Ok(());
     }
@@ -1968,7 +1988,9 @@ const POINT_REMOVAL_TEXT: &str = "An earlier build had begun to remove this proj
 
 /// The project's points of its finding, by key, from the description of its `tasks:Task` part.
 fn finding_points(view: &Value) -> Vec<(String, String)> {
-    attr_str(view, TASK, "description")
+    // `description` is a `Text`: the kernel reads it back as `{content, format}`
+    let d = attr(view, TASK, "description");
+    d.and_then(|d| d.as_str().or_else(|| d["content"].as_str()))
         .unwrap_or("")
         .lines()
         .filter_map(|l| {
@@ -2195,17 +2217,16 @@ fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
         }
         let role = parties::module_role(rec.sys, key)?;
         rec.read()?;
-        let present: Vec<String> = parties::parties(rec.sys, id)?
-            .into_iter()
-            .filter(|(_, r, _)| r.as_deref() == Some(role.as_str()))
-            .filter_map(|(_, _, w)| w)
-            .collect();
         let room = one_ref(&v, "room");
         let mut ops = vec![];
         let mut seen: Vec<&String> = vec![];
         let mut hooks = 0;
         for w in named.iter().take(rec.chunk) {
-            if !present.contains(w) && !seen.contains(&w) {
+            // whether a party names it already, read from its side: a large project's parties
+            // are not read again for every unit
+            rec.read()?;
+            let present = parties::party_of(rec.sys, id, &role, w)?;
+            if !present && !seen.contains(&w) {
                 let x = local("party", id);
                 ops.push(match &room {
                     Some(r) => json!({ "op": "create", "ref": x, "room": r, "types": { PARTY: {} } }),
@@ -2516,6 +2537,8 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     {
         rec.chunk = 1;
         rec.limit = BUDGET / 5 * WRITE;
+    } else {
+        rec.limit = QUEUE_BUDGET * WRITE;
     }
     let out = reconcile_project(&mut rec, &id, pos, true, relink);
     let next = match out {
@@ -2536,8 +2559,9 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     }
     match next {
         Some(p) => {
+            // the next section is the next attempt, marked now: the run of the next minute works
             sys.order(&json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: {
-                "attemptAt": null, "failures": null, "lastError": null, "position": p.encode() } } }]))?;
+                "attemptAt": now, "failures": null, "lastError": null, "position": p.encode() } } }]))?;
             Ok(json!({ "project": id, "phase": "section", "position": p.encode() }))
         }
         None => {

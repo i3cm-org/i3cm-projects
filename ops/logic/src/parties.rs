@@ -17,8 +17,8 @@
 
 use super::access::{
     GROUP, MANAGER, MEMBERS, PARTICIPANTS, PROFILE_ATTACHED_READER, PROFILE_CONTRIBUTOR,
-    PROFILE_MANAGER, PROFILE_MEMBER, check_appoint, ensure_group, ensure_member, find_group,
-    membership_ops, memberships, missing_assignments,
+    PROFILE_MANAGER, PROFILE_MEMBER, check_appoint, end_member, ensure_group, ensure_member,
+    find_group, membership_ops, memberships, missing_assignments,
 };
 use super::folders;
 use super::*;
@@ -256,6 +256,88 @@ pub(crate) fn manager_whos(sys: &dyn Host, project: &str) -> Result<Vec<String>,
 /// members and ends the memberships of those no longer named. A role without access has no group;
 /// one that has a group from earlier keeps it empty. Nothing while the project has no rooms yet
 /// (building it does the rest).
+/// `settle_role` for a change at one account or group `who` only: whether `who` belongs in the
+/// group of a role with access is read from `who`'s side (the parties naming it, the deprecated
+/// ends it is named at), and only its membership is made or ended. This keeps a change of one
+/// party from reading every party and membership of a large project (each hook of each party of
+/// a conversion would otherwise). Falls back to `settle_role` where the group does not exist yet
+/// or the role gives no access (its group then depends on the folders).
+pub(crate) fn settle_role_for(
+    sys: &dyn Host,
+    project: &str,
+    role: &Role,
+    who: &str,
+) -> Result<(), String> {
+    if !role.gives_access() {
+        return settle_role(sys, project, role);
+    }
+    let Some(p) = get_live(sys, project)? else {
+        return Ok(());
+    };
+    let (Some(room), Some(read)) = (one_ref(&p, "room"), one_ref(&p, "attachedRoom")) else {
+        return Ok(());
+    };
+    let Some(group) = find_group(sys, project, &role_group(role))? else {
+        return settle_role(sys, project, role);
+    };
+    // an account or group the module does not read (gone, or in a park room): read from the
+    // group's side instead
+    if get_live(sys, who)?.is_none() {
+        return settle_role(sys, project, role);
+    }
+    settle_profile(
+        sys,
+        &group,
+        role,
+        &room,
+        &read,
+        one_ref(&p, "generalRoom").as_deref(),
+    )?;
+    if names(sys, project, role, who)? {
+        access::ensure_member(sys, &group, who, &room, true)?;
+    } else {
+        end_member(sys, &group, who, true)?;
+    }
+    Ok(())
+}
+
+/// Whether a party of the project with the role `role` (an ID) names `who`, not one of a folder;
+/// read from `who`'s side.
+pub(crate) fn party_of(
+    sys: &dyn Host,
+    project: &str,
+    role: &str,
+    who: &str,
+) -> Result<bool, String> {
+    for x in all_ends(sys, who, "partyIn")? {
+        if let Some(v) = get_live(sys, &x)?
+            && one_ref(&v, "partyProject").as_deref() == Some(project)
+            && one_ref(&v, "role").as_deref() == Some(role)
+            && one_ref(&v, "folder").is_none()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `who` fills `role` in the project, read from `who`'s side: a party of the project and
+/// role naming it (not one of a folder), or for the manager and member roles a deprecated end.
+fn names(sys: &dyn Host, project: &str, role: &Role, who: &str) -> Result<bool, String> {
+    if party_of(sys, project, &role.id, who)? {
+        return Ok(true);
+    }
+    let legacy = match role.key.as_str() {
+        KEY_MANAGER => Some("managedProjects"),
+        KEY_MEMBER => Some("projectMemberships"),
+        _ => None,
+    };
+    if let Some(end) = legacy {
+        return Ok(all_ends(sys, who, end)?.iter().any(|x| x == project));
+    }
+    Ok(false)
+}
+
 pub(crate) fn settle_role(sys: &dyn Host, project: &str, role: &Role) -> Result<(), String> {
     let Some(p) = get_live(sys, project)? else {
         return Ok(());
@@ -543,11 +625,30 @@ pub(crate) fn settle_party(
     }
     // a link at `role` may replace the old role without an unlink: every role group of the
     // project is brought in step, so the old one loses whom the party named
+    // a party that names nobody gives nobody access: linking it to a project or a role changes
+    // no group (its `who`, linked later, settles it)
+    if on == "link" && end != "who" && who.is_none() && !for_folder {
+        return Ok(());
+    }
     if end == "role"
         && on == "link"
         && let Some(p) = &project
     {
         settle_project_roles(sys, p)?;
+        return folders::settle_folders(sys, p);
+    }
+    // a change at `who` alone: only that account's or group's membership changes
+    if end == "who"
+        && !for_folder
+        && let (Some(p), Some(role)) = (&project, &role)
+    {
+        settle_role_for(sys, p, role, &other)?;
+        if on == "link"
+            && let Some(w) = &who
+            && *w != other
+        {
+            settle_role_for(sys, p, role, w)?;
+        }
         return folders::settle_folders(sys, p);
     }
     let mut projects: Vec<String> = vec![];
@@ -572,6 +673,7 @@ pub(crate) fn settle_legacy(
     project: &str,
     end: &str,
     on: &str,
+    who: Option<&str>,
 ) -> Result<(), String> {
     let key = if end == "projectManager" {
         KEY_MANAGER
@@ -583,7 +685,10 @@ pub(crate) fn settle_legacy(
         replace_default(sys, project, &id, None)?;
     }
     if let Some(role) = read_role(sys, &id)? {
-        settle_role(sys, project, &role)?;
+        match who {
+            Some(w) if key == KEY_MEMBER => settle_role_for(sys, project, &role, w)?,
+            _ => settle_role(sys, project, &role)?,
+        }
     }
     folders::settle_folders(sys, project)
 }

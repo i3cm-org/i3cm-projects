@@ -660,15 +660,20 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   `own`, archives P (as `padmin`), and the agent calls `reopenProject` → works through the clerk;
   `projectState` → not archived, `archivedBy` empty. The same with an agent of `padmin` in mode
   `read` → `rights.denied` or `projects.not_permitted`.
-- C118. A finding with an editor. Give P3 a finding (as in C108), then `owner` (the manager)
-  links `tasks:Task.editor` of P3 to `ann` and `assignees` to `mem`, by plain order (record what
-  tasks allows); `settleFinding` by `padmin` → `removed: true`; P3 no longer carries `tasks:Task`,
+- C118. A finding with an editor. Take a project with a finding that is not archived: the
+  finding of C112 (P5, given up) does; on an archived project (P3, P6) the block denies people
+  every write, `owner` and `padmin` included (`rights.denied`, as the fourth probe saw), so there
+  link as `tadmin` (`base:admin`). Link `tasks:Task.editor` of the project to `ann` and
+  `assignees` to `mem`, by plain order, as `owner` (the manager writes `tasks:Task` in the project
+  room); if that is refused too, record the error's `params` (the end and the art) and link as
+  `tadmin`, and record what tasks allows; `settleFinding` by `padmin` → `removed: true`; the
+  project no longer carries `tasks:Task`,
   and `ann` no longer lists it at `taskEdits`. Without the unlinks the kernel would refuse with
   `reference.type_lost`.
 - C119. The plan of a project on hold stays open, of a cancelled one it is kept. `owner` holds P,
   then `addStep` and `addDependency` → work, and a step moved into P by `moveStep` → works.
   `owner` cancels P; `addStep`, `addDependency` and `moveStep` into or out of P →
-  `projects.state_conflict`; relinking a step's `stepProject` by plain order → the same. Changing a
+  `projects.state_conflict` (also for a step with dependencies: the state answers first); relinking a step's `stepProject` by plain order → the same. Changing a
   step's dates by plain order is not refused by the module (the kernel's rights on the step decide:
   report what came).
 
@@ -720,7 +725,10 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   project made through the module (`createProject` by `owner` with 30 accounts in
   `projectMembers`), whose groups `tadmin` then empties by hand (ending the memberships) so that
   the repair has 30 memberships to make again. Make one write of its work fail (for
-  example a lock held on one of its steps). Run twice: the work run fails and the kernel takes it
+  example a lock held on one of its steps). The repair does not write the steps of P5, so a lock
+  on a step does not make the work run fail; hold the lock on what it writes: the group `members`
+  of P5 (a membership is created and linked to it) or, with run A, on P5 itself (the conversion
+  unlinks `projectMembers` there). Run twice: the work run fails and the kernel takes it
   back (P5 unchanged, `attemptAt` still the first mark). A held lock passes uncounted by the
   generator (the kernel leaves the occurrence open), so prefer a refusal by another means if one
   is at hand. Release the lock, run again two or more minutes after the mark → `phase: failed`, `failures: 1`, `lastError` names the mark; then two runs →
@@ -732,9 +740,13 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   projects.out_of_reach}]}`, write nothing to P5 (the module's account no longer writes its
   `NeedsRepair`, so no failure can be counted there), and every run succeeds:
   `GET /v1/generators` shows the generator `active` with `failures: 0` throughout (the kernel lets
-  a generator rest after three failed runs in a row, for every project). `retryRepair` on P5 →
-  `projects.out_of_reach`. Hang the room back: the next run counts the old mark (`failed`,
-  `failures: 1`), and the queue goes on. Second, the limit: hang the room of one step of P5
+  a generator rest after three failed runs in a row, for every project). `retryRepair` on P5 by
+  `tadmin`, or by anyone who still reads P5 → `projects.out_of_reach`; by `padmin`, whose rights
+  come from `projects` and who no longer reads P5 → `object.not_found` (nothing is said about a
+  project the caller does not read). Hang the room back: the next run counts the old mark
+  (`failed`, `failures: 1`), and the queue goes on. If `retryRepair` went through first (for
+  example by `tadmin` before the room was hung out), it cleared the mark and the count: then the
+  queue marks anew and the run after that answers `section` or `done`, with no failure counted. Second, the limit: hang the room of one step of P5
   outside `projects` (the project stays in reach). Run the schedule until it answers `given_up`:
   `failures` 5, `lastError` `projects.out_of_reach`, `findingState` `pending`; the next two runs
   answer `marked` and `finding`, and the finding names `- [repair] …`; further runs leave P5 alone;
@@ -750,11 +762,13 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   `projects.not_permitted`.
 - C113. As `ann` (no `projects:admin`): `retryRepair` → `projects.not_permitted`;
   `POST /v1/modules/projects/ops/repairQueue` → `projects.not_permitted`, nothing written.
-- C114. Measure a large project: P9 with 300 `projectMembers` (as 0.5.0 left it) queued. Record the
-  time of each work run and the number of runs until `done`; if a run hits the kernel's 10 s, it is
-  taken back, and the next attempts work in smaller pieces (one party per unit, a fifth of the
-  budget): record whether P9 still ends `done` before 5 failures, and the timings, so that the
-  budget and the chunk can be set from them.
+- C114. Measure a large project: P9 with 160 or 300 `projectMembers` (as 0.5.0 left it) queued.
+  Record the time of each work run and the number of runs until `done`. Expected: no run near the
+  kernel's 10 s (a work run starts no unit after 4 s), no `module.timeout` in the generator's
+  runs, the generator `active` throughout, and P9 `done` in a few minutes (some ten work runs for
+  160 members, one each minute). If a run still hits the 10 s, it is taken back and the next
+  attempts work in smaller pieces (one party per unit, a fifth of the budget): record it with the
+  timings, so that the budget and the chunk can be set from them.
 - C115. A project whose room `tadmin` hung outside `projects` (Pdrift) is not queued: the module's
   account holds its rights on `NeedsRepair` in `projects` only, and the upgrade asks before it
   writes, so it lists Pdrift in `failedItems` (`projects.out_of_reach`) and the sync goes through

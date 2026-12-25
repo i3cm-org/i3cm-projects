@@ -538,10 +538,21 @@ so the failed runs never come three in a row.
    reconciliation of `repairAccess` ([operations.md](operations.md#repairaccess)), with the room
    "General" and moving what lies of its own in the project room and is not of the plan into it,
    from `position`, within the budget. Done, it takes `NeedsRepair` off and the point `repair` out
-   of the finding (`phase: done`). Cut short by the budget, it writes the position to `position`
-   and clears `attemptAt`, `failures` and `lastError` (`phase: section`); the next attempt goes on
-   from there. After a failure (`failures` above 0) it works in smaller pieces, one party per unit
-   and a fifth of the budget, so that a project slow for its size is not given up.
+   of the finding (`phase: done`). Cut short by the budget, it writes the position to `position`,
+   clears `failures` and `lastError` and marks the next attempt in `attemptAt` (`phase: section`),
+   so that the run of the next minute goes on from there. After a failure (`failures` above 0) it
+   works in smaller pieces, one party per unit and a fifth of the budget, so that a project slow
+   for its size is not given up.
+
+   The kernel gives module code 10 s per call, the reads and the hooks of its writes included,
+   the same for a schedule run and an operation; past that it ends the call with `module.timeout`,
+   which takes the run back and counts toward the generator's rest. So a work run has a budget of
+   its own (`QUEUE_BUDGET`, 200 writes; `repairAccess` keeps `BUDGET`, 50) and starts no further
+   unit after 4 s (`TIME_LIMIT`), whatever is left of the budget. A party's hooks settle only the
+   account or group it names, read from that side (`partyIn`, `groupMemberships`), and the
+   conversion asks the same side whether a party names an account already; so a party costs the
+   same in a project with 160 members as in one with three, and such a project of 0.5.0 converts
+   in some ten runs.
 3. A run two or more minutes after the mark counts the attempt as failed, since its run did not
    finish (`failures` + 1, `lastError` names the mark; the error itself is in the kernel's record
    of the run), and marks the next attempt (`phase: failed`). So each work run that was taken back

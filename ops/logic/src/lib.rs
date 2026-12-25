@@ -988,6 +988,12 @@ pub fn move_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             return Err(moving_archived(id));
         }
     }
+    // the state before the plan: a cancelled project answers so before the step's dependencies
+    for (id, p) in [(old_id.as_str(), &old_project), (new_id, &new_project)] {
+        if state::states(p).contains(CANCELLED) {
+            return Err(plan_kept(id));
+        }
+    }
     if !host.ends(step_id, "predecessorLinks", 0, 1)?.is_empty()
         || !host.ends(step_id, "successorLinks", 0, 1)?.is_empty()
     {
@@ -1024,14 +1030,18 @@ fn refuse_cancelled_plan(host: &dyn Host, sys: &dyn Host, project: &str) -> Resu
         return Ok(());
     }
     if get_live(sys, project)?.is_some_and(|p| state::states(&p).contains(CANCELLED)) {
-        return Err(error(
-            "projects.state_conflict",
-            "a cancelled project keeps its plan",
-            json!({ "id": project, "state": "cancelled" }),
-            "plan the work in a copy of the project",
-        ));
+        return Err(plan_kept(project));
     }
     Ok(())
+}
+
+fn plan_kept(project: &str) -> String {
+    error(
+        "projects.state_conflict",
+        "a cancelled project keeps its plan",
+        json!({ "id": project, "state": "cancelled" }),
+        "plan the work in a copy of the project",
+    )
 }
 
 fn moving_archived(project: &str) -> String {
