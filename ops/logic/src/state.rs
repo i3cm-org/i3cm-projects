@@ -188,8 +188,9 @@ fn clerk_for<'h>(
 /// The check of `resumeProject` and `reopenProject` with nothing to take off: as `clerk_for`, the
 /// project's manager or an administrator of projects, read as the clerk. For an invited agent,
 /// whose account the module cannot read, `may` with `write` on the project: the right to take off
-/// a state type the project does not carry would not say whose agent it is, so a manager's or an
-/// administrator's agent answers as its person does.
+/// a state type the project does not carry would not say whose agent it is, so an
+/// administrator's agent answers as its person does. A manager's agent holds no `write` on the
+/// project (the manager's profile comes from a group, which is never copied): refused.
 fn may_change(host: &dyn Host, id: &str, what: &str) -> Result<(), String> {
     let clerk = host.clerk()?;
     if !access::role_or_right(clerk.as_ref(), host, id, &format!("write@{PROJECT}"), false)? {

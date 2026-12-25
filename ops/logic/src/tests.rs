@@ -542,6 +542,25 @@ fn a_cancelled_project_keeps_its_plan_and_one_on_hold_does_not() {
 }
 
 #[test]
+fn an_administrators_agent_with_nothing_to_take_off_answers_as_its_person() {
+    // asked through `may` with `write` on the project, as the module does not read its account
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    invited_agent_with_admin(&f, "abot", None);
+    f.state.borrow_mut().park.insert("abot".into());
+    for name in ["resumeProject", "reopenProject"] {
+        let out = op(&f, name, json!({ "project": p })).unwrap();
+        assert_eq!(out["changed"], json!(false), "{name}");
+    }
+    // without `write` on the project (a manager's agent): refused
+    f.state.borrow_mut().read_only.insert(p.clone());
+    for name in ["resumeProject", "reopenProject"] {
+        let e = op(&f, name, json!({ "project": p })).unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{name}");
+    }
+}
+
+#[test]
 fn an_invited_agent_in_the_park_room_holds_resumes_and_reopens_a_project() {
     // the agent's account lies where the module's accounts do not read it; its copied assignments
     // give it the rights of the inviting manager
@@ -559,11 +578,6 @@ fn an_invited_agent_in_the_park_room_holds_resumes_and_reopens_a_project() {
     );
     op(&f, "resumeProject", json!({ "project": p })).unwrap();
     assert!(!f.obj(&p).has(ON_HOLD));
-    // with nothing to take off it answers as its person does: unchanged, not refused
-    let out = op(&f, "resumeProject", json!({ "project": p })).unwrap();
-    assert_eq!(out["changed"], json!(false));
-    let out = op(&f, "reopenProject", json!({ "project": p })).unwrap();
-    assert_eq!(out["changed"], json!(false));
     // archiving it the kernel refuses for such an agent (`grant.reserved`: the block is an
     // assignment the module makes for it), which the stand-in does not model
 }

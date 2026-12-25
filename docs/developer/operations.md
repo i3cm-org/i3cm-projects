@@ -112,7 +112,10 @@ them while `tasks` 0.7 is installed: the kernel refuses a right on an unknown ty
 the module deletes such an object (`removeStep` for the step and its dependencies, `removeFolder`
 for the folder and its parties, the default party of the manager), the same order first takes the
 task off: every end of `tasks:Task` unlinked, a `tasks:Deadline` and `tasks:Task` detached; the
-account of `tasks` takes the marker and the record off with it. The same holds for the finding,
+account of `tasks` takes the marker and the record off with it. Lost with the object are the task itself, its
+assignees, editor and escalation targets, what it concerns and its deadline; its subtasks are
+kept: unlinked from it, each becomes a task of its own (and occurrences of a series lose the
+link to it). The same holds for the finding,
 which `settleFinding` takes off the project. The module does not look for a task on the groups,
 memberships, assignments and rooms it deletes; the project is never deleted.
 
@@ -519,8 +522,10 @@ A manager may attach and take off the state types directly as well, by the same 
 change answers `changed: false` before any check, also to a caller who only reads the project;
 `resumeProject` and `reopenProject` first ask whether the caller manages the project or
 administers projects, and refuse anyone else (`projects.not_permitted`); for an invited agent,
-whose account the module does not read, `may` with `write` on the project answers, so an agent
-answers as its person does.
+whose account the module does not read, `may` with `write` on the project answers, so an
+administrator's agent answers as its person does. A manager's agent holds no `write` on the
+project (the manager's profile comes from a group, which is never copied) and gets
+`projects.not_permitted`.
 
 A project of an earlier build may hold its state in the deprecated `status` (`on_hold`,
 `cancelled`, `archived`). It counts as the state type of that name; `resumeProject`, `cancelProject`

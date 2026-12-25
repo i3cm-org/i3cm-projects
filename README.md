@@ -2,8 +2,8 @@
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
-> **Status:** 0.5.0 is released for kernel 0.13.0 and has not yet run on such a kernel; main is
-> 0.6.0 in development (folders), not released. Both need kernel 0.13.0
+> **Status:** 0.6.0 (folders) is released for kernel 0.13.0, after 0.5.0; main is
+> 0.6.1 in development, not released. Both need kernel 0.13.0
 > (0.13.0-alpha.1 or later), which brings transaction hooks. Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
@@ -50,12 +50,21 @@ or a step and are shared for reading with the project's members and manager, and
 step also with its lead; mails and other frozen items
 can be attached as well.
 
-Version 0.5.0 for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later), released, not yet run on such a kernel; main is 0.6.0 in development;
-[docs/](docs/README.md) says per feature what is built. The last release, 0.4.0, runs
+Version 0.6.0 for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later), released; main is 0.6.1 in development;
+[docs/](docs/README.md) says per feature what is built. The last release for the kernel 0.11 line, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).
 
-### Changes in 0.6.0 (in development)
+### Changes in 0.6.1 (in development)
+
+- Before deleting a step, dependency, folder or party, the module takes a task attached to it off
+  in the same order, so that the marker `tasks:Open` of `tasks` 0.8 does not stop the delete.
+- `guardState` lets the tenant administrator only take `NeedsRepair` off, and `NeedsRepair`
+  attached by hand must name every attribute (`projects.needs_repair_incomplete`).
+- `resumeProject` and `reopenProject` with nothing to take off refuse whoever may not take the
+  state off; an administrator's agent answers as its person does.
+
+### Changes in 0.6.0
 
 - `createProject` writes the parties it names (another manager, members) as the module's account:
   the kernel fixes a call's rights when it starts, so the caller's new manager rights act only

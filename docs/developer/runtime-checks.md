@@ -689,18 +689,19 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
 
 ### Parties and state (0.6.1)
 
-- C120. The only manager party leaves P. `owner` unlinks it from P (`partyProject`) while it names
+- C125. The only manager party leaves P. `owner` unlinks it from P (`partyProject`) while it names
   `owner` → `projects.party_filled`. Unlinking `who` first and then `partyProject`, in one order →
   `projects.manager_count` (P would have no manager); nothing written.
-- C121. The only filled party of a role with minimum 1 (`tadmin` adds such a role to the catalog,
+- C126. The only filled party of a role with minimum 1 (`tadmin` adds such a role to the catalog,
   `owner` fills one party of it in P): `owner` unlinks its `who` → `projects.role_minimum`; naming
   the successor in the same order → works. A party does not move to another project: placing it
   elsewhere is refused (record the error); a new party goes there instead.
 - C122. Nothing to take off. P is not on hold and not archived: `resumeProject` and
-  `reopenProject` by `owner` (its manager), by `padmin` and by an agent `owner` invited answer
-  `changed: false`; by `mem` → `projects.not_permitted`; by `outsider` → `object.not_found`.
-  The invited agent is asked through `may` with `write` on the project, as the module does not
-  read its account; so an agent answers as its person does.
+  `reopenProject` by `owner` (its manager), by `padmin` and by an agent `padmin` invited answer
+  `changed: false`; by `mem` and by an agent `owner` invited → `projects.not_permitted`; by
+  `outsider` → `object.not_found`. The invited agent is asked through `may` with `write` on the
+  project, as the module does not read its account; so an administrator's agent answers as its
+  person does, and a manager's agent, which holds no copy of the manager's group, does not.
 - C123. NeedsRepair by hand. `padmin` attaches `NeedsRepair` to P with only `repairReason` →
   `projects.needs_repair_incomplete` (`missing` lists the other attributes); with every attribute
   (the others `null`) → works. `tadmin` (holding `*` through `base:admin`, no `projects:admin`)
