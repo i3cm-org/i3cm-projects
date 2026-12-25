@@ -421,8 +421,11 @@ These need a kernel with transaction hooks.
 - C72. `owner` calls `holdProject` for P with a reason → `OnHold` attached, `heldSince` within a
   minute of the server's clock (the component reads the runtime's wall clock), `heldBy` = `owner`;
   `resumeProject` takes it off; P's versions show both changes.
-- C73. `cancelProject` on a project on hold → `Cancelled` attached and `OnHold` gone in one
-  version. Taking `Cancelled` off by plain order as `owner`, as `padmin` and as the tenant
+- C73. `cancelProject` on a project on hold → `Cancelled` attached and `OnHold` gone; two orders
+  of the one call (the clerk ends the hold with `heldBy`, then the caller attaches `Cancelled`),
+  both in the call's open order, so one transaction: record whether P shows one version or two.
+  With `Cancelled` refused (a caller who may end the hold but lacks `create` on `Cancelled`, if
+  the tenant has such a profile) → the hold is still there afterwards. Taking `Cancelled` off by plain order as `owner`, as `padmin` and as the tenant
   administrator → `projects.cancel_final` each time. `holdProject` → `projects.state_conflict`.
 - C74. `guardState` asks the writer: `mem` attaches `projects:OnHold` to P by plain order →
   refused (the kernel's `rights.denied` if `member` lacks `create` there, else
@@ -598,7 +601,9 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   says "closed" before it asks for the right, which the freeze takes away from everyone (else the
   answer would be `projects.not_permitted`); it says so only to a caller who reads the project, and
   frozen is part of what that caller reads anyway (`frozen: true`). A caller who does not read
-  it gets `object.not_found`. Moving P2's room or placing P2 in
+  it gets `object.not_found` from the operations; `outsider` detaching `Archived` from P2 by plain
+  order → `projects.not_permitted` or `rights.denied`, never `projects.closed` (`guardState` reads
+  the project with the writer's handle before it says why). Moving P2's room or placing P2 in
   another room of `projects` → works (placements stay free). Deleting `ann`'s account → refused
   (`object.frozen`: a party points to it; known limit). `padmin` calls `removeStep` on a step of P2,
   without and with a `cursor` of an earlier call (`move:…`, `continue`) → `projects.closed` each
@@ -641,6 +646,24 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   The `padmin` agent calls `retryRepair` on a project the queue gave up on (as in C112) →
   `queued: true`; the agent that `owner` invited and `ann` → `projects.not_permitted`.
   `tadmin` (`base:admin`) closes an archived project through `closeProject` → works (deliberate).
+- C117. Taking a state type off with its link, and the clerk declared. `owner` puts P on hold and
+  calls `cancelProject` → works (the operation declares the clerk; before, the kernel answered
+  `module.impersonate_denied`); the kernel log shows the clerk's unlink of `heldBy` and its
+  detach of `OnHold`, then the caller's attach of `Cancelled`. `padmin` invites an agent in mode
+  `own`, archives P (as `padmin`), and the agent calls `reopenProject` → works through the clerk;
+  `projectState` → not archived, `archivedBy` empty. The same with an agent of `padmin` in mode
+  `read` → `rights.denied` or `projects.not_permitted`.
+- C118. A finding with an editor. Give P3 a finding (as in C108), then `owner` (the manager)
+  links `tasks:Task.editor` of P3 to `ann` and `assignees` to `mem`, by plain order (record what
+  tasks allows); `settleFinding` by `padmin` → `removed: true`; P3 no longer carries `tasks:Task`,
+  and `ann` no longer lists it at `taskEdits`. Without the unlinks the kernel would refuse with
+  `reference.type_lost`.
+- C119. The plan of a project on hold stays open, of a cancelled one it is kept. `owner` holds P,
+  then `addStep` and `addDependency` → work, and a step moved into P by `moveStep` → works.
+  `owner` cancels P; `addStep`, `addDependency` and `moveStep` into or out of P →
+  `projects.state_conflict`; relinking a step's `stepProject` by plain order → the same. Changing a
+  step's dates by plain order is not refused by the module (the kernel's rights on the step decide:
+  report what came).
 
 ### Repair queue (0.6.0)
 

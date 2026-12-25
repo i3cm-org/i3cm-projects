@@ -285,7 +285,7 @@ export const operations: OperationDef[] = [
   { name: "archiveProject" },
   { name: "holdProject" },
   { name: "resumeProject", impersonates: ["clerk"] },
-  { name: "cancelProject" },
+  { name: "cancelProject", impersonates: ["clerk"] },
   { name: "reopenProject", impersonates: ["clerk"] },
   { name: "closeProject", impersonates: ["clerk"] },
   { name: "handOverProject", impersonates: ["clerk"] },

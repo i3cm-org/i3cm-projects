@@ -14,6 +14,55 @@
 
 use super::*;
 use std::cell::RefCell;
+
+thread_local! {
+    /// The operations running, innermost last: a hook runs as an operation of its own.
+    static RUNNING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The module's `dispatch`, as the kernel calls it: while it runs, the fake knows the operation,
+/// and `system()` and `clerk()` are refused unless module.ts declares the carrier for it
+/// (`impersonates`), as the kernel refuses them (`module.impersonate_denied`).
+fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, String> {
+    RUNNING.with(|r| r.borrow_mut().push(op.to_string()));
+    let out = super::dispatch(host, op, params);
+    RUNNING.with(|r| r.borrow_mut().pop());
+    out
+}
+
+/// The carriers module.ts declares for operation `op` (`impersonates: [...]`).
+fn declared_carriers(op: &str) -> Vec<String> {
+    let src = include_str!("../../../i3cm/module.ts");
+    let key = format!("{{ name: \"{op}\"");
+    let Some(line) = src.lines().find(|l| l.trim_start().starts_with(&key)) else {
+        return vec![];
+    };
+    let Some(rest) = line.split("impersonates: [").nth(1) else {
+        return vec![];
+    };
+    rest.split(']')
+        .next()
+        .unwrap_or("")
+        .split(',')
+        .map(|x| x.trim().trim_matches('"').to_string())
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
+/// Refuses a carrier the running operation does not declare; outside an operation (a test
+/// writing as a carrier directly) anything goes.
+fn impersonate(carrier: &str) -> Result<(), String> {
+    let Some(op) = RUNNING.with(|r| r.borrow().last().cloned()) else {
+        return Ok(());
+    };
+    if declared_carriers(&op).iter().any(|c| c == carrier) {
+        return Ok(());
+    }
+    Err(kernel_error(
+        "module.impersonate_denied",
+        json!({ "op": format!("projects:{op}"), "carrier": format!("projects:{carrier}") }),
+    ))
+}
 use std::collections::BTreeMap;
 
 /// Reference name → (end at the holder, end at the target, part of the target?).
@@ -35,6 +84,8 @@ fn reference(name: &str) -> (&'static str, &'static str, bool) {
         "dms:Document.concerns" => ("concerns", "documents", false),
         "tasks:Task.concerns" => ("concerns", "relatedTasks", false),
         "tasks:Task.parent" => ("parent", "subtasks", true),
+        "tasks:Task.editor" => ("editor", "taskEdits", false),
+        "tasks:Task.assignees" => ("assignees", "assignedTasks", false),
         "base:GroupMembership.group" => ("group", "memberships", false),
         "base:GroupMembership.member" => ("member", "groupMemberships", false),
         "base:Assignment.holder" => ("holder", "assignments", false),
@@ -305,8 +356,15 @@ fn kernel_error(id: &str, params: Value) -> String {
 /// The required references of `projects:Project` (`name!: Ref<…>` in the types), which the kernel
 /// counts at the end of an order that changed a project's types, the upgrade's included.
 fn required_project_ends() -> Vec<&'static str> {
+    required_ends("Project")
+}
+
+/// The required references (`name!: Ref<…>`) of the class `class` in the types.
+fn required_ends(class: &str) -> Vec<&'static str> {
     let src = include_str!("../../../i3cm/types/projects.ts");
-    let start = src.find("export class Project {").expect("class Project");
+    let Some(start) = src.find(&format!("export class {class} {{")) else {
+        return vec![];
+    };
     let body = &src[start..];
     let body = &body[..body.find("\n}").unwrap_or(body.len())];
     body.lines()
@@ -326,6 +384,127 @@ fn a_project_requires_only_its_room_so_that_projects_of_earlier_builds_pass_the_
     // change, the upgrade's NeedsRepair included: the module's rooms beyond the project room are
     // optional, and the repair makes them
     assert_eq!(required_project_ends(), vec!["room"]);
+    // every required end is one 0.5.0 had already, or one of a type 0.5.0 did not know (Folder,
+    // FolderAccess), so that no object of 0.5.0 lacks one
+    let all: Vec<String> = [
+        "Project",
+        "Step",
+        "Dependency",
+        "OnHold",
+        "Cancelled",
+        "Archived",
+        "NeedsRepair",
+        "RoleKind",
+        "Party",
+        "Folder",
+        "FolderAccess",
+    ]
+    .iter()
+    .flat_map(|c| {
+        required_ends(c)
+            .into_iter()
+            .map(move |e| format!("{c}.{e}"))
+    })
+    .collect();
+    assert_eq!(
+        all,
+        [
+            "Project.room",
+            "Step.stepProject",
+            "Step.room",
+            "Dependency.successor",
+            "Dependency.predecessor",
+            "Party.partyProject",
+            "Party.role",
+            "Folder.folderProject",
+            "Folder.room",
+            "FolderAccess.accessFolder",
+            "FolderAccess.accessRole",
+        ]
+    );
+}
+
+/// The ends of `tasks:Task` the kernel checks when the type is taken off a project.
+fn repair_task_ends() -> [&'static str; 7] {
+    [
+        "assignees",
+        "editor",
+        "parent",
+        "series",
+        "current",
+        "concerns",
+        "escalateTo",
+    ]
+}
+
+#[test]
+fn a_finding_with_an_editor_is_taken_off_with_its_links() {
+    // the manager names someone to work on the finding; settleFinding takes it off all the same
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    finding_on(
+        &f,
+        &p,
+        "open",
+        "- [removal] An earlier build had begun to remove this project.",
+    );
+    f.link("tasks:Task.editor", &p, "ann");
+    f.link("tasks:Task.assignees", &p, "lee");
+    // as the kernel: taking the type off with the links left is refused
+    let caller = f.caller();
+    let e = caller
+        .system()
+        .unwrap()
+        .order(&json!([{ "op": "detach", "id": p, "type": TASK }]))
+        .unwrap_err();
+    assert!(e.contains("reference.type_lost"), "{e}");
+    f.admin();
+    dispatch(&f.caller(), "settleFinding", &json!({ "project": p })).unwrap();
+    assert!(!f.obj(&p).has(TASK));
+    assert!(f.refs(&p, "editor").is_empty() && f.refs(&p, "assignees").is_empty());
+    assert!(f.refs("ann", "taskEdits").is_empty());
+}
+
+#[test]
+fn a_cancelled_project_keeps_its_plan_and_one_on_hold_does_not() {
+    let f = Fake::new();
+    let (p, s1) = built(&f);
+    let add = |f: &Fake, name: &str| {
+        op(
+            f,
+            "addStep",
+            json!({ "project": p, "name": name, "start": "2026-12-06", "finish": "2026-12-07" }),
+        )
+    };
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    let s2 = add(&f, "On hold").unwrap()["step"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    op(
+        &f,
+        "addDependency",
+        json!({ "predecessor": s1, "successor": s2 }),
+    )
+    .unwrap();
+    op(&f, "cancelProject", json!({ "project": p })).unwrap();
+    let e = add(&f, "Cancelled").unwrap_err();
+    assert_eq!(error_id(&e), "projects.state_conflict");
+    let steps = f.refs(&p, "steps");
+    assert_eq!(steps.len(), 2);
+}
+
+#[test]
+fn an_operation_gets_only_the_carriers_it_declares() {
+    let f = Fake::new();
+    RUNNING.with(|r| r.borrow_mut().push("holdProject".into()));
+    let caller = f.caller();
+    let e = caller.clerk().err().unwrap();
+    assert_eq!(error_id(&e), "module.impersonate_denied");
+    assert!(caller.system().is_err());
+    RUNNING.with(|r| r.borrow_mut().pop());
+    assert_eq!(declared_carriers("cancelProject"), vec!["clerk"]);
+    assert_eq!(declared_carriers("guardState"), vec!["system", "clerk"]);
 }
 
 fn room_obj(parent: &str) -> Obj {
@@ -1279,10 +1458,15 @@ impl Handle<'_> {
                     (true, false) => {
                         // as the kernel at the end of an order that changed the object's types:
                         // every required end of a project is filled (the ends `!:` in the types)
-                        if t == NEEDS_REPAIR
-                            && let Some(end) = required_project_ends()
-                                .into_iter()
-                                .find(|e| o.refs.get(*e).is_none_or(|l| l.is_empty()))
+                        let required: Vec<&str> = o
+                            .types
+                            .iter()
+                            .filter_map(|(x, _)| x.strip_prefix("projects:"))
+                            .flat_map(required_ends)
+                            .collect();
+                        if let Some(end) = required
+                            .into_iter()
+                            .find(|e| o.refs.get(*e).is_none_or(|l| l.is_empty()))
                         {
                             return Err(kernel_error(
                                 "integrity.violated",
@@ -1303,8 +1487,14 @@ impl Handle<'_> {
                             ARCHIVED => Some("archivedBy"),
                             _ => None,
                         };
-                        if let Some(end) = end
-                            && o.refs.get(end).is_some_and(|l| !l.is_empty())
+                        let ends: Vec<&str> = if t == TASK {
+                            repair_task_ends().to_vec()
+                        } else {
+                            end.into_iter().collect()
+                        };
+                        if let Some(end) = ends
+                            .into_iter()
+                            .find(|e| o.refs.get(*e).is_some_and(|l| !l.is_empty()))
                         {
                             return Err(kernel_error(
                                 "integrity.violated",
@@ -2027,6 +2217,7 @@ impl Host for Handle<'_> {
     }
 
     fn system(&self) -> Result<Box<dyn Host + '_>, String> {
+        impersonate("system")?;
         {
             let mut st = self.fake.state.borrow_mut();
             let d = st.depth;
@@ -2041,6 +2232,7 @@ impl Host for Handle<'_> {
     }
 
     fn clerk(&self) -> Result<Box<dyn Host + '_>, String> {
+        impersonate("clerk")?;
         {
             let mut st = self.fake.state.borrow_mut();
             let d = st.depth;
@@ -8726,7 +8918,7 @@ fn operations_ask_only_for_the_carriers_they_declare() {
         ("addStep", &[]),
         ("addDependency", &[]),
         ("holdProject", &[]),
-        ("cancelProject", &[]),
+        ("cancelProject", &["clerk"]),
         ("archiveProject", &[]),
         ("resumeProject", &["clerk"]),
         ("reopenProject", &["clerk"]),
@@ -8749,6 +8941,10 @@ fn operations_ask_only_for_the_carriers_they_declare() {
             .as_str()
             .unwrap()
             .to_string();
+        // cancelling a project on hold: the clerk ends the hold
+        if *name == "cancelProject" {
+            op(&f, "holdProject", json!({ "project": p })).unwrap();
+        }
         if *name == "resumeProject" || *name == "reopenProject" {
             op(&f, "holdProject", json!({ "project": p })).unwrap();
             op(&f, "archiveProject", json!({ "project": p })).unwrap();

@@ -1016,6 +1016,24 @@ pub fn move_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// Nothing moves into or out of an archived project: `moveStep` and `guardPlan` refuse it.
+/// A cancelled project keeps its plan: no step comes or goes through `stepProject`, no dependency
+/// changes (`projects.state_conflict`), for anyone but the module's account. A project on hold
+/// keeps its plan open: the hold stops the work, not the planning.
+fn refuse_cancelled_plan(host: &dyn Host, sys: &dyn Host, project: &str) -> Result<(), String> {
+    if host.me() == sys.me() {
+        return Ok(());
+    }
+    if get_live(sys, project)?.is_some_and(|p| state::states(&p).contains(CANCELLED)) {
+        return Err(error(
+            "projects.state_conflict",
+            "a cancelled project keeps its plan",
+            json!({ "id": project, "state": "cancelled" }),
+            "plan the work in a copy of the project",
+        ));
+    }
+    Ok(())
+}
+
 fn moving_archived(project: &str) -> String {
     error(
         "projects.not_permitted",
@@ -1515,6 +1533,7 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 "the caller may not move the step to or from this project",
                 "moving a step to another project needs write on both projects; use moveStep",
             )?;
+            refuse_cancelled_plan(host, sys.as_ref(), project)?;
             // a step that has its rooms already moves: never into or out of an archived project,
             // also not for an administrator of projects (the block stops everyone taking part)
             if host.me() != sys.me()
@@ -1554,6 +1573,7 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     "the caller may not change the project's dependencies",
                     "ask the project's manager to change the dependency",
                 )?;
+                refuse_cancelled_plan(host, sys.as_ref(), &project)?;
             }
         }
         _ => {}

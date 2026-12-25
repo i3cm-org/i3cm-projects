@@ -91,6 +91,15 @@ Two rules are about who changes the plan (`guardPlan`, `projects.not_permitted` 
   block does not stop (0.6.0). A new step, without rooms, is still linked to an archived project by
   whoever writes it.
 
+"Write on the project" is the right on `projects:Project` itself (`write@projects:Project`), not on
+every type the project carries: nobody but the module's accounts writes the state types, so a plain
+`write` would refuse the manager of every project on hold, cancelled or archived. In their place a
+third rule (0.6.0): a cancelled project keeps its plan. No step is linked to or from it and none of
+its dependencies changes (`projects.state_conflict`); the plan of a project on hold stays open (the
+hold stops the work, not the planning). This is the module's assumption, to be confirmed. It covers
+the links `guardPlan` sees; a step's own attributes (dates, status) follow the kernel's rights on
+the step.
+
 ## Room rules
 
 The rooms of projects and steps decide who reaches what lies in them, so `checkPlan` also

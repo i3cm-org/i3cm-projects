@@ -82,6 +82,12 @@ test("settleAccess links who attached a state type", () => {
   }
 });
 
+test("exactly the operations that act through the clerk declare it", () => {
+  // the kernel refuses a carrier the running operation does not declare (module.impersonate_denied)
+  const viaClerk = operations.filter((o) => !o.hookOnly && (o.impersonates ?? []).includes("clerk")).map((o) => o.name).sort();
+  assert.deepEqual(viaClerk, ["cancelProject", "closeProject", "fileItem", "handOverProject", "moveStep", "reopenProject", "resumeProject"]);
+});
+
 test("no user profile places or removes; the clerk places only documents, tasks and steps", () => {
   for (const p of profiles) {
     if (["system", "clerk"].includes(p.name)) continue;

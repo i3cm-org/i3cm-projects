@@ -2017,6 +2017,34 @@ fn raise_point(view: &Value, id: &str, key: &str, text: &str) -> Vec<Value> {
     }
 }
 
+/// The ends of `tasks:Task` at a project that carries it as its finding: those the task holds and
+/// those other tasks hold to it (as their parent, series or current occurrence). Someone may have
+/// set a person to edit the finding or named assignees.
+const TASK_ENDS: [&str; 10] = [
+    "assignees",
+    "editor",
+    "parent",
+    "series",
+    "current",
+    "concerns",
+    "escalateTo",
+    "subtasks",
+    "occurrences",
+    "currentOf",
+];
+
+/// Taking the finding off the project: every link at an end of `tasks:Task` goes first, in the
+/// same order. The kernel keeps no link of a type an object no longer carries
+/// (`reference.type_lost`); the module's account holds `write` on `tasks:Task` for it.
+pub(crate) fn finding_detach_ops(id: &str) -> Vec<Value> {
+    let mut ops: Vec<Value> = TASK_ENDS
+        .iter()
+        .map(|end| json!({ "op": "unlink", "id": id, "end": end }))
+        .collect();
+    ops.push(json!({ "op": "detach", "id": id, "type": TASK }));
+    ops
+}
+
 /// The operations that take the point `key` out of the project's finding; the finding goes when
 /// no point is left. A description someone changed so that it no longer names the point is left
 /// as it is: the finding then stays until `settleFinding`, which takes it off whatever it says.
@@ -2031,7 +2059,7 @@ fn clear_point(view: &Value, id: &str, key: &str) -> Vec<Value> {
         return vec![];
     }
     if points.is_empty() {
-        return vec![json!({ "op": "detach", "id": id, "type": TASK })];
+        return finding_detach_ops(id);
     }
     vec![
         json!({ "op": "update", "id": id, "types": { TASK: { "description": finding_text(&points) } } }),
@@ -2486,7 +2514,7 @@ pub fn settle_finding(host: &dyn Host, params: &Value) -> Result<Value, String> 
     // the points as the description names them; a changed or emptied text names fewer or none,
     // and the finding goes all the same
     let points: Vec<String> = finding_points(&view).into_iter().map(|(k, _)| k).collect();
-    let mut ops = vec![json!({ "op": "detach", "id": project, "type": TASK })];
+    let mut ops = finding_detach_ops(project);
     // a repair still open (the queue gave up): the finding state goes with the finding, so that
     // the queue raises none again; NeedsRepair stays for retryRepair or repairAccess
     let needs_repair = carries(&view, NEEDS_REPAIR);

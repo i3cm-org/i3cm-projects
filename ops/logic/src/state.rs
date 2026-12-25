@@ -629,8 +629,10 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     let sys = host.system()?;
     let writer = host.me();
-    // a closed project is frozen: the kernel refuses the change; the answer says why
-    if let Some(p) = get_live(sys.as_ref(), id)? {
+    // a closed project is frozen: the kernel refuses the change; the answer says why, but only to
+    // a writer who reads the project (read with the writer's own handle): to anyone else it would
+    // tell whether the ID names a closed project, so the rights check below answers them
+    if let Some(p) = get_live(host, id)? {
         refuse_closed(id, &p)?;
     }
     // the module's carriers: `system`, and `clerk` in the operations that checked the caller

@@ -933,6 +933,11 @@ pub(crate) fn manages(sys: &dyn Host, account: &str, project: &str) -> Result<bo
 /// or an administrator of projects (`admin_only`: an administrator), read as `sys`. For an account
 /// the module's carriers cannot read, an invited agent's, the kernel's answer to `may` for the
 /// writer itself stands in: its copied assignments give the right of the same profiles.
+///
+/// This rests on one premise: an account the module's carriers cannot read is an invited agent's
+/// (the kernel keeps delegated accounts in the park room of `base`, which the module's profiles do
+/// not reach). Any other account the module cannot read is answered the same way, by `may`; for an
+/// archived project, whose block stops its manager's `may`, such an account then gets no clerk path.
 pub(crate) fn role_or_right(
     sys: &dyn Host,
     host: &dyn Host,
