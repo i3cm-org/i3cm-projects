@@ -768,7 +768,11 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   runs, the generator `active` throughout, and P9 `done` in a few minutes (some ten work runs for
   160 members, one each minute). If a run still hits the 10 s, it is taken back and the next
   attempts work in smaller pieces (one party per unit, a fifth of the budget): record it with the
-  timings, so that the budget and the chunk can be set from them.
+  timings, so that the budget and the chunk can be set from them. The other side: an account
+  that is named in 300 projects becomes a party of one more (a `projects:Party` created and linked
+  at `partyProject`, `role` and `who` by plain order as `owner`); record the time of the call. Its hooks read the account's side (`partyIn`,
+  `groupMemberships`), so it grows with the number of projects the account is in; expected well
+  below the kernel's 10 s.
 - C115. A project whose room `tadmin` hung outside `projects` (Pdrift) is not queued: the module's
   account holds its rights on `NeedsRepair` in `projects` only, and the upgrade asks before it
   writes, so it lists Pdrift in `failedItems` (`projects.out_of_reach`) and the sync goes through

@@ -52,6 +52,12 @@ const QUIET: usize = 2;
 /// Room for the reads between reserving writes and making them.
 const RESERVE_READS: usize = 20;
 
+#[cfg(test)]
+thread_local! {
+    /// In tests: the time of a call counts as up once it spent this much (tenths of a write).
+    pub(crate) static TIME_UP_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// The answer of a write that would go past the budget; never leaves this module.
 const STOP: &str = "\u{1}projects.section_full";
 /// The prefix of the IDs counting mode makes up for what it would create.
@@ -180,6 +186,11 @@ struct Rec<'a> {
 
 impl<'a> Rec<'a> {
     fn new(sys: &'a dyn Host, dry: bool) -> Self {
+        Self::since(sys, dry, std::time::Instant::now())
+    }
+
+    /// As `new`, the call having begun at `started` (for `TIME_LIMIT`).
+    fn since(sys: &'a dyn Host, dry: bool, started: std::time::Instant) -> Self {
         Rec {
             sys,
             dry,
@@ -204,15 +215,16 @@ impl<'a> Rec<'a> {
             reach: BTreeMap::new(),
             closed: false,
             chunk: CONVERT_CHUNK,
-            started: std::time::Instant::now(),
+            started,
         }
     }
 
     /// Spend `n` tenths of a read or a unit, or stop here: inside a unit that is not the first of
     /// the call, before the budget (or what the unit reserved) would be passed. Outside units
-    /// nothing stops.
+    /// nothing stops. The time is asked at the start of a unit only (`unit`), so that a unit that
+    /// reserved its writes is never cut short between them.
     fn spend(&mut self, n: usize) -> Result<(), String> {
-        if self.in_unit && !self.first && (self.over(n) || self.started.elapsed() > TIME_LIMIT) {
+        if self.in_unit && !self.first && self.over(n) {
             return Err(STOP.into());
         }
         self.spent += n;
@@ -319,7 +331,13 @@ impl<'a> Rec<'a> {
         self.in_unit = true;
         self.first = self.units == 0;
         self.unit_wrote = false;
-        let out = self.spend(QUIET).and_then(|()| f(self));
+        // past `TIME_LIMIT` no further unit starts once the call wrote (so every call gets on);
+        // one begun runs to its end
+        let out = if !self.first && self.wrote && self.time_up() {
+            Err(STOP.into())
+        } else {
+            self.spend(QUIET).and_then(|()| f(self))
+        };
         if out.as_ref().is_ok() || out.as_ref().is_err_and(|e| e == STOP) {
             self.unit_wrote = false;
         }
@@ -335,6 +353,15 @@ impl<'a> Rec<'a> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether the call ran past `TIME_LIMIT`. The tests set the point in spent tenths instead.
+    fn time_up(&self) -> bool {
+        #[cfg(test)]
+        if let Some(at) = TIME_UP_AT.with(std::cell::Cell::get) {
+            return self.spent >= at;
+        }
+        self.started.elapsed() > TIME_LIMIT
     }
 
     /// A project or step left out with its error; the run goes on.
@@ -2471,6 +2498,8 @@ fn first_reachable(
 /// Answers `{project, phase}` (`phase`: `marked`, `section`, `done`, `failed`, `given_up`,
 /// `finding`, `finding_failed`), or `{project: null}` when no project waits.
 pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
+    // the time of the run counts from here: finding the project and the roles take some of it
+    let started = std::time::Instant::now();
     let sys = host;
     let top = need_module_room(sys, ROOM_PROJECTS)?;
     if !sys.may(&top, "create@base:Room")? {
@@ -2529,7 +2558,7 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
         .and_then(|p| Pos::decode(Some(&p)))
         .unwrap_or(Pos::Core);
     parties::ensure_roles(sys)?;
-    let mut rec = Rec::new(sys, false);
+    let mut rec = Rec::since(sys, false, started);
     if needs(&view, "failures")
         .and_then(|v| v.as_i64())
         .unwrap_or(0)

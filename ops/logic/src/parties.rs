@@ -281,7 +281,8 @@ pub(crate) fn settle_role_for(
         return settle_role(sys, project, role);
     };
     // an account or group the module does not read (gone, or in a park room): read from the
-    // group's side instead
+    // group's side instead. Its own membership is not settled from its side then; that changes
+    // nothing, since the module could not link a membership to it anyway
     if get_live(sys, who)?.is_none() {
         return settle_role(sys, project, role);
     }
@@ -623,13 +624,13 @@ pub(crate) fn settle_party(
         "role" => add(project.as_ref(), Some(&other)),
         _ => {}
     }
-    // a link at `role` may replace the old role without an unlink: every role group of the
-    // project is brought in step, so the old one loses whom the party named
     // a party that names nobody gives nobody access: linking it to a project or a role changes
     // no group (its `who`, linked later, settles it)
     if on == "link" && end != "who" && who.is_none() && !for_folder {
         return Ok(());
     }
+    // a link at `role` may replace the old role without an unlink: every role group of the
+    // project is brought in step, so the old one loses whom the party named
     if end == "role"
         && on == "link"
         && let Some(p) = &project

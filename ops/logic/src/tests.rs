@@ -4929,6 +4929,42 @@ fn repair_access_counts_then_rebuilds_a_deleted_lead_group() {
 }
 
 #[test]
+fn time_running_out_within_a_unit_never_cuts_it_between_its_reserved_writes() {
+    use super::repair::TIME_UP_AT;
+    for at in [0, 5, 10, 20, 30, 40, 60, 80, 120] {
+        let f = Fake::new();
+        let (p, s) = built(&f);
+        f.admin();
+        // the step's room hung elsewhere and the step placed there: one unit, placement and room
+        f.room("room-o", "room-projects");
+        let step_room = f.refs(&s, "room")[0].clone();
+        f.rehang(&step_room, "room-o");
+        f.place(&s, "room-o");
+        let room = f.refs(&p, "room")[0].clone();
+        TIME_UP_AT.with(|c| c.set(Some(at)));
+        let mut params = json!({ "project": p });
+        let mut done = false;
+        for _ in 0..50 {
+            let out = repair(&f, params.clone());
+            let out = out.unwrap_or_else(|e| panic!("time up at {at}: {e}"));
+            // after every call: both written or neither
+            let hung = f.refs(&step_room, "parent") == vec![room.clone()];
+            let placed = !f.obj(&s).placements().contains(&"room-o".to_string());
+            assert_eq!(hung, placed, "time up at {at}: the unit was cut in two");
+            if out["done"] == true {
+                done = true;
+                break;
+            }
+            params["cursor"] = out["cursor"].clone();
+        }
+        TIME_UP_AT.with(|c| c.set(None));
+        assert!(done, "time up at {at}: never done");
+        assert_eq!(f.refs(&step_room, "parent"), vec![room.clone()]);
+        assert_eq!(f.obj(&s).placements(), vec![room]);
+    }
+}
+
+#[test]
 fn repair_access_ends_what_is_too_much_and_sets_rooms_and_placements_right() {
     let f = Fake::new();
     let (p, s) = built(&f);

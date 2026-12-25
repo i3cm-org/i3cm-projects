@@ -547,12 +547,16 @@ so the failed runs never come three in a row.
    The kernel gives module code 10 s per call, the reads and the hooks of its writes included,
    the same for a schedule run and an operation; past that it ends the call with `module.timeout`,
    which takes the run back and counts toward the generator's rest. So a work run has a budget of
-   its own (`QUEUE_BUDGET`, 200 writes; `repairAccess` keeps `BUDGET`, 50) and starts no further
-   unit after 4 s (`TIME_LIMIT`), whatever is left of the budget. A party's hooks settle only the
-   account or group it names, read from that side (`partyIn`, `groupMemberships`), and the
-   conversion asks the same side whether a party names an account already; so a party costs the
-   same in a project with 160 members as in one with three, and such a project of 0.5.0 converts
-   in some ten runs.
+   its own (`QUEUE_BUDGET`, 200 writes; `repairAccess` keeps `BUDGET`, 50) and, once it wrote,
+   starts no further unit after 4 s (`TIME_LIMIT`, counted from the start of the run), whatever
+   is left of the budget. The time is asked only at the start of a unit: a unit that reserved its
+   writes (a room and the placements it relies on) always runs to its end. A party's hooks settle
+   only the account or group it names, read from that side (`partyIn`, `groupMemberships`), and
+   the conversion asks the same side whether a party names an account already; so a party costs
+   the same in a project with 160 members as in one with three, and such a project of 0.5.0
+   converts in some ten runs. A known risk remains: in a project with folders, every change of a
+   party still settles the folder rooms, which reads all parties of the project; a large project
+   with folders costs more per party.
 3. A run two or more minutes after the mark counts the attempt as failed, since its run did not
    finish (`failures` + 1, `lastError` names the mark; the error itself is in the kernel's record
    of the run), and marks the next attempt (`phase: failed`). So each work run that was taken back
