@@ -552,7 +552,9 @@ so the failed runs never come three in a row.
    that every call gets past it. The memberships of `members` and `manager` follow in pages of
    20 with positions of their own: first whom the parties and the deprecated ends name gets a
    membership (`f:`), then each membership is kept only if a party of the role or the deprecated
-   end still names its member, and a second one of the same member ends (`g:`). A membership is
+   end still names its member, and a second one of the same member ends (`g:`); one the module's
+   account cannot read stays. A party naming something that is no account or group gets no
+   membership; `checkParties` refuses it in a role with access. A membership is
    found through the IDs both sides name (the group's `memberships` and the member's
    `groupMemberships`), and a party naming an account through the project's `parties` and the
    account's `partyIn`, so neither a large project nor an account in many projects is read
@@ -580,7 +582,11 @@ so the failed runs never come three in a row.
    reads with its hooks) in a project with 160 members as in one with three, and in a project
    whose account takes part in 300 others as in its first. Whether the writer manages the project
    or administers projects is read from the manager group's and the `projects:admin`
-   assignments' side, not from the writer's groups. Such a project of 0.5.0 converts in some
+   assignments' side, not from the writer's groups: the writer is the holder itself, or a
+   member of it, directly (two reads of IDs) or through groups among its members at any depth
+   (up to 500 groups, as before). A holder that is no group (a person's account) has no members;
+   a miss reads the memberships of the groups passed through and their members, so its cost
+   follows the size of those groups, not the number of projects the writer takes part in. Such a project of 0.5.0 converts in some
    fifteen runs, one each minute. A known risk remains: in a project with folders, every change of a
    party still settles the folder rooms, which reads all parties of the project; a large project
    with folders costs more per party.

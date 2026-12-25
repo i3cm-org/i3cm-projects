@@ -890,29 +890,46 @@ fn rooms_above(sys: &dyn Host, room: Option<String>) -> Result<Vec<String>, Stri
     Ok(out)
 }
 
-/// Whether `account` belongs to `group`, itself or through groups that are members of it (at
-/// most three deep), read from the group's side: the account's own groups (one or more per project
-/// it takes part in) are not read, so the cost follows the group, not the account.
-pub(crate) fn member_of(sys: &dyn Host, account: &str, group: &str) -> Result<bool, String> {
-    if account == group {
+/// Whether `account` is `holder` or belongs to it, itself or through groups that are members of
+/// it, at any depth (at most `MAX_GROUPS` groups looked through, as for `carriers_of`). Read from
+/// the holder's side: the account's own groups (one or more per project it takes part in) are not
+/// read, so the cost follows the group, not the account. A holder that is not a group (a person's
+/// account, or anything else a party may name) has no members; an account the module's carriers
+/// cannot read (an invited agent's) belongs to no group the module could see.
+pub(crate) fn member_of(sys: &dyn Host, account: &str, holder: &str) -> Result<bool, String> {
+    if account == holder {
         return Ok(true);
     }
-    let mut queue = vec![(group.to_string(), 0usize)];
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    while let Some((g, depth)) = queue.pop() {
-        if !seen.insert(g.clone()) {
-            continue;
-        }
+    if get_live(sys, account)?.is_none() {
+        return Ok(false);
+    }
+    let is_group = |id: &str| -> Result<bool, String> {
+        Ok(get_live(sys, id)?.is_some_and(|v| carries(&v, GROUP)))
+    };
+    if !is_group(holder)? {
+        return Ok(false);
+    }
+    let mut queue = VecDeque::from([holder.to_string()]);
+    let mut seen: BTreeSet<String> = BTreeSet::from([holder.to_string()]);
+    while let Some(g) = queue.pop_front() {
         if direct_member(sys, account, &g)? {
             return Ok(true);
         }
-        if depth >= 3 {
-            continue;
-        }
+        // the groups among the members: a miss reads the group's memberships and their members
         for (_, m) in memberships(sys, &g)? {
-            if !seen.contains(&m) && get_live(sys, &m)?.is_some_and(|v| carries(&v, GROUP)) {
-                queue.push((m, depth + 1));
+            if seen.contains(&m) || !is_group(&m)? {
+                continue;
             }
+            if seen.len() >= MAX_GROUPS {
+                return Err(error(
+                    "projects.too_many_groups",
+                    "the group holds more groups than the module looks through",
+                    json!({ "max": MAX_GROUPS, "group": holder }),
+                    "ask the tenant administrator to simplify the groups",
+                ));
+            }
+            seen.insert(m.clone());
+            queue.push_back(m);
         }
     }
     Ok(false)

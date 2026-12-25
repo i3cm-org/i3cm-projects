@@ -378,6 +378,21 @@ fn stored(t: &str, k: &str, v: &Value) -> Value {
     }
 }
 
+/// Whether the object's types have the end: those of groups and carriers checked, the others
+/// taken as present.
+fn carries_end(o: &Obj, end: &str) -> bool {
+    let carrier = o.types.iter().any(|(t, _)| {
+        t == "base:Group"
+            || t == "base:Carrier"
+            || (t.starts_with("base:") && t.ends_with("Account"))
+    });
+    match end {
+        "memberships" => o.has("base:Group"),
+        "groupMemberships" | "assignments" | "managedProjects" | "projectMemberships" => carrier,
+        _ => true,
+    }
+}
+
 fn kernel_error(id: &str, params: Value) -> String {
     json!({ "error_id": id, "params": params }).to_string()
 }
@@ -2016,6 +2031,10 @@ impl Host for Handle<'_> {
             return Err(not_found(id));
         }
         let o = s.objects.get(id).ok_or_else(|| not_found(id))?;
+        // as the kernel: an end the object's types lack is an error, not an empty list
+        if !carries_end(o, end) {
+            return Err(kernel_error("reference.unknown_end", json!({ "end": end })));
+        }
         Ok(o.refs
             .get(end)
             .map(|v| {
@@ -2554,7 +2573,7 @@ fn the_caller_cannot_write_parties_of_the_project_it_creates_in_the_same_call() 
 #[test]
 fn create_project_builds_groups_memberships_and_assignments() {
     let f = Fake::new();
-    f.put("ann", Obj::default());
+    f.put("ann", obj("base:PersonAccount", "room-root", json!({})));
     let out = dispatch(
         &f.caller(),
         "createProject",
@@ -4012,6 +4031,103 @@ fn check_plan_manager_rule_asks_every_writer_but_the_modules_account() {
     let mut later = by(json!("bob"));
     later["changed"][0]["kinds"] = json!(["update"]);
     check(&f, &later).unwrap();
+}
+
+/// `id`, a person's account holding `projects:admin` itself, assigned at `projects`.
+fn admin_person(f: &Fake, id: &str) {
+    person(f, id);
+    let a = format!("asg-admin-{id}");
+    f.put(
+        &a,
+        obj(
+            "base:Assignment",
+            "room-projects",
+            json!({ "profile": "projects:admin" }),
+        ),
+    );
+    f.link("base:Assignment.holder", &a, id);
+}
+
+#[test]
+fn two_administrators_assigned_as_persons_each_act_as_one() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.admin();
+    admin_person(&f, "bob");
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&attach(NEEDS_REPAIR, &p))
+        .unwrap();
+    // the second administrator: the first one's assignment, held by a person, is passed over
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let out = dispatch(&f.caller(), "retryRepair", &json!({ "project": p })).unwrap();
+    assert_eq!(out["queued"], json!(true));
+    repair(&f, json!({ "project": p })).unwrap();
+    // a member is no administrator
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = dispatch(&f.caller(), "retryRepair", &json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+}
+
+#[test]
+fn a_member_resuming_a_project_is_not_permitted() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = op(&f, "resumeProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+}
+
+#[test]
+fn an_administrator_creates_a_project_for_another_manager() {
+    let f = Fake::new();
+    admin_person(&f, "bob");
+    person(&f, "lee");
+    // through the operation, as bob, naming lee
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let p = dispatch(
+        &f.caller(),
+        "createProject",
+        &json!({ "name": "For Lee", "projectManager": "lee" }),
+    )
+    .unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.state.borrow_mut().caller_as = None;
+    let manager = f.find(&p, "manager").unwrap();
+    assert_eq!(f.members(&manager), vec!["lee"]);
+    // by plain order: the manager rule asks bob, who administers projects
+    let mut h = tx(PROJECT, &p, &["create", "link"]);
+    h["changed"][0]["by"] = json!("bob");
+    check(&f, &h).unwrap();
+    // and a person who neither manages nor administers is refused
+    person(&f, "eve");
+    h["changed"][0]["by"] = json!("eve");
+    let e = check(&f, &h).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+}
+
+#[test]
+fn a_party_naming_no_account_in_a_role_with_access_is_refused_as_such() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.put(
+        "pat",
+        obj("base:Person", "room-root", json!({ "lastName": "Doe" })),
+    );
+    let member = role_of(&f, KEY_MEMBER);
+    // the hooks pass over it (it holds no membership); the parties' check refuses it
+    f.caller()
+        .order(&party(&f, &p, &member, Some("pat")))
+        .unwrap();
+    let e = check_parties_of(&f, &p).unwrap_err();
+    assert_eq!(error_id(&e), "projects.party_needs_account");
+    // the repair passes over it as well
+    f.admin();
+    repair(&f, json!({ "project": p })).unwrap();
 }
 
 #[test]

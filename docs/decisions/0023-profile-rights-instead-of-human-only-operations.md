@@ -84,6 +84,9 @@ operation asks for a right.
 
 ## Consequences
 
+- An unmasked copy of `projects:admin` held by an agent's account counts where the module asks
+  whether an account administers projects (it reads the assignments of the profile, the copy
+  among them), as the kernel's `may` already says for that account.
 - An agent holding a copy of `projects:admin` closes, reopens and resumes archived projects,
   removes steps and folders and repairs access. An agent of a manager holds none of these rights:
   the manager's profile comes from a group, which is never copied.

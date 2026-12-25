@@ -939,8 +939,16 @@ fn ensure_membership(rec: &mut Rec, group: &str, member: &str, room: &str) -> Re
         return Ok(());
     }
     let pair = (group.to_string(), member.to_string());
-    if rec.made.contains(&pair) || !rec.memberships_of(group, member)?.is_empty() {
+    if rec.made.contains(&pair) {
         return Ok(());
+    }
+    match rec.memberships_of(group, member) {
+        Ok(found) if !found.is_empty() => return Ok(()),
+        Ok(_) => {}
+        // not an account or a group (a party may name anything): it holds no membership, and
+        // the parties' check refuses a role with access filled so
+        Err(e) if is_error(&e, "reference.unknown_end") => return Ok(()),
+        Err(e) => return Err(e),
     }
     rec.write(Value::Array(membership_ops(group, member, room)))?;
     rec.n.created += 1;
@@ -1021,11 +1029,15 @@ fn trim_unit(
     let page = rec.page(group, "memberships", offset)?;
     let mut kept = 0;
     for m in &page {
-        let member = rec.view(m)?.and_then(|v| one_ref(&v, "member"));
-        let keep = match &member {
+        // a membership the module's account cannot read is not its to end: it stays
+        let Some(v) = rec.view(m)? else {
+            kept += 1;
+            continue;
+        };
+        let keep = match one_ref(&v, "member") {
             Some(w) => {
-                let first = rec.memberships_of(group, w)?.first() == Some(m);
-                first && wanted_in(rec, project, key, w)?
+                let first = rec.memberships_of(group, &w)?.first() == Some(m);
+                first && wanted_in(rec, project, key, &w)?
             }
             None => false,
         };

@@ -304,8 +304,12 @@ pub(crate) fn settle_role_for(
     // an account or group the module does not read (gone, or in a park room): read from the
     // group's side instead. Its own membership is not settled from its side then; that changes
     // nothing, since the module could not link a membership to it anyway
-    if get_live(sys, who)?.is_none() {
-        return settle_role(sys, project, role);
+    match get_live(sys, who)? {
+        None => return settle_role(sys, project, role),
+        // not an account or a group: it holds no membership, and `checkParties` refuses a role
+        // with access filled so (`projects.party_needs_account`) at the end of the order
+        Some(v) if !is_carrier(&v) => return Ok(()),
+        Some(_) => {}
     }
     // the group's profiles follow its role, kept in step for a person's change (the module's own
     // repair sets them in the core of the project); an unlink changes none of them
