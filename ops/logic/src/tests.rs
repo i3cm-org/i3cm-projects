@@ -2227,10 +2227,10 @@ impl Handle<'_> {
                 format!("00000000-0000-4000-8000-{:012x}", st.next)
             };
             // as the kernel: the rooms of the operation, for the whole and every part
-            let rooms = vec![match op["room"].as_str().unwrap() {
+            let room = match op["room"].as_str().unwrap() {
                 "projects" => "room-projects".to_string(),
                 r => r.to_string(),
-            }];
+            };
             let types: Vec<(String, bool)> = o
                 .types
                 .iter()
@@ -2271,8 +2271,7 @@ impl Handle<'_> {
                 ));
             }
             let mut c = Obj {
-                room: rooms[0].clone(),
-                more: rooms[1..].to_vec(),
+                room,
                 types,
                 attrs,
                 ..Obj::default()
