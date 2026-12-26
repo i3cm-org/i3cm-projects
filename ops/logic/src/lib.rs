@@ -1735,7 +1735,8 @@ fn changed(params: &Value) -> Result<Vec<Changed>, String> {
 /// "Created" below also means that the type was attached to an object that existed already.
 ///
 /// - A project: when created, the manager rule for every account that wrote it other than the
-///   module's own; a new project for which the kernel names no account is refused. Then its rooms
+///   module's own, unless the module's own account created it (a copy); a new project for which
+///   the kernel names no account is refused. Then its rooms
 ///   (`check_project_rooms`), unless only the module's own account changed an existing project
 ///   under repair (`NeedsRepair` attached, taken off in the order, or carried): the repair writes
 ///   to projects whose rooms drifted, and must not fail on what it repairs.
@@ -1760,8 +1761,16 @@ pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                             "create the project through createProject or an order of your own account",
                         ));
                     }
-                    for account in c.by.iter().filter(|a| **a != own) {
-                        access::check_manager_rule(sys, account, &c.id)?;
+                    // a project the module's own account created (`cloneProject`, which checked the
+                    // caller before) answers to no one else's manager rule: other accounts in
+                    // `by` wrote parts of it in their hooks (the account of `tasks` on a copied
+                    // task), they did not create it
+                    let made_by_module = get_live(sys, &c.id)?
+                        .is_some_and(|v| v["created_by"].as_str() == Some(own.as_str()));
+                    if !made_by_module {
+                        for account in c.by.iter().filter(|a| **a != own) {
+                            access::check_manager_rule(sys, account, &c.id)?;
+                        }
                     }
                 }
                 // the module's account alone wrote a project under repair (NeedsRepair attached,

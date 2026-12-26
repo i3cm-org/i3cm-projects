@@ -644,7 +644,9 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   that `owner` invited (no copy of the manager's profile, which comes from a group) → refused
   (`object.not_found` or `projects.not_permitted`). With a further archived project P10 the
   `padmin` agent calls `removeStep` on a step and `removeFolder` on an empty folder of a project
-  that is not archived → both `grant.reserved` (`reason: delegated`): the step's group `lead`,
+  that is not archived → both `grant.reserved` (`reason: delegated`; for `removeStep` the kernel
+  0.13.0-beta.1 answers `rights.denied` with `reason: delegated`, `type: base:Group`, and either
+  form passes until the kernel settles on one): the step's group `lead`,
   its memberships and the assignments at its rooms would end, and every folder room holds an
   assignment of the project's group `manager`. The step stays; record what the earlier sections
   of `removeStep` left behind (its dependencies gone, its content moved to "General"),
@@ -780,17 +782,24 @@ folder F; `owner` the manager, `tadmin` the tenant administrator.
   `projects.open_finding`. By `mem` (a member only) → `projects.not_permitted`. With an old
   `expectVersions` → `version.changed`. By an agent `owner` invited, holding copies of its
   assignments → refused (`grant.reserved`), nothing written. By a manager without `planner` →
-  `projects.not_permitted`. With a subtask at a step's task → `projects.clone_has_subtasks`, with
-  every version of `tasks` (record the version; with 0.8.0-alpha.4 the clone would leave it out).
-- C142. A direct clone of P by `tadmin` (not through the operation), in `projects`: the kernel
-  creates every object in `projects`, which needs `create` on each type there (else
-  `rights.denied`), and the hooks move the parts into the copy's project room as the module's
-  account. Record the answer and where each part lies.
+  `projects.not_permitted`. A task at a step: with `tasks` before 0.8.0-alpha.4 →
+  `projects.clone_refused` (`type: tasks:Task`), nothing written. Subtasks of a step's task and a
+  finding made by hand cannot be set up through `tasks` (`tasks.subtask_not_allowed`,
+  `tasks.role_reserved`): not reachable, recorded as such.
+- C142. A direct clone of P by `tadmin` (not through the operation), in `projects` → 404
+  `projects.not_permitted` (`art: appoint`, `end: who`, from `settleAccess`): a cloned party that
+  gives access names someone, and only the copy's manager or an administrator of projects may
+  appoint; nothing written. Copies go through `cloneProject`. The same clone by `padmin` (who
+  holds `create` on the module's types in `projects` and may appoint) → works: record where each
+  part lies (the copy's project room only).
 - C143. `cloneProject` of a project with a step carrying an open task with a deadline (and an
   escalation, where `tasks` attached one): with `tasks` 0.8.0-alpha.4 or later → the copy, whose
   steps carry no task, deadline or escalation, and the original task, its deadline and its links
-  unchanged; with an older `tasks` (0.8.0-alpha.3) → `projects.clone_refused` naming `tasks:Open`
-  (or another type of `tasks`), nothing written. Record the versions.
+  unchanged; with an older `tasks` (0.8.0-alpha.3) → `projects.clone_refused` naming
+  `tasks:Task`, nothing written. With a `tasks` that marks `tasks:Task` but not `tasks:Deadline`
+  `@noClone` (0.8.0-alpha.5) → `projects.clone_refused` naming `tasks:Deadline` (the kernel's
+  `type.precondition`); copies of steps with a deadline need a `tasks` that marks Deadline too.
+  Record the versions.
 - C138. A task attached to a folder F2 has an occurrence of a series by `tadmin` (`series`) →
   `removeFolder` F2 → `projects.task_linked` (`ends` `["occurrences"]`); nothing written. The same
   for a dependency of S7 whose task has an occurrence (`removeStep` S7).

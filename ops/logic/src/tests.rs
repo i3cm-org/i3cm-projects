@@ -362,6 +362,10 @@ struct State {
     create_denied: BTreeSet<String>,
     /// Rights (`art@type`) the caller does not hold anywhere, as `may` answers them.
     caller_lacks: BTreeSet<String>,
+    /// Types of other modules marked `@noClone` (as `tasks` from 0.8.0-alpha.4 marks its own).
+    foreign_no_clone: BTreeSet<String>,
+    /// Who created each object (`created_by` of a view).
+    created_by: BTreeMap<String, String>,
     /// Every order as (carrier?, ops); `carrier` is true for both carriers.
     log: Vec<(bool, Value)>,
     /// Every order as (who wrote: `caller`, `system` or `clerk`; how deep in hooks; ops).
@@ -1611,6 +1615,12 @@ impl Handle<'_> {
                 let mut o = obj(t, &rooms[0], a.clone());
                 o.more = rooms[1..].to_vec();
                 self.fake.put(&id, o);
+                let me = self.me();
+                self.fake
+                    .state
+                    .borrow_mut()
+                    .created_by
+                    .insert(id.clone(), me);
                 created.insert(op["ref"].as_str().unwrap().into(), json!(id));
             }
             "link" => {
@@ -2253,9 +2263,21 @@ impl Handle<'_> {
             let types: Vec<(String, bool)> = o
                 .types
                 .iter()
-                .filter(|(t, _)| !marks.no_clone.contains(t))
+                .filter(|(t, _)| {
+                    !marks.no_clone.contains(t)
+                        && !self.fake.state.borrow().foreign_no_clone.contains(t)
+                })
                 .cloned()
                 .collect();
+            // as the kernel at the end state: a type whose required type was left out
+            if types.iter().any(|(t, _)| t == "tasks:Deadline")
+                && !types.iter().any(|(t, _)| t == TASK)
+            {
+                return Err(kernel_error(
+                    "integrity.violated",
+                    json!({ "violations": [{ "error_id": "type.precondition", "type": "tasks:Deadline", "requires": [TASK] }] }),
+                ));
+            }
             let mut attrs = BTreeMap::new();
             for (t, a) in &o.attrs {
                 if !types.iter().any(|(x, _)| x == t) {
@@ -2297,6 +2319,12 @@ impl Handle<'_> {
             };
             c.version = None;
             self.fake.put(&id, c);
+            let me = self.me();
+            self.fake
+                .state
+                .borrow_mut()
+                .created_by
+                .insert(id.clone(), me);
             map.insert(src.clone(), id.clone());
             // the links it holds, at its data ends
             for (end, targets) in &o.refs {
@@ -2402,6 +2430,7 @@ impl Host for Handle<'_> {
             "referencesTruncated": o.refs.iter().filter(|(_, t)| t.len() > 100).map(|(e, _)| e.clone()).collect::<Vec<_>>(),
             "frozen": o.frozen,
             "_version": o.version,
+            "created_by": s.created_by.get(id),
         }))
     }
 
@@ -12057,13 +12086,16 @@ fn clone_project_copies_a_step_with_a_task_and_one_without() {
         error_id(&f.caller().ends(&plain, "subtasks", 0, 10).unwrap_err()),
         "reference.unknown_end"
     );
+    // `tasks` from 0.8.0-alpha.4: the task stays with the original
+    tasks_marks_its_types(&f);
     let c = copy_of(&f, &p, json!({})).unwrap()["project"]
         .as_str()
         .unwrap()
         .to_string();
     let steps = f.refs(&c, "steps");
     assert_eq!(steps.len(), 2);
-    assert_eq!(steps.iter().filter(|x| f.obj(x).has(TASK)).count(), 1);
+    assert!(steps.iter().all(|x| !f.obj(x).has(TASK)));
+    assert!(f.obj(&s).has(TASK), "the original keeps its task");
 }
 
 #[test]
@@ -12073,4 +12105,94 @@ fn a_refusal_for_a_type_of_the_module_passes_as_the_kernel_gave_it() {
     f.state.borrow_mut().create_denied.insert(STEP.into());
     let e = copy_of(&f, &p, json!({})).unwrap_err();
     assert_eq!(error_id(&e), "rights.denied");
+}
+
+/// As `tasks` from 0.8.0-alpha.4: its task types are `@noClone`.
+fn tasks_marks_its_types(f: &Fake) {
+    for t in [TASK, "tasks:Open", "tasks:Escalation", "tasks:Tray"] {
+        f.state.borrow_mut().foreign_no_clone.insert(t.into());
+    }
+}
+
+/// `s` carries a task (types and values).
+fn task_at(f: &Fake, s: &str) {
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(s)
+        .unwrap()
+        .types
+        .push((TASK.into(), false));
+    f.set(s, TASK, "subject", json!("Review"));
+}
+
+#[test]
+fn a_copy_that_would_take_a_task_over_is_refused_naming_the_task() {
+    // `tasks` before 0.8.0-alpha.4: the clone would take the task at the step along
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    task_at(&f, &s);
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.clone_refused");
+    assert!(e.contains(TASK), "{e}");
+    // the same for a task at the project
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    task_at(&f, &p);
+    assert_eq!(
+        error_id(&copy_of(&f, &p, json!({})).unwrap_err()),
+        "projects.clone_refused"
+    );
+}
+
+#[test]
+fn a_deadline_left_without_its_task_refuses_the_copy_naming_the_deadline() {
+    // `tasks` 0.8.0-alpha.5: Task is `@noClone`, Deadline is not
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    task_at(&f, &s);
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(&s)
+        .unwrap()
+        .types
+        .push(("tasks:Deadline".into(), false));
+    f.state.borrow_mut().foreign_no_clone.insert(TASK.into());
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.clone_refused");
+    assert!(e.contains("tasks:Deadline"), "{e}");
+}
+
+#[test]
+fn the_manager_rule_leaves_out_a_project_the_module_created() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    tasks_marks_its_types(&f);
+    let c = copy_of(&f, &p, json!({})).unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // the account of `tasks` wrote a part of the copy in its hook
+    let by = |id: &str| {
+        json!({ "phase": "transaction", "type": PROJECT, "page": 0, "pages": 1,
+            "changed": [{ "id": id, "kinds": ["create", "part"], "deleted": false, "by": ["tasks-account", CARRIER] }] })
+    };
+    check(&f, &by(&c)).unwrap();
+    // a project a person created still answers to the rule for every account that wrote it
+    let e = check(&f, &by(&p)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+}
+
+#[test]
+fn a_direct_clone_by_someone_who_may_not_appoint_is_refused() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "clone", "id": p, "ref": "c", "room": "projects" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert!(e.contains("appoint"), "{e}");
 }

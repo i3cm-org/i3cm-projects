@@ -77,9 +77,12 @@ the features `blockers` and `clone`, and the component imports `i3cm:module` 0.1
   `NeedsRepair`, attachments, the finding, folders and the parties named for a folder
   (folders stay `@notClonable`). The kernel creates every object of a clone in `projects`; the
   hooks move each part into the copy's project room. Tasks at the steps are not copied; copies need
-  `tasks` 0.8.0-alpha.4 or later. With an older `tasks` a step with an open task refuses the copy
-  (`projects.clone_refused`, `tasks:Open`), as does any type of another module the module may not
-  create; refused also while a step's task has subtasks (`projects.clone_has_subtasks`).
+  `tasks` 0.8.0-alpha.4 or later (and one that marks `tasks:Deadline` too, for steps with a
+  deadline). With an older `tasks` a task at the project or a step refuses the copy
+  (`projects.clone_refused`, `tasks:Task`), as does any type of another module the module may not
+  create; refused also while a step's task has subtasks from an earlier `tasks`
+  (`projects.clone_has_subtasks`). A direct clone is refused for anyone who may not appoint in the
+  copy; copies go through `cloneProject`.
 
 ### Changes in 0.6.1
 

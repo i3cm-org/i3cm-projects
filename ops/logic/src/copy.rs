@@ -21,13 +21,12 @@ use super::*;
 /// rooms and group `lead` and each cloned party's memberships when that part is created (the
 /// kernel creates the whole before its parts). Refused for a project an earlier build left in its
 /// old form (`projects.not_converted`), while it carries its finding (`projects.open_finding`;
-/// `settleFinding` takes it off) and while a step has subtasks (`projects.clone_has_subtasks`: with
-/// a `tasks` before 0.8.0-alpha.4 the clone would take them along at every level; the module cannot
-/// read the version, so it refuses with every one). Tasks are not copied from `tasks`
-/// 0.8.0-alpha.4 on (`tasks:Task` is `@noClone`); with an older one an open task at a step refuses
-/// the copy (`projects.clone_refused`, `tasks:Open`). A type of another module at the project or a step
-/// that the module's account may not create in `projects` (one its module does not mark
-/// `@noClone`) refuses the copy as `projects.clone_refused`, naming the type. As every write of
+/// `settleFinding` takes it off) and while a step has subtasks (`projects.clone_has_subtasks`:
+/// the clone could take them along; `tasks` refuses new ones under a step's task from 0.8.0-alpha.1
+/// on, so only older ones reach it). Tasks are not copied: from `tasks` 0.8.0-alpha.4 on
+/// `tasks:Task` is `@noClone`; with an older one a task the clone took over refuses the copy
+/// (`projects.clone_refused`, `tasks:Task`), and so does a type of another module the kernel
+/// refuses to clone (see `refused_clone`). As every write of
 /// access, the kernel refuses it for an agent a person invited (`grant.reserved`). Returns
 /// `{project, from, room}`.
 pub fn clone_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
@@ -110,29 +109,62 @@ pub fn clone_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
         .as_str()
         .ok_or("order returned no copy")?
         .to_string();
-    let room = get_live(sys, &copy)?.and_then(|v| one_ref(&v, "room"));
+    // the copy takes no task over (agreed with `tasks`, which marks `tasks:Task` `@noClone` from
+    // 0.8.0-alpha.4 on); an older `tasks` lets the clone take a task at the project or a step
+    // along: refused, and the call's order goes back
+    let view = get_live(sys, &copy)?;
+    for x in std::iter::once(copy.clone()).chain(all_ends(sys, &copy, "steps")?) {
+        if get_live(sys, &x)?.is_some_and(|v| carries(&v, TASK)) {
+            return Err(error(
+                "projects.clone_refused",
+                "the copy would take a task over: the installed tasks lets a task be cloned",
+                json!({ "id": id, "type": TASK }),
+                "take the tasks off the project and its steps, or use a version of tasks that leaves them out of a clone (0.8.0-alpha.4 or later)",
+            ));
+        }
+    }
+    let room = view.and_then(|v| one_ref(&v, "room"));
     Ok(json!({ "project": copy, "from": id, "room": room }))
 }
 
-/// A refusal of the kernel to create an object of the clone (`rights.denied`, art `create`) is a
-/// type the module's account may not create in `projects`, of another module, taken over from the
-/// project or a step: `projects.clone_refused` names it. Every other error passes as it is.
+/// The kernel's refusals of the clone that come from a type of another module taken over from the
+/// project or a step become `projects.clone_refused`, naming the type: `rights.denied` for
+/// `create` (a type the module's account may not create in `projects`) and `integrity.violated`
+/// with `type.precondition` (a type whose required type its module leaves out of a clone, such as
+/// `tasks:Deadline` without `tasks:Task`). Every other error, those of the module's own hooks
+/// included, passes as it is.
 fn refused_clone(project: &str, e: String) -> String {
     let Ok(v) = serde_json::from_str::<Value>(&e) else {
         return e;
     };
-    let p = &v["params"];
     // only a type of another module; one of the module or of the kernel is a different fault
-    let foreign = p["type"]
-        .as_str()
-        .is_some_and(|t| !t.starts_with("projects:") && !t.starts_with("base:"));
-    if v["error_id"] != "rights.denied" || p["art"] != "create" || !foreign {
-        return e;
-    }
+    let foreign = |t: &Value| {
+        t.as_str()
+            .is_some_and(|t| !t.starts_with("projects:") && !t.starts_with("base:"))
+    };
+    let p = &v["params"];
+    let (t, why) =
+        if v["error_id"] == "rights.denied" && p["art"] == "create" && foreign(&p["type"]) {
+            (p["type"].clone(), "the module may not create it")
+        } else if v["error_id"] == "integrity.violated"
+            && let Some(x) = p["violations"].as_array().and_then(|a| {
+                a.iter()
+                    .find(|x| x["error_id"] == "type.precondition" && foreign(&x["type"]))
+            })
+        {
+            (
+                x["type"].clone(),
+                "its module leaves a type it requires out of a clone",
+            )
+        } else {
+            return e;
+        };
     error(
         "projects.clone_refused",
-        "the copy would take over a type that the module may not create: a type of another module at the project or a step",
-        json!({ "id": project, "type": p["type"] }),
+        &format!(
+            "the copy would take over a type of another module at the project or a step, and {why}"
+        ),
+        json!({ "id": project, "type": t }),
         "take the type off the step or the project, or use a version of its module that leaves it out of a clone (@noClone)",
     )
 }

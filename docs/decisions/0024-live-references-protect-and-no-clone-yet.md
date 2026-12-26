@@ -95,14 +95,24 @@ over, links of the source's own rooms included, and the create hooks run per obj
 - Tasks are not copied (agreed with `tasks`): copies need `tasks` 0.8.0-alpha.4 or later, which
   marks `tasks:Task`, `Open`, `Escalation` and `Tray` `@noClone`; a task at a step stays with the
   original. With an older `tasks` (0.8.0-alpha.3 in the kernel 0.13.0-beta.1 image) the clone
-  takes the task over, and a step with an open task refuses the copy as `projects.clone_refused`
-  (`tasks:Open`).
-- Subtasks: with a `tasks` older than 0.8.0-alpha.4 the kernel would clone the subtasks of a
-  step's task at every level (`parent` is a part end) into `projects`, where the module does not
-  settle them; `cloneProject` refuses such a project (`projects.clone_has_subtasks`). With
-  0.8.0-alpha.4 the subtasks stay with the original, and the refusal is more than needed; the
-  module cannot read the version of `tasks`, so the check stays until the module can require
-  that version.
+  takes the task over; `cloneProject` finds it on the copy and refuses as `projects.clone_refused`
+  (`tasks:Task`). A deadline needs `tasks:Deadline` marked as well; with only `tasks:Task` marked
+  (0.8.0-alpha.5) the kernel refuses the deadline without its task (`type.precondition`), answered
+  as `projects.clone_refused` (`tasks:Deadline`).
+- The manager rule of `checkPlan` leaves out a project the module's own account created (a copy):
+  the operation checked the caller, and the other accounts in `by` wrote parts of it in their
+  hooks (the account of `tasks`). Without this, a copy whose parts another module's hook wrote was
+  refused by the module's own rule.
+- A direct `clone` of a project, outside `cloneProject`, is refused on purpose for anyone who may
+  not appoint in the copy (`projects.not_permitted`, `art: appoint`): cloning the parties names
+  people into roles with access, which is appointing; an administrator of projects may. Copies go
+  through `cloneProject`.
+- Subtasks: `tasks` refuses a subtask under the task of an object that carries another module's
+  type from 0.8.0-alpha.1 on (`tasks.subtask_not_allowed`), and the kernel 0.13.0-beta.1 replaces
+  an older `tasks` with its bundled 0.8.0-alpha.3. So `projects.clone_has_subtasks` is reached
+  only by subtasks made under an earlier `tasks` and kept through the upgrade. The check stays for
+  them: the clone would take them along at every level, a subtask that carries a type of another
+  module too even with `tasks` 0.8.0-alpha.4.
 - Other types of other modules at a step are taken over unless their module marks them
   `@noClone`; one the module's account may not create in `projects` refuses the copy as
   `projects.clone_refused`.

@@ -157,7 +157,9 @@ profile comes from a group and is never copied. Module code acting for an invite
 and ends no assignment, group, membership or token and moves no room: the kernel refuses with
 `grant.reserved` (404, `params.reason` `delegated`, `params.type` the kind it would have written:
 `base:Assignment`, `base:Group`, `base:GroupMembership`, `token` or `base:Room`), and that call's
-order goes back. That is known behaviour, not a check of the module: whatever rights were copied
+order goes back. Deleting a group (as `removeStep` does with the step's group `lead`) the kernel
+0.13.0-beta.1 refuses as `rights.denied` with the same `params.reason` `delegated` and
+`params.type` `base:Group` instead; both forms mean the same until the kernel settles on one. That is known behaviour, not a check of the module: whatever rights were copied
 to it, such an agent does not archive or reopen a project (the block is an assignment, and the
 project room moves), nor take `Archived` off by a plain order, nor create a project, add, move or
 remove a step (its group `lead`, its rooms), name a step's lead, create or remove a folder (every
@@ -601,9 +603,9 @@ before anything is written. `expectVersions` is compared with the project, which
 write (`version.changed`). Refused with `projects.not_converted` for a project an earlier build
 left in its old form, with `projects.open_finding` while it carries its finding, and with
 `projects.clone_has_subtasks` (409, `params.id` the step) while the task of a step has subtasks:
-with a `tasks` older than 0.8.0-alpha.4 the clone would take them along at every level. The module
-cannot read which version of `tasks` is installed, so it refuses also with 0.8.0-alpha.4, where the
-subtasks would stay with the original.
+the clone could take them along at every level. `tasks` refuses new subtasks under the task of a
+step from 0.8.0-alpha.1 on (`tasks.subtask_not_allowed`), so only subtasks from an earlier `tasks`
+reach this check.
 
 The module's account `system` clones the project with the kernel's `clone` in `projects`, in one
 order. The kernel creates every object of the clone in the rooms of the operation, `projects`,
@@ -629,14 +631,24 @@ than its roles in the copy reach, no more than it read before.
 Tasks at the steps are not copied: copies need `tasks` 0.8.0-alpha.4 or later, which marks
 `tasks:Task` (with `Open`, `Escalation` and `Tray`) `@noClone`, so a task at a step stays with the
 original and the copy's steps carry none; `cloneProject` creates no tasks in the copy. With an older
-`tasks` (0.8.0-alpha.3, bundled with kernel 0.13.0-beta.1) the clone would take the task over, and
-the module's account may not create `tasks:Open`: a project whose step carries an open task is
-refused with `projects.clone_refused` (409, `params.type` `tasks:Open`).
+`tasks` (0.8.0-alpha.3, bundled with kernel 0.13.0-beta.1) the clone would take a task at the
+project or a step over: the operation finds it on the copy and refuses with
+`projects.clone_refused` (409, `params.type` `tasks:Task`); the order goes back. A step with a
+deadline needs a `tasks` that marks `tasks:Deadline` `@noClone` as well: where only `tasks:Task` is
+marked (0.8.0-alpha.5), the kernel refuses the deadline left without its task
+(`integrity.violated`, `type.precondition`), which the operation answers as
+`projects.clone_refused` (`params.type` `tasks:Deadline`).
 
 In general a type of another module at the project or a step is taken over unless its module
 marks it `@noClone`; one the module's account may not create in `projects` refuses the copy with
 `projects.clone_refused` (409, `params.type`), translated from the kernel's `rights.denied`, and
-nothing is written.
+nothing is written. Errors of the module's own hooks pass unchanged.
+
+Copies go through `cloneProject`. A direct `clone` of a project in an order runs the same hooks in
+the identity of the order: a cloned party that gives access names someone, which only the copy's
+manager or an administrator of projects may do (`projects.not_permitted`, `art: appoint`), and
+the kernel needs `create` on each type in `projects`. So only an administrator of projects clones
+a project directly; the manager rule of `checkPlan` holds for such a copy as for any new project.
 
 Not copied: folders and their entries, the parties named for a folder (folders are
 `@notClonable`), attachments of the project and its steps, the finding, and what lies in the
