@@ -2160,11 +2160,7 @@ fn clone_marks() -> CloneMarks {
         } else if l.starts_with('@') && !l.contains(':') {
             pending.push(l.split_whitespace().next().unwrap().to_string());
         } else if line.starts_with("  ") && l.starts_with("@noClone ") {
-            let name = l
-                .split_whitespace()
-                .find(|w| !w.starts_with('@'))
-                .unwrap()
-                .trim_end_matches(|c| c == ':' || c == '?' || c == '!');
+            let name = l.split_whitespace().find(|w| !w.starts_with('@')).unwrap();
             let name = name.split(['?', '!', ':']).next().unwrap();
             marks.fields.insert((class.clone(), name.to_string()));
         }
