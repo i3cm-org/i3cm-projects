@@ -510,9 +510,22 @@ fn stored(t: &str, k: &str, v: &Value) -> Value {
     }
 }
 
-/// Whether the object's types have the end: those of groups and carriers checked, the others
-/// taken as present.
+/// Whether the object's types have the end: those of groups and carriers checked, and those of
+/// `tasks:Task` (what a task holds, and what other tasks hold to one: subtasks, occurrences,
+/// currentOf) only on an object that carries it; the others taken as present.
 fn carries_end(o: &Obj, end: &str) -> bool {
+    match end {
+        "parent" if o.is_room() => return true,
+        "parent" | "series" | "current" | "escalateTo" | "editor" | "assignees" | "subtasks"
+        | "occurrences" | "currentOf" => return o.has(TASK),
+        // a document, or a subtype of one (`mail:Mail`)
+        "concerns" => {
+            return o.has(TASK)
+                || o.has(DOCUMENT)
+                || o.types.iter().any(|(t, _)| t.starts_with("mail:"));
+        }
+        _ => {}
+    }
     let carrier = o.types.iter().any(|(t, _)| {
         t == "base:Group"
             || t == "base:Carrier"
@@ -11939,6 +11952,14 @@ fn clone_project_needs_the_right_to_create_a_project() {
 fn clone_project_refuses_a_step_whose_task_has_subtasks() {
     let f = Fake::new();
     let (p, s) = built(&f);
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(&s)
+        .unwrap()
+        .types
+        .push((TASK.into(), false));
+    f.set(&s, TASK, "title", json!("Review"));
     f.put(
         "sub",
         obj(TASK, "room-projects", json!({ "title": "Part" })),
@@ -11968,4 +11989,48 @@ fn a_foreign_type_the_module_may_not_create_refuses_the_copy_by_name() {
     let e = copy_of(&f, &p, json!({})).unwrap_err();
     assert_eq!(error_id(&e), "projects.clone_refused");
     assert!(e.contains("tasks:Escalation"), "{e}");
+}
+
+#[test]
+fn clone_project_copies_a_step_with_a_task_and_one_without() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let plain = op(
+        &f,
+        "addStep",
+        json!({ "project": p, "name": "Plain", "start": "2026-12-06", "finish": "2026-12-08" }),
+    )
+    .unwrap()["step"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(&s)
+        .unwrap()
+        .types
+        .push((TASK.into(), false));
+    f.set(&s, TASK, "title", json!("Review"));
+    // as the kernel: only a step with a task has the task's ends
+    assert_eq!(
+        error_id(&f.caller().ends(&plain, "subtasks", 0, 10).unwrap_err()),
+        "reference.unknown_end"
+    );
+    let c = copy_of(&f, &p, json!({})).unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let steps = f.refs(&c, "steps");
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps.iter().filter(|x| f.obj(x).has(TASK)).count(), 1);
+}
+
+#[test]
+fn a_refusal_for_a_type_of_the_module_passes_as_the_kernel_gave_it() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.state.borrow_mut().create_denied.insert(STEP.into());
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "rights.denied");
 }

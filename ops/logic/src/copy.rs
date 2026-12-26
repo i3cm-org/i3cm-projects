@@ -84,9 +84,11 @@ pub fn clone_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "copy it once the module has converted it to parties and state types",
         ));
     }
-    // the clone takes the subtasks of a task at a step along, at every level, into `projects`
+    // the clone takes the subtasks of a task at a step along, at every level, into `projects`;
+    // only a step that carries a task has the end (`reference.unknown_end` otherwise)
     for step in all_ends(sys, id, "steps")? {
-        if !all_ends(sys, &step, "subtasks")?.is_empty() {
+        let carries_task = get_live(sys, &step)?.is_some_and(|v| carries(&v, TASK));
+        if carries_task && !all_ends(sys, &step, "subtasks")?.is_empty() {
             return Err(error(
                 "projects.clone_has_subtasks",
                 "a step whose task has subtasks is not copied: the copy would take the subtasks along",
@@ -117,7 +119,11 @@ fn refused_clone(project: &str, e: String) -> String {
         return e;
     };
     let p = &v["params"];
-    if v["error_id"] != "rights.denied" || p["art"] != "create" {
+    // only a type of another module; one of the module or of the kernel is a different fault
+    let foreign = p["type"]
+        .as_str()
+        .is_some_and(|t| !t.starts_with("projects:") && !t.starts_with("base:"));
+    if v["error_id"] != "rights.denied" || p["art"] != "create" || !foreign {
         return e;
     }
     error(
