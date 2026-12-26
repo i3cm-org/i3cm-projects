@@ -518,12 +518,13 @@ fn carries_end(o: &Obj, end: &str) -> bool {
         "parent" if o.is_room() => return true,
         "parent" | "series" | "current" | "escalateTo" | "editor" | "assignees" | "subtasks"
         | "occurrences" | "currentOf" => return o.has(TASK),
-        // a document, or a subtype of one (`mail:Mail`)
+        // a document, or a subtype of one (`mail:Mail`), or a task
         "concerns" => {
             return o.has(TASK)
                 || o.has(DOCUMENT)
                 || o.types.iter().any(|(t, _)| t.starts_with("mail:"));
         }
+        "documents" | "relatedTasks" => return true,
         _ => {}
     }
     let carrier = o.types.iter().any(|(t, _)| {
@@ -2410,6 +2411,11 @@ impl Host for Handle<'_> {
         if !carries_end(o, end) {
             return Err(kernel_error("reference.unknown_end", json!({ "end": end })));
         }
+        // as the kernel from 0.13.0-beta.1: `concerns` of a document that carries a task too is
+        // declared by two other modules, so the bare name is ambiguous for this module
+        if end == "concerns" && o.has(TASK) && o.has(DOCUMENT) {
+            return Err(kernel_error("path.ambiguous", json!({ "end": end })));
+        }
         Ok(o.refs
             .get(end)
             .map(|v| {
@@ -3847,6 +3853,35 @@ fn file_item_already_linked_checks_the_version_on_the_placement() {
     let (carrier, ops) = f.orders().last().unwrap().clone();
     assert!(carrier);
     assert_eq!(ops["expectVersions"], json!({ "doc": 4 }));
+}
+
+#[test]
+fn file_item_finds_the_link_of_a_document_with_a_task_from_the_target() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.put("doc", obj(DOCUMENT, "room-dms", json!({ "title": "Plan" })));
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("doc")
+        .unwrap()
+        .types
+        .push((TASK.into(), false));
+    f.set("doc", TASK, "title", json!("Review the plan"));
+    f.link("dms:Document.concerns", "doc", "s1");
+    // the bare end is ambiguous for the module, as the kernel answers it
+    assert_eq!(
+        error_id(&f.caller().ends("doc", "concerns", 0, 10).unwrap_err()),
+        "path.ambiguous"
+    );
+    let out = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "doc", "target": "s1" }),
+    )
+    .unwrap();
+    assert_eq!(out["linked"], json!(false), "{out}");
+    assert_eq!(f.refs("s1", "documents"), vec!["doc"]);
 }
 
 // ---------- settleAttachments ----------

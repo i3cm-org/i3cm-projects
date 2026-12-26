@@ -21,9 +21,9 @@ jobs:
       rust-toolchain: stable
       # typecat checks the module against the kernel with the packages of tasks and dms below
       typecat: true
-      # the kernel's main branch at the commit with `object.referenced`, `blockers` and `clone`
-      # (typecat knows `@noClone` and `@notClonable` from there); a tag once 0.13.0-beta.1 is out
-      kernel-ref: ac43f37e1797445fc5768099f4a10969916b1707
+      # the kernel release the module needs: `object.referenced`, `blockers` and `clone` (typecat
+      # knows `@noClone` and `@notClonable` from there)
+      kernel-ref: v0.13.0-beta.1
       # packages of the required modules tasks and dms (URL and SHA-256): typecat and pack.mjs build
       # the catalog with them, so a release can be packed
       module-deps: |

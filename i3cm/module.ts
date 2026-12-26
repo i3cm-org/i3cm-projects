@@ -14,15 +14,12 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * archived project can be closed: frozen for good with its parts, through closeProject only.
  */
 /*
- * The kernel: from 0.13.0-alpha.4 on, and with the feature `clone`, which only kernels have that
- * also bring `blockers` (i3cm:module 0.13.0) and keep links on delete; `module-transactions` for
- * the WIT 0.13.0 the component is built against.
- * TODO: once kernel 0.13.0-beta.1 is tagged, which lists the feature `blockers`: minKernel
- * "0.13.0-beta.1" and kernelFeatures ["blockers", "clone"] (with `module-transactions` if still
- * needed beside them).
+ * The kernel: from 0.13.0-beta.1 on, with the features `blockers` (a delete keeps links, live
+ * references protect their target, `blockers` in module code, i3cm:module 0.13.0) and `clone`.
+ * Transaction hooks come with every such kernel.
  */
-export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.7.0-alpha.1",
-  minKernel: "0.13.0-alpha.4", kernelFeatures: ["module-transactions", "clone"] };
+export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.7.0",
+  minKernel: "0.13.0-beta.1", kernelFeatures: ["blockers", "clone"] };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
 
 /*

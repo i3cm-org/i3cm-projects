@@ -1216,7 +1216,20 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
         &format!("write@{item_type}"),
         "only who may change the item files it; attaching does not make it writable",
     )?;
-    let already = linked_to(host, item_id, "concerns", target_id)?;
+    // an item that carries both a document and a task has two ends `concerns`, neither of the
+    // module nor of the base: the kernel answers `path.ambiguous` for the bare name, so the link
+    // is looked up from the target, at the end of the reference the item is filed through
+    let already = match linked_to(host, item_id, "concerns", target_id) {
+        Err(e) if repair::is_error(&e, "path.ambiguous") => {
+            let back = if item_type == DOCUMENT {
+                "documents"
+            } else {
+                "relatedTasks"
+            };
+            linked_to(host, target_id, back, item_id)?
+        }
+        other => other?,
+    };
     // Whether the item carries other types is decided on the clerk's view, not the caller's: a
     // view lists only the types its identity may read, so a caller who cannot read a mail part
     // would see a plain document. The clerk reads every type in the root room, so it sees them all.

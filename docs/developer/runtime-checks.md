@@ -761,8 +761,8 @@ folder F; `owner` the manager, `tadmin` the tenant administrator.
   `Archived`) puts P on hold and deletes P with a plain delete → `projects.not_deletable`; the same
   for `tadmin` and for a project with `NeedsRepair` (the kernel runs the delete hooks of every type
   the object carries, whichever type gave the right).
-- C137. Install: the 0.7.0 package on a kernel 0.13.0-alpha.4 (the tag) → refused with
-  `module.kernel_feature_missing` naming `clone`; on 0.13.0-beta.1 → installs.
+- C137. Install: the 0.7.0 package on a kernel 0.13.0-alpha.4 → refused with
+  `module.kernel_too_old` (`minKernel` 0.13.0-beta.1); on 0.13.0-beta.1 → installs, `GET /v1/version` lists `blockers` and `clone`.
 - C139. `cloneProject` of P (archived, with steps S1 to S3, a dependency S1 → S2, a manager, a
   member and a contributor party, a folder F with a party for F, an attachment) by `owner`, with
   `name` "P copy" → `project` Q, `room`: Q is active (no state type), lies in its own project room

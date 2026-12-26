@@ -1,6 +1,6 @@
 # 0024 — Live references protect what the module deletes; projects are not cloned yet
 
-(Title kept; from 0.7.0-alpha.1 on projects are copied through `cloneProject`, see point 4.)
+(Title kept; from 0.7.0 on projects are copied through `cloneProject`, see point 4.)
 
 - Status: accepted, partly built (copies without folders)
 - Date: 2026-12-26

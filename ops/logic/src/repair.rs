@@ -571,7 +571,7 @@ fn unreached(project: &str, art: &str) -> String {
     )
 }
 
-fn is_error(e: &str, id: &str) -> bool {
+pub(crate) fn is_error(e: &str, id: &str) -> bool {
     serde_json::from_str::<Value>(e).is_ok_and(|v| v["error_id"] == id)
 }
 

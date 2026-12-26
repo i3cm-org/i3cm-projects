@@ -58,9 +58,8 @@ German and English (`de`, `en`).
 
 ### Changes in 0.7.0 (in development)
 
-Built against kernel 0.13.0-beta.1 (before its tag: the kernel's main branch); the package needs a
-kernel from 0.13.0-alpha.4 on that lists the features `module-transactions` and `clone`, and the
-component imports `i3cm:module` 0.13.0.
+Built against kernel 0.13.0-beta.1; the package needs kernel 0.13.0-beta.1 or later, which lists
+the features `blockers` and `clone`, and the component imports `i3cm:module` 0.13.0.
 
 - From that kernel on a delete keeps the links of what it deletes, and a live reference protects
   its target (`object.referenced` at the end of the order). `removeStep` asks the kernel's
