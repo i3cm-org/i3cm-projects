@@ -9,11 +9,11 @@ the same order. Transaction hooks need a kernel of the 0.13 line (see
 run whatever started the order: an operation, the Gantt chart, a direct API call or a file written
 through the file system.
 
-Explicit transactions (`POST /v1/transactions`): from kernel 0.13.0-beta.1 on, creating, linking or
-deleting a group membership inside one is refused with `tx.unsupported`, which aborts the
-transaction. The access hooks write memberships, so a write that changes access (a new project or
-step, a party's `who`, a step's lead, a cloned project) fails there; send such writes outside an
-explicit transaction.
+Explicit transactions (`POST /v1/transactions`): the kernel refuses creating or moving rooms and
+writing assignments and group memberships inside one (`tx.unsupported`, which aborts the
+transaction). The access hooks write all three, so a write that changes access (a new project or
+step, a party's `who`, a step's lead, a cloned project, moving a step) fails there; send such
+writes outside an explicit transaction.
 
 ## Hook table
 

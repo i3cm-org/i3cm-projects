@@ -1637,6 +1637,11 @@ impl Handle<'_> {
             }
             "unlink" => {
                 let (id, end) = (s("id").unwrap(), s("end").unwrap());
+                // as the kernel: a reference named beside the end narrows it, and must hold it
+                if let Some(r) = s("reference") {
+                    let (from, to, _) = reference(&r);
+                    assert!(from == end || to == end, "{r} has no end {end}");
+                }
                 // without a target: every link at the end, none an error
                 let targets = match s("target") {
                     Some(t) => vec![t],

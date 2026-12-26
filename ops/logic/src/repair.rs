@@ -2385,15 +2385,25 @@ pub(crate) const DEADLINE: &str = "tasks:Deadline";
 /// carries (`reference.type_lost`), and no type whose required type went (`type.precondition`);
 /// the module's account holds `write` on `tasks:Task` and `delete` on `tasks:Deadline` for it.
 pub(crate) fn finding_detach_ops(view: &Value, id: &str) -> Vec<Value> {
-    let mut ops: Vec<Value> = TASK_ENDS
-        .iter()
-        .map(|end| json!({ "op": "unlink", "id": id, "end": end }))
-        .collect();
+    let mut ops: Vec<Value> = TASK_ENDS.iter().map(|end| task_unlink(id, end)).collect();
     if carries(view, DEADLINE) {
         ops.push(json!({ "op": "detach", "id": id, "type": DEADLINE }));
     }
     ops.push(json!({ "op": "detach", "id": id, "type": TASK }));
     ops
+}
+
+/// Unlinking every link at `end` of the task on `id`, with the reference named: a bare end that
+/// another type at the object also declares (a document's `concerns`) is ambiguous for the module.
+/// The ends other tasks hold to it belong to the references `parent`, `series` and `current`.
+fn task_unlink(id: &str, end: &str) -> Value {
+    let field = match end {
+        "subtasks" => "parent",
+        "occurrences" => "series",
+        "currentOf" => "current",
+        e => e,
+    };
+    json!({ "op": "unlink", "id": id, "end": end, "reference": format!("{TASK}.{field}") })
 }
 
 /// The ends of `tasks:Task` that other tasks hold to the object: as their parent (a subtask, a part
@@ -2443,7 +2453,7 @@ pub(crate) fn task_off(sys: &dyn Host, id: &str) -> Result<Vec<Value>, String> {
     let mut ops: Vec<Value> = TASK_ENDS
         .iter()
         .filter(|end| !FOREIGN_TASK_ENDS.contains(end))
-        .map(|end| json!({ "op": "unlink", "id": id, "end": end }))
+        .map(|end| task_unlink(id, end))
         .collect();
     if carries(&v, DEADLINE) {
         ops.push(json!({ "op": "detach", "id": id, "type": DEADLINE }));
