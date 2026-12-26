@@ -1761,12 +1761,15 @@ pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                             "create the project through createProject or an order of your own account",
                         ));
                     }
-                    // a project the module's own account created (`cloneProject`, which checked the
-                    // caller before) answers to no one else's manager rule: other accounts in
-                    // `by` wrote parts of it in their hooks (the account of `tasks` on a copied
-                    // task), they did not create it
-                    let made_by_module = get_live(sys, &c.id)?
-                        .is_some_and(|v| v["created_by"].as_str() == Some(own.as_str()));
+                    // a project the module's own account created in this order (`cloneProject`,
+                    // which checked the caller before) answers to no one else's manager rule:
+                    // other accounts in `by` wrote parts of it in their hooks (the account of
+                    // `tasks` on a copied task), they did not create it. Only a create counts:
+                    // the module's account created many objects (parties, roles, parts of
+                    // copies), and attaching `projects:Project` to one of them stays checked
+                    let made_by_module = c.has("create")
+                        && get_live(sys, &c.id)?
+                            .is_some_and(|v| v["created_by"].as_str() == Some(own.as_str()));
                     if !made_by_module {
                         for account in c.by.iter().filter(|a| **a != own) {
                             access::check_manager_rule(sys, account, &c.id)?;

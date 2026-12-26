@@ -99,7 +99,8 @@ over, links of the source's own rooms included, and the create hooks run per obj
   (`tasks:Task`). A deadline needs `tasks:Deadline` marked as well; with only `tasks:Task` marked
   (0.8.0-alpha.5) the kernel refuses the deadline without its task (`type.precondition`), answered
   as `projects.clone_refused` (`tasks:Deadline`).
-- The manager rule of `checkPlan` leaves out a project the module's own account created (a copy):
+- The manager rule of `checkPlan` leaves out a project the module's own account created in the
+  same order (a copy; attaching `projects:Project` to an object the module created stays checked):
   the operation checked the caller, and the other accounts in `by` wrote parts of it in their
   hooks (the account of `tasks`). Without this, a copy whose parts another module's hook wrote was
   refused by the module's own rule.

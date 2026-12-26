@@ -86,16 +86,16 @@ pub fn clone_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "copy it once the module has converted it to parties and state types",
         ));
     }
-    // the clone takes the subtasks of a task at a step along, at every level, into `projects`;
-    // only a step that carries a task has the end (`reference.unknown_end` otherwise)
-    for step in all_ends(sys, id, "steps")? {
-        let carries_task = get_live(sys, &step)?.is_some_and(|v| carries(&v, TASK));
-        if carries_task && !all_ends(sys, &step, "subtasks")?.is_empty() {
+    // the clone takes the subtasks of a task at a part along, at every level, into `projects`;
+    // only an object that carries a task has the end (`reference.unknown_end` otherwise)
+    for x in clone_parts(sys, id)? {
+        let carries_task = get_live(sys, &x)?.is_some_and(|v| carries(&v, TASK));
+        if carries_task && !all_ends(sys, &x, "subtasks")?.is_empty() {
             return Err(error(
                 "projects.clone_has_subtasks",
-                "a step whose task has subtasks is not copied: the copy would take the subtasks along",
-                json!({ "id": step, "project": id }),
-                "finish or detach the subtasks of the step's task, then copy the project",
+                "a part whose task has subtasks is not copied: the copy would take the subtasks along",
+                json!({ "id": x, "project": id }),
+                "finish or detach the subtasks of the task, then copy the project",
             ));
         }
     }
@@ -113,7 +113,7 @@ pub fn clone_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // 0.8.0-alpha.4 on); an older `tasks` lets the clone take a task at the project or a step
     // along: refused, and the call's order goes back
     let view = get_live(sys, &copy)?;
-    for x in std::iter::once(copy.clone()).chain(all_ends(sys, &copy, "steps")?) {
+    for x in std::iter::once(copy.clone()).chain(clone_parts(sys, &copy)?) {
         if get_live(sys, &x)?.is_some_and(|v| carries(&v, TASK)) {
             return Err(error(
                 "projects.clone_refused",
@@ -125,6 +125,18 @@ pub fn clone_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     let room = view.and_then(|v| one_ref(&v, "room"));
     Ok(json!({ "project": copy, "from": id, "room": room }))
+}
+
+/// The parts of `project` a clone takes along (folders are not cloned): its steps with their
+/// dependencies (`predecessorLinks`, parts of the successor) and its parties.
+fn clone_parts(sys: &dyn Host, project: &str) -> Result<Vec<String>, String> {
+    let mut out = vec![];
+    for step in all_ends(sys, project, "steps")? {
+        out.extend(all_ends(sys, &step, "predecessorLinks")?);
+        out.push(step);
+    }
+    out.extend(all_ends(sys, project, "parties")?);
+    Ok(out)
 }
 
 /// The kernel's refusals of the clone that come from a type of another module taken over from the
@@ -159,12 +171,17 @@ fn refused_clone(project: &str, e: String) -> String {
         } else {
             return e;
         };
+    let mut params = json!({ "id": project, "type": t });
+    // every violation the kernel named, not only the first of another module
+    if !p["violations"].is_null() {
+        params["violations"] = p["violations"].clone();
+    }
     error(
         "projects.clone_refused",
         &format!(
             "the copy would take over a type of another module at the project or a step, and {why}"
         ),
-        json!({ "id": project, "type": t }),
+        params,
         "take the type off the step or the project, or use a version of its module that leaves it out of a clone (@noClone)",
     )
 }

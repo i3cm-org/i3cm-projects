@@ -12162,6 +12162,12 @@ fn a_deadline_left_without_its_task_refuses_the_copy_naming_the_deadline() {
     let e = copy_of(&f, &p, json!({})).unwrap_err();
     assert_eq!(error_id(&e), "projects.clone_refused");
     assert!(e.contains("tasks:Deadline"), "{e}");
+    // every violation the kernel named comes along
+    let v: Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(
+        v["params"]["violations"][0]["error_id"],
+        "type.precondition"
+    );
 }
 
 #[test]
@@ -12182,6 +12188,11 @@ fn the_manager_rule_leaves_out_a_project_the_module_created() {
     // a project a person created still answers to the rule for every account that wrote it
     let e = check(&f, &by(&p)).unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
+    // attaching `projects:Project` to an object the module created is no copy: still checked
+    let attach = json!({ "phase": "transaction", "type": PROJECT, "page": 0, "pages": 1,
+        "changed": [{ "id": c, "kinds": ["attach"], "attached": [PROJECT], "deleted": false, "by": ["tasks-account", CARRIER] }] });
+    let e = check(&f, &attach).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
 }
 
 #[test]
@@ -12195,4 +12206,45 @@ fn a_direct_clone_by_someone_who_may_not_appoint_is_refused() {
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
     assert!(e.contains("appoint"), "{e}");
+}
+
+#[test]
+fn a_task_at_a_party_or_a_dependency_counts_as_well() {
+    // a party with a task: the copy would take it over
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let party = f.refs(&p, "parties")[0].clone();
+    task_at(&f, &party);
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.clone_refused");
+    // a dependency whose task has subtasks: refused before the clone
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let t = op(
+        &f,
+        "addStep",
+        json!({ "project": p, "name": "Next", "start": "2026-12-06", "finish": "2026-12-08" }),
+    )
+    .unwrap()["step"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let d = op(
+        &f,
+        "addDependency",
+        json!({ "predecessor": s, "successor": t }),
+    )
+    .unwrap()["dependency"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    task_at(&f, &d);
+    f.put(
+        "sub",
+        obj(TASK, "room-projects", json!({ "subject": "Part" })),
+    );
+    f.link("tasks:Task.parent", "sub", &d);
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.clone_has_subtasks");
+    assert!(e.contains(&d), "{e}");
 }

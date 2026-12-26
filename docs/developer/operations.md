@@ -602,7 +602,8 @@ the project's manager or an administrator of projects who may also create a proj
 before anything is written. `expectVersions` is compared with the project, which the copy does not
 write (`version.changed`). Refused with `projects.not_converted` for a project an earlier build
 left in its old form, with `projects.open_finding` while it carries its finding, and with
-`projects.clone_has_subtasks` (409, `params.id` the step) while the task of a step has subtasks:
+`projects.clone_has_subtasks` (409, `params.id` the part) while a task at a step, a party or a
+dependency has subtasks:
 the clone could take them along at every level. `tasks` refuses new subtasks under the task of a
 step from 0.8.0-alpha.1 on (`tasks.subtask_not_allowed`), so only subtasks from an earlier `tasks`
 reach this check.
@@ -632,12 +633,13 @@ Tasks at the steps are not copied: copies need `tasks` 0.8.0-alpha.4 or later, w
 `tasks:Task` (with `Open`, `Escalation` and `Tray`) `@noClone`, so a task at a step stays with the
 original and the copy's steps carry none; `cloneProject` creates no tasks in the copy. With an older
 `tasks` (0.8.0-alpha.3, bundled with kernel 0.13.0-beta.1) the clone would take a task at the
-project or a step over: the operation finds it on the copy and refuses with
+project, a step, a party or a dependency over: the operation finds it on the copy and refuses with
 `projects.clone_refused` (409, `params.type` `tasks:Task`); the order goes back. A step with a
 deadline needs a `tasks` that marks `tasks:Deadline` `@noClone` as well: where only `tasks:Task` is
 marked (0.8.0-alpha.5), the kernel refuses the deadline left without its task
 (`integrity.violated`, `type.precondition`), which the operation answers as
-`projects.clone_refused` (`params.type` `tasks:Deadline`).
+`projects.clone_refused` (`params.type` `tasks:Deadline`, `params.violations` every violation the
+kernel named).
 
 In general a type of another module at the project or a step is taken over unless its module
 marks it `@noClone`; one the module's account may not create in `projects` refuses the copy with
