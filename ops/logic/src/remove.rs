@@ -836,6 +836,8 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         Some(id),
         &step_rooms,
     )?;
+    // the kernel lists no deleted objects at an end: dependencies an earlier call deleted are gone
+    // from these lists, though a delete keeps their links
     let outgoing = all_ends(&sys, id, "successorLinks")?;
     let incoming = all_ends(&sys, id, "predecessorLinks")?;
     let expect = if phase == Phase::Start {
@@ -863,9 +865,11 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     };
     // (1) the check, reading only: what else points at the step stays live and would keep the
     // kernel from deleting it (`object.referenced` at the end of the order), so it is refused
-    // before anything moves. The kernel deletes the step on trial for it; the dependencies of
-    // other steps on this one are passed over, the removal deletes them. A cursor of a later phase
-    // is taken as it comes: the last call asks again right after its deletes
+    // before anything moves. The kernel deletes the step and its group `lead` on trial for it (a
+    // task assigned to the group keeps it); the dependencies of other steps on this one are
+    // passed over, the removal deletes them. The rooms wait for the check after the deletes. A
+    // cursor of a later phase is taken as it comes: each call that deletes asks again right after
+    // its deletes
     let mut phase = phase;
     if let Phase::Start | Phase::Check(..) = phase {
         if let Phase::Check(h, s, _) = &phase
@@ -876,9 +880,18 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 "pass the cursor the previous call answered, or leave it out to start",
             ));
         }
+        let mut ask = vec![id.to_string()];
+        // the group only where the caller reads it: the kernel answers `object.not_found` for an
+        // id the caller cannot read; the check after the deletes covers it all the same
+        if let Some(lead) = find_group(&sys, id, LEAD)?
+            && get_live(host, &lead)?.is_some()
+        {
+            ask.push(lead);
+        }
         refuse_referenced(
             host,
-            &[id.to_string()],
+            &ask,
+            &[id],
             &RELEASED,
             "live references point at the step: documents, tasks or other objects that concern it",
             REFERENCED_HINT,
@@ -1015,7 +1028,6 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // the rooms read again: what lies there and elsewhere as well loses its placement here with
     // the rooms, which counts; too much of it is taken out first, over calls of its own
     let mut last = false;
-    let mut gone_memberships: BTreeSet<String> = BTreeSet::new();
     if complete {
         let leads = all_ends(&sys, id, "stepLead")?.len();
         let deleted: BTreeSet<String> = std::iter::once(id.to_string())
@@ -1047,7 +1059,6 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         if let Some(lead) = find_group(&sys, id, LEAD)? {
             for m in lead_memberships(&sys, &lead)? {
                 tail.push(json!({ "op": "delete", "id": m }));
-                gone_memberships.insert(m.clone());
                 gone.insert(m);
             }
             tail.push(json!({ "op": "delete", "id": lead }));
@@ -1063,30 +1074,26 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 .map(|r| json!({ "op": "delete", "id": r })),
         );
     }
-    // what this order deletes, but for the memberships, which nothing points at: the kernel keeps
-    // their links and refuses the order at its end while a live reference points at one of them
-    let deleted: Vec<String> = ops
-        .iter()
-        .filter(|o| o["op"] == "delete")
-        .filter_map(|o| o["id"].as_str())
-        .filter(|d| !gone_memberships.contains(*d))
-        .map(String::from)
-        .collect();
+    let deletes = ops.iter().any(|o| o["op"] == "delete");
     if !ops.is_empty() {
         sys.order(&with_versions(
             Value::Array(ops),
             only_written(&expect, &written),
         ))?;
     }
-    // asked right after the deletes: what still points at them, by the caller's rights; the
-    // kernel would refuse the order the same way, without saying what to do
-    refuse_referenced(
-        host,
-        &deleted,
-        &[],
-        "live references point at what the removal deletes: documents, tasks or other objects that concern the step, or name its group",
-        REFERENCED_HINT,
-    )?;
+    // asked right after the deletes about the whole order (the parts and records of rights that
+    // went along included), by the caller's rights: the kernel would refuse the order the same
+    // way at its end, without saying what to do
+    if deletes {
+        refuse_referenced(
+            host,
+            &[],
+            &[id],
+            &[],
+            "live references point at what the removal deletes: documents, tasks or other objects that concern the step, or name its group",
+            REFERENCED_HINT,
+        )?;
+    }
     Ok(answer(
         (!last).then_some(Phase::Delete),
         moved,

@@ -143,10 +143,16 @@ deleted: references held by frozen objects do not protect their targets; the clo
 names a deleted target. A project that is not closed does protect what it names: from that kernel
 on a delete keeps the links, and the kernel refuses to delete an account, group, room or item that
 a live project, step, party or state type points to (`409 object.referenced`, naming the
-`blockers`). End the party, name another step lead, or unlink the attachment first. For the
-accounts that put a project on hold, cancelled or archived it (`heldBy`, `cancelledBy`,
-`archivedBy`) the module offers no way to let go yet: deactivate such an account instead of
-deleting it. The kernel keeps agents a person invited from changing
+`blockers`). End the party, name another step lead, or have the project's manager take the
+attachment off first. Two consequences to plan for:
+
+- An account that put a project on hold, cancelled or archived it (`heldBy`, `cancelledBy`,
+  `archivedBy`) cannot be deleted while that project is not closed, and the module offers no way
+  to let go of it: deactivate such an account instead of deleting it. The kernel is expected to
+  bring references for such records that do not protect their target in a later version.
+- An item attached to a live project or step (`attachments`), a document or a mail, cannot be
+  deleted by its owner until the project's manager takes it off the project or step.
+ The kernel keeps agents a person invited from changing
 access: module code acting for one creates and ends no assignment, group, membership or token and
 moves no room (404 `grant.reserved`, `reason` `delegated`), and that call's order goes back. So they fail at every
 order that would create or end one (creating projects, adding, moving and removing steps, creating
@@ -301,6 +307,8 @@ add them again with `addStep` if they are needed. Archive the project again if i
 - A step that live documents or tasks concern (their `concerns`), or a folder they concern, or
   whose group `lead` or folder groups a task is assigned to, is not removed
   (`projects.referenced`, naming the blockers): release those links first, or cancel the step.
+  A task attached to the step or folder that has subtasks or occurrences of other tasks stops it
+  too (`projects.task_linked`): take those off in `tasks` first.
   Frozen items no longer hinder (kernel 0.13.0-beta.1 on). Something
   put into one of its rooms meanwhile, lying only there, stops the removal
   (`projects.rooms_not_empty`) instead of being deleted. A room you hung outside `projects` stops

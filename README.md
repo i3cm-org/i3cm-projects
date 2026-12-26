@@ -67,7 +67,9 @@ component imports `i3cm:module` 0.13.0.
   `blockers` before it writes and right after its deletes, as does `removeFolder`, and refuses with
   `projects.referenced`, naming what is in the way (documents and tasks that concern the step or
   folder, a task assigned to one of their groups). Live items that concern a step now keep it from
-  being removed; they no longer lose the link.
+  being removed; they no longer lose the link. A task attached to what the module deletes is taken
+  off with the links it holds itself; while other tasks hold links to it (subtasks, occurrences),
+  the removal refuses with `projects.task_linked`.
 - Frozen items no longer hinder removing a step (`projects.has_frozen_items` is gone), and a closed
   project no longer keeps what it names from being deleted, but for the roles its parties have.
 - Projects, steps, dependencies, parties, folders and folder entries cannot be cloned yet

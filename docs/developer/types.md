@@ -31,6 +31,8 @@ own rooms. `OnHold`, `Cancelled`, `Archived` and `NeedsRepair` are `@noClone`, a
 `Project.removal`, so that a later copy starts without them
 ([decision 0024](../decisions/0024-live-references-protect-and-no-clone-yet.md)). A role of the
 catalog (`RoleKind`) may be cloned; its `key` is unique, so the clone names a new one.
+`@notClonable` and `@noClone` are inherited: a subtype of one of these types, also one of another
+module, is not cloned either, and its state types are left out the same way.
 
 ## `projects:Project`
 

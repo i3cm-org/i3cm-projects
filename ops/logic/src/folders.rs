@@ -646,18 +646,15 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ops.push(json!({ "op": "delete", "id": r }));
     }
     let moved = ops.iter().filter(|o| o["op"] == "move").count();
-    let deleted: Vec<String> = ops
-        .iter()
-        .filter(|o| o["op"] == "delete")
-        .filter_map(|o| o["id"].as_str().map(String::from))
-        .collect();
     sys.order(&with_versions(Value::Array(ops), expect))?;
     // the kernel keeps the links of what is deleted and refuses the order at its end while a live
-    // reference points at it: asked right after the deletes, by the caller's rights, so that the
+    // reference points at it: asked right after the deletes about the whole order (the folder's
+    // entries and the memberships that went along included), by the caller's rights, so that the
     // answer says what is in the way
     refuse_referenced(
         host,
-        &deleted,
+        &[],
+        &[id],
         &[],
         "live references point at the folder, its parties, groups or room: documents, tasks or other objects that concern them or name a group",
         "unlink the folder at the items' concerns, or change what names its groups, first (the blockers name them)",

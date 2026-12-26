@@ -111,12 +111,15 @@ record `tasks:Escalation`, on which the module's accounts hold no right (a profi
 them while `tasks` 0.7 is installed: the kernel refuses a right on an unknown type). So wherever
 the module deletes such an object (`removeStep` for the step and its dependencies, `removeFolder`
 for the folder and its parties, the default party of the manager), the same order first takes the
-task off: every end of `tasks:Task` unlinked, a `tasks:Deadline` and `tasks:Task` detached; the
-account of `tasks` takes the marker and the record off with it. Lost with the object are the task itself, its
-assignees, editor and escalation targets, what it concerns and its deadline; its subtasks are
-kept: unlinked from it, each becomes a task of its own (and occurrences of a series lose the
-link to it). The same holds for the finding,
-which `settleFinding` takes off the project. The module does not look for a task on the groups,
+task off: the links the task holds itself unlinked (assignees, editor, parent, series, current,
+what it concerns, escalation targets), a `tasks:Deadline` and `tasks:Task` detached; the account
+of `tasks` takes the marker and the record off with it. Lost with the object are the task itself
+and its deadline. From 0.7.0 it unlinks no link that other tasks hold to it: while the task has
+subtasks, occurrences of a series or a series whose current occurrence it is, the call refuses
+with `projects.task_linked` (409, `params.id`, `params.ends`) and writes nothing; take
+those tasks off it in `tasks` first. The finding, which `settleFinding` takes off the project, is
+the module's own task: there every end of `tasks:Task` is unlinked, and subtasks become tasks of
+their own. The module does not look for a task on the groups,
 memberships, assignments and rooms it deletes; the project is never deleted.
 
 **Live references protect what the module deletes** (kernel 0.13.0-beta.1 on, [decision
@@ -126,13 +129,22 @@ reference from a live object outside what the order deletes points at it; refere
 frozen objects and the kernel's records of rights (memberships, assignments) do not count. The
 module releases its own references in the same order before it deletes (a party's `who`, the
 parties of a folder, the dependencies of other steps on a removed step), and asks the kernel's
-`blockers`, by the caller's rights, before `removeStep` writes and right after the deletes of
-`removeStep` and `removeFolder`: what is left (an item's `concerns`, a task assigned to a group of
+`blockers`, by the caller's rights: before `removeStep` writes (a trial delete of the step and its
+group `lead`), and right after the deletes of `removeStep` and `removeFolder` about the whole order
+(every delete in it, with the parts and records that went along): what is left (an item's `concerns`, a task assigned to a group of
 the step or folder, a clone's `clonedFrom`, anything of another module) is refused with
 `projects.referenced`, naming the blockers. It unlinks nothing of other modules: those links are
 data of their holders, and some of them are required. The memberships, assignments and the
 default party the hooks delete are pointed at by nothing of the module; there the kernel's own
-refusal stands.
+refusal stands. The kernel lists no deleted objects at a reference end or in `get`, so the module
+reads no deleted dependency, party or folder back, though their links stay.
+
+Two consequences for people. An account named at `heldBy`, `cancelledBy` or `archivedBy` of a
+project that is not closed cannot be deleted, and the module offers no way to let go of it:
+deactivate the account instead (the kernel is expected to bring references for such records that
+do not protect their target in a later version). An item attached to a live project or step
+(`attachments`) cannot be deleted by its owner until the project's manager takes it off the project
+or step (unlinks it at `attachments`).
 
 **Agents.** No operation asks whether the caller is a person
 ([decision 0023](../decisions/0023-profile-rights-instead-of-human-only-operations.md)): each asks
@@ -400,8 +412,9 @@ items no longer hinder: references held by frozen objects do not count. Unlink t
 items' `concerns`, delete them, or set the step to `cancelled` instead. Items attached through the
 step's `attachments` do not hinder either: that link lies on the step's side. A cursor `check:…` of
 an earlier build starts the check again. Each later call that deletes asks once more right after
-its deletes, for the step, its dependencies, its group `lead` and its rooms: a task assigned to the
-group `lead` is refused there.
+its deletes, about the whole order (its rooms and dependencies, the group `lead` and what went
+along with them). The first check covers the group `lead` too, where the caller reads it: a task
+assigned to the group is refused before anything is written.
 
 Then, as the module's account, in sections (`cursor` `move:…`, then `continue`):
 
@@ -714,7 +727,8 @@ Every error carries a `hint` in English with the next step.
 | `projects.no_read_room` | 409 | an item is linked at `attachments` of a step or project that has no read room yet. A new step: link it to its project first (an earlier operation of the same order is enough). A project, or a step from before read rooms: an administrator runs `repairAccess` for the project |
 | `projects.out_of_reach` | 409 | a room or own placement of the project or step lies outside the module room `projects`. In `repairAccess` it appears as `errorId` in `failedItems`, and the run goes on; in the repair queue as `lastError` of a failed attempt; `removeStep` answers with it before its first write (`params.project`, `step`, `id`, `room`). The tenant administrator hangs the room back, then an administrator of projects runs `repairAccess` or removes again |
 | `version.changed` | 409 | in `removeStep`: the first call (or the call that archives) found an object of `expectVersions` changed (`expected`, `current` versions), or a call with `cursor` found the step or project changed since the previous call, also reopened (`expected`, `current` marks); `params.id`, `params.objects`; nothing written. Read the object again and start again without `cursor`. The kernel gives the same when the step or project changes between a call's checks and the order that writes it; after that refusal, call again with the same cursor |
-| `projects.referenced` | 409 | `removeStep`, `removeFolder`: live references from outside point at what the operation deletes (an item's `concerns`, a task assigned to a group of the step or folder, a clone's `clonedFrom`); `params.ids` (what was asked about), `params.blockers` (at most 100, each `{object, type, field, target}`, as the kernel's `object.referenced` names them, by the caller's rights), `params.total`, `params.more_hidden`, `params.hidden_settings` (when present). Release the references first; nothing is written |
+| `projects.referenced` | 409 | `removeStep`, `removeFolder`: live references from outside point at what the operation deletes (an item's `concerns`, a task assigned to a group of the step or folder, a clone's `clonedFrom`); `params.ids` (the step or folder only), `params.blockers` (at most 100, each `{object, type, field, target}`, as the kernel's `object.referenced` names them, by the caller's rights), `params.total`, `params.more_hidden`, `params.hidden_settings` and `params.total_capped` (when present). Release the references first; nothing is written |
+| `projects.task_linked` | 409 | `removeStep`, `removeFolder`, replacing the default party: a task attached to what the module would delete has subtasks, occurrences of a series or a series whose current occurrence it is; `params.id` (the object carrying the task), `params.ends` (`subtasks`, `occurrences`, `currentOf`). Those links are data of other tasks: take them off in `tasks` first; nothing is written |
 | `projects.has_frozen_items` | 409 | up to 0.6.x, `removeStep`: frozen items were attached through `concerns`; from 0.7.0 no longer given (frozen references do not count) |
 | `projects.group_missing` | 409 | a new step, or a step moved there, cannot join its project's group `participants`, because the group is missing; `params.project`, `params.group` (its name). An administrator runs `repairAccess` for the project; if that reports a decoy group of the same name, the tenant administrator removes or renames the decoy first, which `repairAccess` cannot do |
 | `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are archived, not deleted |

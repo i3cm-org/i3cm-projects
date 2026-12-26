@@ -813,6 +813,12 @@ pub(crate) fn check_appoint(
 /// an earlier build, one that needs repair, a step between two calls of `removeStep`), would leave
 /// rooms, groups, assignments and dependencies without their step; the manager and administrators
 /// of projects hold `delete` on steps only for the operation's check.
+///
+/// The kernel runs the `delete` hooks of every type an object carries (and of their supertypes) when
+/// the object is deleted, whichever type gave the right: a manager who holds `delete` on `OnHold`
+/// or `Archived`, or an administrator on `NeedsRepair`, deletes the project whole, and this hook
+/// runs for `projects:Project` all the same. Parts deleted along with a whole run no hooks of their
+/// own; a detach runs only the hooks of the detached type.
 pub fn guard_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     match params["type"].as_str() {

@@ -1011,6 +1011,8 @@ pub fn guard_role(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "change the label only, or add a role of your own",
         ));
     }
+    // deleted parties are not listed (a delete keeps their links, but the kernel lists no deleted
+    // objects at an end); frozen parties of a closed project are, and keep the role
     let in_use = !all_ends(sys.as_ref(), id, "roleParties")?.is_empty();
     if on == "update" && changes("access") && in_use {
         return Err(error(

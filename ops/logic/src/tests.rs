@@ -30,6 +30,8 @@ thread_local! {
     /// with `object.referenced` while one is left. An entry goes when its holder is deleted too
     /// or lets go of the target.
     static PENDING: RefCell<Vec<(String, String, String, String)>> = const { RefCell::new(Vec::new()) };
+    /// What the open order deleted: `blockers` answers for these without a read right.
+    static DELETED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
 }
 
 /// References the kernel keeps for itself: the room tree and the records of rights, which never
@@ -52,29 +54,55 @@ fn blocker_list(entries: &[(String, String, String, String)]) -> Value {
     )
 }
 
-/// Enters one level of the order; `leave` ends it.
-fn enter() {
-    LEVEL.with(|l| *l.borrow_mut() += 1);
+/// One level of the open order. `leave` ends it with the check at the end of the order; dropped
+/// without `leave` (a test that panics in between), it still goes back a level and, at the end,
+/// forgets what the order left pending.
+struct Level {
+    left: bool,
 }
 
-/// Leaves a level; at the end of the order a live reference to something it deleted refuses it,
-/// as the kernel does after the hooks (`object.referenced` with `params.blockers`).
-fn leave<T>(out: Result<T, String>) -> Result<T, String> {
-    let end = LEVEL.with(|l| {
-        let mut l = l.borrow_mut();
-        *l -= 1;
-        *l == 0
-    });
-    if !end {
-        return out;
+impl Level {
+    fn enter() -> Self {
+        LEVEL.with(|l| *l.borrow_mut() += 1);
+        Level { left: false }
     }
-    let pending = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
-    match out {
-        Ok(_) if !pending.is_empty() => Err(kernel_error(
-            "object.referenced",
-            json!({ "blockers": blocker_list(&pending), "total": pending.len(), "more_hidden": false }),
-        )),
-        out => out,
+
+    /// Back one level; at the end of the order a live reference to something it deleted refuses
+    /// it, as the kernel does after the hooks (`object.referenced` with `params.blockers`).
+    fn leave<T>(mut self, out: Result<T, String>) -> Result<T, String> {
+        self.left = true;
+        let Some(pending) = Self::back() else {
+            return out;
+        };
+        match out {
+            Ok(_) if !pending.is_empty() => Err(kernel_error(
+                "object.referenced",
+                json!({ "blockers": blocker_list(&pending), "total": pending.len(), "more_hidden": false }),
+            )),
+            out => out,
+        }
+    }
+
+    /// Goes back a level; at 0 the order ends: what it left pending, and the record of what it
+    /// deleted goes.
+    fn back() -> Option<Vec<(String, String, String, String)>> {
+        let end = LEVEL.with(|l| {
+            let mut l = l.borrow_mut();
+            *l -= 1;
+            *l == 0
+        });
+        end.then(|| {
+            DELETED.with(|d| d.borrow_mut().clear());
+            PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()))
+        })
+    }
+}
+
+impl Drop for Level {
+    fn drop(&mut self) {
+        if !self.left {
+            Self::back();
+        }
     }
 }
 
@@ -84,9 +112,9 @@ fn leave<T>(out: Result<T, String>) -> Result<T, String> {
 /// from outside an order is an order of its own.
 fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, String> {
     RUNNING.with(|r| r.borrow_mut().push(op.to_string()));
-    enter();
+    let level = Level::enter();
     let out = super::dispatch(host, op, params);
-    let out = leave(out);
+    let out = level.leave(out);
     RUNNING.with(|r| r.borrow_mut().pop());
     out
 }
@@ -362,7 +390,8 @@ struct State {
     tenant_admin: bool,
     /// The time the clock shows, where a test moves it on (else `NOW`).
     clock: Option<String>,
-    /// Objects the caller does not read: `blockers` counts them in `more_hidden` only.
+    /// Objects the caller does not read: `get` and `blockers` answer `object.not_found` for them,
+    /// and `blockers` counts them as holders in `more_hidden` only.
     hidden: BTreeSet<String>,
 }
 
@@ -1229,6 +1258,7 @@ impl Fake {
         s.objects.remove(id);
         s.cascade += 1;
         // the deleted holder no longer keeps anything; its live holders do, at their data ends
+        DELETED.with(|d| d.borrow_mut().insert(id.to_string()));
         PENDING.with(|p| p.borrow_mut().retain(|(h, ..)| h != id));
         let blockers = live_holders(&s.objects, &BTreeSet::from([id.to_string()]));
         PENDING.with(|p| p.borrow_mut().extend(blockers));
@@ -2109,7 +2139,7 @@ impl Host for Handle<'_> {
     fn get(&self, id: &str) -> Result<Value, String> {
         self.tick();
         let s = self.fake.state.borrow();
-        if self.carrier && s.park.contains(id) {
+        if (self.carrier && s.park.contains(id)) || (!self.carrier && s.hidden.contains(id)) {
             return Err(not_found(id));
         }
         if s.broken_reads.contains(id) {
@@ -2179,7 +2209,7 @@ impl Host for Handle<'_> {
     }
 
     fn order(&self, ops: &Value) -> Result<Value, String> {
-        enter();
+        let level = Level::enter();
         let out = (|| -> Result<Value, String> {
             self.fake
                 .state
@@ -2291,17 +2321,19 @@ impl Host for Handle<'_> {
             }
             Ok(Value::Object(created))
         })();
-        let out = leave(out);
+        let out = level.leave(out);
         if out.is_err() {
             self.fake.state.borrow_mut().refused_orders += 1;
         }
         out
     }
 
-    /// As the kernel: for an id the open order deleted, the live references still pointing at it;
-    /// for any other id a trial delete of it with its parts (refused for a frozen one). The empty
-    /// list answers what the order's own deletes leave in the way. Objects in `hidden` are not
-    /// named to the caller (`more_hidden`).
+    /// As the kernel: for an id the open order deleted, the live references still pointing at it
+    /// (no read right needed); for any other id a trial delete of it with its parts (refused for a
+    /// frozen one or a whole with a frozen part, `object.frozen`), and `object.not_found` for an id
+    /// that is unknown or that the caller does not read (`hidden`). The empty list answers what
+    /// the order's own deletes leave in the way. Holders in `hidden` are not named to the caller
+    /// (`more_hidden`).
     fn blockers(&self, ids: &[String]) -> Result<Value, String> {
         self.tick();
         let pending = PENDING.with(|p| p.borrow().clone());
@@ -2310,13 +2342,15 @@ impl Host for Handle<'_> {
             found = pending.clone();
         }
         for id in ids {
-            if !self.fake.exists(id) {
+            if DELETED.with(|d| d.borrow().contains(id)) {
                 found.extend(pending.iter().filter(|(.., x)| x == id).cloned());
                 continue;
             }
-            if self.fake.obj(id).frozen {
-                return Err(kernel_error("object.frozen", json!({ "id": id })));
+            let unreadable = !self.carrier && self.fake.state.borrow().hidden.contains(id);
+            if !self.fake.exists(id) || unreadable {
+                return Err(not_found(id));
             }
+            self.fake.refuse_frozen_delete(id)?;
             let set: BTreeSet<String> = std::iter::once(id.clone())
                 .chain(self.fake.parts_of(id))
                 .collect();
@@ -5319,14 +5353,15 @@ fn remove_step_says_that_hidden_items_point_at_the_step_without_naming_them() {
 }
 
 #[test]
-fn remove_step_asks_again_after_its_deletes_what_names_the_group_lead() {
+fn remove_step_refuses_a_task_assigned_to_the_group_lead_before_it_writes() {
     let f = Fake::new();
     let (_, s1) = built(&f);
     let lead = f.find(&s1, LEAD).expect("the step's group lead");
-    // a task assigned to the group: the trial delete of the step does not reach the group, the
-    // check right after the deletes does
+    // a task assigned to the group: the trial delete names step and group together
     f.put("t1", obj(TASK, "room-dms", json!({ "title": "Review" })));
     f.link("tasks:Task.assignees", "t1", &lead);
+    f.forget_writes();
+    let before = f.orders().len();
     let e = dispatch(&f.caller(), "removeStep", &json!({ "id": s1 })).unwrap_err();
     assert_eq!(error_id(&e), "projects.referenced", "{e}");
     let p = &serde_json::from_str::<Value>(&e).unwrap()["params"];
@@ -5334,6 +5369,50 @@ fn remove_step_asks_again_after_its_deletes_what_names_the_group_lead() {
         p["blockers"],
         json!([{ "object": "t1", "type": "tasks:Task", "field": "assignees", "target": lead }])
     );
+    assert_eq!(
+        p["ids"],
+        json!([s1]),
+        "only the step is named, not its group"
+    );
+    assert_eq!(f.orders().len(), before, "nothing written");
+}
+
+#[test]
+fn the_check_after_the_deletes_asks_about_the_whole_order() {
+    // the group lead the caller does not read: the first check leaves it out, the check after the
+    // deletes finds what points at it all the same, and names only the step
+    let f = Fake::new();
+    let (_, s1) = built(&f);
+    let lead = f.find(&s1, LEAD).expect("the step's group lead");
+    f.put("t1", obj(TASK, "room-dms", json!({ "title": "Review" })));
+    f.link("tasks:Task.assignees", "t1", &lead);
+    f.state.borrow_mut().hidden.insert(lead.clone());
+    let e = dispatch(&f.caller(), "removeStep", &json!({ "id": s1 })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.referenced", "{e}");
+    let p = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+    assert_eq!(p["blockers"][0]["object"], json!("t1"), "{p}");
+    assert_eq!(p["ids"], json!([s1]));
+}
+
+#[test]
+fn a_task_with_subtasks_of_other_tasks_is_not_taken_off_before_a_delete() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    person(&f, "ann");
+    open_task_on(&f, &costs);
+    // a task of someone else is an occurrence of the folder's task as a series: its `series` is
+    // that task's data
+    f.put("sub", obj(TASK, "room-dms", json!({ "title": "Next" })));
+    f.link("tasks:Task.series", "sub", &costs);
+    let e = op(&f, "removeFolder", json!({ "id": costs })).unwrap_err();
+    assert_eq!(
+        (error_id(&e), status(&e)),
+        ("projects.task_linked".into(), 409)
+    );
+    let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+    assert_eq!(params["ends"], json!(["occurrences"]));
+    assert!(f.exists(&costs) && f.refs("sub", "series") == vec![costs.clone()]);
 }
 
 #[test]

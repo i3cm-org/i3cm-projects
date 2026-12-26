@@ -17,6 +17,9 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * The kernel: from 0.13.0-alpha.4 on, and with the feature `clone`, which only kernels have that
  * also bring `blockers` (i3cm:module 0.13.0) and keep links on delete; `module-transactions` for
  * the WIT 0.13.0 the component is built against.
+ * TODO: once kernel 0.13.0-beta.1 is tagged, which lists the feature `blockers`: minKernel
+ * "0.13.0-beta.1" and kernelFeatures ["blockers", "clone"] (with `module-transactions` if still
+ * needed beside them).
  */
 export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.7.0-alpha.1",
   minKernel: "0.13.0-alpha.4", kernelFeatures: ["module-transactions", "clone"] };

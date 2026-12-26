@@ -739,9 +739,10 @@ folder F; `owner` the manager, `tadmin` the tenant administrator.
 - C129. A step S3 with 70 dependencies: the first call answers `<mark>:continue`; then `tadmin`
   links a live document to S3 through `concerns`; the next call → `projects.referenced`, its order
   goes back (the dependencies it would have deleted still exist).
-- C130. `tadmin` assigns a task to the group `lead` of S4 (`assignees`). `removeStep` S4 → the call
-  that deletes the step answers `projects.referenced` naming the task (`field` `assignees`, `target`
-  the group); S4, its group and its rooms still exist.
+- C130. `tadmin` assigns a task to the group `lead` of S4 (`assignees`). `removeStep` S4 → the first
+  call answers `projects.referenced` naming the task (`field` `assignees`, `target` the group) and
+  `params.ids` `[S4]` only; nothing written. With a caller who does not read the group, the call
+  that deletes the step answers it instead, and its order goes back.
 - C131. A document concerns F. `removeFolder` F → `projects.referenced`; nothing written (F, its
   room, groups and parties still exist; content with `moveContent` stays where it was).
 - C132. Hidden blockers: a task that only `tadmin` reads concerns S5. `owner` calls `removeStep` S5
@@ -750,19 +751,21 @@ folder F; `owner` the manager, `tadmin` the tenant administrator.
   → 409 `object.referenced`, the party named (`field` `who`); an account that only a closed project
   names → deleted (frozen references do not count); a role a party of the closed project has →
   `projects.role_in_use`.
-- C134. Reads after deletes: after C127, record whether `GET` of P and `ends` of P's `steps`, and of
-  a step's `predecessorLinks`, list deleted objects (the module expects that they do not: deleted
-  objects are not readable).
+- C134. Reads after deletes: after C127, `GET` of P and `ends` of P's `steps`, and of a step's
+  `predecessorLinks`, list no deleted objects (as the kernel documents it; the module relies on it).
 - C135. Cloning: an order `{op: "clone", id: P, ref: "c", room: <projects>}` → 409
   `object.no_clone`; the same for S6, F, a party and a dependency; a clone of a role of the
   catalog with a new `key` → works. `GET /v1/types/projects:OnHold` (and `Cancelled`, `Archived`,
   `NeedsRepair`) shows `noClone`, `projects:Project` `notClonable`.
 - C136. Deleting a project through a part type: `owner` (who holds `delete` on `OnHold` and
   `Archived`) puts P on hold and deletes P with a plain delete → `projects.not_deletable`; the same
-  for `tadmin` and for a project with `NeedsRepair`. Record whether the kernel runs the delete hook
-  of `projects:Project` for every such delete.
+  for `tadmin` and for a project with `NeedsRepair` (the kernel runs the delete hooks of every type
+  the object carries, whichever type gave the right).
 - C137. Install: the 0.7.0 package on a kernel 0.13.0-alpha.4 (the tag) → refused with
   `module.kernel_feature_missing` naming `clone`; on 0.13.0-beta.1 → installs.
+- C138. A task attached to a folder F2 has an occurrence of a series by `tadmin` (`series`) →
+  `removeFolder` F2 → `projects.task_linked` (`ends` `["occurrences"]`); nothing written. The same
+  for a dependency of S7 whose task has an occurrence (`removeStep` S7).
 
 ### Repair queue (0.6.0)
 

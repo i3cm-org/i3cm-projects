@@ -130,9 +130,16 @@ pub trait Host {
     fn may(&self, id: &str, art: &str) -> Result<bool, String>;
     /// What lies directly in a room: `{objects, rooms, roomsMore, next}`.
     fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String>;
-    /// What stands in the way of deleting `ids` if the open order deleted them now: `{blockers:
-    /// [{object, type, field, target}], total, more_hidden}`, as the handle's identity may read
-    /// them. For an id this order deleted already, what still points at it; never aborts the order.
+    /// What stands in the way of deleting `ids` if the open order deleted them now (`blockers`,
+    /// i3cm:module 0.13.0): `{blockers: [{object, type, field, target, transaction?}], total,
+    /// more_hidden, hidden_settings?, total_capped?}`, at most 100 blockers the handle's identity
+    /// may read, `total` counted up to 1000 (`total_capped` then). For an id this order deleted
+    /// already, what still points at it (no read right needed); any other id is deleted on trial
+    /// without hooks and undone, and one the identity cannot read answers `object.not_found`. An
+    /// empty list answers what the order's own deletes so far leave in the way. A trial refused for
+    /// another reason answers that error (`object.frozen`, `room.not_empty`, …), or
+    /// `blockers.unavailable` where it would name what the identity cannot read. Read-only: never
+    /// aborts the order.
     fn blockers(&self, ids: &[String]) -> Result<Value, String>;
     /// A handle acting as the module's carrier `projects:system`, which grants: only hooks use it
     /// (and removeStep, removeFolder and repairAccess, after checking the caller's right).
@@ -175,6 +182,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.use_operation"
         | "projects.has_frozen_items"
         | "projects.referenced"
+        | "projects.task_linked"
         | "projects.closed"
         | "projects.not_converted"
         | "projects.open_finding"
@@ -196,25 +204,25 @@ fn status_of(id: &str) -> u16 {
     }
 }
 
-/// Refuses with `projects.referenced` (409) while live references from outside still point at
-/// `ids`, as `blockers` reads them for `host`: asked with the caller's handle, it names only what
-/// the caller may read (`more_hidden` for the rest). For ids the open order deleted already it
-/// lists what still points at them, so asked right after the module's own deletes it names what
-/// the kernel would refuse at the end of the order with `object.referenced`; for other ids the
-/// kernel deletes them on trial. Blockers of `skip` (type, field) are passed over: references the
-/// call releases itself later. A list that holds only those, with more beyond it, passes too:
-/// the kernel's check at the end of the order still stands.
+/// Refuses with `projects.referenced` (409) while live references from outside point at what the
+/// open order deletes, as `blockers` reads them for `host`: asked with the caller's handle, it names
+/// only what the caller may read (`more_hidden` for the rest). `ask` empty asks about the whole
+/// order so far: every delete in it, the parts and records of rights that went along included,
+/// which is what the kernel checks at the end of the order (`object.referenced`); otherwise the
+/// kernel deletes the ids of `ask` on trial (or, for one the order deleted already, lists what
+/// still points at it). `named` is what `params.ids` names: only the object the caller asked to
+/// remove, never a room or group of the module. Blockers of `skip` (type, field) are passed over:
+/// references the call releases itself later. A list that holds only those, with more beyond it,
+/// passes too: the kernel's check at the end of the order still stands.
 pub(crate) fn refuse_referenced(
     host: &dyn Host,
-    ids: &[String],
+    ask: &[String],
+    named: &[&str],
     skip: &[(&str, &str)],
     description: &str,
     hint: &str,
 ) -> Result<(), String> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let answer = host.blockers(ids)?;
+    let answer = host.blockers(ask)?;
     let listed = answer["blockers"].as_array().cloned().unwrap_or_default();
     let n = listed.len();
     let kept: Vec<Value> = listed
@@ -231,13 +239,15 @@ pub(crate) fn refuse_referenced(
     }
     let total = answer["total"].as_u64().unwrap_or(n as u64);
     let mut params = json!({
-        "ids": ids,
+        "ids": named,
         "blockers": kept,
         "total": total.saturating_sub((n - kept.len()) as u64),
         "more_hidden": hidden,
     });
-    if answer["hidden_settings"] == true {
-        params["hidden_settings"] = json!(true);
+    for flag in ["hidden_settings", "total_capped"] {
+        if answer[flag] == true {
+            params[flag] = json!(true);
+        }
     }
     Err(error("projects.referenced", description, params, hint))
 }
