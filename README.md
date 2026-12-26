@@ -2,8 +2,8 @@
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
-> **Status:** 0.5.0 is released for kernel 0.13.0 and has not yet run on such a kernel; main is
-> 0.6.0 in development (folders), not released. Both need kernel 0.13.0
+> **Status:** 0.6.1 is released for kernel 0.13.0, after 0.6.0 (folders) and 0.5.0. They need
+> kernel 0.13.0
 > (0.13.0-alpha.1 or later), which brings transaction hooks. Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
@@ -12,7 +12,7 @@ Due to limitations in my Claude plan, work on the next milestone is paused: this
 > changes, moves and removes steps, keeping their groups and assignments. Projects are archived,
 > never deleted. 0.6.0 adds folders with access rules of their own and a room "General" for the
 > rest of a project's content. It is
-> unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use
+> unit-tested and has passed runtime checks on a kernel 0.13.0 test tenant, fresh and upgraded from 0.5.0. For production use
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
 
@@ -50,12 +50,24 @@ or a step and are shared for reading with the project's members and manager, and
 step also with its lead; mails and other frozen items
 can be attached as well.
 
-Version 0.5.0 for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later), released, not yet run on such a kernel; main is 0.6.0 in development;
-[docs/](docs/README.md) says per feature what is built. The last release, 0.4.0, runs
+Version 0.6.1 for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later), released;
+[docs/](docs/README.md) says per feature what is built. The last release for the kernel 0.11 line, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).
 
-### Changes in 0.6.0 (in development)
+### Changes in 0.6.1
+
+- Before deleting a step, dependency, folder or party, the module takes a task attached to it off
+  in the same order, so that the marker `tasks:Open` of `tasks` 0.8 does not stop the delete.
+- `guardState` lets the tenant administrator only take `NeedsRepair` off, and `NeedsRepair`
+  attached by hand must name every attribute (`projects.needs_repair_incomplete`).
+- `resumeProject` and `reopenProject` with nothing to take off refuse whoever may not take the
+  state off; an administrator's agent answers as its person does.
+- Documented: an agent a person invited changes no access. Where module code would create or end
+  an assignment, membership or block for it (archiving, reopening, steps, parties with access,
+  handing over, repairs), the kernel refuses with `grant.reserved` and the whole order goes back.
+
+### Changes in 0.6.0
 
 - `createProject` writes the parties it names (another manager, members) as the module's account:
   the kernel fixes a call's rights when it starts, so the caller's new manager rights act only

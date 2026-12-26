@@ -626,6 +626,7 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
             if let Some(w) = who {
                 ops.push(json!({ "op": "unlink", "id": pid, "end": "who", "target": w }));
             }
+            ops.extend(super::repair::task_off(sys, &pid)?);
             ops.push(json!({ "op": "delete", "id": pid }));
         }
     }
@@ -636,6 +637,7 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
             ops.push(json!({ "op": "delete", "id": oid }));
         }
     }
+    ops.extend(super::repair::task_off(sys, id)?);
     ops.push(json!({ "op": "delete", "id": id }));
     if let Some(r) = &room {
         ops.push(json!({ "op": "delete", "id": r }));

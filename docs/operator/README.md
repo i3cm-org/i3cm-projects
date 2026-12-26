@@ -1,7 +1,7 @@
 # Operating the module
 
-> **Status:** 0.5.0 is released for kernel 0.13.0 and has not yet run on such a kernel; main is
-> 0.6.0 in development (folders), not released. Both need kernel 0.13.0
+> **Status:** 0.6.1 is released for kernel 0.13.0, after 0.6.0 (folders) and 0.5.0, and has passed
+> runtime checks on a kernel 0.13.0 test tenant. They need kernel 0.13.0
 > (0.13.0-alpha.1 or later), which brings transaction hooks. Before any use, check that `checkPlan` appears in the kernel log (runtime check C64). Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
@@ -55,7 +55,7 @@ comes with the kernel's upgrade to the 0.12 line, which runs per tenant the modu
 first and then the placement rules for the stock. The hook is **built** and unit-tested against
 0.4.0-shaped data; try it on a copy of an instance first.
 
-From 0.6.0 (in development) the upgrade hook only queues the work, and a schedule of the module
+From 0.6.0 the upgrade hook only queues the work, and a schedule of the module
 does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-schedule-in-the-module.md)):
 
 - The module's hook `upgradeAccess` puts the module's roles into the catalog, then attaches

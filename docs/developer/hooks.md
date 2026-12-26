@@ -180,7 +180,12 @@ identity of whoever writes it:
 - `Cancelled` is never taken off, by nobody (`projects.cancel_final`, 409); work goes on in a copy;
 - the state types are attached and taken off by the project's manager (a member of its group
   `manager`, also through groups) or an administrator of projects, `NeedsRepair` only by an
-  administrator of projects (`projects.not_permitted`). The module's account passes, and so does
+  administrator of projects (`projects.not_permitted`); whoever keeps the catalog of roles (the
+  tenant administrator) also takes `NeedsRepair` off, but does not attach it;
+- `NeedsRepair` attached by anyone but the module's account names every attribute
+  (`repairReason`, and `attemptAt`, `failures`, `lastError`, `position`, `findingState`, `null`
+  where unknown; `projects.needs_repair_incomplete`, 422): the kernel brings back the values of a
+  type attached to the object before. The module's account passes, and so does
   the clerk: the two operations that take a state type off an archived project as the clerk
   (`reopenProject`, `resumeProject`) check their caller first, and nothing else attaches or takes
   off a state type as the clerk;
@@ -373,6 +378,11 @@ right to name the next one, at once. An administrator may also change the manage
 order (unlink `who` of the old party, delete it, add a new one, or relink `who`). The state between,
 without a manager, does not count. On an archived project the block stops the manager; an
 administrator of projects hands it over.
+
+Wherever the module deletes a step, dependency, folder or party, in an operation or in a hook
+(the default party of the manager, replaced), it takes a task attached to it off first, in the
+same order ([operations.md](operations.md#rights)): `tasks` 0.8 marks an open task with
+`tasks:Open`, on which the module's accounts hold no `delete`.
 
 **`guardDelete` on a party** refuses deleting a party that still names someone in a role with access
 (`projects.party_filled`, 409): unlink `who` first, in the same order. Unlinking ends the

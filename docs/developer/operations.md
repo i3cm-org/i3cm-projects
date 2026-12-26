@@ -7,7 +7,7 @@ parameters. Each call runs in one order: all or nothing. `removeStep` and
 schedule rules, the room rules) run as hooks and are described in [hooks.md](hooks.md); this page
 covers what the operations add.
 
-Each section says whether a feature is **built** in 0.5.0 (or in 0.6.0, in development) or **not built yet**. Projects are not
+Each section says whether a feature is **built** in 0.5.0 (or from 0.6.0) or **not built yet**. Projects are not
 deleted: the hook `guardDelete` refuses deleting a project for everyone
 ([hooks.md](hooks.md#deletes-and-the-upgrade)); a project that is done or was created by mistake is
 archived.
@@ -104,25 +104,52 @@ A step that already has its rooms is no longer linked to another project by a pl
 kernel wants `place` in the new project room for it, which only the clerk holds
 ([hooks.md](hooks.md#who-may-appoint)).
 
+**Tasks on what the module deletes.** Anyone who may create `tasks:Task` in a project room may
+attach a task to a step, a dependency, a folder or a party there. The kernel asks `delete` on every
+type of an object it deletes, and `tasks` from 0.8 gives a task its marker `tasks:Open` and the
+record `tasks:Escalation`, on which the module's accounts hold no right (a profile cannot name
+them while `tasks` 0.7 is installed: the kernel refuses a right on an unknown type). So wherever
+the module deletes such an object (`removeStep` for the step and its dependencies, `removeFolder`
+for the folder and its parties, the default party of the manager), the same order first takes the
+task off: every end of `tasks:Task` unlinked, a `tasks:Deadline` and `tasks:Task` detached; the
+account of `tasks` takes the marker and the record off with it. Lost with the object are the task itself, its
+assignees, editor and escalation targets, what it concerns and its deadline; its subtasks are
+kept: unlinked from it, each becomes a task of its own (and occurrences of a series lose the
+link to it). The same holds for the finding,
+which `settleFinding` takes off the project. The module does not look for a task on the groups,
+memberships, assignments and rooms it deletes; the project is never deleted.
+
 **Agents.** No operation asks whether the caller is a person
 ([decision 0023](../decisions/0023-profile-rights-instead-of-human-only-operations.md)): each asks
 for a right of the caller's profiles, and whoever holds it runs the operation. An agent a person
-invited holds only copies of that person's assignments: with a copy of `projects:admin` it closes,
-reopens and resumes archived projects, removes steps and folders and repairs access; the manager's
+invited holds only copies of that person's assignments: with a copy of `projects:admin` it closes
+and resumes archived projects, retries repairs (`retryRepair`), takes findings off
+(`settleFinding`) and counts with `repairAccess`; the manager's
 profile comes from a group and is never copied. Module code acting for an invited agent creates
-no assignment or membership (`grant.reserved`), so `repairAccess` by such an agent stops where it
-would create one. Taking `Archived` off by a plain order stays open to whoever holds `delete` on
-it there, an invited agent with a copy of `projects:admin` included; the module does not close
-that (see decisions 0020 and 0023). An agent account a tenant administrator made, named in a project's role,
+and ends no assignment, group, membership or token and moves no room: the kernel refuses with
+`grant.reserved` (404, `params.reason` `delegated`, `params.type` the kind it would have written:
+`base:Assignment`, `base:Group`, `base:GroupMembership`, `token` or `base:Room`), and that call's
+order goes back. That is known behaviour, not a check of the module: whatever rights were copied
+to it, such an agent does not archive or reopen a project (the block is an assignment, and the
+project room moves), nor take `Archived` off by a plain order, nor create a project, add, move or
+remove a step (its group `lead`, its rooms), name a step's lead, create or remove a folder (every
+folder room holds an assignment of the project's group `manager`), fill or empty a role with
+access, or hand a project over; `repairAccess` by it stops where it would write an assignment or
+a membership. Each call is one order: an operation that runs in several calls keeps what its
+earlier calls wrote. So `removeStep` by an invited agent can leave the step without its
+dependencies and with its content already moved to the project's room "General" before the call that deletes
+the step is refused, and `repairAccess` with a `cursor` keeps the sections it finished; a person
+finishes the step with a fresh `removeStep`, and the module does not ask up front. An agent account a tenant administrator made, named in a project's role,
 works like a person in that role: as manager it names parties, hands the project over, adds steps
 and changes the project's state. The kernel itself keeps invited agents from granting: it never
 puts a delegated account into a group, never copies the assignments the module made, and refuses
-module code acting for a delegated account to create an assignment or membership
-(`grant.reserved`). As a rule, an invited agent fails at every order whose hook creates an
-assignment or a membership: creating a project, `addStep`, `moveStep`, naming a step's lead,
-creating a folder or a folder entry, naming someone in a role with access, `handOverProject`,
-archiving (the block), whatever profile it holds. It can file items, hold a project and change
-dates within the rights copied to it. An agent account of another module gets nothing from a profile that places, removes
+module code acting for a delegated account to create or end an assignment or membership
+(`grant.reserved`). As a rule, an invited agent fails at every order whose hook or operation
+creates or ends an assignment or a membership: creating a project, `addStep`, `moveStep`,
+`removeStep`, naming a step's lead, creating a folder or a folder entry, `removeFolder`, naming or unnaming someone in a role with access, `handOverProject`,
+archiving and reopening (the block), whatever profile it holds. It can file items, hold, resume
+and cancel a project, add dependencies, change dates and, with a copy of `projects:admin`, close
+an archived project, within the rights copied to it. An agent account of another module gets nothing from a profile that places, removes
 or grants, and no membership from this module (`grant.agent_reserved`). Decision 0020 replaces
 [decision 0013](../decisions/0013-granting-operations-only-on-a-persons-request.md).
 
@@ -384,8 +411,9 @@ of people only `projects:admin` holds (without a mask; an invited agent through 
 person's assignment). It lies outside every project room, so the block of an archived project does
 not stop it, and it is asked the same way with a project and without one. With `project` the caller
 must also read the project, and an administrator of that project alone (`projects:admin` without
-a mask at the project's room or a room above it) passes as well. An invited agent counts and ends what is too much, but a call that
-would create an assignment or a membership stops with the kernel's `grant.reserved`.
+a mask at the project's room or a room above it) passes as well. An invited agent counts (`count: true`); a call that would create or
+end an assignment or a membership stops with the kernel's `grant.reserved`, and nothing of that
+call is written.
 The module's hooks write only the difference a single change asks for, so drift does not heal by
 itself: a group deleted by hand, a room hung elsewhere, a member added past the module.
 `repairAccess` finds and repairs it.
@@ -505,8 +533,12 @@ writes nothing and answers `changed: false`. `expectVersions` may name the proje
 A manager may attach and take off the state types directly as well, by the same orders; the hook
 `guardState` applies the same rules ([hooks.md](hooks.md#project-state)). A call with nothing to
 change answers `changed: false` before any check, also to a caller who only reads the project;
-`resumeProject` and `reopenProject` first ask, as when they change something, whether the caller
-manages the project or administers projects, and refuse anyone else (`projects.not_permitted`).
+`resumeProject` and `reopenProject` first ask whether the caller manages the project or
+administers projects, and refuse anyone else (`projects.not_permitted`); for an invited agent,
+whose account the module does not read, `may` with `write` on the project answers, so an
+administrator's agent answers as its person does. A manager's agent holds no `write` on the
+project (the manager's profile comes from a group, which is never copied) and gets
+`projects.not_permitted`.
 
 A project of an earlier build may hold its state in the deprecated `status` (`on_hold`,
 `cancelled`, `archived`). It counts as the state type of that name; `resumeProject`, `cancelProject`

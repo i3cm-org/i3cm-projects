@@ -13,6 +13,9 @@
 //! told apart.
 
 use super::repair::DEADLINE;
+
+/// The marker and record `tasks` 0.8 attaches beside `tasks:Task`.
+const TASK_MARKERS: [&str; 2] = ["tasks:Open", "tasks:Escalation"];
 use super::*;
 use std::cell::RefCell;
 
@@ -536,6 +539,25 @@ fn a_cancelled_project_keeps_its_plan_and_one_on_hold_does_not() {
     let (q, _) = built(&f);
     let e = op(&f, "moveStep", json!({ "step": s2, "project": q })).unwrap_err();
     assert_eq!(error_id(&e), "projects.state_conflict");
+}
+
+#[test]
+fn an_administrators_agent_with_nothing_to_take_off_answers_as_its_person() {
+    // asked through `may` with `write` on the project, as the module does not read its account
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    invited_agent_with_admin(&f, "abot", None);
+    f.state.borrow_mut().park.insert("abot".into());
+    for name in ["resumeProject", "reopenProject"] {
+        let out = op(&f, name, json!({ "project": p })).unwrap();
+        assert_eq!(out["changed"], json!(false), "{name}");
+    }
+    // without `write` on the project (a manager's agent): refused
+    f.state.borrow_mut().read_only.insert(p.clone());
+    for name in ["resumeProject", "reopenProject"] {
+        let e = op(&f, name, json!({ "project": p })).unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{name}");
+    }
 }
 
 #[test]
@@ -1645,11 +1667,29 @@ impl Handle<'_> {
                         if let Some(old) = o.attrs.remove(&t) {
                             o.ghosts.insert(t.clone(), old);
                         }
+                        // as `tasks` from 0.8, whose account takes its marker and record off
+                        // with the task in the same order
+                        if t == TASK {
+                            o.types.retain(|(x, _)| !TASK_MARKERS.contains(&x.as_str()));
+                            for m in TASK_MARKERS {
+                                o.attrs.remove(m);
+                            }
+                        }
                     }
                 }
             }
             "delete" => {
                 let id = s("id").unwrap();
+                // as the kernel: deleting asks `delete` on every type of the object, and the
+                // module's accounts hold none on the marker and record of `tasks` 0.8
+                if self.fake.exists(&id)
+                    && let Some(m) = TASK_MARKERS.iter().find(|m| self.fake.obj(&id).has(m))
+                {
+                    return Err(kernel_error(
+                        "rights.denied",
+                        json!({ "id": id, "art": "delete", "type": m }),
+                    ));
+                }
                 if !self.carrier {
                     let st = self.fake.state.borrow();
                     if st.read_only.contains(&id) || st.no_delete.contains(&id) {
@@ -3070,6 +3110,86 @@ fn remove_step_deletes_it_with_dependencies_and_rooms_and_keeps_what_lay_only_th
     let orders = f.orders();
     assert_eq!(orders.len(), 1);
     assert!(orders[0].0, "as the carrier, in one order");
+}
+
+/// `id` carries a task of `tasks` 0.8: `tasks:Task` with its marker `tasks:Open` and the record
+/// `tasks:Escalation`, someone assigned to it.
+fn open_task_on(f: &Fake, id: &str) {
+    {
+        let mut st = f.state.borrow_mut();
+        let o = st.objects.get_mut(id).unwrap();
+        for t in [TASK, TASK_MARKERS[0], TASK_MARKERS[1]] {
+            o.types.push((t.into(), false));
+        }
+    }
+    f.set(id, TASK, "status", json!("open"));
+    f.link("tasks:Task.assignees", id, "ann");
+}
+
+#[test]
+fn removing_a_step_or_a_dependency_with_an_open_task_takes_the_task_off_first() {
+    let f = Fake::new();
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "done"),
+        ("s2", "2026-12-06", "2026-12-08", "planned"),
+    ]);
+    f.dependency("d12", "s1", "s2", 0);
+    person(&f, "ann");
+    open_task_on(&f, "s2");
+    open_task_on(&f, "d12");
+    // deleted directly, the kernel asks `delete` on the marker, which the module's account lacks
+    let e = f
+        .caller()
+        .system()
+        .unwrap()
+        .order(&json!([{ "op": "delete", "id": "s2" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "rights.denied");
+    let before = f.orders().len();
+    let out = dispatch(&f.caller(), "removeStep", &json!({ "id": "s2" })).unwrap();
+    assert_eq!(out["done"], json!(true), "{out}");
+    assert!(!f.exists("s2") && !f.exists("d12"));
+    assert_eq!(f.orders().len() - before, 1, "in one order");
+}
+
+#[test]
+fn a_finding_with_an_open_marker_is_settled() {
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    finding_on(
+        &f,
+        &p,
+        "open",
+        "- [removal] An earlier build had begun to remove this project.",
+    );
+    for t in TASK_MARKERS {
+        f.state
+            .borrow_mut()
+            .objects
+            .get_mut(&p)
+            .unwrap()
+            .types
+            .push((t.into(), false));
+    }
+    f.admin();
+    dispatch(&f.caller(), "settleFinding", &json!({ "project": p })).unwrap();
+    let o = f.obj(&p);
+    assert!(!o.has(TASK), "the finding is off");
+    assert!(
+        TASK_MARKERS.iter().all(|m| !o.has(m)),
+        "its marker and record went with it"
+    );
+}
+
+#[test]
+fn removing_a_folder_with_an_open_task_takes_the_task_off_first() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    person(&f, "ann");
+    open_task_on(&f, &costs);
+    op(&f, "removeFolder", json!({ "id": costs })).unwrap();
+    assert!(!f.exists(&costs));
 }
 
 #[test]
@@ -5065,7 +5185,9 @@ fn the_upgrade_queues_a_project_afresh_whatever_an_earlier_needs_repair_left() {
     sys.order(&json!([{ "op": "detach", "id": p, "type": NEEDS_REPAIR }]))
         .unwrap();
     // the stand-in brings the old values back, as the kernel does
-    sys.order(&attach(NEEDS_REPAIR, &p)).unwrap();
+    sys.order(&json!([{ "op": "attach", "id": p, "type": NEEDS_REPAIR,
+        "values": { "repairReason": "again" } }]))
+        .unwrap();
     assert_eq!(f.attr(&p, NEEDS_REPAIR, "failures"), json!(4));
     sys.order(&json!([{ "op": "detach", "id": p, "type": NEEDS_REPAIR }]))
         .unwrap();
@@ -7556,6 +7678,10 @@ fn attach(t: &str, id: &str) -> Value {
         ARCHIVED => "archivedAt",
         _ => "repairReason",
     };
+    if t == NEEDS_REPAIR {
+        let values = super::repair::fresh_needs_repair(NOW);
+        return json!([{ "op": "attach", "id": id, "type": t, "values": values }]);
+    }
     json!([{ "op": "attach", "id": id, "type": t, "values": { at: NOW } }])
 }
 
@@ -7875,6 +8001,25 @@ fn the_tenant_administrator_takes_needs_repair_off_as_documented() {
     f.state.borrow_mut().tenant_admin = true;
     f.caller().order(&detach(NEEDS_REPAIR, &p)).unwrap();
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    // taking it off only: attaching it stays with an administrator of projects
+    let e = f.caller().order(&attach(NEEDS_REPAIR, &p)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+}
+
+#[test]
+fn needs_repair_attached_by_hand_names_every_attribute() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.admin();
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "attach", "id": p, "type": NEEDS_REPAIR,
+            "values": { "repairReason": "by hand" } }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.needs_repair_incomplete");
+    assert!(e.contains("position"), "{e}");
+    f.caller().order(&attach(NEEDS_REPAIR, &p)).unwrap();
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
 }
 
 #[test]

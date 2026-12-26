@@ -1,7 +1,7 @@
 # Setting up the module in a tenant
 
-> **Status:** 0.5.0 is released for kernel 0.13.0 and has not yet run on such a kernel; main is
-> 0.6.0 in development (folders), not released. Both need kernel 0.13.0
+> **Status:** 0.6.1 is released for kernel 0.13.0, after 0.6.0 (folders) and 0.5.0, and has passed
+> runtime checks on a kernel 0.13.0 test tenant. They need kernel 0.13.0
 > (0.13.0-alpha.1 or later), which brings transaction hooks. Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
@@ -78,7 +78,7 @@ project over with the operation `handOverProject`. The module's own roles keep t
 may change. Projects of earlier builds keep the deprecated links `projectManager` and
 `projectMembers`; they count as parties until the project is converted.
 
-### Folders (0.6.0, in development)
+### Folders (from 0.6.0)
 
 A project can be divided into folders (`projects:Folder`, "Costs", "Reports"), each with a room of
 its own below `projects/folders`. Documents, mails and tasks are filed into a folder by placing
@@ -129,20 +129,24 @@ projects. Assign `planner` and `admin` to agent accounts as deliberately as to p
 no operation asks whether the caller is a person
 ([decision 0023](../decisions/0023-profile-rights-instead-of-human-only-operations.md)): each asks
 for a right of a profile, and an agent a person invited holds it only through a copy of that
-person's assignment. With a copy of `admin` such an agent closes, reopens and resumes archived
-projects, removes steps and folders and repairs access (it stops where the repair would create an
-assignment or membership); an agent of a manager holds none of these, since the manager's profile
-comes from a group. A tenant administrator whose `base:admin` holds `freeze` on every type closes
+person's assignment. With a copy of `admin` such an agent closes and resumes archived projects,
+retries repairs, takes findings off (`settleFinding`) and counts with `repairAccess`; an agent of a manager holds none of these, since
+the manager's profile comes from a group. A tenant administrator whose `base:admin` holds `freeze` on every type closes
 projects as well, deliberately. `closeProject` (the manager or `admin`, who hold `freeze`) closes an archived project for good: it is
 frozen with its parts and shows the state of that moment; work goes on in a copy. Nothing else
 freezes a project; while it needs repair it is not closed. Access to a closed project ends
 through its groups, which you keep: a membership or assignment you end there stays ended, since
-`repairAccess` creates no access at a closed project again. A role a closed project uses, an
-account it names and the items attached to it can no longer be deleted. The kernel keeps agents a person invited from granting: they fail at every
-order that would create an assignment or membership (creating projects and steps, naming someone
-in a role with access, archiving), whatever rights were copied to them. An invited agent of a
-holder of `projects:admin` can still reopen a project with `reopenProject`, which ends the block;
-invite agents of such holders in mode `read` where that matters. Taking `OnHold` or `Archived`
+`repairAccess` creates no access at a closed project again. The items attached to it can no
+longer be deleted, nor a role one of its parties has (`projects.role_in_use`). A role used only
+at a folder entry, or an account, that only a closed project names can be deleted (the kernel's frozen references no longer protect their targets); the closed
+project then names a deleted target. The kernel keeps agents a person invited from changing
+access: module code acting for one creates and ends no assignment, group, membership or token and
+moves no room (404 `grant.reserved`, `reason` `delegated`), and that call's order goes back. So they fail at every
+order that would create or end one (creating projects, adding, moving and removing steps, creating
+and removing folders, naming
+or unnaming someone in a role with access, handing a project over, archiving and reopening,
+taking `Archived` off directly, repairs that would write access), whatever rights were copied to
+them. Taking `OnHold` or `Archived`
 off by a plain order works for nobody but the module: the kernel keeps no link of a type an
 object no longer carries, so `heldBy` or `archivedBy` has to go in the same order, and unlinking
 them needs `write` on the state type, which no profile of people holds. People use
