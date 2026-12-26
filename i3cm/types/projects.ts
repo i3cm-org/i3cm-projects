@@ -1,4 +1,4 @@
-import { ns, indexed, unique, partOf, noFreeze, requires, Ref, Text, LocalDate, DateTime, Int, Enum, AnyObject } from "@i3cm/lib";
+import { ns, indexed, unique, partOf, noFreeze, noClone, notClonable, requires, Ref, Text, LocalDate, DateTime, Int, Enum, AnyObject } from "@i3cm/lib";
 import { Carrier, Room } from "@i3cm/base";
 
 /**
@@ -12,8 +12,13 @@ import { Carrier, Room } from "@i3cm/base";
  * Frozen only when it is closed (closeProject): an archived project frozen for good with its
  * parties, steps, dependencies and folders. Its links then show the state of that moment; nothing
  * is attached to it any more. Work goes on in a copy.
+ * Not cloned by the kernel's `clone` (`@notClonable`, as are steps, dependencies, parties, folders
+ * and folder entries: `object.no_clone`): the module does not yet build rooms, groups and access
+ * for a clone, whose create hooks would see the parts without their rooms. The state types and
+ * `NeedsRepair` are marked `@noClone`, so that a later copy starts without them.
  */
 @ns("projects")
+@notClonable
 export class Project {
   @indexed name!: string;
   description?: Text<"MD">;
@@ -63,7 +68,7 @@ export class Project {
    * removed, and nothing sets it any more. Taking the project out of the archive clears it.
    * Missing on projects that no removal has begun.
    */
-  removal?: string;
+  @noClone removal?: string;
 }
 
 /**
@@ -74,6 +79,7 @@ export class Project {
  * project: deleted with it, frozen with it when the project is closed.
  */
 @ns("projects")
+@notClonable
 export class Step {
   @indexed name!: string;
   description?: Text<"MD">;
@@ -101,6 +107,7 @@ export class Step {
  * frozen with it.
  */
 @ns("projects")
+@notClonable
 export class Dependency {
   @partOf successor!: Ref<Step, "predecessorLinks">;
   predecessor!: Ref<Step, "successorLinks">;
@@ -115,6 +122,7 @@ export class Dependency {
  * the project's versions keep it.
  */
 @ns("projects")
+@noClone
 @requires(Project)
 export class OnHold {
   heldSince!: DateTime;
@@ -129,6 +137,7 @@ export class OnHold {
  * archived. Not on an archived project.
  */
 @ns("projects")
+@noClone
 @requires(Project)
 export class Cancelled {
   cancelledAt!: DateTime;
@@ -143,6 +152,7 @@ export class Cancelled {
  * creates or deletes in the project's rooms, the manager included.
  */
 @ns("projects")
+@noClone
 @requires(Project)
 export class Archived {
   archivedAt!: DateTime;
@@ -157,6 +167,7 @@ export class Archived {
  * and a closed project takes it no more.
  */
 @ns("projects")
+@noClone
 @requires(Project)
 @noFreeze
 export class NeedsRepair {
@@ -207,6 +218,7 @@ export class RoleKind {
  * access).
  */
 @ns("projects")
+@notClonable
 export class Party {
   @partOf partyProject!: Ref<Project, "parties">;
   role!: Ref<RoleKind, "roleParties">;
@@ -235,6 +247,7 @@ export class Party {
  * reaches every folder. Deleted through `removeFolder`, empty.
  */
 @ns("projects")
+@notClonable
 export class Folder {
   @partOf folderProject!: Ref<Project, "folders">;
   /** The folder this one is a subfolder of, of the same project. Missing: directly in the project. */
@@ -250,6 +263,7 @@ export class Folder {
  * rights: someone in two roles has the wider access.
  */
 @ns("projects")
+@notClonable
 export class FolderAccess {
   @partOf accessFolder!: Ref<Folder, "accessEntries">;
   accessRole!: Ref<RoleKind, "folderAccessEntries">;

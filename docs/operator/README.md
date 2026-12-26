@@ -1,7 +1,9 @@
 # Operating the module
 
 > **Status:** 0.6.1 is released for kernel 0.13.0, after 0.6.0 (folders) and 0.5.0, and has passed
-> runtime checks on a kernel 0.13.0 test tenant. They need kernel 0.13.0
+> runtime checks on a kernel 0.13.0 test tenant. 0.7.0 is in development (0.7.0-alpha.1) for kernel
+> 0.13.0-beta.1, where a delete keeps links and live references protect their target; it has not
+> run on a kernel yet. They need kernel 0.13.0
 > (0.13.0-alpha.1 or later), which brings transaction hooks. Before any use, check that `checkPlan` appears in the kernel log (runtime check C64). Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
@@ -19,7 +21,7 @@ itself is described in the kernel's
 
 | Requirement | Value |
 |---|---|
-| Kernel | 0.13.0 (0.13.0-alpha.1 or later) for 0.5.0; the 0.11 line for 0.4.0 |
+| Kernel | 0.13.0 (0.13.0-alpha.1 or later) for 0.5.0 to 0.6.1; from 0.13.0-alpha.4 with the features `module-transactions` and `clone` (in practice 0.13.0-beta.1) for 0.7.0; the 0.11 line for 0.4.0 |
 | Required modules | `base`, `tasks`, `dms` (the kernel brings all three) |
 | Languages | German and English texts (`de`, `en`) |
 | Configuration | none |

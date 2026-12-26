@@ -130,6 +130,10 @@ pub trait Host {
     fn may(&self, id: &str, art: &str) -> Result<bool, String>;
     /// What lies directly in a room: `{objects, rooms, roomsMore, next}`.
     fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String>;
+    /// What stands in the way of deleting `ids` if the open order deleted them now: `{blockers:
+    /// [{object, type, field, target}], total, more_hidden}`, as the handle's identity may read
+    /// them. For an id this order deleted already, what still points at it; never aborts the order.
+    fn blockers(&self, ids: &[String]) -> Result<Value, String>;
     /// A handle acting as the module's carrier `projects:system`, which grants: only hooks use it
     /// (and removeStep, removeFolder and repairAccess, after checking the caller's right).
     fn system(&self) -> Result<Box<dyn Host + '_>, String>;
@@ -170,6 +174,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.rooms_not_empty"
         | "projects.use_operation"
         | "projects.has_frozen_items"
+        | "projects.referenced"
         | "projects.closed"
         | "projects.not_converted"
         | "projects.open_finding"
@@ -189,6 +194,52 @@ fn status_of(id: &str) -> u16 {
         | "projects.party_needs_account" => 422,
         _ => 400,
     }
+}
+
+/// Refuses with `projects.referenced` (409) while live references from outside still point at
+/// `ids`, as `blockers` reads them for `host`: asked with the caller's handle, it names only what
+/// the caller may read (`more_hidden` for the rest). For ids the open order deleted already it
+/// lists what still points at them, so asked right after the module's own deletes it names what
+/// the kernel would refuse at the end of the order with `object.referenced`; for other ids the
+/// kernel deletes them on trial. Blockers of `skip` (type, field) are passed over: references the
+/// call releases itself later. A list that holds only those, with more beyond it, passes too:
+/// the kernel's check at the end of the order still stands.
+pub(crate) fn refuse_referenced(
+    host: &dyn Host,
+    ids: &[String],
+    skip: &[(&str, &str)],
+    description: &str,
+    hint: &str,
+) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let answer = host.blockers(ids)?;
+    let listed = answer["blockers"].as_array().cloned().unwrap_or_default();
+    let n = listed.len();
+    let kept: Vec<Value> = listed
+        .into_iter()
+        .filter(|b| {
+            !skip
+                .iter()
+                .any(|(t, f)| b["type"] == *t && b["field"] == *f)
+        })
+        .collect();
+    let hidden = answer["more_hidden"] == true;
+    if kept.is_empty() && !hidden {
+        return Ok(());
+    }
+    let total = answer["total"].as_u64().unwrap_or(n as u64);
+    let mut params = json!({
+        "ids": ids,
+        "blockers": kept,
+        "total": total.saturating_sub((n - kept.len()) as u64),
+        "more_hidden": hidden,
+    });
+    if answer["hidden_settings"] == true {
+        params["hidden_settings"] = json!(true);
+    }
+    Err(error("projects.referenced", description, params, hint))
 }
 
 /// A module error: JSON with `error_id`, `description`, `params`, `hint` and `status`.

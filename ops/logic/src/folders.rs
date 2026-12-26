@@ -535,7 +535,10 @@ fn structure(types: &[String]) -> bool {
 /// where more roles may see it. The parties named for the folder are emptied and deleted, the
 /// groups and assignments in its room end, then the folder (with its entries) and its room are
 /// deleted, all in one order (memberships end with their groups, assignments with the room). Not
-/// in an archived project. Returns `{folder, project, moved}`.
+/// in an archived project. Refused with `projects.referenced` (the order goes back) while a live
+/// reference from outside points at what it deletes (a document or task concerning the folder, a
+/// task assigned to one of its groups), as `blockers` names it to the caller right after the
+/// deletes. Returns `{folder, project, moved}`.
 pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id =
         param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the folder"))?;
@@ -643,6 +646,21 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ops.push(json!({ "op": "delete", "id": r }));
     }
     let moved = ops.iter().filter(|o| o["op"] == "move").count();
+    let deleted: Vec<String> = ops
+        .iter()
+        .filter(|o| o["op"] == "delete")
+        .filter_map(|o| o["id"].as_str().map(String::from))
+        .collect();
     sys.order(&with_versions(Value::Array(ops), expect))?;
+    // the kernel keeps the links of what is deleted and refuses the order at its end while a live
+    // reference points at it: asked right after the deletes, by the caller's rights, so that the
+    // answer says what is in the way
+    refuse_referenced(
+        host,
+        &deleted,
+        &[],
+        "live references point at the folder, its parties, groups or room: documents, tasks or other objects that concern them or name a group",
+        "unlink the folder at the items' concerns, or change what names its groups, first (the blockers name them)",
+    )?;
     Ok(json!({ "folder": id, "project": project, "moved": moved }))
 }

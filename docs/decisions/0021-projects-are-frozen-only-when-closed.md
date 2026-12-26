@@ -59,7 +59,9 @@ writer who may freeze it.
   and `FolderAccess.accessRole` (a role a closed project uses is never deletable again),
   `stepLead`, the accounts at `heldBy`, `cancelledBy` and `archivedBy`, the items at `attachments`
   of the project and its steps, and the rooms of the project, its steps and its folders. That a
-  closed project should not protect its targets needs the kernel.
+  closed project should not protect its targets needs the kernel. (From kernel 0.13.0-beta.1 on
+  references held by frozen objects no longer protect their targets; only roles a party has stay,
+  through `guardRole`: see [0024](0024-live-references-protect-and-no-clone-yet.md).)
 - `fileItem` refuses, but a link at an item's own `concerns` to a closed project or step stays
   open: that end is a datum of the item. Made directly, it places nothing.
 - `removeStep` at an archived project that is not closed stays open to an administrator of

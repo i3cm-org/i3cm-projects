@@ -136,10 +136,17 @@ projects as well, deliberately. `closeProject` (the manager or `admin`, who hold
 frozen with its parts and shows the state of that moment; work goes on in a copy. Nothing else
 freezes a project; while it needs repair it is not closed. Access to a closed project ends
 through its groups, which you keep: a membership or assignment you end there stays ended, since
-`repairAccess` creates no access at a closed project again. The items attached to it can no
-longer be deleted, nor a role one of its parties has (`projects.role_in_use`). A role used only
-at a folder entry, or an account, that only a closed project names can be deleted (the kernel's frozen references no longer protect their targets); the closed
-project then names a deleted target. The kernel keeps agents a person invited from changing
+`repairAccess` creates no access at a closed project again. A role one of its parties has can no
+longer be deleted (`projects.role_in_use`). From kernel 0.13.0-beta.1 on everything else a closed
+project names (the items attached to it, accounts, a role used only at a folder entry) can be
+deleted: references held by frozen objects do not protect their targets; the closed project then
+names a deleted target. A project that is not closed does protect what it names: from that kernel
+on a delete keeps the links, and the kernel refuses to delete an account, group, room or item that
+a live project, step, party or state type points to (`409 object.referenced`, naming the
+`blockers`). End the party, name another step lead, or unlink the attachment first. For the
+accounts that put a project on hold, cancelled or archived it (`heldBy`, `cancelledBy`,
+`archivedBy`) the module offers no way to let go yet: deactivate such an account instead of
+deleting it. The kernel keeps agents a person invited from changing
 access: module code acting for one creates and ends no assignment, group, membership or token and
 moves no room (404 `grant.reserved`, `reason` `delegated`), and that call's order goes back. So they fail at every
 order that would create or end one (creating projects, adding, moving and removing steps, creating
@@ -291,7 +298,10 @@ add them again with `addStep` if they are needed. Archive the project again if i
   there, is ignored by the module but stops it from creating its own group, because group names
   are unique in a tenant; the order is then refused. `repairAccess` reports such groups as
   `decoyGroups`.
-- A step with frozen items attached through `concerns` cannot be removed, only cancelled. Something
+- A step that live documents or tasks concern (their `concerns`), or a folder they concern, or
+  whose group `lead` or folder groups a task is assigned to, is not removed
+  (`projects.referenced`, naming the blockers): release those links first, or cancel the step.
+  Frozen items no longer hinder (kernel 0.13.0-beta.1 on). Something
   put into one of its rooms meanwhile, lying only there, stops the removal
   (`projects.rooms_not_empty`) instead of being deleted. A room you hung outside `projects` stops
   it as well (`projects.out_of_reach`); hang it back first.

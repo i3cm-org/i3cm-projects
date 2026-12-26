@@ -51,9 +51,27 @@ step also with its lead; mails and other frozen items
 can be attached as well.
 
 Version 0.6.1 for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later), released;
+0.7.0 is in development for kernel 0.13.0-beta.1 (live references protect their target, cloning);
 [docs/](docs/README.md) says per feature what is built. The last release for the kernel 0.11 line, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).
+
+### Changes in 0.7.0 (in development)
+
+Built against kernel 0.13.0-beta.1 (before its tag: the kernel's main branch); the package needs a
+kernel from 0.13.0-alpha.4 on that lists the features `module-transactions` and `clone`, and the
+component imports `i3cm:module` 0.13.0.
+
+- From that kernel on a delete keeps the links of what it deletes, and a live reference protects
+  its target (`object.referenced` at the end of the order). `removeStep` asks the kernel's
+  `blockers` before it writes and right after its deletes, as does `removeFolder`, and refuses with
+  `projects.referenced`, naming what is in the way (documents and tasks that concern the step or
+  folder, a task assigned to one of their groups). Live items that concern a step now keep it from
+  being removed; they no longer lose the link.
+- Frozen items no longer hinder removing a step (`projects.has_frozen_items` is gone), and a closed
+  project no longer keeps what it names from being deleted, but for the roles its parties have.
+- Projects, steps, dependencies, parties, folders and folder entries cannot be cloned yet
+  (`@notClonable`); the state types and `NeedsRepair` are left out of any clone (`@noClone`).
 
 ### Changes in 0.6.1
 

@@ -119,6 +119,21 @@ link to it). The same holds for the finding,
 which `settleFinding` takes off the project. The module does not look for a task on the groups,
 memberships, assignments and rooms it deletes; the project is never deleted.
 
+**Live references protect what the module deletes** (kernel 0.13.0-beta.1 on, [decision
+0024](../decisions/0024-live-references-protect-and-no-clone-yet.md)). A delete keeps the links of
+what it deletes, and the kernel refuses an order at its end with `object.referenced` while a
+reference from a live object outside what the order deletes points at it; references held by
+frozen objects and the kernel's records of rights (memberships, assignments) do not count. The
+module releases its own references in the same order before it deletes (a party's `who`, the
+parties of a folder, the dependencies of other steps on a removed step), and asks the kernel's
+`blockers`, by the caller's rights, before `removeStep` writes and right after the deletes of
+`removeStep` and `removeFolder`: what is left (an item's `concerns`, a task assigned to a group of
+the step or folder, a clone's `clonedFrom`, anything of another module) is refused with
+`projects.referenced`, naming the blockers. It unlinks nothing of other modules: those links are
+data of their holders, and some of them are required. The memberships, assignments and the
+default party the hooks delete are pointed at by nothing of the module; there the kernel's own
+refusal stands.
+
 **Agents.** No operation asks whether the caller is a person
 ([decision 0023](../decisions/0023-profile-rights-instead-of-human-only-operations.md)): each asks
 for a right of the caller's profiles, and whoever holds it runs the operation. An agent a person
@@ -200,8 +215,8 @@ before them is met by the mark of the next call. Each call sends at most one ord
 no order expects a version that an earlier order of the same call wrote.
 
 Changes to other objects are not in the mark: an item placed into a room is met by reading the
-rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked through
-`concerns` by the kernel's refusal to delete. `repairAccess` takes no `expectVersions`.
+rooms again ([the removals' cursor](#the-removals-cursor)), an item linked through `concerns`
+meanwhile by asking `blockers` again right after the deletes. `repairAccess` takes no `expectVersions`.
 
 ## Overview
 
@@ -211,7 +226,7 @@ rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked
 | `addStep` | `project`, `name`, `start`, `finish`; optional `status` (default `planned`), `milestone`, `stepLead` | write on the project | creates the step in the project room and links it to the project; in the same order `settleAccess` creates its step room, read room, group and assignments | `step`, `room` |
 | `addDependency` | `predecessor`, `successor`; optional `kind` (default `finish_start`), `lag` (default 0) | write on the successor's project | checks same project, duplicates, cycles and dates, then creates the dependency in the project room | `dependency` |
 | `moveStep` | `step`, `project` (the project it moves to) | write on both projects; neither archived | moves the step with its step room and read room to the other project, see [below](#movestep); refused with `projects.group_missing` while that project lacks its group `participants` | `step`, `project`, `room` |
-| `removeStep` | `id`; optional `cursor` | `delete` on the step and write on the project (the manager, `projects:admin`; the block of an archived project stops it for everyone taking part) | refuses on a closed project, on a cancelled one (`projects.state_conflict`: a cancelled project keeps its plan, as `guardPlan` keeps steps and dependencies from being linked there; the data of a step, its dates and status, stay open to whoever writes it) and while frozen items are attached to the step; otherwise, in sections, keeps what lies only in the step's rooms, deletes its dependencies, then its group `lead`, the step and both its rooms, see [below](#removestep) | `done`, `cursor`, `deletedRoom`, `moved`, `removedDependencies` |
+| `removeStep` | `id`; optional `cursor` | `delete` on the step and write on the project (the manager, `projects:admin`; the block of an archived project stops it for everyone taking part) | refuses on a closed project, on a cancelled one (`projects.state_conflict`: a cancelled project keeps its plan, as `guardPlan` keeps steps and dependencies from being linked there; the data of a step, its dates and status, stay open to whoever writes it) and while live references from outside point at the step (`projects.referenced`); otherwise, in sections, keeps what lies only in the step's rooms, deletes its dependencies, then its group `lead`, the step and both its rooms, see [below](#removestep) | `done`, `cursor`, `deletedRoom`, `moved`, `removedDependencies` |
 | `fileItem` | `item` (a document or task), `target` (a project or step) | write on the target; write on the item, or for a frozen item read | attaches the item and places it in the project's room "General" or the step room, see [below](#fileitem) | `linked`, `placed`, and `room` or `reason` |
 | `holdProject` | `project`; optional `reason` | membership in the project's group `manager` (also through groups) or `projects:admin` (`guardState`) | attaches `OnHold` as the caller; refused for a cancelled or archived project, see [below](#project-state) | `project`, `states`, `changed` |
 | `resumeProject` | `project` | as `holdProject`, also while the project is archived (then checked by the operation) | takes `OnHold` off | `project`, `states`, `changed` |
@@ -220,7 +235,7 @@ rooms again ([the removals' cursor](#the-removals-cursor)), a frozen item linked
 | `reopenProject` | `project` | as `holdProject` (`delete` on `Archived`), checked by the operation | takes an archived project out of the archive, see [below](#reopenproject) | `project`, `states`, `changed`, `reopened` |
 | `closeProject` | `project`; optional `expectVersions` (the project) | `freeze` on the project (the manager, `projects:admin`), checked by the operation; the project archived | freezes the project for good with its parts, see [below](#closeproject) | `project`, `states`, `changed`, `closed` |
 | `handOverProject` | `project`, `to` (an account or group the caller reads); optional `expectVersions` (the project) | write on the project; `settleAccess` checks who may name the manager (membership in the project's group `manager`, also through groups, or `projects:admin`). An archived project only an administrator of projects hands over: the block stops its manager | the manager party names `to` instead (linked in the caller's own order; `settleAccess` then ends the earlier `who`; created where the project has none); the deprecated `projectManager` is unlinked and the party's default mark ends. Refused with `projects.party_needs_account` for anything but an account or group | `project`, `manager`, `party` |
-| `removeFolder` | `id`; optional `moveContent` (boolean), `expectVersions` (the folder) | `delete` on the folder (the manager, `projects:admin`); not while the project is archived | refuses a folder with subfolders or with content in its room (`projects.folder_not_empty`); with `moveContent` what lies only in the folder moves to the project's room "General" in the same order, where more roles may see it, and what lies elsewhere too only leaves the folder. Then, in one order, the folder's parties are emptied and deleted, the groups in its room deleted, the folder (with its entries) and its room deleted | `folder`, `project`, `moved` |
+| `removeFolder` | `id`; optional `moveContent` (boolean), `expectVersions` (the folder) | `delete` on the folder (the manager, `projects:admin`); not while the project is archived | refuses a folder with subfolders or with content in its room (`projects.folder_not_empty`); with `moveContent` what lies only in the folder moves to the project's room "General" in the same order, where more roles may see it, and what lies elsewhere too only leaves the folder. Then, in one order, the folder's parties are emptied and deleted, the groups in its room deleted, the folder (with its entries) and its room deleted; refused with `projects.referenced` (the order goes back) while a live reference from outside points at what it deletes, as the kernel's `blockers` names it right after the deletes (a document or task concerning the folder, a task assigned to one of its groups) | `folder`, `project`, `moved` |
 | `projectState` | `project` | read on the project | data source: computes `progress()` and `state()`, see [below](#projectstate) | `project`, `progress`, `state`, `states`, `needsRepair` |
 | `repairAccess` | optional `project`, `cursor`, `count` | `create` on `projects:RoleKind` in `projects/roles`, which of the profiles of people only `projects:admin` holds (without a mask); with `project` also read on it, and there `projects:admin` without a mask at the project's room or above suffices | reconciles a project's rooms, groups, memberships, assignments and placements in full, in sections, or only counts; without `project` counts across the tenant, see [below](#repairaccess) | `done`, `cursor`, `created`, `ended`, `moved`, `duplicateGroups`, `duplicateGroupIds`, `keptGroupIds`, `decoyGroups`, `strandedItems`, `orphanRooms`, `failed`, `failedItems` |
 | `retryRepair` | `project` | as `repairAccess` with `project` | puts a project the repair queue gave up on back into it: `failures`, `attemptAt` and `lastError` of `NeedsRepair` cleared, the position kept; the point `repair` of its finding stays until the repair is done | `project`, `queued` (`false` without `NeedsRepair`) |
@@ -347,11 +362,12 @@ done something; the next call reads it first.
 
 What the same call moves out, or deletes with the room, counts as gone. So nothing is deleted that
 no check has seen, whatever the cursor says and whatever came into a room after the checks. A call
-that refuses writes nothing. A new frozen item, or a `removeStep` cursor that skips the check for
-frozen items, meets the kernel itself: by its documentation it refuses to delete a step that a
-frozen item points to (`object.frozen`), and the call fails without writing. This has not
-yet run on a kernel (runtime check C38c). Other things the kernel refuses meanwhile (a lock) fail
-the call without writing as well.
+that refuses writes nothing. An item that comes to concern the step after the check, or a
+`removeStep` cursor that skips the check, meets the same question once more: each call that
+deletes asks the kernel's `blockers` right after its deletes, for what it deletes, and refuses with
+`projects.referenced`; its order goes back. Without that the kernel would refuse the order at its
+end (`object.referenced`). Other things the kernel refuses meanwhile (a lock) fail the call without
+writing as well.
 
 The kernel lists at most 500 child rooms of a room (`roomsMore` beyond) and offers no further page
 of them. `removeStep` lists the child rooms of its rooms 500 at a time and moves as many as the
@@ -372,12 +388,20 @@ archived project that is not closed is no exception: the block of the archive st
 part from writing it, so there only an administrator of projects who takes no part in it removes a
 step.
 
-Refuses with `projects.has_frozen_items` while a frozen item is attached to the step through its
-`concerns` (at the step's `documents` or `relatedTasks`); `params.items` lists up to 50 as `{id,
-holder}`, `params.total` their number, `params.complete` whether every page was checked. Set the
-step to `cancelled` instead. A frozen item attached through the step's `attachments` does not
-hinder: that link lies on the step's side and ends with it. The check runs in sections
-(`cursor` `check:…`), before anything is written.
+Refuses with `projects.referenced` (409) while live references from outside point at the step:
+documents and tasks at their `concerns`, a clone at `clonedFrom`, anything of another module. From
+kernel 0.13.0-beta.1 on, deleting keeps an object's links, and a live reference protects its
+target: the kernel would refuse the order at its end with `object.referenced`. The first call asks
+the kernel's `blockers` (a trial delete of the step, by the caller's rights) before anything is
+written; `params.blockers` lists them as the kernel does (`{object, type, field, target}`, at most
+100, only what the caller reads), `params.total`, `params.more_hidden` (others the caller does not
+read). The dependencies of other steps on this one do not count: the removal deletes them. Frozen
+items no longer hinder: references held by frozen objects do not count. Unlink the step at the
+items' `concerns`, delete them, or set the step to `cancelled` instead. Items attached through the
+step's `attachments` do not hinder either: that link lies on the step's side. A cursor `check:…` of
+an earlier build starts the check again. Each later call that deletes asks once more right after
+its deletes, for the step, its dependencies, its group `lead` and its rooms: a task assigned to the
+group `lead` is refused there.
 
 Then, as the module's account, in sections (`cursor` `move:…`, then `continue`):
 
@@ -590,18 +614,12 @@ explicit type of the object.) A type of another module
 attached to the project that the clerk holds no `freeze` on makes the kernel refuse with
 `rights.denied`. A closed project stays as it is: the answer has `changed: false`.
 
-Known limits on this kernel: nothing a closed project or one of its parts points to at a data end
-can be deleted any more (`object.frozen`). These are:
-
-- the accounts and groups (or other objects) at its parties' `who`;
-- the roles of the catalog at `Party.role` and `FolderAccess.accessRole`: a role that a closed
-  project uses can never be deleted;
-- the step leads at `stepLead`;
-- the accounts that put the project on hold, cancelled or archived it (`heldBy`, `cancelledBy`,
-  `archivedBy`);
-- the items at the `attachments` of the project and its steps;
-- the rooms of the project and its parts: the project room, its read room and its room "General"
-  (`room`, `attachedRoom`, `generalRoom`), each step's room and read room, and each folder's room.
+From kernel 0.13.0-beta.1 on, references held by frozen objects no longer protect their targets:
+what a closed project or one of its parts points to (the accounts and groups at its parties'
+`who`, the step leads, the accounts at `heldBy`, `cancelledBy` and `archivedBy`, the items at
+`attachments`, its rooms) can be deleted, and the closed project then names a deleted target.
+Only the roles of the catalog that one of its parties has stay: `guardRole` keeps every role a party
+has (`projects.role_in_use`). On earlier kernels the kernel refused such deletes (`object.frozen`).
 
 The parts point at each other as well (`stepProject`, `partyProject`, `folderProject`,
 `parentFolder`, `accessFolder`, `folder` of a party, the two steps of a dependency), but they are
@@ -696,7 +714,8 @@ Every error carries a `hint` in English with the next step.
 | `projects.no_read_room` | 409 | an item is linked at `attachments` of a step or project that has no read room yet. A new step: link it to its project first (an earlier operation of the same order is enough). A project, or a step from before read rooms: an administrator runs `repairAccess` for the project |
 | `projects.out_of_reach` | 409 | a room or own placement of the project or step lies outside the module room `projects`. In `repairAccess` it appears as `errorId` in `failedItems`, and the run goes on; in the repair queue as `lastError` of a failed attempt; `removeStep` answers with it before its first write (`params.project`, `step`, `id`, `room`). The tenant administrator hangs the room back, then an administrator of projects runs `repairAccess` or removes again |
 | `version.changed` | 409 | in `removeStep`: the first call (or the call that archives) found an object of `expectVersions` changed (`expected`, `current` versions), or a call with `cursor` found the step or project changed since the previous call, also reopened (`expected`, `current` marks); `params.id`, `params.objects`; nothing written. Read the object again and start again without `cursor`. The kernel gives the same when the step or project changes between a call's checks and the order that writes it; after that refusal, call again with the same cursor |
-| `projects.has_frozen_items` | 409 | `removeStep`: frozen items are attached through `concerns` to the step; `params.items` (at most 50, each `{id, holder}`), `params.total`, `params.complete` (whether every holder was checked; with `false`, `total` counts only what was found so far) |
+| `projects.referenced` | 409 | `removeStep`, `removeFolder`: live references from outside point at what the operation deletes (an item's `concerns`, a task assigned to a group of the step or folder, a clone's `clonedFrom`); `params.ids` (what was asked about), `params.blockers` (at most 100, each `{object, type, field, target}`, as the kernel's `object.referenced` names them, by the caller's rights), `params.total`, `params.more_hidden`, `params.hidden_settings` (when present). Release the references first; nothing is written |
+| `projects.has_frozen_items` | 409 | up to 0.6.x, `removeStep`: frozen items were attached through `concerns`; from 0.7.0 no longer given (frozen references do not count) |
 | `projects.group_missing` | 409 | a new step, or a step moved there, cannot join its project's group `participants`, because the group is missing; `params.project`, `params.group` (its name). An administrator runs `repairAccess` for the project; if that reports a decoy group of the same name, the tenant administrator removes or renames the decoy first, which `repairAccess` cannot do |
 | `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are archived, not deleted |
 | `projects.state_conflict` | 409 | a step linked to or from a cancelled project or a dependency changed in one (`guardPlan`; the plan of a project on hold stays open), `OnHold` for a cancelled or archived project, `Cancelled` for an archived one or (attached directly) one on hold, `closeProject` for a project that is not archived; `params.state` names the state present, `params.wanted` the change |

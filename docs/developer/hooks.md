@@ -499,7 +499,11 @@ most 500 groups of the caller (`projects.too_many_groups` beyond that).
 
 **`guardDelete`** (phase `before`) refuses deleting a project, for everyone, an administrator of
 projects and the module's own account included, with `projects.not_deletable` (409): projects are
-archived, not deleted. Documents, mails and tasks in a project are deleted on their own. It refuses
+archived, not deleted. Documents, mails and tasks in a project are deleted on their own. This
+holds also when the right to delete comes through a type the project carries (the manager holds
+`delete` on `OnHold` and `Archived`, administrators of projects on `NeedsRepair`): a plain delete of
+the object deletes it whole, and `guardState` lets such a delete pass to `guardDelete`, which the
+kernel runs for the project's type. It refuses
 every plain delete of a step by anyone but the module's account with `projects.use_operation`
 (409), naming `removeStep`, also of a step without its group `lead` (the manager and
 administrators hold `delete` on steps only for the operation's check); the module's account too

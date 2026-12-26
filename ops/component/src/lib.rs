@@ -67,6 +67,10 @@ impl Host for Kernel<'_> {
         parse(self.conn().room_children(room, limit, cursor))
     }
 
+    fn blockers(&self, ids: &[String]) -> Result<Value, String> {
+        parse(self.conn().blockers(ids))
+    }
+
     fn system(&self) -> Result<Box<dyn Host + '_>, String> {
         Ok(Box::new(Kernel::Carrier(
             self.conn().impersonate(projects_logic::CARRIER)?,

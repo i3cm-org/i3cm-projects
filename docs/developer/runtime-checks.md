@@ -268,18 +268,19 @@ Each case is: action → expected. "Plain order" means not through an operation.
   room, lying only there; the next call with that cursor reaches the rooms and answers
   `projects.rooms_not_empty` naming it, nothing written (the remaining 20 dependencies still
   exist).
-- C38c. The kernel's refusal for frozen items, not yet run: a step S4 with 70 dependencies; the
-  first `removeStep` call answers `<mark>:continue`; then `tadmin` links a frozen document to S4
-  through `concerns`; the next call with that cursor → refused (`object.frozen`), nothing written
-  by that call (the remaining dependencies of S4 still exist).
+- C38c. Up to 0.6.x (kernel before 0.13.0-beta.1), not yet run: a step S4 with 70 dependencies;
+  the first `removeStep` call answers `<mark>:continue`; then `tadmin` links a frozen document to
+  S4 through `concerns`; the next call with that cursor → refused (`object.frozen`), nothing
+  written by that call. From 0.7.0 see C129: a live document linked meanwhile is refused with
+  `projects.referenced`, a frozen one no longer hinders.
 - C38d. A step room holding 600 documents filed there that also lie in their own rooms:
   `removeStep` takes several calls; the documents lose only their placement in the step room;
   the step goes in the last call. Then `upgradeAccess` run again from 0.5.0 (or `repairAccess`)
   for a project with a document linked only through `concerns` → it is not linked at
   `attachments`.
-- C39. A frozen document attached to S1 through `concerns`. `removeStep` S1 →
+- C39. Up to 0.6.x: a frozen document attached to S1 through `concerns`. `removeStep` S1 →
   `projects.has_frozen_items` with the list; nothing written. A frozen
-  item attached only through `attachments` does not hinder.
+  item attached only through `attachments` does not hinder. From 0.7.0 see C127 and C128.
 - C40. `mem` holds a delete lock on S1, then a write lock on S1 → S2. `owner` calls `removeStep` →
   the kernel's `lock.held`. (There is no pre-check for locks and no
   `breakLocks`; skip that part.)
@@ -723,6 +724,46 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   → works; the finding of P3 with `tasks:Open` → `settleFinding` `removed: true`. With `tasks`
   0.7 the same works (no marker).
 
+### Live references and cloning (0.7.0, kernel 0.13.0-beta.1)
+
+Setup: the 0.7.0 package on a kernel with `object.referenced`, `blockers` and `clone` (0.13.0-beta.1,
+or a build of the kernel's main branch from after both came); P as above with steps S1 to S7 and a
+folder F; `owner` the manager, `tadmin` the tenant administrator.
+
+- C127. A live document D1 concerns S1 (its `concerns`). `removeStep` S1 → 409
+  `projects.referenced`, `params.blockers` `[{object: D1, type: "dms:Document", field: "concerns",
+  target: S1}]`, `total` 1, `more_hidden` false; nothing written (S1's rooms keep what lay there).
+  Unlink D1's `concerns` to S1 → `removeStep` works. The same with a live task.
+- C128. A frozen document D2 concerns S2 → `removeStep` S2 works (frozen references do not count).
+  Record what `GET` of D2 shows at `concerns` afterwards (the link to the deleted step stays).
+- C129. A step S3 with 70 dependencies: the first call answers `<mark>:continue`; then `tadmin`
+  links a live document to S3 through `concerns`; the next call → `projects.referenced`, its order
+  goes back (the dependencies it would have deleted still exist).
+- C130. `tadmin` assigns a task to the group `lead` of S4 (`assignees`). `removeStep` S4 → the call
+  that deletes the step answers `projects.referenced` naming the task (`field` `assignees`, `target`
+  the group); S4, its group and its rooms still exist.
+- C131. A document concerns F. `removeFolder` F → `projects.referenced`; nothing written (F, its
+  room, groups and parties still exist; content with `moveContent` stays where it was).
+- C132. Hidden blockers: a task that only `tadmin` reads concerns S5. `owner` calls `removeStep` S5
+  → `projects.referenced` with `blockers` `[]` and `more_hidden` true.
+- C133. The kernel's own refusal: `tadmin` deletes an account that a live party of P names at `who`
+  → 409 `object.referenced`, the party named (`field` `who`); an account that only a closed project
+  names → deleted (frozen references do not count); a role a party of the closed project has →
+  `projects.role_in_use`.
+- C134. Reads after deletes: after C127, record whether `GET` of P and `ends` of P's `steps`, and of
+  a step's `predecessorLinks`, list deleted objects (the module expects that they do not: deleted
+  objects are not readable).
+- C135. Cloning: an order `{op: "clone", id: P, ref: "c", room: <projects>}` → 409
+  `object.no_clone`; the same for S6, F, a party and a dependency; a clone of a role of the
+  catalog with a new `key` → works. `GET /v1/types/projects:OnHold` (and `Cancelled`, `Archived`,
+  `NeedsRepair`) shows `noClone`, `projects:Project` `notClonable`.
+- C136. Deleting a project through a part type: `owner` (who holds `delete` on `OnHold` and
+  `Archived`) puts P on hold and deletes P with a plain delete → `projects.not_deletable`; the same
+  for `tadmin` and for a project with `NeedsRepair`. Record whether the kernel runs the delete hook
+  of `projects:Project` for every such delete.
+- C137. Install: the 0.7.0 package on a kernel 0.13.0-alpha.4 (the tag) → refused with
+  `module.kernel_feature_missing` naming `clone`; on 0.13.0-beta.1 → installs.
+
 ### Repair queue (0.6.0)
 
 Setup: a tenant with the 0.5.0 package and stock: P5 with `status` `on_hold`, `projectManager`
@@ -867,7 +908,8 @@ The testers can confirm these on the way.
   for a replacement, because there is none. This holds for `projectManager`, `stepLead` and
   `stepProject` (C16 to C19, C28). The cardinality is counted only at the end of the order, so the
   new target may be linked before the old one is unlinked.
-- Deleting an object ends its references silently. Only the delete hooks run, no unlink hooks
-  (C37, C38, C41).
+- Up to kernel 0.13.0-alpha.4, deleting an object ends its references silently. Only the delete
+  hooks run, no unlink hooks (C37, C38, C41). From 0.13.0-beta.1 on a delete keeps the links, and
+  a live reference refuses the order (C127 to C134).
 - `assignment.alone` concerns only an object that carries another type beside `base:Assignment`.
   A plain assignment may share an order with other operations (C1, C5).

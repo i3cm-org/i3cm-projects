@@ -13,7 +13,13 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * lies below `projects/archive` and carries a block on writing for everyone taking part. An
  * archived project can be closed: frozen for good with its parts, through closeProject only.
  */
-export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.6.1", minKernel: "0.13.0" };
+/*
+ * The kernel: from 0.13.0-alpha.4 on, and with the feature `clone`, which only kernels have that
+ * also bring `blockers` (i3cm:module 0.13.0) and keep links on delete; `module-transactions` for
+ * the WIT 0.13.0 the component is built against.
+ */
+export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.7.0-alpha.1",
+  minKernel: "0.13.0-alpha.4", kernelFeatures: ["module-transactions", "clone"] };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
 
 /*

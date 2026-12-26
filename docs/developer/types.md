@@ -16,12 +16,21 @@ and the kernel freezes its parts with it ([operations.md](operations.md#closepro
 frozen. Up to 0.5.x project, step and dependency carried `@noFreeze`; from 0.6.0 only
 `NeedsRepair` does, as work still to do: a project is not closed while it hangs there.
 
-A closed project keeps from deletion whatever it or a part points to at a data end: the targets of
-`Party.who`, the roles at `Party.role` and `FolderAccess.accessRole` (a role a closed project uses
-is never deletable again), `stepLead`, the accounts at `heldBy`, `cancelledBy` and `archivedBy`,
-the items at `attachments` of the project and its steps, and the rooms at `room`, `attachedRoom`
-and `generalRoom` of the project, `room` and `attachedRoom` of its steps and `room` of its folders
-([operations.md](operations.md#closeproject)).
+From kernel 0.13.0-beta.1 on, a closed project no longer keeps from deletion what it or a part
+points to: references held by frozen objects do not count. Only a role a party has stays, through
+`guardRole` (`projects.role_in_use`); on earlier kernels the kernel kept every target at a data
+end of a closed project (`object.frozen`) ([operations.md](operations.md#closeproject)). A live
+project does keep its targets: a delete keeps the object's links, and a reference from a live
+object protects its target (`object.referenced`), so an account a live party names, a step lead
+or the account at `heldBy` is not deleted while the project names it.
+
+Cloning (`clone`, kernel 0.13.0-beta.1 on): `Project`, `Step`, `Dependency`, `Party`, `Folder`
+and `FolderAccess` are `@notClonable` (`object.no_clone`, for everyone): the module does not yet
+build rooms, groups and access for a clone, and a clone would take over the links to the source's
+own rooms. `OnHold`, `Cancelled`, `Archived` and `NeedsRepair` are `@noClone`, and so is
+`Project.removal`, so that a later copy starts without them
+([decision 0024](../decisions/0024-live-references-protect-and-no-clone-yet.md)). A role of the
+catalog (`RoleKind`) may be cloned; its `key` is unique, so the clone names a new one.
 
 ## `projects:Project`
 
