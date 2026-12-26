@@ -1,7 +1,7 @@
 # Setting up the module in a tenant
 
-> **Status:** 0.5.0 is released for kernel 0.13.0 and has not yet run on such a kernel; main is
-> 0.6.0 in development (folders), not released. Both need kernel 0.13.0
+> **Status:** 0.6.1 is released for kernel 0.13.0, after 0.6.0 (folders) and 0.5.0, and has passed
+> runtime checks on a kernel 0.13.0 test tenant. They need kernel 0.13.0
 > (0.13.0-alpha.1 or later), which brings transaction hooks. Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
@@ -78,7 +78,7 @@ project over with the operation `handOverProject`. The module's own roles keep t
 may change. Projects of earlier builds keep the deprecated links `projectManager` and
 `projectMembers`; they count as parties until the project is converted.
 
-### Folders (0.6.0, in development)
+### Folders (from 0.6.0)
 
 A project can be divided into folders (`projects:Folder`, "Costs", "Reports"), each with a room of
 its own below `projects/folders`. Documents, mails and tasks are filed into a folder by placing

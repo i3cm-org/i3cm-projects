@@ -2,8 +2,8 @@
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
-> **Status:** 0.6.0 (folders) is released for kernel 0.13.0, after 0.5.0; main is
-> 0.6.1 in development, not released. Both need kernel 0.13.0
+> **Status:** 0.6.1 is released for kernel 0.13.0, after 0.6.0 (folders) and 0.5.0. They need
+> kernel 0.13.0
 > (0.13.0-alpha.1 or later), which brings transaction hooks. Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
@@ -12,7 +12,7 @@ Due to limitations in my Claude plan, work on the next milestone is paused: this
 > changes, moves and removes steps, keeping their groups and assignments. Projects are archived,
 > never deleted. 0.6.0 adds folders with access rules of their own and a room "General" for the
 > rest of a project's content. It is
-> unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use
+> unit-tested and has passed runtime checks on a kernel 0.13.0 test tenant, fresh and upgraded from 0.5.0. For production use
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
 
@@ -50,12 +50,12 @@ or a step and are shared for reading with the project's members and manager, and
 step also with its lead; mails and other frozen items
 can be attached as well.
 
-Version 0.6.0 for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later), released; main is 0.6.1 in development;
+Version 0.6.1 for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later), released;
 [docs/](docs/README.md) says per feature what is built. The last release for the kernel 0.11 line, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).
 
-### Changes in 0.6.1 (in development)
+### Changes in 0.6.1
 
 - Before deleting a step, dependency, folder or party, the module takes a task attached to it off
   in the same order, so that the marker `tasks:Open` of `tasks` 0.8 does not stop the delete.

@@ -7,7 +7,7 @@ parameters. Each call runs in one order: all or nothing. `removeStep` and
 schedule rules, the room rules) run as hooks and are described in [hooks.md](hooks.md); this page
 covers what the operations add.
 
-Each section says whether a feature is **built** in 0.5.0 (or in 0.6.0, in development) or **not built yet**. Projects are not
+Each section says whether a feature is **built** in 0.5.0 (or from 0.6.0) or **not built yet**. Projects are not
 deleted: the hook `guardDelete` refuses deleting a project for everyone
 ([hooks.md](hooks.md#deletes-and-the-upgrade)); a project that is done or was created by mistake is
 archived.
