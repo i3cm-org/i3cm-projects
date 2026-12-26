@@ -664,7 +664,7 @@ fn lead_memberships(sys: &dyn Host, lead: &str) -> Result<Vec<String>, String> {
 /// or find the project archived): later calls leave the entries out, and the mark in the cursor
 /// guards the step or the project between the calls (`check_mark`). A mismatch is refused as the
 /// kernel refuses it, with `version.changed`.
-fn check_versions(
+pub(crate) fn check_versions(
     host: &dyn Host,
     sys: &dyn Host,
     expect: &Option<Map<String, Value>>,

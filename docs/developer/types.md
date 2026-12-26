@@ -24,11 +24,14 @@ project does keep its targets: a delete keeps the object's links, and a referenc
 object protects its target (`object.referenced`), so an account a live party names, a step lead
 or the account at `heldBy` is not deleted while the project names it.
 
-Cloning (`clone`, kernel 0.13.0-beta.1 on): `Project`, `Step`, `Dependency`, `Party`, `Folder`
-and `FolderAccess` are `@notClonable` (`object.no_clone`, for everyone): the module does not yet
-build rooms, groups and access for a clone, and a clone would take over the links to the source's
-own rooms. `OnHold`, `Cancelled`, `Archived` and `NeedsRepair` are `@noClone`, and so is
-`Project.removal`, so that a later copy starts without them
+Cloning (`clone`, kernel 0.13.0-beta.1 on; [cloneProject](operations.md#cloneproject)): a project
+is copied with its steps, dependencies and parties, and the module's create hooks build the copy's
+rooms, groups and access. So the references to the source's rooms are `@noClone`
+(`Project.room`, `attachedRoom`, `generalRoom`, `Step.room`, `attachedRoom`: each room takes one
+such link), and so are the attachments of project and steps, the deprecated `projectManager` and
+`projectMembers`, and `Project.removal`. `OnHold`, `Cancelled`, `Archived` and `NeedsRepair` are
+`@noClone`: a copy is active. `Folder` and `FolderAccess` stay `@notClonable` (`object.no_clone`;
+left out of a project's clone, with the parties named for a folder)
 ([decision 0024](../decisions/0024-live-references-protect-and-no-clone-yet.md)). A role of the
 catalog (`RoleKind`) may be cloned; its `key` is unique, so the clone names a new one.
 `@notClonable` and `@noClone` are inherited: a subtype of one of these types, also one of another

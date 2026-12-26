@@ -33,4 +33,4 @@ the kernel's [decisions](https://github.com/i3cm-org/i3cm-base/tree/main/docs/de
 | [0021](0021-projects-are-frozen-only-when-closed.md) | Projects are frozen only when they are closed | accepted |
 | [0022](0022-the-repair-runs-as-a-schedule-in-the-module.md) | The repair runs as a schedule in the module | proposed |
 | [0023](0023-profile-rights-instead-of-human-only-operations.md) | Rights of profiles instead of operations for people only | accepted |
-| [0024](0024-live-references-protect-and-no-clone-yet.md) | Live references protect what the module deletes; projects are not cloned yet | proposed |
+| [0024](0024-live-references-protect-and-no-clone-yet.md) | Live references protect what the module deletes; projects are not cloned yet | accepted, partly built |

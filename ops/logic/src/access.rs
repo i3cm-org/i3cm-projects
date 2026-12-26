@@ -613,7 +613,29 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             }
             check_attached_before(host, sys.as_ref(), id)?;
             build_project(sys.as_ref(), id)?;
-            parties::give_creator(host, sys.as_ref(), id)?;
+            // a copy brings its parties with it, created after the project (the kernel clones the
+            // whole first): no default manager for the one who copies
+            if !params["clonedFrom"].is_string() {
+                parties::give_creator(host, sys.as_ref(), id)?;
+            }
+        }
+        // a cloned step: its rooms and group `lead`, as for a step linked to its first project;
+        // the project, created before its parts, has its rooms and groups already
+        (Some(STEP), "create", _, _) if params["clonedFrom"].is_string() => {
+            let Some(s) = get_live(sys.as_ref(), id)? else {
+                return Ok(json!({}));
+            };
+            if let Some(project) = one_ref(&s, "stepProject")
+                && one_ref(&s, "room").is_none()
+            {
+                if !all_ends(sys.as_ref(), id, "stepLead")?.is_empty() {
+                    check_appoint(host, sys.as_ref(), &project, Some(id), "stepLead")?;
+                }
+                build_step(sys.as_ref(), id)?;
+            }
+        }
+        (Some(PARTY), "create", _, _) if params["clonedFrom"].is_string() => {
+            parties::settle_cloned_party(host, sys.as_ref(), id)?;
         }
         (Some(ON_HOLD | CANCELLED), "create", _, _) => {
             state::settle_by(

@@ -32,6 +32,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod access;
+mod copy;
 mod folders;
 mod parties;
 mod remove;
@@ -42,6 +43,7 @@ mod tests;
 
 use access::{ACCESS_TYPES, LEAD, PARTICIPANTS, own_rooms};
 pub use access::{guard_delete, settle_access};
+pub use copy::clone_project;
 pub use folders::{FOLDER, FOLDER_ACCESS, guard_folder, remove_folder};
 pub use parties::{
     KEY_CONTRIBUTOR, KEY_MANAGER, KEY_MEMBER, PARTY, ROLE_KIND, check_parties, guard_party,
@@ -275,6 +277,7 @@ fn is_not_found(e: &str) -> bool {
 pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, String> {
     match op {
         "createProject" => create_project(host, params),
+        "cloneProject" => clone_project(host, params),
         "addStep" => add_step(host, params),
         "addDependency" => add_dependency(host, params),
         "moveStep" => move_step(host, params),

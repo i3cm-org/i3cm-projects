@@ -84,7 +84,7 @@ removes, and the clerk places only documents, renditions, tasks, deadlines and s
 profile `archived` blocks; rights name only the module's rooms or the root, and `includes` name the
 module's profiles with their namespace (`projects:directory`); every hook-only operation has a
 hook, and no other operation is called by one; exactly `removeStep`, `removeFolder`,
-`repairAccess`, `retryRepair`, `settleFinding` and `createProject` act as the granting account `system`, and no operation is
+`repairAccess`, `retryRepair`, `settleFinding`, `createProject` and `cloneProject` act as the granting account `system`, and no operation is
 `humanOnly`; only the manager, administrators and the module's account delete steps and folders;
 of the profiles of people only `admin` creates roles (the right `repairAccess`, `retryRepair` and
 `settleFinding` ask for); the clerk holds no `grant`, creates nothing, writes only projects and freezes only
@@ -123,6 +123,7 @@ manifest writes each profile and operation out in full.
 > From 0.6.0 no operation is `humanOnly`
 > ([decision 0023](../decisions/0023-profile-rights-instead-of-human-only-operations.md)): each asks
 > the caller for a right of its profiles. `createProject` (for the parties it names),
+> `cloneProject` (the copy),
 > `removeStep`, `removeFolder`, `repairAccess`,
 > `retryRepair` and `settleFinding` act as the granting account `system`, so the type compiler warns `operation.grants_without_human` for
 > them; the kernel refuses the grants such an operation would make for an invited agent itself

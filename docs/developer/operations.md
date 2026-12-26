@@ -30,6 +30,7 @@ check those writes exactly as they check a plain order. The module's two account
 
 | Operation | Writes as | Checked by |
 |---|---|---|
+| `cloneProject` | `projects:system`: the clone, and the hooks of the copy | the operation (the project's manager or `projects:admin`); `settleAccess` on the copy and on each cloned step and party, `checkPlan`, `checkParties` |
 | `createProject` | the caller: the project; `projects:system`: the parties it names | the kernel (`create` in `projects`: `planner` or `admin`); `settleAccess` (who may name), `checkPlan` (manager rule), `checkParties` |
 | `addStep` | the caller | `guardPlan` (write on the project), `checkPlan` |
 | `addDependency` | the caller | `guardPlan` (write on the successor's project), `checkPlan` |
@@ -234,6 +235,7 @@ meanwhile by asking `blockers` again right after the deletes. `repairAccess` tak
 
 | Operation | Parameters | Needs | Does | Returns |
 |---|---|---|---|---|
+| `cloneProject` | `project`; optional `name` (missing: the project's name), `expectVersions` (the project) | the project's manager or `projects:admin` at it (also on an archived or closed project) | copies the project as a new, active project in `projects`, see [below](#cloneproject) | `project` (the copy), `from`, `room` |
 | `createProject` | `name`; optional `projectManager` (an ID; missing: the caller), `projectMembers` (an ID or a list of at most 10), `leadMayHandOver` (a boolean) | the right to create a project in `projects`; the caller or one of its groups as manager, or `projects:admin` | creates the project in `projects`; in the same order the hook `settleAccess` creates its rooms, groups and assignments, moves the project into its project room and makes the caller its manager; a different manager and the members become parties (roles `projects:manager`, `projects:member`) in the project room | `project`, `room` (always given: read as the module's account) |
 | `addStep` | `project`, `name`, `start`, `finish`; optional `status` (default `planned`), `milestone`, `stepLead` | write on the project | creates the step in the project room and links it to the project; in the same order `settleAccess` creates its step room, read room, group and assignments | `step`, `room` |
 | `addDependency` | `predecessor`, `successor`; optional `kind` (default `finish_start`), `lag` (default 0) | write on the successor's project | checks same project, duplicates, cycles and dates, then creates the dependency in the project room | `dependency` |
@@ -589,6 +591,34 @@ order `settleAccess` ends the block `archived` and hangs the project room below 
 On hold and cancelled stay. A project that is not archived stays as it is: the answer has
 `reopened: false`. A `status`, which earlier builds took, is refused with `projects.bad_params`:
 the progress follows from the steps.
+
+## `cloneProject`
+
+Copies a project; work goes on in the copy, also for an archived or closed project. The caller is
+the project's manager or an administrator of projects (`projects.not_permitted` otherwise, before
+anything is written); `expectVersions` is compared with the project, which the copy does not
+write (`version.changed`). Refused with `projects.not_converted` for a project an earlier build
+left in its old form and with `projects.open_finding` while it carries its finding.
+
+The module's account `system` clones the project with the kernel's `clone` in `projects`, in one
+order: the parts of the copy are created in the copy's rooms, which its hooks build in the same
+order, and the rights of a call are fixed when it starts. The kernel creates the copy first and
+then its parts, parent first, each with its create hooks (`clonedFrom`):
+
+- the copy: its values (`name` replaced when given), three new rooms (project room, read room,
+  "General") and its groups `manager`, `members` and `participants`, as for a new project; no
+  state type (`OnHold`, `Cancelled`, `Archived`), no `NeedsRepair`, no attachments, not frozen;
+- each step: its values (dates, status, progress, lead), a step room and a read room below the
+  copy's rooms, its group `lead` with the lead;
+- each dependency, between the copies of its two steps;
+- each party: the same account or group in the same role, with the membership of the role's
+  group; the copy's manager is the project's manager, not necessarily the caller.
+
+Not copied: folders and their entries, the parties named for a folder (folders are
+`@notClonable`), attachments of the project and its steps, the finding, and what lies in the
+project's rooms (documents, mails, tasks: they belong to the source). A task attached to a step is
+copied by `tasks` with the step. As every write of access, the kernel refuses the copy for an
+agent a person invited (`grant.reserved`); the order goes back.
 
 ## `closeProject`
 

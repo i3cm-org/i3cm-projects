@@ -1,6 +1,8 @@
 # 0024 — Live references protect what the module deletes; projects are not cloned yet
 
-- Status: proposed
+(Title kept; from 0.7.0-alpha.1 on projects are copied through `cloneProject`, see point 4.)
+
+- Status: accepted, partly built (copies without folders)
 - Date: 2026-12-26
 - Updates the consequences on deleting of [0021](0021-projects-are-frozen-only-when-closed.md)
 
@@ -40,11 +42,18 @@ over, links of the source's own rooms included, and the create hooks run per obj
    with `projects.task_linked`. Only the finding, the module's own task, is taken off with every
    link.
 3. **Frozen items no longer hinder** removing a step: `projects.has_frozen_items` is no longer given.
-4. **Projects, steps, dependencies, parties, folders and folder entries are `@notClonable`** for
-   now: a clone would take over the links to the source's rooms (ends that take one link only) and
-   would get no rooms, groups or memberships of its own, since the link hooks that build them do not
-   run for it. The state types and `NeedsRepair` are `@noClone`, and so is the attribute `removal`
-   of a project, so that a later copy starts without them.
+4. **Projects are copied with `cloneProject`, without folders.** The kernel clones the whole
+   before its parts and runs per object its `before` hooks, its `create` and its `after` hooks
+   (with `clonedFrom`), then the checks of the end state. The module's create hooks build what a
+   clone does not take over: the copy's three rooms and groups (on the project), each step's rooms
+   and group `lead` (on the step), each party's membership (on the party). What would point at the
+   source's rooms or must be built anew is `@noClone`: the room references of project and step,
+   the attachments, the deprecated `projectManager` and `projectMembers`, `Project.removal`. The
+   state types and `NeedsRepair` are `@noClone`: a copy is active. The operation clones as the
+   module's account `system` after checking that the caller manages the project or administers
+   projects: the parts are created in rooms the same order builds, where the caller's rights,
+   fixed when the call starts, do not reach yet. Folders and folder entries stay `@notClonable`;
+   a cloned party named for a folder is deleted again in its create hook.
 
 ## Consequences
 
@@ -59,12 +68,8 @@ over, links of the source's own rooms included, and the create hooks run per obj
   the object carries, and of their supertypes, whichever type gave the right (so `guardDelete`
   refuses a project deleted through the right on a state type); and `ends` and `get` list no
   deleted objects, though their links stay.
-- Cloning a project needs an operation `cloneProject` or create hooks that, for an object with
-  `clonedFrom`: create the project's three rooms and link them (the room references then
-  `@noClone`), build the groups of its roles from the cloned parties, give each cloned step its two
-  rooms and its group `lead`, give each cloned folder its room and groups, and leave out
-  attachments and the finding. That needs the order in which the kernel runs the create hooks of
-  a whole and its cloned parts, and runs only within the limits of one order.
+- A copy is one order: a large project is a long one, within the kernel's limits of a clone
+  (10 000 parts and links).
 
 ## Open points
 
@@ -74,5 +79,10 @@ over, links of the source's own rooms included, and the create hooks run per obj
   version; these three then become such references.
 - An item attached to a live project or step (`attachments`) cannot be deleted by its owner until
   the project's manager takes it off.
-- `@notClonable` stays until the kernel documents the order in which it runs the create hooks of
-  a cloned whole and its parts.
+- Folders are not copied. Copying them needs a create hook on a cloned folder (its room below
+  `projects/folders` and its groups) and one on a cloned entry, and the sibling order of the
+  clone: a party named for a folder may be created before that folder's copy, and its link to the
+  copy would come only with the folder; its create hook would then see no folder. Either the
+  kernel names the order of siblings, or the folder's hook settles the parties that name it.
+- Documents, mails and tasks that lie in the source's rooms are not copied (they are not parts).
+- The copy's manager is the source's; the caller who copies does not become it.

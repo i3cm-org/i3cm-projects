@@ -197,10 +197,15 @@ export const placements = [
  *   groups and assignments of a new project or step in the same order. The parties a new project
  *   names are written by `system`: the kernel fixes a call's rights when it starts, so the
  *   manager's group the caller has just got acts only from its next call.
+ * - cloneProject: the project's manager or an administrator of projects copies a project as
+ *   `system` (the kernel's clone, in `projects`): values, steps, dependencies and parties, not its
+ *   state types, attachments, folders and folder parties; the create hooks settleAccess of the
+ *   copy and of each cloned step and party (`clonedFrom`) build its rooms, groups and access. The
+ *   copy is active, also of an archived or closed project.
  * - moveStep: the clerk places the step in the new project room; the caller relinks it (guardPlan);
  *   the hook settleAccess moves its placements, rooms and group.
- * - removeStep (`delete` on the step): refuses while frozen items are attached through concerns; this check
- *   and then the deletion run in sections within a budget of reads and writes (`done: false` asks
+ * - removeStep (`delete` on the step): refuses while live references from outside point at the
+ *   step (blockers); the deletion runs in sections within a budget of reads and writes (`done: false` asks
  *   the caller to call again), and the step's content moves to the project's room "General", where
  *   more roles write it than in the step room. Projects are not deleted: they are archived.
  * - fileItem: links a document or task to a project or step as the caller; the clerk places it in
@@ -293,6 +298,7 @@ export const placements = [
  */
 export const operations: OperationDef[] = [
   { name: "createProject", impersonates: ["system"] },
+  { name: "cloneProject", impersonates: ["system"] },
   { name: "addStep" },
   { name: "addDependency" },
   { name: "moveStep", impersonates: ["clerk"] },
@@ -351,6 +357,9 @@ export const hooks: HookDef[] = [
   { type: "projects:FolderAccess", on: "link", end: "accessRole", phase: "after", op: "settleAccess" },
   { type: "projects:FolderAccess", on: "unlink", end: "accessRole", phase: "after", op: "settleAccess" },
   { type: "projects:FolderAccess", on: "update", phase: "after", op: "settleAccess" },
+  /** A copy (`clone`): a cloned step and party build their access; other creates pass. */
+  { type: "projects:Step", on: "create", phase: "after", op: "settleAccess" },
+  { type: "projects:Party", on: "create", phase: "after", op: "settleAccess" },
   { type: "projects:Step", on: "link", end: "stepLead", phase: "after", op: "settleAccess" },
   { type: "projects:Step", on: "unlink", end: "stepLead", phase: "after", op: "settleAccess" },
   { type: "projects:Step", on: "link", end: "stepProject", phase: "after", op: "settleAccess" },

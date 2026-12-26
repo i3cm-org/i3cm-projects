@@ -753,16 +753,34 @@ folder F; `owner` the manager, `tadmin` the tenant administrator.
   `projects.role_in_use`.
 - C134. Reads after deletes: after C127, `GET` of P and `ends` of P's `steps`, and of a step's
   `predecessorLinks`, list no deleted objects (as the kernel documents it; the module relies on it).
-- C135. Cloning: an order `{op: "clone", id: P, ref: "c", room: <projects>}` → 409
-  `object.no_clone`; the same for S6, F, a party and a dependency; a clone of a role of the
-  catalog with a new `key` → works. `GET /v1/types/projects:OnHold` (and `Cancelled`, `Archived`,
-  `NeedsRepair`) shows `noClone`, `projects:Project` `notClonable`.
+- C135. Clone marks: `GET /v1/types/projects:OnHold` (and `Cancelled`, `Archived`, `NeedsRepair`)
+  shows `noClone`, `projects:Folder` and `projects:FolderAccess` `notClonable`; an order `{op:
+  "clone", id: F, ref: "c"}` → 409 `object.no_clone`; a clone of a role of the catalog with a new
+  `key` → works.
 - C136. Deleting a project through a part type: `owner` (who holds `delete` on `OnHold` and
   `Archived`) puts P on hold and deletes P with a plain delete → `projects.not_deletable`; the same
   for `tadmin` and for a project with `NeedsRepair` (the kernel runs the delete hooks of every type
   the object carries, whichever type gave the right).
 - C137. Install: the 0.7.0 package on a kernel 0.13.0-alpha.4 (the tag) → refused with
   `module.kernel_feature_missing` naming `clone`; on 0.13.0-beta.1 → installs.
+- C139. `cloneProject` of P (archived, with steps S1 to S3, a dependency S1 → S2, a manager, a
+  member and a contributor party, a folder F with a party for F, an attachment) by `owner`, with
+  `name` "P copy" → `project` Q, `room`: Q is active (no state type), lies in its own project room
+  below `projects` (not the archive), has a read room and "General", and the groups `manager`,
+  `members`, `participants` with the same accounts as P's; the copies of S1 to S3 have rooms below
+  Q's rooms and groups `lead` with their leads; the dependency links the copies of S1 and S2; Q
+  has no folder, no party for F and no attachment. P is unchanged. Record the clone's answer
+  (`cloned.omitted`) and the time.
+- C140. The members of Q work in it: `mem` (a member of P) reads Q and its steps; `owner` adds a
+  step to Q, moves a step's dates in the Gantt and removes a step of Q; the copies keep working
+  after P is closed.
+- C141. `cloneProject` of a closed project → an open, active copy. Of a project with its finding →
+  `projects.open_finding`. By `mem` (a member only) → `projects.not_permitted`. With an old
+  `expectVersions` → `version.changed`. By an agent `owner` invited, holding copies of its
+  assignments → refused (`grant.reserved`), nothing written.
+- C142. A direct clone of P by `tadmin` (not through the operation): record what the kernel and
+  the hooks answer (the parts are created where the order builds the rooms; the module expects it
+  to work for someone who holds `create` on the project's types there, else `rights.denied`).
 - C138. A task attached to a folder F2 has an occurrence of a series by `tadmin` (`series`) →
   `removeFolder` F2 → `projects.task_linked` (`ends` `["occurrences"]`); nothing written. The same
   for a dependency of S7 whose task has an occurrence (`removeStep` S7).

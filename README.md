@@ -72,8 +72,11 @@ component imports `i3cm:module` 0.13.0.
   the removal refuses with `projects.task_linked`.
 - Frozen items no longer hinder removing a step (`projects.has_frozen_items` is gone), and a closed
   project no longer keeps what it names from being deleted, but for the roles its parties have.
-- Projects, steps, dependencies, parties, folders and folder entries cannot be cloned yet
-  (`@notClonable`); the state types and `NeedsRepair` are left out of any clone (`@noClone`).
+- `cloneProject` copies a project, also an archived or closed one, as a new active project: its
+  values, steps, dependencies and parties, with rooms, groups and access of its own, built by the
+  create hooks of the copy and of each cloned step and party. Not copied: state types,
+  `NeedsRepair`, attachments, the finding, folders and the parties named for a folder
+  (folders stay `@notClonable`).
 
 ### Changes in 0.6.1
 

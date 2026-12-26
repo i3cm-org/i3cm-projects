@@ -2129,6 +2129,201 @@ impl Handle<'_> {
     }
 }
 
+/// The clone marks of the module's types, read from `i3cm/types/projects.ts` as typecat reads
+/// them: types marked `@notClonable`, types marked `@noClone`, and attributes and references
+/// marked `@noClone` as (type, name).
+struct CloneMarks {
+    not_clonable: BTreeSet<String>,
+    no_clone: BTreeSet<String>,
+    fields: BTreeSet<(String, String)>,
+}
+
+fn clone_marks() -> CloneMarks {
+    let src = include_str!("../../../i3cm/types/projects.ts");
+    let mut marks = CloneMarks {
+        not_clonable: BTreeSet::new(),
+        no_clone: BTreeSet::new(),
+        fields: BTreeSet::new(),
+    };
+    let (mut pending, mut class) = (vec![], String::new());
+    for line in src.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("export class ") {
+            class = format!("projects:{}", rest.split_whitespace().next().unwrap());
+            for d in pending.drain(..) {
+                if d == "@notClonable" {
+                    marks.not_clonable.insert(class.clone());
+                } else if d == "@noClone" {
+                    marks.no_clone.insert(class.clone());
+                }
+            }
+        } else if l.starts_with('@') && !l.contains(':') {
+            pending.push(l.split_whitespace().next().unwrap().to_string());
+        } else if line.starts_with("  ") && l.starts_with("@noClone ") {
+            let name = l
+                .split_whitespace()
+                .find(|w| !w.starts_with('@'))
+                .unwrap()
+                .trim_end_matches(|c| c == ':' || c == '?' || c == '!');
+            let name = name.split(['?', '!', ':']).next().unwrap();
+            marks.fields.insert((class.clone(), name.to_string()));
+        }
+    }
+    marks
+}
+
+impl Handle<'_> {
+    /// As the kernel's `clone`, as far as the module needs it: refused for a source with a type
+    /// marked `@notClonable` (`object.no_clone`); the source and its parts, but for parts of such
+    /// types, cloned parent first, each placed in the target room (the whole) or in its whole's
+    /// rooms as they are when the part comes (a part), without the types marked `@noClone` and the
+    /// attributes and references marked so; the links each holds taken over, to the clone of a
+    /// target that is cloned as well (one cloned later comes with that part), else to the target
+    /// itself. Each object then runs its `after` create hooks (`settleAccess` for a project, a step
+    /// and a party) with `clonedFrom`. `types` gives values to the clone of the source.
+    fn clone_op(&self, op: &Value, created: &mut Map<String, Value>) -> Result<(), String> {
+        let marks = clone_marks();
+        let source = op["id"].as_str().unwrap().to_string();
+        if !self.fake.exists(&source) {
+            return Err(not_found(&source));
+        }
+        let refuse = |id: &str| -> Option<String> {
+            let o = self.fake.obj(id);
+            o.types
+                .iter()
+                .map(|(t, _)| t.clone())
+                .find(|t| marks.not_clonable.contains(t))
+        };
+        if let Some(t) = refuse(&source) {
+            return Err(kernel_error(
+                "object.no_clone",
+                json!({ "id": source, "type": t }),
+            ));
+        }
+        // the objects of the clone, parent first
+        fn walk(f: &Fake, id: &str, skip: &dyn Fn(&str) -> bool, out: &mut Vec<String>) {
+            out.push(id.to_string());
+            let o = f.obj(id);
+            for end in &o.parts {
+                for p in o.refs.get(end).cloned().unwrap_or_default() {
+                    if f.exists(&p) && !skip(&p) && !out.contains(&p) {
+                        walk(f, &p, skip, out);
+                    }
+                }
+            }
+        }
+        let mut order = vec![];
+        walk(self.fake, &source, &|p| refuse(p).is_some(), &mut order);
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        let mut later: Vec<(String, String, String)> = vec![];
+        for (i, src) in order.iter().enumerate() {
+            let o = self.fake.obj(src);
+            let id = {
+                let mut st = self.fake.state.borrow_mut();
+                st.next += 1;
+                format!("00000000-0000-4000-8000-{:012x}", st.next)
+            };
+            let rooms = if i == 0 {
+                vec![match op["room"].as_str().unwrap() {
+                    "projects" => "room-projects".to_string(),
+                    r => r.to_string(),
+                }]
+            } else {
+                // the whole is the first object of the clone that holds this one as a part
+                let whole = order[..i]
+                    .iter()
+                    .find(|w| {
+                        let wo = self.fake.obj(w);
+                        wo.parts
+                            .iter()
+                            .any(|e| wo.refs.get(e).is_some_and(|v| v.contains(src)))
+                    })
+                    .unwrap();
+                self.fake.obj(&map[whole]).placements()
+            };
+            let types: Vec<(String, bool)> = o
+                .types
+                .iter()
+                .filter(|(t, _)| !marks.no_clone.contains(t))
+                .cloned()
+                .collect();
+            let mut attrs = BTreeMap::new();
+            for (t, a) in &o.attrs {
+                if !types.iter().any(|(x, _)| x == t) {
+                    continue;
+                }
+                let mut a = a.clone();
+                a.retain(|k, _| !marks.fields.contains(&(t.clone(), k.clone())));
+                if i == 0
+                    && let Some(given) = op["types"][t.as_str()].as_object()
+                {
+                    for (k, v) in given {
+                        a.insert(k.clone(), v.clone());
+                    }
+                }
+                attrs.insert(t.clone(), a);
+            }
+            let mut c = Obj {
+                room: rooms[0].clone(),
+                more: rooms[1..].to_vec(),
+                types,
+                attrs,
+                ..Obj::default()
+            };
+            c.version = None;
+            self.fake.put(&id, c);
+            map.insert(src.clone(), id.clone());
+            // the links it holds, at its data ends
+            for (end, targets) in &o.refs {
+                let Some(name) = REFERENCES.iter().find(|name| {
+                    let (fe, _, _) = reference(name);
+                    let t = name.rsplit_once('.').unwrap().0;
+                    fe == end && o.has(t)
+                }) else {
+                    continue;
+                };
+                let t = name.rsplit_once('.').unwrap().0;
+                if marks.fields.contains(&(t.to_string(), end.clone()))
+                    || KERNEL_REFS.contains(name)
+                {
+                    continue;
+                }
+                for x in targets {
+                    match map.get(x) {
+                        Some(cx) => self.fake.link(name, &id, cx),
+                        None if order.contains(x) => {
+                            later.push((name.to_string(), id.clone(), x.clone()))
+                        }
+                        None => self.fake.link(name, &id, x),
+                    }
+                }
+            }
+            // links of earlier clones to this one come with it
+            let (now, rest): (Vec<_>, Vec<_>) = later.into_iter().partition(|(_, _, x)| x == src);
+            later = rest;
+            for (name, holder, _) in now {
+                self.fake.link(&name, &holder, &id);
+            }
+            if i == 0 {
+                created.insert(op["ref"].as_str().unwrap().into(), json!(id));
+            }
+            if self.hooks_on() {
+                let o = self.fake.obj(&id);
+                for t in [PROJECT, STEP, PARTY] {
+                    if o.has(t) {
+                        self.run_hook(
+                            "settleAccess",
+                            json!({ "phase": "after", "on": "create", "type": t, "id": id,
+                                "op": { "op": "create", "types": o.attrs }, "clonedFrom": src }),
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Handle<'_> {
     fn tick(&self) {
         self.fake.state.borrow_mut().reads += 1;
@@ -2303,6 +2498,10 @@ impl Host for Handle<'_> {
                     .is_some_and(|id| self.fake.state.borrow().broken_writes.contains(id))
                 {
                     return Err(kernel_error("store.refused", json!({ "id": op["id"] })));
+                }
+                if op["op"] == "clone" {
+                    self.clone_op(op, &mut created)?;
+                    continue;
                 }
                 if let Some((hook, p)) = self.before_hook(op, &created) {
                     self.run_hook(hook, p)?;
@@ -11538,4 +11737,171 @@ fn a_new_version_puts_projects_the_queue_gave_up_on_back_into_it() {
         !f.obj("q").has(NEEDS_REPAIR),
         "repaired by the queue after the upgrade"
     );
+}
+
+// ---------- cloneProject ----------
+
+/// The copy `cloneProject` answers for `p`.
+fn copy_of(f: &Fake, p: &str, params: Value) -> Result<Value, String> {
+    let mut params = params;
+    params["project"] = json!(p);
+    op(f, "cloneProject", params)
+}
+
+#[test]
+fn clone_project_copies_steps_dependencies_and_parties_with_rooms_and_groups_of_its_own() {
+    let f = Fake::new();
+    let (p, parts) = closable(&f);
+    let (s, t, d) = (parts[0].clone(), parts[1].clone(), parts[2].clone());
+    let out = copy_of(&f, &p, json!({ "name": "Alpha 2" })).unwrap();
+    let c = out["project"].as_str().unwrap().to_string();
+    assert_ne!(c, p);
+    assert_eq!(out["from"], json!(p));
+    assert_eq!(f.attr(&c, PROJECT, "name"), json!("Alpha 2"));
+    // an active copy: no state types, in a project room below `projects`, not the archive
+    assert!(state_types(&f, &c).is_empty(), "{:?}", state_types(&f, &c));
+    let room = f.refs(&c, "room");
+    assert_eq!(room.len(), 1);
+    assert_ne!(room, f.refs(&p, "room"));
+    assert_eq!(f.refs(&room[0], "parent"), vec!["room-projects"]);
+    assert_eq!(out["room"], json!(room[0]));
+    assert_eq!(f.refs(&c, "attachedRoom").len(), 1);
+    assert_eq!(f.refs(&c, "generalRoom").len(), 1);
+    // the same people in the same roles, through the copy's own groups
+    assert_eq!(f.members(&f.find(&c, "manager").unwrap()), vec!["me"]);
+    assert_eq!(f.members(&f.find(&c, "members").unwrap()), vec!["ann"]);
+    assert_eq!(f.refs(&c, "parties").len(), f.refs(&p, "parties").len());
+    // the steps with rooms and leads of their own, the dependency between the copies
+    let steps = f.refs(&c, "steps");
+    assert_eq!(steps.len(), 2);
+    for x in &steps {
+        assert!(!f.refs(&p, "steps").contains(x));
+        let r = f.refs(x, "room");
+        assert_eq!(r.len(), 1, "{x}");
+        assert_eq!(f.refs(&r[0], "parent"), room, "below the copy's room");
+        assert!(f.find(x, LEAD).is_some(), "{x}");
+    }
+    let lead_of = |x: &str| f.members(&f.find(x, LEAD).unwrap());
+    let cs = steps
+        .iter()
+        .find(|x| f.attr(x, STEP, "name") == f.attr(&s, STEP, "name"))
+        .unwrap();
+    assert_eq!(lead_of(cs), vec!["lee"]);
+    let ct = steps.iter().find(|x| *x != cs).unwrap();
+    let deps = f.refs(ct, "predecessorLinks");
+    assert_eq!(deps.len(), 1);
+    assert_ne!(deps[0], d);
+    assert_eq!(f.refs(&deps[0], "predecessor"), vec![cs.clone()]);
+    // the end state holds: plan, rooms and the manager rule, and the parties
+    check(&f, &tx(PROJECT, &c, &["create"])).unwrap();
+    for x in &steps {
+        check(&f, &tx(STEP, x, &["create"])).unwrap();
+    }
+    check(&f, &tx(DEPENDENCY, &deps[0], &["create"])).unwrap();
+    check_parties_of(&f, &c).unwrap();
+    // folders are not copied; the source is as it was
+    assert!(f.refs(&c, "folders").is_empty());
+    assert_eq!(f.refs(&p, "steps"), vec![s.clone(), t.clone()]);
+    assert_eq!(state_types(&f, &p), vec![ARCHIVED]);
+}
+
+#[test]
+fn clone_project_copies_a_closed_project_as_an_active_one_without_attachments() {
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    f.put("mail", obj(DOCUMENT, "room-dms", json!({ "title": "Re" })));
+    f.link("projects:Project.attachments", &p, "mail");
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    let c = copy_of(&f, &p, json!({})).unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!f.obj(&c).frozen);
+    assert!(state_types(&f, &c).is_empty());
+    assert!(f.refs(&c, "attachments").is_empty());
+    assert_eq!(f.attr(&c, PROJECT, "name"), f.attr(&p, PROJECT, "name"));
+}
+
+#[test]
+fn clone_project_leaves_out_the_parties_named_for_a_folder() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let auditor = tenant_role(&f, "tenant:auditor", "read", json!({}));
+    person(&f, "kim");
+    f.caller()
+        .order(&folder_party(&f, &p, &costs, &auditor, "kim"))
+        .unwrap();
+    let before = f.refs(&p, "parties").len();
+    let c = copy_of(&f, &p, json!({})).unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(f.refs(&c, "parties").len(), before - 1);
+    // the source's folder keeps its party and group
+    let g = f.find(&costs, &format!("role-{auditor}")).unwrap();
+    assert_eq!(f.members(&g), vec!["kim"]);
+    assert_eq!(f.refs(&p, "parties").len(), before);
+}
+
+#[test]
+fn clone_project_needs_the_manager_or_an_administrator() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert!(
+        f.orders()
+            .iter()
+            .all(|(_, o)| !o.to_string().contains("\"clone\""))
+    );
+}
+
+#[test]
+fn clone_project_refuses_a_finding_and_a_changed_version() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.state.borrow_mut().objects.get_mut(&p).unwrap().version = Some(4);
+    let e = copy_of(&f, &p, json!({ "expectVersions": { p.clone(): 3 } })).unwrap_err();
+    assert_eq!(error_id(&e), "version.changed");
+    finding_on(&f, &p, "open", "- [ ] check");
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.open_finding");
+}
+
+#[test]
+fn a_folder_is_not_cloned_directly() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let e = f
+        .caller()
+        .system()
+        .unwrap()
+        .order(&json!([{ "op": "clone", "id": costs, "ref": "c", "room": "projects" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "object.no_clone");
+}
+
+#[test]
+fn the_fake_reads_the_clone_marks_of_the_types() {
+    let m = clone_marks();
+    assert!(m.not_clonable.contains(FOLDER) && m.not_clonable.contains(FOLDER_ACCESS));
+    assert!(!m.not_clonable.contains(PROJECT));
+    for t in [ON_HOLD, CANCELLED, ARCHIVED, NEEDS_REPAIR] {
+        assert!(m.no_clone.contains(t), "{t}");
+    }
+    for (t, k) in [
+        (PROJECT, "room"),
+        (PROJECT, "generalRoom"),
+        (PROJECT, "attachments"),
+        (PROJECT, "removal"),
+        (STEP, "attachedRoom"),
+    ] {
+        assert!(
+            m.fields.contains(&(t.to_string(), k.to_string())),
+            "{t}.{k}"
+        );
+    }
 }

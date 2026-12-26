@@ -125,14 +125,15 @@ test("hook handlers are hook-only and each has a hook; requests reach only the o
   for (const h of hooks) assert.ok(operations.some((o) => o.name === h.op), `hook op ${h.op} is not an operation`);
 });
 
-test("the granting account acts in hooks and in six operations; no operation asks for a person; the clerk never grants", () => {
+test("the granting account acts in hooks and in seven operations; no operation asks for a person; the clerk never grants", () => {
   // removeStep, removeFolder and repairAccess act through `system` on rooms, groups, assignments
   // and content in ways no direct right covers yet, retryRepair on NeedsRepair, settleFinding on
-  // the finding (tasks lets nobody close a task with a role), each after asking
+  // the finding (tasks lets nobody close a task with a role), cloneProject on the copy's parts in
+  // rooms the same order builds, each after asking
   // the caller's right; every other operation writes as the caller, or through the clerk where the
   // kernel offers the caller no right. Whoever holds the right of a profile runs the operation, a
   // person or an agent alike
-  const viaSystem = ["createProject", "removeStep", "removeFolder", "repairAccess", "retryRepair", "settleFinding"];
+  const viaSystem = ["cloneProject", "createProject", "removeStep", "removeFolder", "repairAccess", "retryRepair", "settleFinding"];
   for (const o of operations) {
     const imp = o.impersonates ?? [];
     if (!o.hookOnly) assert.equal(imp.includes("system"), viaSystem.includes(o.name), `${o.name}: impersonates system`);
@@ -242,4 +243,12 @@ test("the repair queue is the one schedule: every minute, an operation that neit
     assert.ok(sys.some((r) => r.art.includes(art) && r.types.includes("tasks:Task") && r.room === "projects"), `system ${art} tasks:Task`);
   // administrators settle a finding through settleFinding, not through a right on tasks
   assert.ok(!grants(byName.admin).some((r) => r.types.includes("tasks:Task")), "admin holds no right on tasks:Task");
+});
+
+test("a copy: cloneProject acts as system, cloned steps and parties build their access", () => {
+  const clone = operations.find((o) => o.name === "cloneProject");
+  assert.deepEqual(clone.impersonates, ["system"]);
+  for (const t of ["projects:Project", "projects:Step", "projects:Party"]) {
+    assert.ok(hooks.some((h) => h.op === "settleAccess" && h.type === t && h.on === "create" && h.phase === "after"), `settleAccess on creating ${t}`);
+  }
 });
