@@ -76,9 +76,10 @@ the features `blockers` and `clone`, and the component imports `i3cm:module` 0.1
   create hooks of the copy and of each cloned step and party. Not copied: state types,
   `NeedsRepair`, attachments, the finding, folders and the parties named for a folder
   (folders stay `@notClonable`). The kernel creates every object of a clone in `projects`; the
-  hooks move each part into the copy's project room. Refused while a step's task has subtasks
-  (`projects.clone_has_subtasks`) and, naming the type, for a type of another module the module
-  may not create (`projects.clone_refused`).
+  hooks move each part into the copy's project room. Tasks at the steps are not copied; copies need
+  `tasks` 0.8.0-alpha.4 or later. With an older `tasks` a step with an open task refuses the copy
+  (`projects.clone_refused`, `tasks:Open`), as does any type of another module the module may not
+  create; refused also while a step's task has subtasks (`projects.clone_has_subtasks`).
 
 ### Changes in 0.6.1
 

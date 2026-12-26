@@ -21,8 +21,11 @@ use super::*;
 /// rooms and group `lead` and each cloned party's memberships when that part is created (the
 /// kernel creates the whole before its parts). Refused for a project an earlier build left in its
 /// old form (`projects.not_converted`), while it carries its finding (`projects.open_finding`;
-/// `settleFinding` takes it off) and while a step has subtasks (`projects.clone_has_subtasks`: the
-/// clone would take them along at every level). A type of another module at the project or a step
+/// `settleFinding` takes it off) and while a step has subtasks (`projects.clone_has_subtasks`: with
+/// a `tasks` before 0.8.0-alpha.4 the clone would take them along at every level; the module cannot
+/// read the version, so it refuses with every one). Tasks are not copied from `tasks`
+/// 0.8.0-alpha.4 on (`tasks:Task` is `@noClone`); with an older one an open task at a step refuses
+/// the copy (`projects.clone_refused`, `tasks:Open`). A type of another module at the project or a step
 /// that the module's account may not create in `projects` (one its module does not mark
 /// `@noClone`) refuses the copy as `projects.clone_refused`, naming the type. As every write of
 /// access, the kernel refuses it for an agent a person invited (`grant.reserved`). Returns

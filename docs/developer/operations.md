@@ -601,7 +601,9 @@ before anything is written. `expectVersions` is compared with the project, which
 write (`version.changed`). Refused with `projects.not_converted` for a project an earlier build
 left in its old form, with `projects.open_finding` while it carries its finding, and with
 `projects.clone_has_subtasks` (409, `params.id` the step) while the task of a step has subtasks:
-the clone would take them along at every level.
+with a `tasks` older than 0.8.0-alpha.4 the clone would take them along at every level. The module
+cannot read which version of `tasks` is installed, so it refuses also with 0.8.0-alpha.4, where the
+subtasks would stay with the original.
 
 The module's account `system` clones the project with the kernel's `clone` in `projects`, in one
 order. The kernel creates every object of the clone in the rooms of the operation, `projects`,
@@ -624,11 +626,17 @@ than its roles in the copy reach, no more than it read before.
   membership of the role's group; the copy's manager is the project's manager, not necessarily the
   caller.
 
-A type of another module at the project or a step is taken over unless its module marks it
-`@noClone`; one the module's account may not create in `projects` refuses the copy with
+Tasks at the steps are not copied: copies need `tasks` 0.8.0-alpha.4 or later, which marks
+`tasks:Task` (with `Open`, `Escalation` and `Tray`) `@noClone`, so a task at a step stays with the
+original and the copy's steps carry none; `cloneProject` creates no tasks in the copy. With an older
+`tasks` (0.8.0-alpha.3, bundled with kernel 0.13.0-beta.1) the clone would take the task over, and
+the module's account may not create `tasks:Open`: a project whose step carries an open task is
+refused with `projects.clone_refused` (409, `params.type` `tasks:Open`).
+
+In general a type of another module at the project or a step is taken over unless its module
+marks it `@noClone`; one the module's account may not create in `projects` refuses the copy with
 `projects.clone_refused` (409, `params.type`), translated from the kernel's `rights.denied`, and
-nothing is written. A task with a deadline and an escalation at a step needs a version of `tasks`
-that marks `tasks:Escalation` `@noClone`.
+nothing is written.
 
 Not copied: folders and their entries, the parties named for a folder (folders are
 `@notClonable`), attachments of the project and its steps, the finding, and what lies in the

@@ -780,15 +780,17 @@ folder F; `owner` the manager, `tadmin` the tenant administrator.
   `projects.open_finding`. By `mem` (a member only) → `projects.not_permitted`. With an old
   `expectVersions` → `version.changed`. By an agent `owner` invited, holding copies of its
   assignments → refused (`grant.reserved`), nothing written. By a manager without `planner` →
-  `projects.not_permitted`. With a subtask at a step's task → `projects.clone_has_subtasks`.
+  `projects.not_permitted`. With a subtask at a step's task → `projects.clone_has_subtasks`, with
+  every version of `tasks` (record the version; with 0.8.0-alpha.4 the clone would leave it out).
 - C142. A direct clone of P by `tadmin` (not through the operation), in `projects`: the kernel
   creates every object in `projects`, which needs `create` on each type there (else
   `rights.denied`), and the hooks move the parts into the copy's project room as the module's
   account. Record the answer and where each part lies.
-- C143. `cloneProject` of a project with a step carrying a task with a deadline and an escalation
-  (`tasks:Escalation`): with a version of `tasks` that does not mark Escalation `@noClone` →
-  `projects.clone_refused` naming `tasks:Escalation`, nothing written; with one that marks it →
-  the copy, whose step carries the task and the deadline but no escalation. Record the versions.
+- C143. `cloneProject` of a project with a step carrying an open task with a deadline (and an
+  escalation, where `tasks` attached one): with `tasks` 0.8.0-alpha.4 or later → the copy, whose
+  steps carry no task, deadline or escalation, and the original task, its deadline and its links
+  unchanged; with an older `tasks` (0.8.0-alpha.3) → `projects.clone_refused` naming `tasks:Open`
+  (or another type of `tasks`), nothing written. Record the versions.
 - C138. A task attached to a folder F2 has an occurrence of a series by `tadmin` (`series`) →
   `removeFolder` F2 → `projects.task_linked` (`ends` `["occurrences"]`); nothing written. The same
   for a dependency of S7 whose task has an occurrence (`removeStep` S7).

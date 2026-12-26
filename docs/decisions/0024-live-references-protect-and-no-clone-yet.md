@@ -92,14 +92,19 @@ over, links of the source's own rooms included, and the create hooks run per obj
   kernel names the order of siblings, or the folder's hook settles the parties that name it.
 - Documents, mails and tasks that lie in the source's rooms are not copied (they are not parts).
 - The copy's manager is the source's; the caller who copies does not become it.
-- Subtasks: the kernel would clone the subtasks of a step's task at every level (`parent` is a
-  part end), into `projects`, where the module does not settle them. `cloneProject` refuses such a
-  project for now; copying them needs a hook of `tasks` or of the module for cloned subtasks.
-- Types of other modules at a step are taken over unless their module marks them `@noClone`; one
-  the module's account may not create in `projects` (`tasks:Escalation` before `tasks` marks it
-  `@noClone`) refuses the copy as `projects.clone_refused`. The minimum version of `tasks` is
-  named once it is released.
-- The copies of tasks at steps keep their `concerns`, so a document they concern cannot be deleted
-  while the copy lives, as for the source.
+- Tasks are not copied (agreed with `tasks`): copies need `tasks` 0.8.0-alpha.4 or later, which
+  marks `tasks:Task`, `Open`, `Escalation` and `Tray` `@noClone`; a task at a step stays with the
+  original. With an older `tasks` (0.8.0-alpha.3 in the kernel 0.13.0-beta.1 image) the clone
+  takes the task over, and a step with an open task refuses the copy as `projects.clone_refused`
+  (`tasks:Open`).
+- Subtasks: with a `tasks` older than 0.8.0-alpha.4 the kernel would clone the subtasks of a
+  step's task at every level (`parent` is a part end) into `projects`, where the module does not
+  settle them; `cloneProject` refuses such a project (`projects.clone_has_subtasks`). With
+  0.8.0-alpha.4 the subtasks stay with the original, and the refusal is more than needed; the
+  module cannot read the version of `tasks`, so the check stays until the module can require
+  that version.
+- Other types of other modules at a step are taken over unless their module marks them
+  `@noClone`; one the module's account may not create in `projects` refuses the copy as
+  `projects.clone_refused`.
 - Status and progress of the steps are copied as they are; a copy of a finished plan starts
   finished.
