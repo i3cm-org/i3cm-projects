@@ -197,11 +197,12 @@ export const placements = [
  *   groups and assignments of a new project or step in the same order. The parties a new project
  *   names are written by `system`: the kernel fixes a call's rights when it starts, so the
  *   manager's group the caller has just got acts only from its next call.
- * - cloneProject: the project's manager or an administrator of projects copies a project as
- *   `system` (the kernel's clone, in `projects`): values, steps, dependencies and parties, not its
- *   state types, attachments, folders and folder parties; the create hooks settleAccess of the
- *   copy and of each cloned step and party (`clonedFrom`) build its rooms, groups and access. The
- *   copy is active, also of an archived or closed project.
+ * - cloneProject: the project's manager or an administrator of projects, who may create a project,
+ *   copies a project as `system` (the kernel's clone, which creates every object in `projects`):
+ *   values, steps, dependencies and parties, not its state types, attachments, folders and folder
+ *   parties; the create hooks settleAccess of the copy and of each cloned step, party and
+ *   dependency (`clonedFrom`) build its rooms, groups and access and move each part into the
+ *   copy's project room. The copy is active, also of an archived or closed project.
  * - moveStep: the clerk places the step in the new project room; the caller relinks it (guardPlan);
  *   the hook settleAccess moves its placements, rooms and group.
  * - removeStep (`delete` on the step): refuses while live references from outside point at the
@@ -357,9 +358,14 @@ export const hooks: HookDef[] = [
   { type: "projects:FolderAccess", on: "link", end: "accessRole", phase: "after", op: "settleAccess" },
   { type: "projects:FolderAccess", on: "unlink", end: "accessRole", phase: "after", op: "settleAccess" },
   { type: "projects:FolderAccess", on: "update", phase: "after", op: "settleAccess" },
-  /** A copy (`clone`): a cloned step and party build their access; other creates pass. */
+  /**
+   * A copy (`clone`): the kernel creates every object of a clone in `projects`; a cloned step,
+   * party and dependency move into the copy's project room and build their access. Other creates
+   * pass.
+   */
   { type: "projects:Step", on: "create", phase: "after", op: "settleAccess" },
   { type: "projects:Party", on: "create", phase: "after", op: "settleAccess" },
+  { type: "projects:Dependency", on: "create", phase: "after", op: "settleAccess" },
   { type: "projects:Step", on: "link", end: "stepLead", phase: "after", op: "settleAccess" },
   { type: "projects:Step", on: "unlink", end: "stepLead", phase: "after", op: "settleAccess" },
   { type: "projects:Step", on: "link", end: "stepProject", phase: "after", op: "settleAccess" },

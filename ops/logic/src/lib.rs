@@ -188,6 +188,8 @@ fn status_of(id: &str) -> u16 {
         | "projects.closed"
         | "projects.not_converted"
         | "projects.open_finding"
+        | "projects.clone_has_subtasks"
+        | "projects.clone_refused"
         | "projects.freeze_with_project"
         | "projects.role_frozen"
         | "projects.group_missing"

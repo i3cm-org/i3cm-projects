@@ -248,7 +248,7 @@ test("the repair queue is the one schedule: every minute, an operation that neit
 test("a copy: cloneProject acts as system, cloned steps and parties build their access", () => {
   const clone = operations.find((o) => o.name === "cloneProject");
   assert.deepEqual(clone.impersonates, ["system"]);
-  for (const t of ["projects:Project", "projects:Step", "projects:Party"]) {
+  for (const t of ["projects:Project", "projects:Step", "projects:Party", "projects:Dependency"]) {
     assert.ok(hooks.some((h) => h.op === "settleAccess" && h.type === t && h.on === "create" && h.phase === "after"), `settleAccess on creating ${t}`);
   }
 });

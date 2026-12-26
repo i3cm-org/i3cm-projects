@@ -359,19 +359,31 @@ pub(crate) fn build_project(sys: &dyn Host, id: &str) -> Result<usize, String> {
         }
     }
     // the project lies in its project room, and only there of its own
+    lie_only_in(sys, id, &room)?;
+    Ok(created)
+}
+
+/// Places `id` in `room` and ends every other placement of its own there, `room` first so that the
+/// object lies somewhere throughout. Placements through a rule or a whole stay.
+pub(crate) fn lie_only_in(sys: &dyn Host, id: &str, room: &str) -> Result<(), String> {
     let own = own_rooms(&sys.get(id)?);
-    if !own.contains(&room) {
+    if !own.iter().any(|r| r == room) {
         sys.order(&json!([{ "op": "place", "id": id, "room": room }]))?;
     }
     let others: Vec<Value> = own
         .iter()
-        .filter(|r| **r != room)
+        .filter(|r| *r != room)
         .map(|r| json!({ "op": "remove", "id": id, "room": r }))
         .collect();
     if !others.is_empty() {
         sys.order(&Value::Array(others))?;
     }
-    Ok(created)
+    Ok(())
+}
+
+/// The project room of `project`, read as the module's account; `None` while it has none.
+fn project_room(sys: &dyn Host, project: &str) -> Result<Option<String>, String> {
+    Ok(get_live(sys, project)?.and_then(|p| one_ref(&p, "room")))
 }
 
 /// Everything a step needs: its step room below its project's room and its read room below the
@@ -619,23 +631,42 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 parties::give_creator(host, sys.as_ref(), id)?;
             }
         }
-        // a cloned step: its rooms and group `lead`, as for a step linked to its first project;
-        // the project, created before its parts, has its rooms and groups already
+        // A part of a copy. The kernel creates every object of a clone in the rooms of the
+        // operation (`projects`), the whole before its parts: here the copy of the project has its
+        // rooms already, and the part moves where a part of its type lies.
+        // A cloned step: in its project room (its step room through the rule `stepInRoom`), its
+        // rooms and group `lead`, as for a step linked to its first project.
         (Some(STEP), "create", _, _) if params["clonedFrom"].is_string() => {
             let Some(s) = get_live(sys.as_ref(), id)? else {
                 return Ok(json!({}));
             };
             if let Some(project) = one_ref(&s, "stepProject")
-                && one_ref(&s, "room").is_none()
+                && let Some(room) = project_room(sys.as_ref(), &project)?
             {
-                if !all_ends(sys.as_ref(), id, "stepLead")?.is_empty() {
-                    check_appoint(host, sys.as_ref(), &project, Some(id), "stepLead")?;
+                lie_only_in(sys.as_ref(), id, &room)?;
+                if one_ref(&s, "room").is_none() {
+                    if !all_ends(sys.as_ref(), id, "stepLead")?.is_empty() {
+                        check_appoint(host, sys.as_ref(), &project, Some(id), "stepLead")?;
+                    }
+                    build_step(sys.as_ref(), id)?;
                 }
-                build_step(sys.as_ref(), id)?;
             }
         }
+        // a cloned party: in its project room, with the membership of its role
         (Some(PARTY), "create", _, _) if params["clonedFrom"].is_string() => {
             parties::settle_cloned_party(host, sys.as_ref(), id)?;
+        }
+        // a cloned dependency: in the project room of its successor, the step it is a part of
+        (Some(DEPENDENCY), "create", _, _) if params["clonedFrom"].is_string() => {
+            let project = get_live(sys.as_ref(), id)?
+                .and_then(|d| one_ref(&d, "successor"))
+                .and_then(|s| get_live(sys.as_ref(), &s).ok().flatten())
+                .and_then(|s| one_ref(&s, "stepProject"));
+            if let Some(p) = project
+                && let Some(room) = project_room(sys.as_ref(), &p)?
+            {
+                lie_only_in(sys.as_ref(), id, &room)?;
+            }
         }
         (Some(ON_HOLD | CANCELLED), "create", _, _) => {
             state::settle_by(

@@ -1,22 +1,32 @@
-//! Copying a project (`cloneProject`) with the kernel's `clone`: the module's create hooks build
-//! the copy's rooms, groups and access, object by object, parent first, as the kernel runs them.
+//! Copying a project (`cloneProject`) with the kernel's `clone`. The kernel creates every object of
+//! the clone in the rooms of the operation (`projects`), parent first, each with its create hooks;
+//! the module's hooks build the copy's rooms, groups and access and move each part into the copy's
+//! project room.
 
 use super::*;
 
 /// `cloneProject`: `project`, optional `name` (else the copy keeps the project's name) and
 /// `expectVersions` (the project). The project's manager or an administrator of projects
 /// (`projects.not_permitted` otherwise, also on an archived or closed project, where the block or
-/// the freeze stops `may`) copies it: the module's account `system` clones it in `projects`, so
-/// that the rights to create the parts in the copy's rooms, which the hooks build in the same
-/// order, do not hang on the caller. The copy takes the values of the project, its steps with their
+/// the freeze stops `may`) who may also create a project in `projects` (the profile `planner` or
+/// `admin`; copying creates a project) copies it. The module's account `system` clones it in
+/// `projects`: the kernel creates every object of the clone there, which needs `create` on each of
+/// its types in `projects`, and the hooks move the parts into the copy's project room, which needs
+/// `place` and `remove`; the caller's profiles hold neither for steps and parties. So the clone
+/// also takes over values the caller could not read; the caller reads the copy no further than its
+/// roles reach. The copy takes the values of the project, its steps with their
 /// dependencies and its parties (the same people in the same roles); it is active, without state
 /// types, `NeedsRepair`, attachments, folders and the parties named for a folder. The hook
 /// `settleAccess` builds its rooms and groups when the copy is created, and each cloned step's
 /// rooms and group `lead` and each cloned party's memberships when that part is created (the
 /// kernel creates the whole before its parts). Refused for a project an earlier build left in its
-/// old form (`projects.not_converted`) and while it carries its finding (`projects.open_finding`;
-/// `settleFinding` takes it off). As every write of access, the kernel refuses it for an agent a
-/// person invited (`grant.reserved`). Returns `{project, from, room}`.
+/// old form (`projects.not_converted`), while it carries its finding (`projects.open_finding`;
+/// `settleFinding` takes it off) and while a step has subtasks (`projects.clone_has_subtasks`: the
+/// clone would take them along at every level). A type of another module at the project or a step
+/// that the module's account may not create in `projects` (one its module does not mark
+/// `@noClone`) refuses the copy as `projects.clone_refused`, naming the type. As every write of
+/// access, the kernel refuses it for an agent a person invited (`grant.reserved`). Returns
+/// `{project, from, room}`.
 pub fn clone_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "project")
         .ok_or_else(|| bad_params("project", "give the ID of the project to copy"))?;
@@ -42,6 +52,15 @@ pub fn clone_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "ask the project's manager or an administrator of projects",
         ));
     }
+    let top = need_module_room(sys, ROOM_PROJECTS)?;
+    if !host.may(&top, &format!("create@{PROJECT}"))? {
+        return Err(error(
+            "projects.not_permitted",
+            "copying creates a project: it needs the right to create projects",
+            json!({ "id": id, "art": format!("create@{PROJECT}") }),
+            "ask an administrator of projects for the profile planner, or to copy the project",
+        ));
+    }
     // the clone writes nothing of the project: its expected version is compared here
     remove::check_versions(host, sys, &expect)?;
     let p = sys.get(id)?;
@@ -65,16 +84,46 @@ pub fn clone_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "copy it once the module has converted it to parties and state types",
         ));
     }
+    // the clone takes the subtasks of a task at a step along, at every level, into `projects`
+    for step in all_ends(sys, id, "steps")? {
+        if !all_ends(sys, &step, "subtasks")?.is_empty() {
+            return Err(error(
+                "projects.clone_has_subtasks",
+                "a step whose task has subtasks is not copied: the copy would take the subtasks along",
+                json!({ "id": step, "project": id }),
+                "finish or detach the subtasks of the step's task, then copy the project",
+            ));
+        }
+    }
     let c = local("copy", id);
     let mut op = json!({ "op": "clone", "id": id, "ref": c, "room": ROOM_PROJECTS });
     if let Some(n) = name {
         op["types"] = json!({ PROJECT: { "name": n } });
     }
-    let out = sys.order(&json!([op]))?;
+    let out = sys.order(&json!([op])).map_err(|e| refused_clone(id, e))?;
     let copy = out[c.as_str()]
         .as_str()
         .ok_or("order returned no copy")?
         .to_string();
     let room = get_live(sys, &copy)?.and_then(|v| one_ref(&v, "room"));
     Ok(json!({ "project": copy, "from": id, "room": room }))
+}
+
+/// A refusal of the kernel to create an object of the clone (`rights.denied`, art `create`) is a
+/// type the module's account may not create in `projects`, of another module, taken over from the
+/// project or a step: `projects.clone_refused` names it. Every other error passes as it is.
+fn refused_clone(project: &str, e: String) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(&e) else {
+        return e;
+    };
+    let p = &v["params"];
+    if v["error_id"] != "rights.denied" || p["art"] != "create" {
+        return e;
+    }
+    error(
+        "projects.clone_refused",
+        "the copy would take over a type that the module may not create: a type of another module at the project or a step",
+        json!({ "id": project, "type": p["type"] }),
+        "take the type off the step or the project, or use a version of its module that leaves it out of a clone (@noClone)",
+    )
 }

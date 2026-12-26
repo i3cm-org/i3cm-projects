@@ -769,18 +769,26 @@ folder F; `owner` the manager, `tadmin` the tenant administrator.
   below `projects` (not the archive), has a read room and "General", and the groups `manager`,
   `members`, `participants` with the same accounts as P's; the copies of S1 to S3 have rooms below
   Q's rooms and groups `lead` with their leads; the dependency links the copies of S1 and S2; Q
-  has no folder, no party for F and no attachment. P is unchanged. Record the clone's answer
-  (`cloned.omitted`) and the time.
+  has no folder, no party for F and no attachment. Every copied step, party and dependency lies
+  of its own in Q's project room only, none in `projects` (`GET /v1/objects/<id>` placements; a
+  step also in its step room through the rule). `mem` reads each of them. P is unchanged. Record
+  the clone's answer (`cloned.omitted`) and the time.
 - C140. The members of Q work in it: `mem` (a member of P) reads Q and its steps; `owner` adds a
   step to Q, moves a step's dates in the Gantt and removes a step of Q; the copies keep working
   after P is closed.
 - C141. `cloneProject` of a closed project → an open, active copy. Of a project with its finding →
   `projects.open_finding`. By `mem` (a member only) → `projects.not_permitted`. With an old
   `expectVersions` → `version.changed`. By an agent `owner` invited, holding copies of its
-  assignments → refused (`grant.reserved`), nothing written.
-- C142. A direct clone of P by `tadmin` (not through the operation): record what the kernel and
-  the hooks answer (the parts are created where the order builds the rooms; the module expects it
-  to work for someone who holds `create` on the project's types there, else `rights.denied`).
+  assignments → refused (`grant.reserved`), nothing written. By a manager without `planner` →
+  `projects.not_permitted`. With a subtask at a step's task → `projects.clone_has_subtasks`.
+- C142. A direct clone of P by `tadmin` (not through the operation), in `projects`: the kernel
+  creates every object in `projects`, which needs `create` on each type there (else
+  `rights.denied`), and the hooks move the parts into the copy's project room as the module's
+  account. Record the answer and where each part lies.
+- C143. `cloneProject` of a project with a step carrying a task with a deadline and an escalation
+  (`tasks:Escalation`): with a version of `tasks` that does not mark Escalation `@noClone` →
+  `projects.clone_refused` naming `tasks:Escalation`, nothing written; with one that marks it →
+  the copy, whose step carries the task and the deadline but no escalation. Record the versions.
 - C138. A task attached to a folder F2 has an occurrence of a series by `tadmin` (`series`) →
   `removeFolder` F2 → `projects.task_linked` (`ends` `["occurrences"]`); nothing written. The same
   for a dependency of S7 whose task has an occurrence (`removeStep` S7).

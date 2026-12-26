@@ -575,9 +575,10 @@ pub(crate) fn replace_default(
     Ok(())
 }
 
-/// `settleAccess` for a cloned party (`clonedFrom`), created after its project: it gives its
-/// `who` the membership of its role, as linking `who` does. A party named for a folder is not
-/// copied (folders are not cloned, so it would name the source's folder): it is emptied and
+/// `settleAccess` for a cloned party (`clonedFrom`), created after its project in the rooms of the
+/// clone (`projects`): it moves into its project room, where every party of the project lies, and
+/// gives its `who` the membership of its role, as linking `who` does. A party named for a folder is
+/// not copied (folders are not cloned, so it would name the source's folder): it is emptied and
 /// deleted in the same order.
 pub(crate) fn settle_cloned_party(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<(), String> {
     let Some(v) = get_live(sys, id)? else {
@@ -594,7 +595,13 @@ pub(crate) fn settle_cloned_party(host: &dyn Host, sys: &dyn Host, id: &str) -> 
         sys.order(&Value::Array(ops))?;
         return Ok(());
     }
-    match (who, one_ref(&v, "partyProject")) {
+    let project = one_ref(&v, "partyProject");
+    if let Some(p) = &project
+        && let Some(room) = get_live(sys, p)?.and_then(|p| one_ref(&p, "room"))
+    {
+        super::access::lie_only_in(sys, id, &room)?;
+    }
+    match (who, project) {
         (Some(w), _) => settle_party(host, sys, id, "link", "who", &w),
         (None, Some(p)) => settle_party(host, sys, id, "link", "partyProject", &p),
         _ => Ok(()),

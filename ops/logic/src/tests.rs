@@ -357,6 +357,11 @@ struct State {
     no_read: BTreeSet<String>,
     /// Types the caller's views leave out (it may not read those parts).
     hidden_from_caller: BTreeSet<String>,
+    /// Types nobody may create (as the kernel answers a clone that takes over a type the module's
+    /// account holds no `create` for in `projects`): `rights.denied`.
+    create_denied: BTreeSet<String>,
+    /// Rights (`art@type`) the caller does not hold anywhere, as `may` answers them.
+    caller_lacks: BTreeSet<String>,
     /// Every order as (carrier?, ops); `carrier` is true for both carriers.
     log: Vec<(bool, Value)>,
     /// Every order as (who wrote: `caller`, `system` or `clerk`; how deep in hooks; ops).
@@ -2171,12 +2176,14 @@ fn clone_marks() -> CloneMarks {
 impl Handle<'_> {
     /// As the kernel's `clone`, as far as the module needs it: refused for a source with a type
     /// marked `@notClonable` (`object.no_clone`); the source and its parts, but for parts of such
-    /// types, cloned parent first, each placed in the target room (the whole) or in its whole's
-    /// rooms as they are when the part comes (a part), without the types marked `@noClone` and the
-    /// attributes and references marked so; the links each holds taken over, to the clone of a
-    /// target that is cloned as well (one cloned later comes with that part), else to the target
-    /// itself. Each object then runs its `after` create hooks (`settleAccess` for a project, a step
-    /// and a party) with `clonedFrom`. `types` gives values to the clone of the source.
+    /// types, cloned parent first, every one created in the rooms of the operation (`room`), fixed
+    /// before any hook runs, without the types marked `@noClone` and the attributes and references
+    /// marked so; the links each holds taken over, to the clone of a target that is cloned as well
+    /// (one cloned later comes with that part), else to the target itself. Per object: its
+    /// `before` create hook (`guardState`), the right to create each type (`create_denied`:
+    /// `rights.denied`), the create, then its `after` create hooks (`settleAccess` for a project,
+    /// a step, a party and a dependency) with `clonedFrom`. `types` gives values to the clone of
+    /// the source.
     fn clone_op(&self, op: &Value, created: &mut Map<String, Value>) -> Result<(), String> {
         let marks = clone_marks();
         let source = op["id"].as_str().unwrap().to_string();
@@ -2219,24 +2226,11 @@ impl Handle<'_> {
                 st.next += 1;
                 format!("00000000-0000-4000-8000-{:012x}", st.next)
             };
-            let rooms = if i == 0 {
-                vec![match op["room"].as_str().unwrap() {
-                    "projects" => "room-projects".to_string(),
-                    r => r.to_string(),
-                }]
-            } else {
-                // the whole is the first object of the clone that holds this one as a part
-                let whole = order[..i]
-                    .iter()
-                    .find(|w| {
-                        let wo = self.fake.obj(w);
-                        wo.parts
-                            .iter()
-                            .any(|e| wo.refs.get(e).is_some_and(|v| v.contains(src)))
-                    })
-                    .unwrap();
-                self.fake.obj(&map[whole]).placements()
-            };
+            // as the kernel: the rooms of the operation, for the whole and every part
+            let rooms = vec![match op["room"].as_str().unwrap() {
+                "projects" => "room-projects".to_string(),
+                r => r.to_string(),
+            }];
             let types: Vec<(String, bool)> = o
                 .types
                 .iter()
@@ -2258,6 +2252,23 @@ impl Handle<'_> {
                     }
                 }
                 attrs.insert(t.clone(), a);
+            }
+            let given: Map<String, Value> =
+                attrs.iter().map(|(t, a)| (t.clone(), json!(a))).collect();
+            if let Some((hook, p)) = self.before_hook(
+                &json!({ "op": "create", "ref": "", "types": given }),
+                created,
+            ) {
+                self.run_hook(hook, p)?;
+            }
+            if let Some((t, _)) = types
+                .iter()
+                .find(|(t, _)| self.fake.state.borrow().create_denied.contains(t))
+            {
+                return Err(kernel_error(
+                    "rights.denied",
+                    json!({ "art": "create", "type": t, "op_index": 0 }),
+                ));
             }
             let mut c = Obj {
                 room: rooms[0].clone(),
@@ -2305,7 +2316,7 @@ impl Handle<'_> {
             }
             if self.hooks_on() {
                 let o = self.fake.obj(&id);
-                for t in [PROJECT, STEP, PARTY] {
+                for t in [PROJECT, STEP, PARTY, DEPENDENCY] {
                     if o.has(t) {
                         self.run_hook(
                             "settleAccess",
@@ -2716,6 +2727,9 @@ impl Host for Handle<'_> {
                 return Ok(false);
             }
             return Ok(true);
+        }
+        if self.fake.state.borrow().caller_lacks.contains(art) {
+            return Ok(false);
         }
         // rooms in the module's rooms: the module's account creates them, no person
         if art == "create@base:Room" {
@@ -11788,6 +11802,13 @@ fn clone_project_copies_steps_dependencies_and_parties_with_rooms_and_groups_of_
     assert_eq!(deps.len(), 1);
     assert_ne!(deps[0], d);
     assert_eq!(f.refs(&deps[0], "predecessor"), vec![cs.clone()]);
+    // the kernel created every part in `projects`; each lies in the copy's project room now, and
+    // only there of its own, where the copy's members read it
+    for x in steps.iter().chain(&deps).chain(&f.refs(&c, "parties")) {
+        assert_eq!(f.obj(x).placements(), room, "{x}");
+    }
+    let members = f.find(&c, "members").unwrap();
+    assert_eq!(profiles_at(&f, &members, &room[0]), vec!["projects:member"]);
     // the end state holds: plan, rooms and the manager rule, and the parties
     check(&f, &tx(PROJECT, &c, &["create"])).unwrap();
     for x in &steps {
@@ -11900,4 +11921,52 @@ fn the_fake_reads_the_clone_marks_of_the_types() {
             "{t}.{k}"
         );
     }
+}
+
+#[test]
+fn clone_project_needs_the_right_to_create_a_project() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.state
+        .borrow_mut()
+        .caller_lacks
+        .insert(format!("create@{PROJECT}"));
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert!(e.contains("create@projects:Project"), "{e}");
+}
+
+#[test]
+fn clone_project_refuses_a_step_whose_task_has_subtasks() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    f.put(
+        "sub",
+        obj(TASK, "room-projects", json!({ "title": "Part" })),
+    );
+    f.link("tasks:Task.parent", "sub", &s);
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.clone_has_subtasks");
+    assert_eq!(status(&e), 409);
+    assert!(e.contains(&s), "{e}");
+}
+
+#[test]
+fn a_foreign_type_the_module_may_not_create_refuses_the_copy_by_name() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(&s)
+        .unwrap()
+        .types
+        .push(("tasks:Escalation".into(), false));
+    f.state
+        .borrow_mut()
+        .create_denied
+        .insert("tasks:Escalation".into());
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.clone_refused");
+    assert!(e.contains("tasks:Escalation"), "{e}");
 }

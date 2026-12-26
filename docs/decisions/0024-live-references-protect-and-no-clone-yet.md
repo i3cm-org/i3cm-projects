@@ -42,17 +42,23 @@ over, links of the source's own rooms included, and the create hooks run per obj
    with `projects.task_linked`. Only the finding, the module's own task, is taken off with every
    link.
 3. **Frozen items no longer hinder** removing a step: `projects.has_frozen_items` is no longer given.
-4. **Projects are copied with `cloneProject`, without folders.** The kernel clones the whole
-   before its parts and runs per object its `before` hooks, its `create` and its `after` hooks
-   (with `clonedFrom`), then the checks of the end state. The module's create hooks build what a
-   clone does not take over: the copy's three rooms and groups (on the project), each step's rooms
-   and group `lead` (on the step), each party's membership (on the party). What would point at the
+4. **Projects are copied with `cloneProject`, without folders.** The kernel creates every object of
+   a clone in the rooms of the operation (`projects`), fixed before any hook runs; it clones the
+   whole before its parts and runs per object its `before` hooks, its `create` and its `after`
+   hooks (with `clonedFrom`), then the checks of the end state. The module's create hooks build
+   what a clone does not take over and move each object where one of its type lies: the copy's
+   three rooms and groups, the copy into its project room (on the project); each step, party and
+   dependency into the copy's project room, out of `projects`; each step's rooms and group `lead`
+   (on the step), each party's membership (on the party). What would point at the
    source's rooms or must be built anew is `@noClone`: the room references of project and step,
    the attachments, the deprecated `projectManager` and `projectMembers`, `Project.removal`. The
    state types and `NeedsRepair` are `@noClone`: a copy is active. The operation clones as the
    module's account `system` after checking that the caller manages the project or administers
-   projects: the parts are created in rooms the same order builds, where the caller's rights,
-   fixed when the call starts, do not reach yet. Folders and folder entries stay `@notClonable`;
+   projects and may create a project: creating each type of the clone in `projects` and moving
+   the parts out of it are rights the caller's profiles do not hold. Accepted with it: the clone
+   also takes over values the caller could not read (of tasks at the steps); the caller reads the
+   copy no further than its roles reach. A step whose task has subtasks refuses the copy
+   (`projects.clone_has_subtasks`). Folders and folder entries stay `@notClonable`;
    a cloned party named for a folder is deleted again in its create hook.
 
 ## Consequences
@@ -86,3 +92,14 @@ over, links of the source's own rooms included, and the create hooks run per obj
   kernel names the order of siblings, or the folder's hook settles the parties that name it.
 - Documents, mails and tasks that lie in the source's rooms are not copied (they are not parts).
 - The copy's manager is the source's; the caller who copies does not become it.
+- Subtasks: the kernel would clone the subtasks of a step's task at every level (`parent` is a
+  part end), into `projects`, where the module does not settle them. `cloneProject` refuses such a
+  project for now; copying them needs a hook of `tasks` or of the module for cloned subtasks.
+- Types of other modules at a step are taken over unless their module marks them `@noClone`; one
+  the module's account may not create in `projects` (`tasks:Escalation` before `tasks` marks it
+  `@noClone`) refuses the copy as `projects.clone_refused`. The minimum version of `tasks` is
+  named once it is released.
+- The copies of tasks at steps keep their `concerns`, so a document they concern cannot be deleted
+  while the copy lives, as for the source.
+- Status and progress of the steps are copied as they are; a copy of a finished plan starts
+  finished.

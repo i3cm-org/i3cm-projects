@@ -76,7 +76,10 @@ component imports `i3cm:module` 0.13.0.
   values, steps, dependencies and parties, with rooms, groups and access of its own, built by the
   create hooks of the copy and of each cloned step and party. Not copied: state types,
   `NeedsRepair`, attachments, the finding, folders and the parties named for a folder
-  (folders stay `@notClonable`).
+  (folders stay `@notClonable`). The kernel creates every object of a clone in `projects`; the
+  hooks move each part into the copy's project room. Refused while a step's task has subtasks
+  (`projects.clone_has_subtasks`) and, naming the type, for a type of another module the module
+  may not create (`projects.clone_refused`).
 
 ### Changes in 0.6.1
 

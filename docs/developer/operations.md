@@ -595,24 +595,40 @@ the progress follows from the steps.
 ## `cloneProject`
 
 Copies a project; work goes on in the copy, also for an archived or closed project. The caller is
-the project's manager or an administrator of projects (`projects.not_permitted` otherwise, before
-anything is written); `expectVersions` is compared with the project, which the copy does not
+the project's manager or an administrator of projects who may also create a project in `projects`
+(the profile `planner` or `admin`: copying creates a project); `projects.not_permitted` otherwise,
+before anything is written. `expectVersions` is compared with the project, which the copy does not
 write (`version.changed`). Refused with `projects.not_converted` for a project an earlier build
-left in its old form and with `projects.open_finding` while it carries its finding.
+left in its old form, with `projects.open_finding` while it carries its finding, and with
+`projects.clone_has_subtasks` (409, `params.id` the step) while the task of a step has subtasks:
+the clone would take them along at every level.
 
 The module's account `system` clones the project with the kernel's `clone` in `projects`, in one
-order: the parts of the copy are created in the copy's rooms, which its hooks build in the same
-order, and the rights of a call are fixed when it starts. The kernel creates the copy first and
-then its parts, parent first, each with its create hooks (`clonedFrom`):
+order. The kernel creates every object of the clone in the rooms of the operation, `projects`,
+fixed before any hook runs, which needs `create` on each of its types there; the copy first, then
+its parts, parent first, each with its create hooks (`clonedFrom`). The hooks build the copy's
+rooms and move each part into the copy's project room, where a part of its type lies, ending its
+placement in `projects`. The caller's profiles hold neither the creates nor the placements for
+steps and parties, so the operation acts as `system`. Accepted with it: the clone also takes over
+values the caller could not read (of tasks at the steps, say); the caller reads the copy no further
+than its roles in the copy reach, no more than it read before.
 
 - the copy: its values (`name` replaced when given), three new rooms (project room, read room,
   "General") and its groups `manager`, `members` and `participants`, as for a new project; no
   state type (`OnHold`, `Cancelled`, `Archived`), no `NeedsRepair`, no attachments, not frozen;
-- each step: its values (dates, status, progress, lead), a step room and a read room below the
-  copy's rooms, its group `lead` with the lead;
-- each dependency, between the copies of its two steps;
-- each party: the same account or group in the same role, with the membership of the role's
-  group; the copy's manager is the project's manager, not necessarily the caller.
+- each step: its values (dates, status, progress, lead), in the copy's project room (and its step
+  room through the rule `stepInRoom`), a step room and a read room below the copy's rooms, its
+  group `lead` with the lead;
+- each dependency, between the copies of its two steps, in the copy's project room;
+- each party: the same account or group in the same role, in the copy's project room, with the
+  membership of the role's group; the copy's manager is the project's manager, not necessarily the
+  caller.
+
+A type of another module at the project or a step is taken over unless its module marks it
+`@noClone`; one the module's account may not create in `projects` refuses the copy with
+`projects.clone_refused` (409, `params.type`), translated from the kernel's `rights.denied`, and
+nothing is written. A task with a deadline and an escalation at a step needs a version of `tasks`
+that marks `tasks:Escalation` `@noClone`.
 
 Not copied: folders and their entries, the parties named for a folder (folders are
 `@notClonable`), attachments of the project and its steps, the finding, and what lies in the

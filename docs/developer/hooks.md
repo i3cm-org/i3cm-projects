@@ -31,7 +31,7 @@ through the file system.
 | `projects:Archived` attached to or detached from a project | after | `settleAccess` | built |
 | `projects:OnHold` or `projects:Cancelled` attached to a project | after | `settleAccess` (links who attached it) | built (0.6.0) |
 | `projects:Step` linked to or unlinked from `stepLead` or a project (`stepProject`) | after | `settleAccess` | built |
-| `projects:Step` or `projects:Party` created as a clone (`clonedFrom`; other creates pass) | after | `settleAccess` (a step's rooms and group `lead`; a party's membership, a party named for a folder deleted) | built (0.7.0) |
+| `projects:Step`, `projects:Party` or `projects:Dependency` created as a clone (`clonedFrom`; other creates pass) | after | `settleAccess` (moves it from `projects` into the copy's project room; a step's rooms and group `lead`; a party's membership, a party named for a folder deleted) | built (0.7.0) |
 | `projects:Project` or `projects:Step` deleted | before | `guardDelete` | built |
 | the module is activated in a tenant | lifecycle | `setupRoles` | built |
 | the module is upgraded | lifecycle | `upgradeAccess` (puts the module's roles into the catalog first, then queues every project that is not closed with `NeedsRepair`) | built |
@@ -498,16 +498,19 @@ most 500 groups of the caller (`projects.too_many_groups` beyond that).
 
 ### Deletes and the upgrade
 
-**Copies (`clone`, 0.7.0).** The kernel clones the whole before its parts and runs, per object of
-the clone, its `before` hooks, its `create` and its `after` hooks, with the flat parameter
-`clonedFrom`; links and content taken over run no link hooks. So `settleAccess` on the create of a
-project builds the copy's three rooms and its groups as for a new project, but gives the one who
-copies no default manager party (the cloned parties come next). On the create of a cloned step it
-builds the step's rooms and group `lead` with its lead, as for a step linked to its first
-project; on the create of a cloned party it gives `who` the membership of its role, as linking
-`who` does. A party named for a folder is emptied and deleted: folders are not cloned, so it would
-name the source's folder. A cloned dependency needs no hook of its own: its link to the
-predecessor's copy comes with that step, and `checkPlan` judges it on the end state.
+**Copies (`clone`, 0.7.0).** The kernel creates every object of a clone in the rooms of the
+operation (`projects` for `cloneProject`), fixed before any hook runs; it clones the whole before
+its parts and runs, per object, its `before` hooks, its `create` and its `after` hooks, with the
+flat parameter `clonedFrom`; links and content taken over run no link hooks. So `settleAccess` on
+the create of a project builds the copy's three rooms and its groups as for a new project and
+moves it into its project room, but gives the one who copies no default manager party (the cloned
+parties come next). A cloned step, party or dependency moves into the copy's project room (a
+dependency into the project room of its successor, the step it is a part of) and ends its
+placement in `projects`: the copy already exists when a part's hook runs. A step then gets its
+rooms and group `lead` with its lead, as for a step linked to its first project; a party gives
+`who` the membership of its role, as linking `who` does. A party named for a folder is emptied and
+deleted: folders are not cloned, so it would name the source's folder. The link of a dependency to
+the predecessor's copy comes with that step, and `checkPlan` judges it on the end state.
 
 **`guardDelete`** (phase `before`) refuses deleting a project, for everyone, an administrator of
 projects and the module's own account included, with `projects.not_deletable` (409): projects are
