@@ -275,6 +275,13 @@ fn is_not_found(e: &str) -> bool {
     e.contains("\"object.not_found\"")
 }
 
+/// Whether a view of `get` is of an object the open order deleted: the kernel answers such an
+/// object (one that existed before the order) as it was, marked `"deleted": true`, where it once
+/// answered `object.not_found`. Both mean "gone" to the module.
+fn is_deleted(view: &Value) -> bool {
+    view["deleted"] == true
+}
+
 /// Run an operation or hook by name.
 pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, String> {
     match op {
@@ -713,6 +720,7 @@ fn check_dependency(
 /// same-project rule). A step that no longer exists passes.
 fn check_step(sys: &dyn Host, id: &str) -> Result<(), String> {
     let step = match sys.get(id) {
+        Ok(v) if is_deleted(&v) => return Ok(()),
         Ok(v) => v,
         Err(e) if is_not_found(&e) => return Ok(()),
         Err(e) => return Err(e),
@@ -1284,9 +1292,10 @@ fn hook_id(params: &Value) -> Result<&str, String> {
         .ok_or_else(|| bad_params("id", "hooks are called by the kernel with the object's ID"))
 }
 
-/// The object's view, or `None` if it is gone by the end of the order.
+/// The object's view, or `None` if it is gone: not found, or deleted by the open order.
 fn get_live(sys: &dyn Host, id: &str) -> Result<Option<Value>, String> {
     match sys.get(id) {
+        Ok(v) if is_deleted(&v) => Ok(None),
         Ok(v) => Ok(Some(v)),
         Err(e) if is_not_found(&e) => Ok(None),
         Err(e) => Err(e),

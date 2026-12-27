@@ -67,22 +67,23 @@ over, links of the source's own rooms included, and the create hooks run per obj
   the items deleted; otherwise it is set to cancelled.
 - What a closed project points to can be deleted again (frozen references do not count); only roles
   a party has stay, through `guardRole` (`projects.role_in_use`).
-- An account or group that a live project names (a party's `who`, `stepLead`, `heldBy`,
-  `cancelledBy`, `archivedBy`, the deprecated `projectManager` and `projectMembers`) cannot be
-  deleted while the project names it: those references are module data, not records of rights.
+- An account or group that a live project names (a party's `who`, `stepLead`, the deprecated
+  `projectManager` and `projectMembers`) cannot be deleted while the project names it: those
+  references are module data, not records of rights. The records `heldBy`, `cancelledBy` and
+  `archivedBy` are `@weak` from kernel 0.13.0-beta.3 on (see the open points).
 - The module relies on two answers of the kernel: a delete runs the `delete` hooks of every type
   the object carries, and of their supertypes, whichever type gave the right (so `guardDelete`
   refuses a project deleted through the right on a state type); and `ends` and `get` list no
-  deleted objects, though their links stay.
+  deleted objects, though their links stay (from kernel 0.13.0-beta.2 on, `get` answers an object
+  the order deleted as `"deleted": true`, which the module takes as gone).
 - A copy is one order: a large project is a long one, within the kernel's limits of a clone
   (10 000 parts and links).
 
 ## Open points
 
-- An account at `heldBy`, `cancelledBy` or `archivedBy` of a project that is not closed cannot be
-  deleted, and the module offers no way to let go of it; deactivate it instead. The kernel is
-  expected to bring references that do not protect their target, for such records, in a later
-  version; these three then become such references.
+- Settled with kernel 0.13.0-beta.3: `heldBy`, `cancelledBy` and `archivedBy` are `@weak`
+  (kernel feature `weak-references`). Deleting the account ends the link; the state type stays.
+  (Before, such an account could not be deleted while the project was not closed.)
 - An item attached to a live project or step (`attachments`) cannot be deleted by its owner until
   the project's manager takes it off.
 - Folders are not copied. Copying them needs a create hook on a cloned folder (its room below
@@ -97,8 +98,9 @@ over, links of the source's own rooms included, and the create hooks run per obj
   original. With an older `tasks` (0.8.0-alpha.3 in the kernel 0.13.0-beta.1 image) the clone
   takes the task over; `cloneProject` finds it on the copy and refuses as `projects.clone_refused`
   (`tasks:Task`). A deadline needs `tasks:Deadline` marked as well; with only `tasks:Task` marked
-  (0.8.0-alpha.5) the kernel refuses the deadline without its task (`type.precondition`), answered
-  as `projects.clone_refused` (`tasks:Deadline`).
+  (0.8.0-alpha.5) the kernel 0.13.0-beta.1 refuses the deadline without its task
+  (`type.precondition`), answered as `projects.clone_refused` (`tasks:Deadline`); from kernel
+  0.13.0-beta.3 on the clone leaves the deadline out with its task (`omitted.prerequisite`).
 - The manager rule of `checkPlan` leaves out a project the module's own account created in the
   same order (a copy; attaching `projects:Project` to an object the module created stays checked):
   the operation checked the caller, and the other accounts in `by` wrote parts of it in their

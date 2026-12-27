@@ -644,9 +644,9 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   that `owner` invited (no copy of the manager's profile, which comes from a group) → refused
   (`object.not_found` or `projects.not_permitted`). With a further archived project P10 the
   `padmin` agent calls `removeStep` on a step and `removeFolder` on an empty folder of a project
-  that is not archived → both `grant.reserved` (`reason: delegated`; for `removeStep` the kernel
-  0.13.0-beta.1 answers `rights.denied` with `reason: delegated`, `type: base:Group`, and either
-  form passes until the kernel settles on one): the step's group `lead`,
+  that is not archived → both `grant.reserved` (`reason: delegated`; for `removeStep`
+  `type: base:Group`; up to kernel 0.13.0-beta.2 that one came as `rights.denied` with the same
+  `reason`): the step's group `lead`,
   its memberships and the assignments at its rooms would end, and every folder room holds an
   assignment of the project's group `manager`. The step stays; record what the earlier sections
   of `removeStep` left behind (its dependencies gone, its content moved to "General"),
@@ -726,10 +726,13 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   → works; the finding of P3 with `tasks:Open` → `settleFinding` `removed: true`. With `tasks`
   0.7 the same works (no marker).
 
-### Live references and cloning (0.7.0, kernel 0.13.0-beta.1)
+### Live references and cloning (0.7.0, kernel 0.13.0-beta.3)
 
-Setup: the 0.7.0 package on a kernel with `object.referenced`, `blockers` and `clone` (0.13.0-beta.1,
-or a build of the kernel's main branch from after both came); P as above with steps S1 to S7 and a
+Setup: the 0.7.0 package on a kernel with `object.referenced`, `blockers`, `clone` and
+`weak-references` (0.13.0-beta.3 or later, bundling `tasks` 0.8.0-alpha.8 and `dms`
+0.7.0-alpha.22, whose `concerns` and a task's assignees are weak: C127, C130 and C132 then expect
+the step removed and those links ended instead of `projects.referenced`; run them with an item of a
+module whose reference protects, where one is installed, or record the new answer); P as above with steps S1 to S7 and a
 folder F; `owner` the manager, `tadmin` the tenant administrator.
 
 - C127. A live document D1 concerns S1 (its `concerns`). `removeStep` S1 → 409
@@ -763,8 +766,9 @@ folder F; `owner` the manager, `tadmin` the tenant administrator.
   `Archived`) puts P on hold and deletes P with a plain delete → `projects.not_deletable`; the same
   for `tadmin` and for a project with `NeedsRepair` (the kernel runs the delete hooks of every type
   the object carries, whichever type gave the right).
-- C137. Install: the 0.7.0 package on a kernel 0.13.0-alpha.4 → refused with
-  `module.kernel_too_old` (`minKernel` 0.13.0-beta.1); on 0.13.0-beta.1 → installs, `GET /v1/version` lists `blockers` and `clone`.
+- C137. Install: the 0.7.0 package on a kernel 0.13.0-beta.2 → refused with
+  `module.kernel_too_old` (`minKernel` 0.13.0-beta.3); on 0.13.0-beta.3 → installs, `GET
+  /v1/version` lists `blockers`, `clone` and `weak-references`.
 - C139. `cloneProject` of P (archived, with steps S1 to S3, a dependency S1 → S2, a manager, a
   member and a contributor party, a folder F with a party for F, an attachment) by `owner`, with
   `name` "P copy" → `project` Q, `room`: Q is active (no state type), lies in its own project room
@@ -798,8 +802,24 @@ folder F; `owner` the manager, `tadmin` the tenant administrator.
   unchanged; with an older `tasks` (0.8.0-alpha.3) → `projects.clone_refused` naming
   `tasks:Task`, nothing written. With a `tasks` that marks `tasks:Task` but not `tasks:Deadline`
   `@noClone` (0.8.0-alpha.5) → `projects.clone_refused` naming `tasks:Deadline` (the kernel's
-  `type.precondition`); copies of steps with a deadline need a `tasks` that marks Deadline too.
-  Record the versions.
+  `type.precondition`) on kernels before 0.13.0-beta.3; from 0.13.0-beta.3 on → the copy without
+  the deadline (the clone's `omitted.prerequisite` names `tasks:Deadline`). Record the versions.
+- C144. Weak records (kernel 0.13.0-beta.3): an account `acc` that `owner` lets hold P (through a
+  profile with `create` on `OnHold`, or as P's manager) puts P on hold → `heldBy` = `acc`.
+  `tadmin` deletes `acc` → works, no `object.referenced`; P still carries `OnHold`, `heldBy` is
+  empty, and P's history shows a version of kind `reference` by `tadmin`'s order. `resumeProject`
+  on P then works. The same for `archivedBy` (P archived by `acc`, then `reopenProject`) and
+  `cancelledBy`. An account named at a live party's `who` or as a step's lead is still refused
+  (`object.referenced`, as C133).
+- C145. Deleted in the same order: `removeFolder` of a folder with parties, and `removeStep` of a
+  step with dependencies → work as in C131 and C127 (the hooks that run after the deletes read the
+  deleted parties, entries and dependencies as `"deleted": true` and pass them over); the kernel log
+  shows no `object.not_found` from the module.
+- C146. Moving with the right on one original type: a document that a task was attached to later
+  (`tasks:Task` and a deadline on a `dms:Document`) is filed into a step with `fileItem` → placed;
+  a step that carries a task moves to another project with `moveStep` → placed, its rule
+  placement in its step room follows. An agent `padmin` invited calls `removeStep` → `grant.reserved`
+  (`reason: delegated`), not `rights.denied` (as C116).
 - C138. A task attached to a folder F2 has an occurrence of a series by `tadmin` (`series`) →
   `removeFolder` F2 → `projects.task_linked` (`ends` `["occurrences"]`); nothing written. The same
   for a dependency of S7 whose task has an occurrence (`removeStep` S7).

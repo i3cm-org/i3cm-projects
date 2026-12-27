@@ -22,7 +22,9 @@ points to: references held by frozen objects do not count. Only a role a party h
 end of a closed project (`object.frozen`) ([operations.md](operations.md#closeproject)). A live
 project does keep its targets: a delete keeps the object's links, and a reference from a live
 object protects its target (`object.referenced`), so an account a live party names, a step lead
-or the account at `heldBy` is not deleted while the project names it.
+is not deleted while the project names it. The records of who attached a state type (`heldBy`,
+`cancelledBy`, `archivedBy`) are `@weak` (kernel feature `weak-references`): they protect no
+target, and deleting the account ends the link.
 
 Cloning (`clone`, kernel 0.13.0-beta.1 on; [cloneProject](operations.md#cloneproject)): a project
 is copied with its steps, dependencies and parties, and the module's create hooks build the copy's

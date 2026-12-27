@@ -51,15 +51,17 @@ step also with its lead; mails and other frozen items
 can be attached as well.
 
 Version 0.6.1 for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later), released;
-0.7.0 is in development for kernel 0.13.0-beta.1 (live references protect their target, cloning);
+0.7.0 is in development for kernel 0.13.0-beta.3 (live references protect their target, weak records, cloning);
 [docs/](docs/README.md) says per feature what is built. The last release for the kernel 0.11 line, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).
 
 ### Changes in 0.7.0 (in development)
 
-Built against kernel 0.13.0-beta.1; the package needs kernel 0.13.0-beta.1 or later, which lists
-the features `blockers` and `clone`, and the component imports `i3cm:module` 0.13.0.
+Built against kernel 0.13.0-beta.3; the package needs kernel 0.13.0-beta.3 or later, which lists
+the features `blockers`, `clone` and `weak-references`, and the component imports `i3cm:module`
+0.13.0. CI checks the catalog with `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22, the versions
+that kernel bundles.
 
 - From that kernel on a delete keeps the links of what it deletes, and a live reference protects
   its target (`object.referenced` at the end of the order). `removeStep` asks the kernel's
@@ -83,6 +85,23 @@ the features `blockers` and `clone`, and the component imports `i3cm:module` 0.1
   create; refused also while a task at a part has subtasks from an earlier `tasks`
   (`projects.clone_has_subtasks`). A direct clone is refused for anyone who may not appoint in the
   copy; copies go through `cloneProject`.
+- The records of who put a project on hold, cancelled or archived it (`heldBy`, `cancelledBy`,
+  `archivedBy`) are weak references: they no longer keep the account from being deleted. Deleting
+  the account ends the link, and the state type stays without it. A party's `who` and a step's
+  lead still protect their target.
+- Module code reads an object its order deleted as the kernel now answers it (`"deleted": true`);
+  the module treats that as gone, as it treats `object.not_found`.
+- An invited agent's order that would end a group (as `removeStep` does with the step's group
+  `lead`) is refused with `grant.reserved` (`reason: delegated`), as every other write of access.
+- Moving and placing now need the right on one type the object was created with. The module's
+  accounts hold `place` on documents, tasks and steps, the types such objects are created with, so
+  filing an item and moving a step work as before; an item that carries a task or deadline as well
+  no longer needs a right on those.
+- With `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22, which mark `concerns` and a task's
+  assignees weak, documents and tasks that concern a step or folder, or a task assigned to one of
+  its groups, no longer keep `removeStep` or `removeFolder` from deleting it: the kernel ends
+  those links. A clone that leaves a task out also leaves out its deadline, so a step with a
+  deadline is copied without it, with any `tasks` that marks `tasks:Task` `@noClone`.
 
 ### Changes in 0.6.1
 

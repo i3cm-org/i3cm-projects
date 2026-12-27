@@ -142,14 +142,14 @@ project names (the items attached to it, accounts, a role used only at a folder 
 deleted: references held by frozen objects do not protect their targets; the closed project then
 names a deleted target. A project that is not closed does protect what it names: from that kernel
 on a delete keeps the links, and the kernel refuses to delete an account, group, room or item that
-a live project, step, party or state type points to (`409 object.referenced`, naming the
+a live project, step or party points to (`409 object.referenced`, naming the
 `blockers`). End the party, name another step lead, or have the project's manager take the
 attachment off first. Two consequences to plan for:
 
 - An account that put a project on hold, cancelled or archived it (`heldBy`, `cancelledBy`,
-  `archivedBy`) cannot be deleted while that project is not closed, and the module offers no way
-  to let go of it: deactivate such an account instead of deleting it. The kernel is expected to
-  bring references for such records that do not protect their target in a later version.
+  `archivedBy`) can be deleted: these records are weak references, the link ends and the state
+  type stays without it. Up to the 0.7.0 builds for kernel 0.13.0-beta.1 such an account could
+  not be deleted while the project was not closed.
 - An item attached to a live project or step (`attachments`), a document or a mail, cannot be
   deleted by its owner until the project's manager takes it off the project or step.
  The kernel keeps agents a person invited from changing

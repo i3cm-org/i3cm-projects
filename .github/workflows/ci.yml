@@ -21,14 +21,14 @@ jobs:
       rust-toolchain: stable
       # typecat checks the module against the kernel with the packages of tasks and dms below
       typecat: true
-      # the kernel release the module needs: `object.referenced`, `blockers` and `clone` (typecat
-      # knows `@noClone` and `@notClonable` from there)
-      kernel-ref: v0.13.0-beta.1
+      # the kernel release the module needs: `object.referenced`, `blockers`, `clone` and weak
+      # references (typecat knows `@noClone`, `@notClonable` and `@weak` from there)
+      kernel-ref: v0.13.0-beta.3
       # packages of the required modules tasks and dms (URL and SHA-256): typecat and pack.mjs build
       # the catalog with them, so a release can be packed
       module-deps: |
-        https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.12/tasks-0.7.0-alpha.12.tar.gz 13ecee39ef65af54cb162920aa27c830902b2b76b23bb27759487865b5c7a427
-        https://github.com/i3cm-org/i3cm-dms/releases/download/v0.6.0-alpha.5/dms-0.6.0-alpha.5.tar.gz 3f3d5cebfa909e3696f1ab019a64c3cfc3c73f39f49c1460043ff5d454463f18
+        https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.8.0-alpha.8/tasks-0.8.0-alpha.8.tar.gz d5598628ad58e10b51dc27e5a1c8d70c43b0b048aa74ba5a13368836e771dd70
+        https://github.com/i3cm-org/i3cm-dms/releases/download/v0.7.0-alpha.22/dms-0.7.0-alpha.22.tar.gz 58a621f1e24d6d7c5519070f5a5a14024eeda3f5e3945faade5074941d42d0d8
       # the tests of the browser code run on Node against the frame of the checked-out base
       lint-command: I3CM_BASE="$PWD/.i3cm-kernel" node --import ./ui-tests/setup.mjs --test ui-tests/*.test.mjs
       # the component crate only builds for wasm32-wasip2; the logic crate holds the tests

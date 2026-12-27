@@ -1,4 +1,4 @@
-import { ns, indexed, unique, partOf, noFreeze, noClone, notClonable, requires, Ref, Text, LocalDate, DateTime, Int, Enum, AnyObject } from "@i3cm/lib";
+import { ns, indexed, unique, partOf, noFreeze, noClone, notClonable, requires, weak, Ref, Text, LocalDate, DateTime, Int, Enum, AnyObject } from "@i3cm/lib";
 import { Carrier, Room } from "@i3cm/base";
 
 /**
@@ -125,8 +125,11 @@ export class Dependency {
 @requires(Project)
 export class OnHold {
   heldSince!: DateTime;
-  /** Who put the project on hold; set by the module's operations. */
-  heldBy?: Ref<Carrier, "heldProjects">;
+  /**
+   * Who put the project on hold; set by the module's operations. `@weak`: a record, so deleting
+   * the account ends the link instead of being refused.
+   */
+  @weak heldBy?: Ref<Carrier, "heldProjects">;
   holdReason?: Text<"MD">;
 }
 
@@ -140,8 +143,8 @@ export class OnHold {
 @requires(Project)
 export class Cancelled {
   cancelledAt!: DateTime;
-  /** Who cancelled the project; set by the module's operations. */
-  cancelledBy?: Ref<Carrier, "cancelledProjects">;
+  /** Who cancelled the project; set by the module's operations. `@weak`, as `heldBy`. */
+  @weak cancelledBy?: Ref<Carrier, "cancelledProjects">;
   cancelReason?: Text<"MD">;
 }
 
@@ -155,8 +158,8 @@ export class Cancelled {
 @requires(Project)
 export class Archived {
   archivedAt!: DateTime;
-  /** Who archived the project; set by the module's operations. */
-  archivedBy?: Ref<Carrier, "archivedProjects">;
+  /** Who archived the project; set by the module's operations. `@weak`, as `heldBy`. */
+  @weak archivedBy?: Ref<Carrier, "archivedProjects">;
   archiveReason?: Text<"MD">;
 }
 

@@ -32,6 +32,13 @@ thread_local! {
     static PENDING: RefCell<Vec<(String, String, String, String)>> = const { RefCell::new(Vec::new()) };
     /// What the open order deleted: `blockers` answers for these without a read right.
     static DELETED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+    /// What the open order created: deleted again in the same order, it stays not found.
+    static MADE: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+    /// As the kernel for a module naming `minKernel` 0.13.0-beta.2 or later: an object that
+    /// existed before the open order and that the order deleted is still read by module code, as
+    /// it was (here: just before its delete) with the rooms it lay in, marked `"deleted": true`,
+    /// and `ends` lists its links to live objects.
+    static GONE: RefCell<BTreeMap<String, (Obj, Vec<String>)>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 /// References the kernel keeps for itself: the room tree and the records of rights, which never
@@ -93,6 +100,8 @@ impl Level {
         });
         end.then(|| {
             DELETED.with(|d| d.borrow_mut().clear());
+            MADE.with(|m| m.borrow_mut().clear());
+            GONE.with(|g| g.borrow_mut().clear());
             PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()))
         })
     }
@@ -867,6 +876,9 @@ impl Fake {
     }
 
     fn put(&self, id: &str, o: Obj) {
+        if LEVEL.with(|l| *l.borrow() > 0) {
+            MADE.with(|m| m.borrow_mut().insert(id.to_string()));
+        }
         self.state.borrow_mut().objects.insert(id.into(), o);
     }
 
@@ -1278,6 +1290,14 @@ impl Fake {
             }
         }
         let mut s = self.state.borrow_mut();
+        if !MADE.with(|m| m.borrow().contains(id)) {
+            let rooms = if o.is_room() {
+                vec![o.room.clone()]
+            } else {
+                s.all_rooms(id, 4)
+            };
+            GONE.with(|g| g.borrow_mut().insert(id.to_string(), (o.clone(), rooms)));
+        }
         s.objects.remove(id);
         s.cascade += 1;
         // the deleted holder no longer keeps anything; its live holders do, at their data ends
@@ -2393,12 +2413,29 @@ impl Host for Handle<'_> {
         if s.broken_reads.contains(id) {
             return Err(kernel_error("store.unavailable", json!({ "id": id })));
         }
-        let o = s.objects.get(id).ok_or_else(|| not_found(id))?;
-        let rooms = if o.is_room() {
-            vec![o.room.clone()]
-        } else {
-            s.all_rooms(id, 4)
+        // an object the open order deleted: as it was, marked, with its links to live objects
+        let gone = match s.objects.get(id) {
+            Some(_) => None,
+            None => GONE.with(|g| g.borrow().get(id).cloned()),
         };
+        let (o, rooms) = match (&gone, s.objects.get(id)) {
+            (Some((o, rooms)), _) => (o, rooms.clone()),
+            (None, Some(o)) if o.is_room() => (o, vec![o.room.clone()]),
+            (None, Some(o)) => (o, s.all_rooms(id, 4)),
+            (None, None) => return Err(not_found(id)),
+        };
+        let live = |t: &String| gone.is_none() || s.objects.contains_key(t);
+        let refs: BTreeMap<String, Vec<String>> = o
+            .refs
+            .iter()
+            .map(|(e, t)| {
+                (
+                    e.clone(),
+                    t.iter().filter(|x| live(x)).cloned().collect::<Vec<_>>(),
+                )
+            })
+            .filter(|(_, t)| gone.is_none() || !t.is_empty())
+            .collect();
         let shown = |t: &str| self.carrier || !s.hidden_from_caller.contains(t);
         let placements: Vec<Value> = if o.is_room() {
             vec![json!({ "room": o.room, "origin": "own" })]
@@ -2418,7 +2455,7 @@ impl Host for Handle<'_> {
                 )
                 .collect()
         };
-        Ok(json!({
+        let mut view = json!({
             "id": id,
             "room": rooms.first(),
             "rooms": rooms,
@@ -2426,12 +2463,16 @@ impl Host for Handle<'_> {
             "types": o.types.iter().filter(|(t, _)| shown(t)).map(|(t, i)| json!({ "type": t, "implied": i })).collect::<Vec<_>>(),
             "parts": o.attrs.iter().map(|(t, a)| json!({ "type": t, "attributes": a })).collect::<Vec<_>>(),
             // as the kernel: at most 100 targets per end, the ends with more named apart
-            "references": o.refs.iter().map(|(e, t)| (e.clone(), json!(t.iter().take(100).collect::<Vec<_>>()))).collect::<Map<String, Value>>(),
-            "referencesTruncated": o.refs.iter().filter(|(_, t)| t.len() > 100).map(|(e, _)| e.clone()).collect::<Vec<_>>(),
+            "references": refs.iter().map(|(e, t)| (e.clone(), json!(t.iter().take(100).collect::<Vec<_>>()))).collect::<Map<String, Value>>(),
+            "referencesTruncated": refs.iter().filter(|(_, t)| t.len() > 100).map(|(e, _)| e.clone()).collect::<Vec<_>>(),
             "frozen": o.frozen,
             "_version": o.version,
             "created_by": s.created_by.get(id),
-        }))
+        });
+        if gone.is_some() {
+            view["deleted"] = json!(true);
+        }
+        Ok(view)
     }
 
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
@@ -2439,6 +2480,28 @@ impl Host for Handle<'_> {
         let s = self.fake.state.borrow();
         if self.carrier && s.park.contains(id) {
             return Err(not_found(id));
+        }
+        // an object the open order deleted lists its links to live objects
+        let gone = match s.objects.get(id) {
+            Some(_) => None,
+            None => GONE.with(|g| g.borrow().get(id).map(|(o, _)| o.clone())),
+        };
+        if let Some(o) = &gone {
+            if !carries_end(o, end) {
+                return Err(kernel_error("reference.unknown_end", json!({ "end": end })));
+            }
+            return Ok(o
+                .refs
+                .get(end)
+                .map(|v| {
+                    v.iter()
+                        .filter(|x| s.objects.contains_key(*x))
+                        .skip(offset as usize)
+                        .take(limit as usize)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default());
         }
         let o = s.objects.get(id).ok_or_else(|| not_found(id))?;
         // as the kernel: an end the object's types lack is an error, not an empty list
@@ -4437,6 +4500,40 @@ fn check_plan_reads_as_carrier_and_ignores_deleted_steps() {
     f.set("s1", STEP, "finish", json!("2026-11-01"));
     check(&f, &deleted).unwrap();
     assert!(f.orders().is_empty(), "the check writes nothing");
+}
+
+/// From kernel 0.13.0-beta.2 on (for a module naming such a `minKernel`), module code reads an
+/// object its order deleted as it was, marked `"deleted": true`, and `ends` lists its links; the
+/// module takes that as gone, as it takes `object.not_found`. An object the order created and
+/// deleted again, and any deleted object once the order is over, stays not found.
+#[test]
+fn an_object_the_order_deleted_reads_as_gone() {
+    let f = Fake::new();
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "planned"),
+        ("s2", "2026-12-06", "2026-12-09", "planned"),
+    ]);
+    let level = Level::enter();
+    let h = f.caller();
+    f.delete("s1");
+    let view = h.get("s1").unwrap();
+    assert_eq!(view["deleted"], json!(true));
+    assert_eq!(view["references"]["stepProject"], json!(["p"]));
+    assert!(get_live(&h, "s1").unwrap().is_none());
+    assert_eq!(
+        h.ends("s1", "stepProject", 0, 10).unwrap(),
+        vec!["p".to_string()]
+    );
+    check_step(&h, "s1").unwrap();
+    // the live step reads as before
+    assert!(get_live(&h, "s2").unwrap().is_some());
+    // made and deleted in the same order: not found
+    f.put("new", obj(STEP, "room-p", json!({ "name": "new" })));
+    f.delete("new");
+    assert!(is_not_found(&h.get("new").unwrap_err()));
+    drop(level);
+    assert!(is_not_found(&h.get("s1").unwrap_err()));
+    assert!(get_live(&h, "s1").unwrap().is_none());
 }
 
 #[test]

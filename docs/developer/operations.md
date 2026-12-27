@@ -137,15 +137,19 @@ the step or folder, a clone's `clonedFrom`, anything of another module) is refus
 `projects.referenced`, naming the blockers. It unlinks nothing of other modules: those links are
 data of their holders, and some of them are required. The memberships, assignments and the
 default party the hooks delete are pointed at by nothing of the module; there the kernel's own
-refusal stands. The kernel lists no deleted objects at a reference end or in `get`, so the module
-reads no deleted dependency, party or folder back, though their links stay.
+refusal stands. The kernel lists no deleted objects at a reference end, so the module reads no
+deleted dependency, party or folder back, though their links stay. In the order that deleted an
+object, `get` answers it as it was, marked `"deleted": true` (kernel 0.13.0-beta.2 on, for a
+module that names such a `minKernel`); the module takes that as gone, as it takes
+`object.not_found`. Weak references (`@weak`) do not protect: the kernel ends them with their
+target and `blockers` does not list them. The module's own are `heldBy`, `cancelledBy` and
+`archivedBy`; from `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 on, an item's `concerns` and a
+task's assignees are weak as well, so they no longer keep a step or folder from being removed.
 
-Two consequences for people. An account named at `heldBy`, `cancelledBy` or `archivedBy` of a
-project that is not closed cannot be deleted, and the module offers no way to let go of it:
-deactivate the account instead (the kernel is expected to bring references for such records that
-do not protect their target in a later version). An item attached to a live project or step
-(`attachments`) cannot be deleted by its owner until the project's manager takes it off the project
-or step (unlinks it at `attachments`).
+One consequence for people. An item attached to a live project or step (`attachments`) cannot be
+deleted by its owner until the project's manager takes it off the project or step (unlinks it at
+`attachments`). An account named at `heldBy`, `cancelledBy` or `archivedBy` can be deleted: the
+link ends, and the state type stays without it.
 
 **Agents.** No operation asks whether the caller is a person
 ([decision 0023](../decisions/0023-profile-rights-instead-of-human-only-operations.md)): each asks
@@ -157,9 +161,10 @@ profile comes from a group and is never copied. Module code acting for an invite
 and ends no assignment, group, membership or token and moves no room: the kernel refuses with
 `grant.reserved` (404, `params.reason` `delegated`, `params.type` the kind it would have written:
 `base:Assignment`, `base:Group`, `base:GroupMembership`, `token` or `base:Room`), and that call's
-order goes back. Deleting a group (as `removeStep` does with the step's group `lead`) the kernel
-0.13.0-beta.1 refuses as `rights.denied` with the same `params.reason` `delegated` and
-`params.type` `base:Group` instead; both forms mean the same until the kernel settles on one. That is known behaviour, not a check of the module: whatever rights were copied
+order goes back. From kernel 0.13.0-beta.3 on this holds for deleting a group as well (as
+`removeStep` does with the step's group `lead`), also on the caller's handle and from
+`blockers`; the kernel 0.13.0-beta.1 answered that as `rights.denied` with the same
+`params.reason` `delegated`. That is known behaviour, not a check of the module: whatever rights were copied
 to it, such an agent does not archive or reopen a project (the block is an assignment, and the
 project room moves), nor take `Archived` off by a plain order, nor create a project, add, move or
 remove a step (its group `lead`, its rooms), name a step's lead, create or remove a folder (every
@@ -635,10 +640,11 @@ original and the copy's steps carry none; `cloneProject` creates no tasks in the
 `tasks` (0.8.0-alpha.3, bundled with kernel 0.13.0-beta.1) the clone would take a task at the
 project, a step, a party or a dependency over: the operation finds it on the copy and refuses with
 `projects.clone_refused` (409, `params.type` `tasks:Task`); the order goes back. A step with a
-deadline needs a `tasks` that marks `tasks:Deadline` `@noClone` as well: where only `tasks:Task` is
-marked (0.8.0-alpha.5), the kernel refuses the deadline left without its task
-(`integrity.violated`, `type.precondition`), which the operation answers as
-`projects.clone_refused` (`params.type` `tasks:Deadline`, `params.violations` every violation the
+deadline is copied without it: from kernel 0.13.0-beta.3 on a clone also leaves out a type whose
+prerequisite it leaves out (the deadline without its task, listed in the clone's
+`omitted.prerequisite`). Where the kernel still refuses a type left without what it requires
+(`integrity.violated`, `type.precondition`, for a source that already misses it), the operation
+answers `projects.clone_refused` (`params.type` the type, `params.violations` every violation the
 kernel named).
 
 In general a type of another module at the project or a step is taken over unless its module

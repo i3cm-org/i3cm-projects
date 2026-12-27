@@ -14,12 +14,15 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * archived project can be closed: frozen for good with its parts, through closeProject only.
  */
 /*
- * The kernel: from 0.13.0-beta.1 on, with the features `blockers` (a delete keeps links, live
- * references protect their target, `blockers` in module code, i3cm:module 0.13.0) and `clone`.
- * Transaction hooks come with every such kernel.
+ * The kernel: from 0.13.0-beta.3 on, with the features `blockers` (a delete keeps links, live
+ * references protect their target, `blockers` in module code, i3cm:module 0.13.0), `clone` and
+ * `weak-references` (the records of who put a project on hold, cancelled or archived it are
+ * `@weak`). Module code reads an object its order deleted as `"deleted": true` (from 0.13.0-beta.2
+ * on, for a module naming such a `minKernel`), and moving an object needs the right on one type
+ * it was created with (0.13.0-beta.3). Transaction hooks come with every such kernel.
  */
 export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.7.0",
-  minKernel: "0.13.0-beta.1", kernelFeatures: ["blockers", "clone"] };
+  minKernel: "0.13.0-beta.3", kernelFeatures: ["blockers", "clone", "weak-references"] };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
 
 /*
