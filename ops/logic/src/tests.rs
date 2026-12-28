@@ -11165,7 +11165,7 @@ fn the_fake_runs_guard_folder_as_module_ts_wires_it() {
             "{t} {on} {end:?} in {hooks:?}"
         );
     }
-    assert_eq!(hooks.len(), 10, "{hooks:?}");
+    assert_eq!(hooks.len(), 11, "{hooks:?}");
     // on base:Folder only `link parent`: a held module would otherwise stop every module's folders
     assert_eq!(
         hooks.iter().filter(|(t, _, _)| t == "base:Folder").count(),
