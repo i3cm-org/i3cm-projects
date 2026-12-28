@@ -95,22 +95,23 @@ protect their target.
   the module treats that as gone, as it treats `object.not_found`.
 - An invited agent's order that would end a group (as `removeStep` does with the step's group
   `lead`) is refused with `grant.reserved` (`reason: delegated`), as every other write of access.
-- Moving and placing now need the right on one type the object was created with. The module's
-  accounts hold `place` on documents, tasks and steps, the types such objects are created with, so
-  filing an item and moving a step work as before; an item that carries a task or deadline as well
-  no longer needs a right on those.
+- Moving and placing need the right on one type the object was created with; types attached later
+  go along. The module's accounts hold `place` on documents, tasks and steps, the types such
+  objects are created with. `fileItem` places a document or task also when it carries a task, a
+  deadline or what `tasks` attaches later (`tasks:Open`, `tasks:Escalation`); an item created as
+  another type (a mail) is linked but not placed (`subtype`).
 - `tasks` 0.8.0-alpha.8 marks a task's `concerns` and assignees weak, `dms` 0.7.0-alpha.22 a
   document's `concerns`: such items that concern a step or folder, or tasks assigned to one of its
   groups, no longer keep `removeStep` or `removeFolder` from deleting it; the kernel ends those
   links. Both operations answer `unassignedTasks`, the number of tasks that lost a group of the
-  step or folder as assignee (the module's account counts those it reads). With `dms` 0.5.4, as
+  step or folder as assignee (the module's account counts those it reads, at most 200 per group,
+  `unassignedTasksCapped` beyond; `null` when that read fails, which never stops the removal).
+  `removeFolder` deletes the groups it made for the folder's parties, whatever other modules
+  attached to them, and refuses a group someone else made in the folder's room
+  (`projects.folder_not_empty`, `params.groups`). With `dms` 0.5.4, as
   the kernel's image bundles it, a document that concerns a step or folder still stops the
   removal. A clone that leaves a task out also leaves out its deadline, so a step with a
   deadline is copied without it, with any `tasks` that marks `tasks:Task` `@noClone`.
-- `fileItem` places an open task, or a document carrying one: the types `tasks` attaches later
-  (`tasks:Open`, `tasks:Escalation`) go along and no longer count as another type (`subtype`).
-- `removeFolder` takes the group of a party named for the folder for the folder's structure, not
-  content: such a folder is removed without `moveContent`, and nothing tries to move the group.
 
 ### Changes in 0.6.1
 

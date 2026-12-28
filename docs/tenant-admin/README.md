@@ -310,7 +310,9 @@ add them again with `addStep` if they are needed. Archive the project again if i
   not removed (`projects.referenced`, naming the blockers): release those links first, or cancel
   the step. Weak references (`concerns` and assignees from `tasks` 0.8.0-alpha.8 and `dms`
   0.7.0-alpha.22 on) end with the step or folder instead; the answer counts the tasks that lost a
-  group as assignee (`unassignedTasks`).
+  group as assignee (`unassignedTasks`). `removeFolder` deletes only the groups the module made
+  for the folder's parties; a group you made in a folder's room stops it
+  (`projects.folder_not_empty`, `params.groups`): move or delete that group first.
   A task attached to the step or folder that has subtasks or occurrences of other tasks stops it
   too (`projects.task_linked`): take those off in `tasks` first.
   Frozen items no longer hinder (kernel 0.13.0-beta.1 on). Something

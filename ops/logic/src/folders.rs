@@ -501,13 +501,12 @@ fn room_objects(sys: &dyn Host, room: &str) -> Result<Vec<(String, Vec<String>)>
             let Some(oid) = o["id"].as_str() else {
                 continue;
             };
-            // types as names, or as `{type, implied}`: implied ones are left out
+            // the kernel lists the types by name, supertypes included (a group with `base:Carrier`)
             let types: Vec<String> = o["types"]
                 .as_array()
                 .map(|a| {
                     a.iter()
-                        .filter(|t| t["implied"] != true)
-                        .filter_map(|t| t.as_str().or(t["type"].as_str()).map(String::from))
+                        .filter_map(|t| t.as_str().map(String::from))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -521,16 +520,23 @@ fn room_objects(sys: &dyn Host, room: &str) -> Result<Vec<(String, Vec<String>)>
     Ok(out)
 }
 
-/// Whether an object of these types is the module's structure (rooms' groups, memberships,
-/// assignments, the module's own types) rather than content. The kernel lists a group with its
-/// supertype `base:Carrier`, which does not make it content; an account (`base:PersonAccount`
-/// beside `base:Carrier`) still is.
+/// Whether an object of these types, not a group, is the module's structure (memberships,
+/// assignments, the module's own types) rather than content. An account (`base:PersonAccount`
+/// beside `base:Carrier`) is content. Groups are told apart by name (`own_group`).
 fn structure(types: &[String]) -> bool {
     let own = |t: &String| ACCESS_TYPES.contains(&t.as_str()) || t.starts_with("projects:");
     types.iter().any(own)
         && types
             .iter()
             .all(|t| own(t) || ACCESS_SUPERTYPES.contains(&t.as_str()))
+}
+
+/// Whether `group` in the room of `folder` is one the module made for it: its name starts with
+/// `projects:<folder>:` (group names are unique in a tenant).
+fn own_group(sys: &dyn Host, folder: &str, group: &str) -> Result<bool, String> {
+    let prefix = format!("projects:{folder}:");
+    Ok(get_live(sys, group)?
+        .is_some_and(|v| attr_str(&v, GROUP, "name").is_some_and(|n| n.starts_with(&prefix))))
 }
 
 /// `removeFolder`: `id`, optional `moveContent` (boolean), `expectVersions` (the folder). Whoever
@@ -546,7 +552,10 @@ fn structure(types: &[String]) -> bool {
 /// names it to the caller right after the deletes; weak references (from `tasks` 0.8.0-alpha.8
 /// and `dms` 0.7.0-alpha.22 on an item's `concerns` and a task's assignees) end with it instead.
 /// Tasks assigned to one of the folder's groups lose that assignee: counted first, as far as the
-/// module's account reads them. Returns `{folder, project, moved, unassignedTasks}`.
+/// module's account reads them (as in removeStep: capped, `null` when the read fails). A group in
+/// the folder's room that the module did not make (not named for the folder) is refused as
+/// `projects.folder_not_empty` with `params.groups`, also with `moveContent`: the kernel keeps a
+/// group in its room. Returns `{folder, project, moved, unassignedTasks}`.
 pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id =
         param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the folder"))?;
@@ -597,11 +606,33 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
         Some(r) => room_objects(sys, r)?,
         None => vec![],
     };
+    // groups in the folder room: the module's own (named for the folder) are its structure,
+    // whatever other modules attach to them (`tasks:Tray`); a group someone else made there is
+    // content that cannot move (the kernel keeps a group in its room)
+    let mut own_groups: Vec<String> = vec![];
+    let mut foreign_groups: Vec<String> = vec![];
+    for (oid, types) in &inside {
+        if types.iter().any(|t| t == GROUP) {
+            if own_group(sys, id, oid)? {
+                own_groups.push(oid.clone());
+            } else {
+                foreign_groups.push(oid.clone());
+            }
+        }
+    }
     let content: Vec<&String> = inside
         .iter()
-        .filter(|(oid, types)| oid != id && !structure(types))
+        .filter(|(oid, types)| oid != id && !types.iter().any(|t| t == GROUP) && !structure(types))
         .map(|(oid, _)| oid)
         .collect();
+    if !foreign_groups.is_empty() {
+        return Err(error(
+            "projects.folder_not_empty",
+            "a group the module did not make lies in the folder's room",
+            json!({ "id": id, "subfolders": subfolders, "content": content.len(), "groups": foreign_groups }),
+            "move or delete that group first: a group does not move with moveContent",
+        ));
+    }
     if subfolders > 0 || (!content.is_empty() && !move_content) {
         return Err(error(
             "projects.folder_not_empty",
@@ -644,12 +675,10 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // the groups of the folder's parties, their memberships with them; the assignments at the
     // room end with the room. Tasks assigned to a group lose that assignee with it (a weak
     // reference): counted for the answer
-    let mut unassigned = 0;
-    for (oid, types) in &inside {
-        if types.iter().any(|t| t == GROUP) {
-            unassigned += all_ends(sys, oid, "assignedTasks")?.len();
-            ops.push(json!({ "op": "delete", "id": oid }));
-        }
+    let mut unassigned = Unassigned::default();
+    for g in &own_groups {
+        unassigned.count(sys, g);
+        ops.push(json!({ "op": "delete", "id": g }));
     }
     ops.extend(super::repair::task_off(sys, id)?);
     ops.push(json!({ "op": "delete", "id": id }));
@@ -670,5 +699,7 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "live references point at the folder, its parties, groups or room: objects whose references protect them",
         "release or delete what points at the folder or its groups first (the blockers name it)",
     )?;
-    Ok(json!({ "folder": id, "project": project, "moved": moved, "unassignedTasks": unassigned }))
+    let mut out = json!({ "folder": id, "project": project, "moved": moved });
+    unassigned.answer(&mut out);
+    Ok(out)
 }

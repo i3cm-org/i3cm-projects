@@ -390,12 +390,66 @@ fn only_placeable_types(view: &Value) -> bool {
 }
 
 /// Whether the object is a group, membership or assignment: access the module keeps, not content.
+/// A group stays one whatever other modules attach to it (`tasks:Tray` on an assignee, say).
 fn is_access(view: &Value) -> bool {
     let types = explicit_types(view);
-    types.iter().any(|t| ACCESS_TYPES.contains(&t.as_str()))
-        && types.iter().all(|t| {
-            ACCESS_TYPES.contains(&t.as_str()) || access::ACCESS_SUPERTYPES.contains(&t.as_str())
-        })
+    types.iter().any(|t| t == access::GROUP)
+        || types.iter().any(|t| ACCESS_TYPES.contains(&t.as_str()))
+            && types.iter().all(|t| {
+                ACCESS_TYPES.contains(&t.as_str())
+                    || access::ACCESS_SUPERTYPES.contains(&t.as_str())
+            })
+}
+
+/// Page size and pages of the count of tasks assigned to a group the module deletes.
+const ASSIGNED_PAGE: u32 = 100;
+const ASSIGNED_PAGES: u32 = 2;
+
+/// The tasks assigned to groups a removal deletes, which lose that assignee with them (a weak
+/// reference): counted for the answer only, at most `ASSIGNED_PAGES` pages per group (`capped`
+/// then), and never in the way of the delete: a read that fails makes the count unknown.
+#[derive(Default)]
+pub(crate) struct Unassigned {
+    count: usize,
+    capped: bool,
+    unknown: bool,
+}
+
+impl Unassigned {
+    /// Counts the tasks assigned to `group`, as far as `sys` reads them.
+    pub(crate) fn count(&mut self, sys: &dyn Host, group: &str) {
+        if self.unknown {
+            return;
+        }
+        for page in 0..ASSIGNED_PAGES {
+            match sys.ends(group, "assignedTasks", page * ASSIGNED_PAGE, ASSIGNED_PAGE) {
+                Ok(v) => {
+                    self.count += v.len();
+                    if v.len() < ASSIGNED_PAGE as usize {
+                        return;
+                    }
+                }
+                Err(_) => {
+                    self.unknown = true;
+                    return;
+                }
+            }
+        }
+        self.capped = true;
+    }
+
+    /// Puts `unassignedTasks` (`null` when unknown) and, when capped, `unassignedTasksCapped`
+    /// into `out`.
+    pub(crate) fn answer(&self, out: &mut Value) {
+        out["unassignedTasks"] = if self.unknown {
+            Value::Null
+        } else {
+            json!(self.count)
+        };
+        if self.capped && !self.unknown {
+            out["unassignedTasksCapped"] = json!(true);
+        }
+    }
 }
 
 fn room_of(view: &Value) -> Option<String> {
@@ -1173,7 +1227,12 @@ fn linked_to(host: &dyn Host, id: &str, end: &str, target: &str) -> Result<bool,
 /// kernel has no check on placing into a module's rooms yet, and a `place` right there would let
 /// anyone who writes in "General" put any item they only read into it, where every contributor
 /// writes it. So this operation stays the rule for filing. An item with another explicit type
-/// (`reason: "subtype"`) or that is a part of another object (`"part"`) is linked but not placed;
+/// (`reason: "subtype"`; types known to go along, `GOES_ALONG`, do not count) or that is a part
+/// of another object (`"part"`) is linked but not placed. The module cannot see which types an
+/// item was created with: where the kernel still refuses the placement (`rights.denied`), that
+/// error is the answer. It is not turned into a `reason`: link and placement are one order, and a
+/// refused write aborts the whole order whatever the module answers, so answering success would
+/// claim a link that goes back;
 /// `"already"` means it lies in the room. A frozen item can no longer be linked through its own
 /// `concerns`: it is linked at the target's `attachments` instead, which needs only read on it, and
 /// shared for reading (`"frozen"`), also when it was linked through `concerns` before.

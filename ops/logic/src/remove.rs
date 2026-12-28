@@ -763,7 +763,8 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 /// `projects.referenced` (its order goes back) while a live reference that protects points at
 /// what it deletes: the step, its dependencies, its group `lead` or its rooms. Tasks assigned to
 /// the group `lead` lose that assignee with it (weak); the last call counts them first, as far as
-/// the module's account reads them, and answers the count as `unassignedTasks`.
+/// the module's account reads them, at most 200 (`unassignedTasksCapped` beyond), and answers the
+/// count as `unassignedTasks`, `null` when that read failed: the count never stops the delete.
 ///
 /// `expectVersions` is checked by the first call only (without `cursor`), and each entry goes
 /// with the order of the first call that writes its object there; calls with `cursor` leave it
@@ -1059,13 +1060,14 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             Fate::Later => {}
         }
     }
-    let mut unassigned = 0;
+    let mut unassigned = Unassigned::default();
     if last {
         let mut tail = vec![];
         // the group first: while it exists, the hook guardDelete refuses deleting the step. Tasks
-        // assigned to it lose that assignee with it (a weak reference): counted for the answer
+        // assigned to it lose that assignee with it (a weak reference): counted for the answer,
+        // at most two pages, read through the counted handle like every read of the call
         if let Some(lead) = find_group(&sys, id, LEAD)? {
-            unassigned += all_ends(&sys, &lead, "assignedTasks")?.len();
+            unassigned.count(&sys, &lead);
             for m in lead_memberships(&sys, &lead)? {
                 tail.push(json!({ "op": "delete", "id": m }));
                 gone.insert(m);
@@ -1114,7 +1116,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         },
     );
     if last {
-        out["unassignedTasks"] = json!(unassigned);
+        unassigned.answer(&mut out);
     }
     Ok(out)
 }

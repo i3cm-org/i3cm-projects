@@ -410,6 +410,8 @@ struct State {
     cascade: usize,
     /// Objects whose reading fails, and objects an operation on which refuses the order.
     broken_reads: BTreeSet<String>,
+    /// Reference ends (object, end) whose reading through `ends` fails.
+    broken_ends: BTreeSet<(String, String)>,
     broken_writes: BTreeSet<String>,
     /// Every local name an order used (`ref` of `create`).
     locals: BTreeSet<String>,
@@ -2503,6 +2505,9 @@ impl Host for Handle<'_> {
         let s = self.fake.state.borrow();
         if self.carrier && s.park.contains(id) {
             return Err(not_found(id));
+        }
+        if s.broken_ends.contains(&(id.to_string(), end.to_string())) {
+            return Err(kernel_error("store.unavailable", json!({ "id": id })));
         }
         // an object the open order deleted lists its links to live objects
         let gone = match s.objects.get(id) {
@@ -10374,6 +10379,92 @@ fn remove_folder_takes_the_group_of_a_folder_party_for_structure() {
     assert_eq!(out["unassignedTasks"], json!(1));
     assert!(!f.exists(&costs) && !f.exists(&g) && !f.exists(&r));
     assert!(f.refs("t1", "assignees").is_empty());
+}
+
+/// The folder's own group stays its structure when another module attaches a type to it
+/// (`tasks:Tray` on an assignee); a group someone else made in the folder room is refused, also
+/// with `moveContent`, and nothing is written.
+#[test]
+fn remove_folder_deletes_its_own_groups_only() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let auditor = tenant_role(&f, "tenant:auditor", "read", json!({}));
+    person(&f, "kim");
+    f.caller()
+        .order(&folder_party(&f, &p, &costs, &auditor, "kim"))
+        .unwrap();
+    let g = f.find(&costs, &format!("role-{auditor}")).unwrap();
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(&g)
+        .unwrap()
+        .types
+        .push(("tasks:Tray".into(), false));
+    let r = f.refs(&costs, "room")[0].clone();
+    f.put(
+        "alien",
+        obj(
+            "base:Group",
+            &r,
+            json!({ "name": "auditors of the tenant" }),
+        ),
+    );
+    let n = f.orders().len();
+    for params in [
+        json!({ "id": costs }),
+        json!({ "id": costs, "moveContent": true }),
+    ] {
+        let e = op(&f, "removeFolder", params).unwrap_err();
+        assert_eq!(error_id(&e), "projects.folder_not_empty", "{e}");
+        let p = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+        assert_eq!(p["groups"], json!(["alien"]));
+        assert_eq!(
+            p["content"],
+            json!(0),
+            "the folder's own group is no content"
+        );
+    }
+    assert_eq!(f.orders().len(), n, "nothing written");
+    f.delete("alien");
+    let out = op(&f, "removeFolder", json!({ "id": costs })).unwrap();
+    assert_eq!(out["moved"], json!(0));
+    assert!(!f.exists(&costs) && !f.exists(&g));
+}
+
+/// The count of tasks that lose a group as assignee stops at 200 per group, and a failed read
+/// makes it unknown (`null`) without stopping the removal.
+#[test]
+fn the_count_of_unassigned_tasks_is_capped_and_never_fails_the_removal() {
+    let f = Fake::new();
+    let (_, s1) = built(&f);
+    let lead = f.find(&s1, LEAD).expect("the step's group lead");
+    for i in 0..201 {
+        let t = format!("t{i:03}");
+        f.put(&t, obj(TASK, "room-dms", json!({ "title": t })));
+        f.link("tasks:Task.assignees", &t, &lead);
+    }
+    let out = dispatch(&f.caller(), "removeStep", &json!({ "id": s1 })).unwrap();
+    assert_eq!(out["done"], json!(true), "{out}");
+    assert_eq!(out["unassignedTasks"], json!(200));
+    assert_eq!(out["unassignedTasksCapped"], json!(true));
+    assert!(!f.exists(&s1));
+
+    let f = Fake::new();
+    let (_, s1) = built(&f);
+    let lead = f.find(&s1, LEAD).expect("the step's group lead");
+    f.put("t1", obj(TASK, "room-dms", json!({ "title": "t1" })));
+    f.link("tasks:Task.assignees", "t1", &lead);
+    f.state
+        .borrow_mut()
+        .broken_ends
+        .insert((lead.clone(), "assignedTasks".into()));
+    let out = dispatch(&f.caller(), "removeStep", &json!({ "id": s1 })).unwrap();
+    assert_eq!(out["done"], json!(true), "{out}");
+    assert_eq!(out["unassignedTasks"], Value::Null);
+    assert!(out.get("unassignedTasksCapped").is_none());
+    assert!(!f.exists(&s1) && !f.exists(&lead));
 }
 
 #[test]

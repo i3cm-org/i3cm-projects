@@ -161,7 +161,7 @@ unsigned.
 `.github/workflows/ci.yml` runs on every push, using the shared workflows of the i3cm
 organisation: format check, the UI tests, clippy, the component build and the unit tests. A tag
 `v<major>.<minor>.<patch>` also packs the module and hands it to the release workflow, which signs
-and publishes it. A push to any other branch than the default one (and a manual run) also packs
+and publishes it. A push to any other branch than the default one, and a manual run on any branch, also packs
 the module, unsigned, as the job `package` with the same kernel tools and required modules, and
 keeps it as the run's artifact `i3cm-package-<commit>` for 14 days, for runtime checks before a
 tag. CI fetches the published packages of the required modules `tasks` and `dms`
