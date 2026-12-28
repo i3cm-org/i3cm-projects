@@ -188,6 +188,10 @@ fn status_of(id: &str) -> u16 {
         | "projects.folder_foreign"
         | "projects.folder_moves"
         | "projects.folder_fixed"
+        | "projects.folder_plain"
+        | "projects.folder_room"
+        | "projects.folder_type_fixed"
+        | "projects.upgrade_unsupported"
         | "projects.area_room_missing"
         | "projects.general_missing"
         | "projects.dependency_exists"
@@ -1252,8 +1256,9 @@ fn linked_to(host: &dyn Host, id: &str, end: &str, target: &str) -> Result<bool,
 /// frozen one; `filed` (only with `folder`) tells whether this call filed it. Optional `area`: an area of the target's
 /// project (`projects.area_foreign`), for the project's manager or an administrator of projects
 /// (`projects.not_permitted`). The item is placed in the area's room, else in the `defaultArea` of
-/// the folder, else in "General" or the step room. Returns `{linked, placed, room, filed}` or
-/// `{linked, placed: false, reason, filed}`.
+/// the folder, else in "General" or the step room. Returns `{linked, placed, room, readable,
+/// filed}` or `{linked, placed: false, reason, filed}`; `readable` says whether the caller still
+/// reads the item after the placement.
 pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let item_id = param_str(params, "item")
         .ok_or_else(|| bad_params("item", "give the ID of a document or task"))?;
@@ -1384,8 +1389,11 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
         json!([{ "op": "place", "id": item_id, "room": room }]),
         expect,
     ))?;
+    // whether the caller still reads the item where it lies now: placed in an area the caller
+    // does not read, filed by the manager, it may leave the caller's sight
+    let readable = host.may(item_id, "read")?;
     Ok(with_filed(
-        json!({ "linked": !already, "placed": true, "room": room }),
+        json!({ "linked": !already, "placed": true, "room": room, "readable": readable }),
         filed,
     ))
 }

@@ -518,8 +518,9 @@ fn own_group(sys: &dyn Host, area: &str, group: &str) -> Result<bool, String> {
 /// holds `delete` on the area (projects:manager, projects:admin; the hook guardArea refuses
 /// deleting it directly) removes it. Content in its room (documents, mails, tasks) is refused
 /// (`projects.area_not_empty`), unless `moveContent` is true: then it moves to the project's room
-/// "General" in the same order, where more roles may see it. Folders that lie there because they
-/// name the area at `defaultArea` are no content: they lose the link and stay in the project room.
+/// "General" in the same order, where more roles may see it. Folders that lie there only because
+/// they name the area at `defaultArea` (or are parts of such a folder) are no content: they lose
+/// the link and stay in the project room; a folder placed there of its own is content.
 /// The parties named for the area are emptied and deleted, the groups and assignments in its room
 /// end, then the area (with its entries) and its room are deleted, all in one order (memberships
 /// end with their groups, assignments with the room). Not in an archived project. Refused with
@@ -589,17 +590,24 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
             }
         }
     }
-    let content: Vec<&String> = inside
-        .iter()
-        .filter(|(oid, types)| {
-            oid != id
-                && !types
+    // a folder that lies there only through its default area (the rule) or as a part of such a
+    // folder is no content: it leaves with the link; one placed there of its own is content
+    let mut content: Vec<&String> = vec![];
+    for (oid, types) in &inside {
+        if oid == id || types.iter().any(|t| t == GROUP) || structure(types) {
+            continue;
+        }
+        if types.iter().any(|t| t == folders::BASE_FOLDER)
+            && !get_live(sys, oid)?.is_some_and(|v| {
+                access::own_rooms(&v)
                     .iter()
-                    .any(|t| t == GROUP || t == folders::BASE_FOLDER)
-                && !structure(types)
-        })
-        .map(|(oid, _)| oid)
-        .collect();
+                    .any(|r| Some(r) == room.as_ref())
+            })
+        {
+            continue;
+        }
+        content.push(oid);
+    }
     if !foreign_groups.is_empty() {
         return Err(error(
             "projects.area_not_empty",

@@ -1514,6 +1514,55 @@ fn people_freeze(o: &Obj) -> bool {
             .all(|(t, _)| PEOPLE_FREEZE.contains(&t.as_str()))
 }
 
+/// As the kernel for a folder (of the module's folder types or a plain `base:Folder`): it carries
+/// `base:Folder` and `base:Structure` as supertype parts (implied where not given), and its `name`
+/// lies in `base:Structure`, whichever type part it was given with.
+fn folder_shape(o: &mut Obj) {
+    if ![PROJECT_FOLDER, FOLDER, folders::BASE_FOLDER]
+        .iter()
+        .any(|t| o.has(t))
+    {
+        return;
+    }
+    for t in [folders::BASE_FOLDER, STRUCTURE_TYPE] {
+        if !o.has(t) {
+            o.types.push((t.to_string(), true));
+        }
+        o.attrs.entry(t.to_string()).or_default();
+    }
+    for t in [PROJECT_FOLDER, FOLDER, folders::BASE_FOLDER] {
+        if let Some(name) = o.attrs.get_mut(t).and_then(|a| a.remove("name")) {
+            o.attrs
+                .get_mut(STRUCTURE_TYPE)
+                .unwrap()
+                .insert("name".into(), name);
+        }
+    }
+}
+
+/// The kernel's type that holds the `name` of rooms and folders.
+const STRUCTURE_TYPE: &str = "base:Structure";
+
+/// The hooks `guardFolder` of `module.ts` (phase `before`), as `(type, on, end)`: the fake runs
+/// them as the manifest wires them, not by a hand-written list.
+fn folder_guard_hooks() -> Vec<(String, String, Option<String>)> {
+    let src = include_str!("../../../i3cm/module.ts");
+    let field = |l: &str, k: &str| -> Option<String> {
+        let key = format!(" {k}: \"");
+        let at = l.find(&key)? + key.len();
+        let rest = &l[at..];
+        Some(rest[..rest.find('"')?].to_string())
+    };
+    src.lines()
+        .filter(|l| l.trim_start().starts_with("{ type:"))
+        .filter(|l| {
+            field(l, "op").as_deref() == Some("guardFolder")
+                && field(l, "phase").as_deref() == Some("before")
+        })
+        .filter_map(|l| Some((field(l, "type")?, field(l, "on")?, field(l, "end"))))
+        .collect()
+}
+
 fn obj(t: &str, room: &str, attrs: Value) -> Obj {
     let mut o = Obj {
         room: room.into(),
@@ -1686,6 +1735,7 @@ impl Handle<'_> {
                     o.attrs
                         .insert(x.clone(), v.as_object().cloned().unwrap_or_default());
                 }
+                folder_shape(&mut o);
                 self.fake.put(&id, o);
                 let me = self.me();
                 self.fake
@@ -1791,9 +1841,17 @@ impl Handle<'_> {
                     return Err(kernel_error("object.frozen", json!({ "id": id })));
                 }
                 for (t, vals) in op["types"].as_object().unwrap() {
-                    let part = o.attrs.entry(t.clone()).or_default();
                     for (k, v) in vals.as_object().unwrap() {
-                        part.insert(k.clone(), stored(t, k, v));
+                        // a folder's name lies in `base:Structure`, as the kernel keeps it
+                        let at = if k == "name" && o.has(STRUCTURE_TYPE) {
+                            STRUCTURE_TYPE.to_string()
+                        } else {
+                            t.clone()
+                        };
+                        o.attrs
+                            .entry(at)
+                            .or_default()
+                            .insert(k.clone(), stored(t, k, v));
                     }
                 }
             }
@@ -2071,6 +2129,9 @@ impl Handle<'_> {
                 .to_string()
         };
         let guarded = |t: &str| STATE_TYPES_ALL.contains(&t);
+        if let Some(h) = self.folder_guard(op, &local) {
+            return Some(h);
+        }
         match op["op"].as_str()? {
             // as the kernel: only for a writer who may freeze, for the object named
             "freeze" => {
@@ -2102,12 +2163,6 @@ impl Handle<'_> {
                     return Some((
                         "guardArea",
                         json!({ "phase": "before", "on": "delete", "type": t, "id": id }),
-                    ));
-                }
-                if o.has(PROJECT_FOLDER) {
-                    return Some((
-                        "guardFolder",
-                        json!({ "phase": "before", "on": "delete", "type": PROJECT_FOLDER, "id": id }),
                     ));
                 }
                 let t = [PROJECT, STEP, PARTY].into_iter().find(|t| o.has(t))?;
@@ -2162,40 +2217,6 @@ impl Handle<'_> {
                 "guardArea",
                 json!({ "phase": "before", "on": "unlink", "type": AREA, "id": op["id"], "end": "areaProject", "other": op["target"] }),
             )),
-            // the folders of projects: the project folder's project, a folder's parent and area
-            "link"
-                if op["reference"] == "projects:ProjectFolder.project"
-                    || op["reference"] == "projects:Folder.defaultArea"
-                    || op["reference"] == "base:Folder.parent" =>
-            {
-                let from = local(op["from"].as_str()?);
-                let t = self.folder_type(&from)?;
-                let (end, _, _) = reference(op["reference"].as_str()?);
-                Some((
-                    "guardFolder",
-                    json!({ "phase": "before", "on": "link", "type": t, "id": from, "end": end, "other": local(op["to"].as_str()?) }),
-                ))
-            }
-            "unlink" if op["end"] == "parent" || op["end"] == "project" => {
-                let id = op["id"].as_str()?;
-                let t = self.folder_type(id)?;
-                Some((
-                    "guardFolder",
-                    json!({ "phase": "before", "on": "unlink", "type": t, "id": id, "end": op["end"], "other": op["target"] }),
-                ))
-            }
-            "update"
-                if op["id"]
-                    .as_str()
-                    .and_then(|id| self.folder_type(id))
-                    .is_some() =>
-            {
-                let id = op["id"].as_str()?;
-                Some((
-                    "guardFolder",
-                    json!({ "phase": "before", "on": "update", "type": self.folder_type(id)?, "id": id, "op": op }),
-                ))
-            }
             "unlink" if op["end"] == "partyProject" => Some((
                 "guardParty",
                 json!({ "phase": "before", "on": "unlink", "type": PARTY, "id": op["id"], "end": "partyProject", "other": op["target"] }),
@@ -2350,9 +2371,62 @@ fn clone_marks() -> CloneMarks {
 
 impl Handle<'_> {
     /// The module's folder type of `id`, if it is a folder of projects.
-    fn folder_type(&self, id: &str) -> Option<&'static str> {
-        let o = self.fake.state.borrow().objects.get(id)?.clone();
-        [PROJECT_FOLDER, FOLDER].into_iter().find(|t| o.has(t))
+    /// `guardFolder` as `module.ts` wires it (`folder_guard_hooks`): for a link, unlink, update,
+    /// delete or detach of an object carrying `base:Folder`, the first hook whose type the object
+    /// carries (supertypes included: a hook on `base:Folder` runs for every folder) and whose
+    /// `on` and `end` match; a detach runs the `delete` hooks of the detached type only.
+    fn folder_guard(
+        &self,
+        op: &Value,
+        local: &dyn Fn(&str) -> String,
+    ) -> Option<(&'static str, Value)> {
+        let kind = op["op"].as_str()?;
+        let id = match kind {
+            "link" => local(op["from"].as_str()?),
+            "unlink" | "update" | "delete" | "detach" => op["id"].as_str()?.to_string(),
+            _ => return None,
+        };
+        let o = self.fake.state.borrow().objects.get(&id)?.clone();
+        if !o.has(folders::BASE_FOLDER) {
+            return None;
+        }
+        let (on, end, other) = match kind {
+            "link" => {
+                let (end, _, _) = reference(op["reference"].as_str()?);
+                (
+                    "link",
+                    Some(end.to_string()),
+                    Some(local(op["to"].as_str()?)),
+                )
+            }
+            "unlink" => (
+                "unlink",
+                op["end"].as_str().map(String::from),
+                op["target"].as_str().map(String::from),
+            ),
+            "update" => ("update", None, None),
+            _ => ("delete", None, None),
+        };
+        let detached = (kind == "detach").then(|| op["type"].as_str()).flatten();
+        let (t, _, _) = folder_guard_hooks().into_iter().find(|(t, h_on, h_end)| {
+            h_on == on
+                && (h_end.is_none() || h_end.as_deref() == end.as_deref())
+                && match detached {
+                    Some(d) => d == t,
+                    None => o.has(t),
+                }
+        })?;
+        let mut p = json!({ "phase": "before", "on": on, "type": t, "id": id });
+        if let Some(e) = end {
+            p["end"] = json!(e);
+        }
+        if let Some(x) = other {
+            p["other"] = json!(x);
+        }
+        if kind == "update" || kind == "detach" {
+            p["op"] = op.clone();
+        }
+        Some(("guardFolder", p))
     }
 
     /// As the kernel's `clone`, as far as the module needs it: refused for a source with a type
@@ -3954,7 +4028,7 @@ fn file_item_links_and_places_a_rendered_document() {
     .unwrap();
     assert_eq!(
         out,
-        json!({ "linked": true, "placed": true, "room": "room-s1" })
+        json!({ "linked": true, "placed": true, "room": "room-s1", "readable": true })
     );
     assert_eq!(f.refs("doc", "concerns"), vec!["s1"]);
     assert_eq!(
@@ -4149,7 +4223,7 @@ fn file_item_already_linked_checks_the_version_on_the_placement() {
     .unwrap();
     assert_eq!(
         out,
-        json!({ "linked": false, "placed": true, "room": "room-s1" })
+        json!({ "linked": false, "placed": true, "room": "room-s1", "readable": true })
     );
     let (carrier, ops) = f.orders().last().unwrap().clone();
     assert!(carrier);
@@ -10726,7 +10800,7 @@ fn folder_in(f: &Fake, p: &str, name: &str, parent: Option<&str>) -> String {
     let out = f
         .caller()
         .order(&json!([
-            { "op": "create", "ref": x, "room": room, "types": { FOLDER: {}, "base:Folder": { "name": name } } },
+            { "op": "create", "ref": x, "room": room, "types": { FOLDER: { "name": name } } },
             { "op": "link", "reference": "base:Folder.parent", "from": x, "to": parent.unwrap_or(&top) },
         ]))
         .unwrap();
@@ -10742,7 +10816,7 @@ fn create_project_makes_its_project_folder_in_the_project_room() {
     let pf = pf[0].clone();
     let o = f.obj(&pf);
     assert!(o.has(PROJECT_FOLDER) && o.has(folders::BASE_FOLDER));
-    assert_eq!(f.attr(&pf, "base:Folder", "name"), json!("Alpha"));
+    assert_eq!(f.attr(&pf, STRUCTURE_TYPE, "name"), json!("Alpha"));
     assert_eq!(f.refs(&pf, "project"), vec![p.clone()]);
     // a part of the project: it lies where the project lies
     let room = f.refs(&p, "room")[0].clone();
@@ -10801,13 +10875,13 @@ fn folders_hang_below_the_project_folder_of_their_project() {
     assert_eq!(error_id(&e), "projects.folder_moves");
     // the manager renames them; a member neither renames nor moves them
     f.caller()
-        .order(&json!([{ "op": "update", "id": costs, "types": { "base:Folder": { "name": "Kosten" } } }]))
+        .order(&json!([{ "op": "update", "id": costs, "types": { "base:Structure": { "name": "Kosten" } } }]))
         .unwrap();
-    assert_eq!(f.attr(&costs, "base:Folder", "name"), json!("Kosten"));
+    assert_eq!(f.attr(&costs, STRUCTURE_TYPE, "name"), json!("Kosten"));
     f.state.borrow_mut().caller_as = Some("ann".into());
     let e = f
         .caller()
-        .order(&json!([{ "op": "update", "id": costs, "types": { "base:Folder": { "name": "Mine" } } }]))
+        .order(&json!([{ "op": "update", "id": costs, "types": { "base:Structure": { "name": "Mine" } } }]))
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
     let top = f.refs(&p, "projectFolder")[0].clone();
@@ -10961,6 +11035,167 @@ fn file_item_checks_the_folder_and_the_area() {
 }
 
 #[test]
+fn only_the_manager_unlinks_a_default_area_and_the_folder_keeps_its_type() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = area(&f, &p, "Costs");
+    let offers = folder_in(&f, &p, "Offers", None);
+    let link = json!([{ "op": "link", "reference": "projects:Folder.defaultArea", "from": offers, "to": costs }]);
+    f.caller().order(&link).unwrap();
+    // a member (a contributor would write the folder for filing) neither unlinks nor detaches
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "unlink", "id": offers, "end": "defaultArea", "target": costs }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    f.state.borrow_mut().caller_as = None;
+    assert_eq!(f.refs(&offers, "defaultArea"), vec![costs.clone()]);
+    // the type stays, also for the manager: a plain base:Folder would escape every guard
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "detach", "id": offers, "type": FOLDER }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_type_fixed");
+    assert!(f.obj(&offers).has(FOLDER));
+    // the manager unlinks it; the rule's placement ends
+    let r = f.refs(&costs, "room")[0].clone();
+    f.caller()
+        .order(&json!([{ "op": "unlink", "id": offers, "end": "defaultArea", "target": costs }]))
+        .unwrap();
+    assert!(!f.placed(&offers).contains(&r));
+}
+
+#[test]
+fn a_plain_folder_does_not_hang_in_a_project_and_other_folders_pass() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let top = f.refs(&p, "projectFolder")[0].clone();
+    let room = f.refs(&p, "room")[0].clone();
+    // as the kernel's route for sub-folders makes one: a plain base:Folder linked to its parent
+    let e = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "x", "room": room, "types": { "base:Folder": { "name": "Loose" } } },
+            { "op": "link", "reference": "base:Folder.parent", "from": "x", "to": top },
+        ]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_plain");
+    // folders outside the projects' folders are not the module's business
+    let out = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "a", "room": "room-dms", "types": { "base:Folder": { "name": "A" } } },
+            { "op": "create", "ref": "b", "room": "room-dms", "types": { "base:Folder": { "name": "B" } } },
+            { "op": "link", "reference": "base:Folder.parent", "from": "b", "to": "a" },
+        ]))
+        .unwrap();
+    let (a, b) = (
+        out["a"].as_str().unwrap().to_string(),
+        out["b"].as_str().unwrap().to_string(),
+    );
+    assert_eq!(f.refs(&b, "parent"), vec![a.clone()]);
+    f.caller()
+        .order(
+            &json!([{ "op": "update", "id": a, "types": { "base:Structure": { "name": "A2" } } }]),
+        )
+        .unwrap();
+    assert_eq!(f.attr(&a, STRUCTURE_TYPE, "name"), json!("A2"));
+}
+
+#[test]
+fn a_new_folder_is_hung_in_by_the_manager_and_lies_in_the_project_room() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let top = f.refs(&p, "projectFolder")[0].clone();
+    let general = f.refs(&p, "generalRoom")[0].clone();
+    let new_folder = |room: &str| {
+        json!([
+            { "op": "create", "ref": "x", "room": room, "types": { FOLDER: { "name": "New" } } },
+            { "op": "link", "reference": "base:Folder.parent", "from": "x", "to": top },
+        ])
+    };
+    // created elsewhere than in the project room
+    let e = f.caller().order(&new_folder(&general)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_room");
+    // by someone who does not manage the project
+    let room = f.refs(&p, "room")[0].clone();
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = f.caller().order(&new_folder(&room)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    f.state.borrow_mut().caller_as = None;
+    f.caller().order(&new_folder(&room)).unwrap();
+    assert_eq!(f.refs(&top, "children").len(), 1);
+}
+
+#[test]
+fn remove_area_counts_a_folder_placed_there_of_its_own_as_content() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = area(&f, &p, "Costs");
+    let r = f.refs(&costs, "room")[0].clone();
+    let mut loose = obj("base:Folder", &r, json!({ "name": "Loose" }));
+    folder_shape(&mut loose);
+    f.put("loose", loose);
+    let e = op(&f, "removeArea", json!({ "id": costs })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.area_not_empty");
+}
+
+#[test]
+fn the_fake_runs_guard_folder_as_module_ts_wires_it() {
+    let hooks = folder_guard_hooks();
+    for (t, on, end) in [
+        ("base:Folder", "link", Some("parent")),
+        ("base:Folder", "unlink", Some("parent")),
+        ("base:Folder", "update", None),
+        (PROJECT_FOLDER, "link", Some("project")),
+        (PROJECT_FOLDER, "unlink", Some("project")),
+        (PROJECT_FOLDER, "delete", None),
+        (FOLDER, "link", Some("defaultArea")),
+        (FOLDER, "unlink", Some("defaultArea")),
+        (FOLDER, "delete", None),
+    ] {
+        assert!(
+            hooks
+                .iter()
+                .any(|(a, b, c)| a == t && b == on && c.as_deref() == end),
+            "{t} {on} {end:?} in {hooks:?}"
+        );
+    }
+    assert_eq!(hooks.len(), 9, "{hooks:?}");
+}
+
+#[test]
+fn an_upgrade_from_before_0_8_is_refused_while_the_tenant_has_projects() {
+    let f = Fake::new();
+    let caller = f.caller();
+    // no project: installs
+    for to in [Some("0.8.0-alpha.1"), None] {
+        let mut params = json!({ "on": "upgrade", "module": "projects", "from": "0.7.0" });
+        if let Some(to) = to {
+            params["to"] = json!(to);
+        }
+        dispatch(&caller, "upgradeAccess", &params).unwrap();
+    }
+    built(&f);
+    for to in [Some("0.8.0-alpha.1"), Some("0.8.0"), None] {
+        let mut params = json!({ "on": "upgrade", "module": "projects", "from": "0.7.0" });
+        if let Some(to) = to {
+            params["to"] = json!(to);
+        }
+        let e = dispatch(&caller, "upgradeAccess", &params).unwrap_err();
+        assert_eq!(
+            (error_id(&e), status(&e)),
+            ("projects.upgrade_unsupported".into(), 409)
+        );
+    }
+    // from 0.8 on, and the earlier upgrade paths, go on as before
+    let params =
+        json!({ "on": "upgrade", "module": "projects", "from": "0.8.0-alpha.1", "to": "0.8.0" });
+    dispatch(&caller, "upgradeAccess", &params).unwrap();
+}
+
+#[test]
 fn remove_area_releases_the_folders_that_name_it() {
     let f = Fake::new();
     let (p, _) = built(&f);
@@ -11049,7 +11284,7 @@ fn clone_project_copies_the_project_folder_with_its_folders_without_items() {
     assert_eq!(copied.len(), 1);
     let c_offers = copied[0].clone();
     assert_ne!(c_offers, offers);
-    assert_eq!(f.attr(&c_offers, "base:Folder", "name"), json!("Offers"));
+    assert_eq!(f.attr(&c_offers, STRUCTURE_TYPE, "name"), json!("Offers"));
     assert!(f.refs(&c_offers, "defaultArea").is_empty());
     let c_drafts = f.refs(&c_offers, "children");
     assert_eq!(c_drafts.len(), 1);

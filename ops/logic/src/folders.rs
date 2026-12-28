@@ -37,7 +37,9 @@ pub(crate) fn project_folder(sys: &dyn Host, project: &str) -> Result<Option<Str
 }
 
 /// The project folder of a new project, in the project room and linked to the project, named as
-/// the project. Nothing while the project has one or has no room yet.
+/// the project. Created with its folder type only (the kernel adds `base:Folder` as the supertype),
+/// so that `projects:ProjectFolder` is the type it was created with. Nothing while the project has
+/// one or has no room yet.
 pub(crate) fn ensure_project_folder(sys: &dyn Host, project: &str) -> Result<(), String> {
     let Some(p) = get_live(sys, project)? else {
         return Ok(());
@@ -51,7 +53,7 @@ pub(crate) fn ensure_project_folder(sys: &dyn Host, project: &str) -> Result<(),
     let name = attr_str(&p, PROJECT, "name").unwrap_or(project).to_string();
     let x = local("projectFolder", project);
     sys.order(&json!([
-        { "op": "create", "ref": x, "room": room, "types": { PROJECT_FOLDER: {}, BASE_FOLDER: { "name": name } } },
+        { "op": "create", "ref": x, "room": room, "types": { PROJECT_FOLDER: { "name": name } } },
         { "op": "link", "reference": "projects:ProjectFolder.project", "from": x, "to": project },
     ]))?;
     Ok(())
@@ -136,15 +138,36 @@ fn manages(
     ))
 }
 
-/// Hook `guardFolder` (phase `before`), in the writer's identity; the module's account passes:
+fn plain(id: &str, target: &str) -> String {
+    error(
+        "projects.folder_plain",
+        "only folders of projects (projects:Folder) hang below the folder of a project",
+        json!({ "id": id, "parent": target }),
+        "create a projects:Folder in the project room and link it at parent in the same order; the kernel's route for sub-folders creates plain folders",
+    )
+}
+
+fn other_end(params: &Value) -> Result<&str, String> {
+    param_str(params, "other")
+        .ok_or_else(|| bad_params("other", "hooks on links are called with the other end"))
+}
+
+/// Hook `guardFolder` (phase `before`), in the writer's identity; the module's account passes.
+/// It runs on `base:Folder` for `parent` and updates (every folder of the tenant, the module's
+/// own included), and on the module's folder types for their own ends and deletes:
+/// - a folder that is neither the module's nor below a folder of a project passes at once; one of
+///   another type (a plain `base:Folder` included) is not hung below a folder of a project
+///   (`projects.folder_plain`);
 /// - the project folder (`projects:ProjectFolder`) is linked to its project and unlinked from it,
 ///   deleted and hung below another folder by the module only (`projects.folder_fixed`); renamed
 ///   by the project's manager or an administrator of projects;
 /// - a folder (`projects:Folder`) hangs below the project folder of a project or below another
-///   folder of it (`projects.folder_moves`), and stays with the same project; once it hangs
-///   somewhere, only the project's manager or an administrator of projects moves it, renames it or
-///   names its `defaultArea` (`projects.not_permitted`), an area of the same project
-///   (`projects.area_foreign`); `parent` is not unlinked on its own (link the new parent instead).
+///   folder of it (`projects.folder_moves`), and stays with the same project. Only the project's
+///   manager or an administrator of projects hangs a new folder in (one that lies of its own only
+///   in the project room, `projects.folder_room` otherwise), moves it, renames it, or links or
+///   unlinks its `defaultArea` (`projects.not_permitted`), an area of the same project
+///   (`projects.area_foreign`); `parent` is not unlinked on its own (link the new parent instead);
+///   the type is not detached (`projects.folder_type_fixed`); a plain delete passes.
 pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
@@ -157,7 +180,7 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     };
     let on = params["on"].as_str().unwrap_or("");
     let end = params["end"].as_str().unwrap_or("");
-    let other = param_str(params, "other");
+    let detach = params["op"]["op"] == "detach";
     if carries(&v, PROJECT_FOLDER) {
         return match (on, end) {
             ("update", _) => match one_ref(&v, "project") {
@@ -168,11 +191,30 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
         };
     }
     let current = project_of_folder(sys, id)?;
+    if !carries(&v, FOLDER) {
+        // a folder of another type: only kept out of the projects' folders
+        return match (on, end) {
+            ("link", "parent") => {
+                let target = other_end(params)?;
+                if project_of_folder(sys, target)?.is_some() {
+                    return Err(plain(id, target));
+                }
+                Ok(json!({}))
+            }
+            (_, _) if current.is_some() => Err(plain(id, "")),
+            _ => Ok(json!({})),
+        };
+    }
     match (on, end) {
+        ("delete", _) if detach => Err(error(
+            "projects.folder_type_fixed",
+            "a folder of a project keeps its type projects:Folder",
+            json!({ "id": id }),
+            "delete the folder instead (removeFolder), or move it within the project",
+        )),
+        ("delete", _) => Ok(json!({})),
         ("link", "parent") => {
-            let target = other.ok_or_else(|| {
-                bad_params("other", "hooks on links are called with the other end")
-            })?;
+            let target = other_end(params)?;
             let Some(to) = project_of_folder(sys, target)? else {
                 return Err(moves(id, "parent"));
             };
@@ -180,14 +222,26 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 // a folder that hangs in a project already: moved within it, by its manager
                 Some(from) if from != to => Err(moves(id, "parent")),
                 Some(from) => manages(host, sys, &from, id, "move").map(|_| json!({})),
-                None => Ok(json!({})),
+                // a new folder: hung in by the manager, lying of its own in the project room only
+                None => {
+                    manages(host, sys, &to, id, "create")?;
+                    let room = get_live(sys, &to)?.and_then(|p| one_ref(&p, "room"));
+                    let own = access::own_rooms(&v);
+                    if own.iter().any(|r| Some(r) != room.as_ref()) {
+                        return Err(error(
+                            "projects.folder_room",
+                            "a new folder of a project is created in the project room",
+                            json!({ "id": id, "rooms": own, "room": room }),
+                            "create it in the project room; name a default area to have it lie in an area's room as well",
+                        ));
+                    }
+                    Ok(json!({}))
+                }
             }
         }
         ("unlink", "parent") => Err(moves(id, "parent")),
         ("link", "defaultArea") => {
-            let area = other.ok_or_else(|| {
-                bad_params("other", "hooks on links are called with the other end")
-            })?;
+            let area = other_end(params)?;
             let Some(project) = current else {
                 return Err(moves(id, "parent"));
             };
@@ -201,8 +255,19 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
             }
             manages(host, sys, &project, id, "defaultArea").map(|_| json!({}))
         }
-        ("update", _) => match current {
-            Some(project) => manages(host, sys, &project, id, "rename").map(|_| json!({})),
+        ("unlink", "defaultArea") | ("update", _) => match current {
+            Some(project) => manages(
+                host,
+                sys,
+                &project,
+                id,
+                if on == "update" {
+                    "rename"
+                } else {
+                    "defaultArea"
+                },
+            )
+            .map(|_| json!({})),
             None => Ok(json!({})),
         },
         _ => Ok(json!({})),
@@ -252,12 +317,14 @@ pub(crate) fn check_target_folder(
             "name the project folder or a folder in it",
         ));
     }
-    if !host.may(folder, "write")? {
+    // filing needs write on the folder part (`base:Folder`), which the right on the module's
+    // folder type covers
+    if !host.may(folder, &format!("write@{BASE_FOLDER}"))? {
         return Err(error(
             "projects.not_permitted",
             "only who may write the folder files into it",
             json!({ "id": folder, "art": "write" }),
-            "ask the project's manager for access to the folder's area",
+            "the project's manager files into every folder, a role with write access into the folders of its areas; file without folder, or ask the project's manager",
         ));
     }
     Ok(get_live(sys, folder)?.and_then(|v| one_ref(&v, "defaultArea")))

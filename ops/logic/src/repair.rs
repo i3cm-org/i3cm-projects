@@ -1430,7 +1430,13 @@ fn attached_to(rec: &mut Rec, item: &str, holder: &str) -> Result<bool, String> 
 /// Whether the version an upgrade comes from is older than 0.5.0; `false` when it is missing or
 /// cannot be read.
 fn from_before_050(from: Option<&str>) -> bool {
-    let Some(from) = from else {
+    before(from, (0, 5))
+}
+
+/// Whether `version` (`major.minor…`) is older than `major.minor`; `false` without one or for one
+/// that does not parse.
+fn before(version: Option<&str>, than: (u64, u64)) -> bool {
+    let Some(from) = version else {
         return false;
     };
     let mut it = from.trim_start_matches('v').split('.');
@@ -1442,7 +1448,7 @@ fn from_before_050(from: Option<&str>) -> bool {
     ) else {
         return false;
     };
-    (major, minor) < (0, 5)
+    (major, minor) < than
 }
 
 /// One project in full, from `pos` on, unit by unit, until the budget stops it. Returns where it
@@ -2139,6 +2145,28 @@ fn out_of_reach_upgrade(failed: &mut u64, items: &mut Vec<Value>, project: &str)
     }
 }
 
+/// An upgrade from before 0.8.0 to 0.8.0 or later is refused while the tenant has a project
+/// (`projects.upgrade_unsupported`): 0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's
+/// folders and access areas, and the conversion of existing projects is not built yet. Refusing
+/// takes back the whole upgrade, so the tenant keeps the earlier version and its data. Without
+/// `to`, the upgrade counts as one to this version.
+fn refuse_upgrade_to_folders(sys: &dyn Host, params: &Value) -> Result<(), String> {
+    let from = params["from"].as_str();
+    let to = params["to"].as_str();
+    if !before(from, (0, 8)) || (to.is_some() && before(to, (0, 8))) {
+        return Ok(());
+    }
+    if next_project(sys, None)?.is_none() {
+        return Ok(());
+    }
+    Err(error(
+        "projects.upgrade_unsupported",
+        "this version replaces the folders of earlier versions and cannot take over existing projects yet",
+        json!({ "from": from, "to": to }),
+        "keep the earlier version on a tenant with projects; install this one on a tenant without project data",
+    ))
+}
+
 /// Projects one section of `upgradeAccess` looks at at most.
 const UPGRADE_LOOKS: usize = 200;
 
@@ -2173,6 +2201,9 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
         boxed.as_ref()
     };
     let state = &params["state"];
+    if state.is_null() {
+        refuse_upgrade_to_folders(sys, params)?;
+    }
     let reason = if from_before_050(params["from"].as_str()) {
         REASON_UPGRADE_RELINK
     } else {

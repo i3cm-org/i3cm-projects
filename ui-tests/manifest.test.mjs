@@ -39,10 +39,10 @@ test("only the manager, administrators and the module account delete steps and f
   for (const p of profiles) for (const r of grants(p)) if (r.art.includes("delete") || r.art.includes("*")) {
     for (const t of ["projects:Project", "*"]) assert.ok(!r.types.includes(t), `${p.name} may delete ${t}`);
     if (!["manager", "admin", "system"].includes(p.name)) {
-      for (const t of ["projects:Step", "projects:Folder", "base:Folder"]) assert.ok(!r.types.includes(t), `${p.name} may delete ${t}`);
+      for (const t of ["projects:Step", "projects:Folder"]) assert.ok(!r.types.includes(t), `${p.name} may delete ${t}`);
     }
   }
-  for (const name of ["manager", "admin"]) for (const t of ["projects:Step", "projects:Folder", "base:Folder"]) {
+  for (const name of ["manager", "admin"]) for (const t of ["projects:Step", "projects:Folder"]) {
     assert.ok(grants(byName[name]).some((r) => r.art.includes("delete") && r.types.includes(t)), `${name} deletes ${t}`);
   }
 });
@@ -227,10 +227,13 @@ test("folders: the project folder is the module's folder type, made with the pro
   const after = (t) => hooks.some((h) => h.op === "settleAccess" && h.type === t && h.on === "create" && h.phase === "after");
   for (const t of ["projects:ProjectFolder", "projects:Folder"]) assert.ok(after(t), `settleAccess on creating ${t}`);
   const guarded = (t) => new Set(hooks.filter((h) => h.op === "guardFolder" && h.type === t && h.phase === "before").map((h) => `${h.on} ${h.end ?? ""}`.trim()));
+  // parent and name on base:Folder: every folder, so that no plain folder hangs in a project
+  const any = guarded("base:Folder");
+  for (const x of ["link parent", "unlink parent", "update"]) assert.ok(any.has(x), `guardFolder lacks base:Folder ${x}`);
   const top = guarded("projects:ProjectFolder");
-  for (const x of ["link project", "unlink project", "link parent", "update", "delete"]) assert.ok(top.has(x), `guardFolder lacks ProjectFolder ${x}`);
+  for (const x of ["link project", "unlink project", "delete"]) assert.ok(top.has(x), `guardFolder lacks ProjectFolder ${x}`);
   const folder = guarded("projects:Folder");
-  for (const x of ["link parent", "unlink parent", "link defaultArea", "update"]) assert.ok(folder.has(x), `guardFolder lacks Folder ${x}`);
+  for (const x of ["link defaultArea", "unlink defaultArea", "delete"]) assert.ok(folder.has(x), `guardFolder lacks Folder ${x}`);
   // a folder with a default area lies in the area's room as well
   const rule = placements.find((r) => r.name === "folderInArea");
   assert.equal(rule?.type, "projects:Folder");
@@ -241,6 +244,9 @@ test("folders: the project folder is the module's folder type, made with the pro
       assert.ok(!r.types.includes("projects:ProjectFolder"), `${p.name} may create or delete project folders`);
     }
   }
+  // the right on the module's folder types covers their base:Folder part: no profile names
+  // base:Folder, which would reach the folders of every module in the same rooms
+  for (const p of profiles) for (const r of p.rights) assert.ok(!r.types.includes("base:Folder"), `${p.name} names base:Folder`);
   // only the manager, administrators and the module account create folders
   for (const p of profiles) for (const r of grants(p)) {
     if (!["manager", "admin", "system"].includes(p.name) && r.art.includes("create")) {
