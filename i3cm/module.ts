@@ -42,14 +42,15 @@ export const profiles: ProfileDef[] = [
    * group of a role with access write other than the manager's at the project's room "General"
    * (the project room itself they read through `member`), and at an area room where the role has
    * access write. There it also files into the folders that lie in the area (`defaultArea`): the
-   * right on the module's folder types covers their `base:Folder` part, never another module's
-   * folders. Renaming and moving them, and their `defaultArea`, the hook guardFolder keeps to the
-   * manager and administrators.
+   * right on the module's folder type covers their `base:Folder` part. The kernel lets it reach,
+   * through `parent`, also the sub-folders of another module's folder lying in the same room,
+   * until it checks the type of the whole. Renaming and moving folders, and their `defaultArea`,
+   * the hook guardFolder keeps to the manager and administrators.
    */
   { name: "contributor", assign: "data", rights: [
     { sign: "+", art: ["read"], types: ["*"] },
     { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"] },
-    { sign: "+", art: ["write"], types: ["projects:ProjectFolder", "projects:Folder"] } ] },
+    { sign: "+", art: ["write"], types: ["projects:Folder"] } ] },
   /**
    * Writes the project, creates and writes steps, dependencies, documents and tasks in its rooms,
    * names the parties, puts the project on hold, cancels and archives it (attaches the state types;
@@ -302,9 +303,10 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder" } ];
  *   the project's manager and administrators of projects create it there (in the project room),
  *   rename or move it, or link or unlink its `defaultArea` (an area of the same project); the
  *   type `projects:Folder` is not detached; the project folder is linked to its project, deleted
- *   and hung below another folder by the module's account only. On `base:Folder` (every folder of
- *   the tenant; it passes at once for a folder outside the projects' folders): a folder of another
- *   type, a plain `base:Folder` included, is not hung below a folder of a project.
+ *   and hung below another folder by the module's account only. On `base:Folder`, only for
+ *   hanging a folder below another (it passes at once when the new parent is none of the module's
+ *   folders): a folder of another type, a plain `base:Folder` included, is not hung below a folder
+ *   of a project.
  * - checkParties (phase transaction, on projects, parties, areas and entries): exactly one
  *   manager, the cardinality and minimum of every role (parties named for an area do not count),
  *   and an account or group at every filled party of a role with access, in the project or in an
@@ -420,13 +422,17 @@ export const hooks: HookDef[] = [
   { type: "projects:Party", on: "delete", phase: "before", op: "guardDelete" },
   { type: "projects:Party", on: "link", end: "partyProject", phase: "before", op: "guardParty" },
   { type: "projects:Party", on: "unlink", end: "partyProject", phase: "before", op: "guardParty" },
-  // on base:Folder: every folder, the module's own (subtypes) included; parent and name
+  // on base:Folder only hanging a folder below another: so that no other folder hangs in a
+  // project; every other hook on the module's own folder types, which no other module's
+  // orders touch
   { type: "base:Folder", on: "link", end: "parent", phase: "before", op: "guardFolder" },
-  { type: "base:Folder", on: "unlink", end: "parent", phase: "before", op: "guardFolder" },
-  { type: "base:Folder", on: "update", phase: "before", op: "guardFolder" },
   { type: "projects:ProjectFolder", on: "link", end: "project", phase: "before", op: "guardFolder" },
   { type: "projects:ProjectFolder", on: "unlink", end: "project", phase: "before", op: "guardFolder" },
+  { type: "projects:ProjectFolder", on: "unlink", end: "parent", phase: "before", op: "guardFolder" },
+  { type: "projects:ProjectFolder", on: "update", phase: "before", op: "guardFolder" },
   { type: "projects:ProjectFolder", on: "delete", phase: "before", op: "guardFolder" },
+  { type: "projects:Folder", on: "unlink", end: "parent", phase: "before", op: "guardFolder" },
+  { type: "projects:Folder", on: "update", phase: "before", op: "guardFolder" },
   { type: "projects:Folder", on: "link", end: "defaultArea", phase: "before", op: "guardFolder" },
   { type: "projects:Folder", on: "unlink", end: "defaultArea", phase: "before", op: "guardFolder" },
   { type: "projects:Folder", on: "delete", phase: "before", op: "guardFolder" },

@@ -153,11 +153,11 @@ fn other_end(params: &Value) -> Result<&str, String> {
 }
 
 /// Hook `guardFolder` (phase `before`), in the writer's identity; the module's account passes.
-/// It runs on `base:Folder` for `parent` and updates (every folder of the tenant, the module's
-/// own included), and on the module's folder types for their own ends and deletes:
-/// - a folder that is neither the module's nor below a folder of a project passes at once; one of
-///   another type (a plain `base:Folder` included) is not hung below a folder of a project
-///   (`projects.folder_plain`);
+/// It runs on `base:Folder` only for `link parent` (every folder of the tenant, the module's own
+/// included), and on the module's folder types for their own ends, `parent`, updates and deletes:
+/// - a folder of another type (a plain `base:Folder` included) is not hung below a folder of a
+///   project (`projects.folder_plain`); with a new parent that is none of the module's folders it
+///   passes after one read;
 /// - the project folder (`projects:ProjectFolder`) is linked to its project and unlinked from it,
 ///   deleted and hung below another folder by the module only (`projects.folder_fixed`); renamed
 ///   by the project's manager or an administrator of projects;
@@ -181,6 +181,21 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let on = params["on"].as_str().unwrap_or("");
     let end = params["end"].as_str().unwrap_or("");
     let detach = params["op"]["op"] == "detach";
+    if !carries(&v, PROJECT_FOLDER) && !carries(&v, FOLDER) {
+        // a folder of another type (the hook on `base:Folder` runs only for `link parent`): kept
+        // out of the projects' folders. The new parent first: one that is none of the module's
+        // folders ends the check after one read
+        if (on, end) != ("link", "parent") {
+            return Ok(json!({}));
+        }
+        let target = other_end(params)?;
+        let ours = get_live(sys, target)?
+            .is_some_and(|t| carries(&t, PROJECT_FOLDER) || carries(&t, FOLDER));
+        if ours && project_of_folder(sys, target)?.is_some() {
+            return Err(plain(id, target));
+        }
+        return Ok(json!({}));
+    }
     if carries(&v, PROJECT_FOLDER) {
         return match (on, end) {
             ("update", _) => match one_ref(&v, "project") {
@@ -191,20 +206,6 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
         };
     }
     let current = project_of_folder(sys, id)?;
-    if !carries(&v, FOLDER) {
-        // a folder of another type: only kept out of the projects' folders
-        return match (on, end) {
-            ("link", "parent") => {
-                let target = other_end(params)?;
-                if project_of_folder(sys, target)?.is_some() {
-                    return Err(plain(id, target));
-                }
-                Ok(json!({}))
-            }
-            (_, _) if current.is_some() => Err(plain(id, "")),
-            _ => Ok(json!({})),
-        };
-    }
     match (on, end) {
         ("delete", _) if detach => Err(error(
             "projects.folder_type_fixed",

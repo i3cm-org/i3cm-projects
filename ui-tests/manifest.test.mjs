@@ -227,13 +227,13 @@ test("folders: the project folder is the module's folder type, made with the pro
   const after = (t) => hooks.some((h) => h.op === "settleAccess" && h.type === t && h.on === "create" && h.phase === "after");
   for (const t of ["projects:ProjectFolder", "projects:Folder"]) assert.ok(after(t), `settleAccess on creating ${t}`);
   const guarded = (t) => new Set(hooks.filter((h) => h.op === "guardFolder" && h.type === t && h.phase === "before").map((h) => `${h.on} ${h.end ?? ""}`.trim()));
-  // parent and name on base:Folder: every folder, so that no plain folder hangs in a project
-  const any = guarded("base:Folder");
-  for (const x of ["link parent", "unlink parent", "update"]) assert.ok(any.has(x), `guardFolder lacks base:Folder ${x}`);
+  // on base:Folder only `link parent`, so that no plain folder hangs in a project: every hook on
+  // base:Folder runs for every module's folders, and stops them while the module is held
+  assert.deepEqual([...guarded("base:Folder")], ["link parent"]);
   const top = guarded("projects:ProjectFolder");
-  for (const x of ["link project", "unlink project", "delete"]) assert.ok(top.has(x), `guardFolder lacks ProjectFolder ${x}`);
+  for (const x of ["link project", "unlink project", "unlink parent", "update", "delete"]) assert.ok(top.has(x), `guardFolder lacks ProjectFolder ${x}`);
   const folder = guarded("projects:Folder");
-  for (const x of ["link defaultArea", "unlink defaultArea", "delete"]) assert.ok(folder.has(x), `guardFolder lacks Folder ${x}`);
+  for (const x of ["unlink parent", "update", "link defaultArea", "unlink defaultArea", "delete"]) assert.ok(folder.has(x), `guardFolder lacks Folder ${x}`);
   // a folder with a default area lies in the area's room as well
   const rule = placements.find((r) => r.name === "folderInArea");
   assert.equal(rule?.type, "projects:Folder");

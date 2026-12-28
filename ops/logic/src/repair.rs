@@ -2145,11 +2145,13 @@ fn out_of_reach_upgrade(failed: &mut u64, items: &mut Vec<Value>, project: &str)
     }
 }
 
-/// An upgrade from before 0.8.0 to 0.8.0 or later is refused while the tenant has a project
+/// An upgrade from before 0.8.0 to 0.8.0 or later fails while the tenant has a project
 /// (`projects.upgrade_unsupported`): 0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's
-/// folders and access areas, and the conversion of existing projects is not built yet. Refusing
-/// takes back the whole upgrade, so the tenant keeps the earlier version and its data. Without
-/// `to`, the upgrade counts as one to this version.
+/// folders and access areas, and the conversion of existing projects is not built yet. The kernel
+/// keeps the new package, leaves the module's sync of the tenant undone and holds the module there
+/// (`module.upgrade_pending`) until the hook succeeds: the data stays, nobody gains rights; the
+/// operator installs the earlier package again or restores the backup. Without `to`, the upgrade
+/// counts as one to this version.
 fn refuse_upgrade_to_folders(sys: &dyn Host, params: &Value) -> Result<(), String> {
     let from = params["from"].as_str();
     let to = params["to"].as_str();

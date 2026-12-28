@@ -4028,7 +4028,7 @@ fn file_item_links_and_places_a_rendered_document() {
     .unwrap();
     assert_eq!(
         out,
-        json!({ "linked": true, "placed": true, "room": "room-s1", "readable": true })
+        json!({ "linked": true, "placed": true, "room": "room-s1" })
     );
     assert_eq!(f.refs("doc", "concerns"), vec!["s1"]);
     assert_eq!(
@@ -4223,7 +4223,7 @@ fn file_item_already_linked_checks_the_version_on_the_placement() {
     .unwrap();
     assert_eq!(
         out,
-        json!({ "linked": false, "placed": true, "room": "room-s1", "readable": true })
+        json!({ "linked": false, "placed": true, "room": "room-s1" })
     );
     let (carrier, ops) = f.orders().last().unwrap().clone();
     assert!(carrier);
@@ -11147,11 +11147,13 @@ fn the_fake_runs_guard_folder_as_module_ts_wires_it() {
     let hooks = folder_guard_hooks();
     for (t, on, end) in [
         ("base:Folder", "link", Some("parent")),
-        ("base:Folder", "unlink", Some("parent")),
-        ("base:Folder", "update", None),
         (PROJECT_FOLDER, "link", Some("project")),
         (PROJECT_FOLDER, "unlink", Some("project")),
+        (PROJECT_FOLDER, "unlink", Some("parent")),
+        (PROJECT_FOLDER, "update", None),
         (PROJECT_FOLDER, "delete", None),
+        (FOLDER, "unlink", Some("parent")),
+        (FOLDER, "update", None),
         (FOLDER, "link", Some("defaultArea")),
         (FOLDER, "unlink", Some("defaultArea")),
         (FOLDER, "delete", None),
@@ -11163,7 +11165,12 @@ fn the_fake_runs_guard_folder_as_module_ts_wires_it() {
             "{t} {on} {end:?} in {hooks:?}"
         );
     }
-    assert_eq!(hooks.len(), 9, "{hooks:?}");
+    assert_eq!(hooks.len(), 10, "{hooks:?}");
+    // on base:Folder only `link parent`: a held module would otherwise stop every module's folders
+    assert_eq!(
+        hooks.iter().filter(|(t, _, _)| t == "base:Folder").count(),
+        1
+    );
 }
 
 #[test]
