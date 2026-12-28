@@ -1,12 +1,13 @@
 # Setting up the module in a tenant
 
-> **Status:** 0.7.0 is released for kernel 0.13.0-beta.3 (features `blockers`, `clone` and
-> `weak-references`), after 0.6.1 (kernel 0.13.0, 0.13.0-alpha.1 or later, which brings transaction
-> hooks), 0.6.0 (folders) and 0.5.0. 0.7.0 adds live references that protect their target, weak
-> records of who changed a project's state, and copies of projects (`cloneProject`). It is
-> unit-tested and has passed its runtime checks, except those under the known limitation below, on a
-> kernel 0.13.0-beta.3 test tenant, fresh and
-> upgraded from 0.5.0.
+> **Status:** 0.7.1 for kernel 0.13.0-beta.3 (features
+> `blockers`, `clone` and `weak-references`), after 0.6.1 (kernel 0.13.0, 0.13.0-alpha.1 or later,
+> which brings transaction hooks), 0.6.0 (folders) and 0.5.0. 0.7.0 adds live references that
+> protect their target, weak records of who changed a project's state, and copies of projects
+> (`cloneProject`); 0.7.1 makes its hooks and `removeStep` cheaper. 0.7.0 is unit-tested and has
+> passed its runtime checks, except those under the known limitation below, on a kernel
+> 0.13.0-beta.3 test tenant, fresh and upgraded from 0.5.0; 0.7.1 is unit-tested and has passed its runtime checks on a kernel
+> 0.13.0-beta.4 test tenant, fresh and upgraded from 0.5.0, without a timeout.
 > Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
@@ -14,12 +15,16 @@
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
 >
-> **Known limitation:** on kernel 0.13.0-beta.3, operations that write many objects in one request
-> (creating a project with many parties, copying a project with many steps, the first call of
-> `removeStep` for a step with many dependencies) can exceed the kernel's time limit for module
-> code and answer `module.timeout`; nothing is written then. Create a project with fewer parties
-> and add the rest afterwards, copy smaller projects, and remove dependencies before removing a
-> heavily linked step. This is expected to improve with a later kernel.
+> **Known limitation:** on kernel 0.13.0-beta.3 and the betas after it, operations that write or
+> check many objects in one request (creating a project with many parties, copying a project with
+> many steps or a step with many dependencies, adding a dependency to a step that has many, the
+> first call of `removeStep` for a step with many dependencies) can exceed the kernel's time limit
+> for module code and answer `module.timeout`; nothing is written then. 0.7.1 makes this rarer, not
+> impossible: its hooks read each object about once instead of once per dependency, and
+> `removeStep` deletes at most 16 dependencies per call. How large a case still fits depends on the
+> kernel's cost per read and write, which is expected to drop with a later kernel. Create a project
+> with fewer parties and add the rest afterwards, copy smaller projects, and remove dependencies
+> before removing a heavily linked step.
 
 A tenant administrator activates the module and assigns three of its profiles. The rights of the
 people who work in projects follow from the data: the module keeps groups in each project's rooms
@@ -28,7 +33,7 @@ profiles, rooms, groups and assignments work in general is in the kernel's
 [tenant administration guide](https://github.com/i3cm-org/i3cm-base/blob/main/docs/tenant-admin/README.md)
 and [profiles-and-rights.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/tenant-admin/profiles-and-rights.md).
 
-This page describes version 0.7.0 of the module, for kernel 0.13.0-beta.3 or later. Its status
+This page describes version 0.7.1 of the module, for kernel 0.13.0-beta.3 or later. Its status
 and known limitation are in the box at the top of this page.
 
 ## Activating

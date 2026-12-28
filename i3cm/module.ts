@@ -21,7 +21,7 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * on, for a module naming such a `minKernel`), and moving an object needs the right on one type
  * it was created with (0.13.0-beta.3). Transaction hooks come with every such kernel.
  */
-export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.7.0",
+export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.7.1",
   minKernel: "0.13.0-beta.3", kernelFeatures: ["blockers", "clone", "weak-references"] };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
 

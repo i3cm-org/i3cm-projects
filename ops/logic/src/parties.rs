@@ -532,7 +532,8 @@ pub(crate) fn give_creator(host: &dyn Host, sys: &dyn Host, project: &str) -> Re
     if creator == sys.me() || !manager_whos(sys, project)?.is_empty() {
         return Ok(());
     }
-    let Some(room) = get_live(sys, project)?.and_then(|p| one_ref(&p, "room")) else {
+    // a project is never deleted (it is archived): one end, not the project with all its parts
+    let Some(room) = one_end(sys, project, "room")? else {
         return Ok(());
     };
     let role = module_role(sys, KEY_MANAGER)?;
@@ -597,7 +598,7 @@ pub(crate) fn settle_cloned_party(host: &dyn Host, sys: &dyn Host, id: &str) -> 
     }
     let project = one_ref(&v, "partyProject");
     if let Some(p) = &project
-        && let Some(room) = get_live(sys, p)?.and_then(|p| one_ref(&p, "room"))
+        && let Some(room) = one_end(sys, p, "room")?
     {
         super::access::lie_only_in(sys, id, &room)?;
     }
@@ -945,7 +946,11 @@ fn manager_count(project: &str, managers: usize, parties: usize) -> String {
 /// project the order created, linked or changed a party of, on the end state. Called for
 /// `projects:Project` (the project) and for `projects:Party` (the project of each live party; a
 /// deleted party reaches its project as `part`).
+///
+/// The hook reads through a memo (`memo::Memo`): the end state does not change while it runs.
 pub fn check_parties(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let memo = super::memo::Memo::new(host);
+    let host: &dyn Host = &memo;
     let list = params["changed"].as_array().ok_or_else(|| {
         bad_params(
             "changed",
