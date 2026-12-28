@@ -4562,7 +4562,11 @@ fn check_plan_rules() {
     f.put("x", obj(STEP, "room-p", json!({ "name": "x", "start": "2026-12-20", "finish": "2026-12-21", "status": "planned" })));
     f.link("projects:Step.stepProject", "x", "q");
     f.dependency("dx", "s1", "x", 0);
-    assert_eq!(rule(&check("dx", DEPENDENCY).unwrap_err()), "project");
+    // the call on dependencies checks the dependency's own rules; its successor, which gets
+    // `part` in the same order, is checked in the call on steps
+    check("dx", DEPENDENCY).unwrap();
+    let e = self::check(&f, &tx(STEP, "x", &["part"])).unwrap_err();
+    assert_eq!(rule(&e), "project");
     // the same when the cancelled step itself is checked, e.g. after it moved to another project
     assert_eq!(rule(&check("s1", STEP).unwrap_err()), "project");
     f.delete("dx");
