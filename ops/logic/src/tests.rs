@@ -12829,22 +12829,29 @@ fn adding_a_dependency_reads_little_more_for_each_dependency_the_successor_has()
     // the guard before a link at the successor, on its own
     let mark = f.cost();
     guard(&f, DEPENDENCY, "link", "new", "successor", &s).unwrap();
-    eprintln!(
-        "guardPlan at a successor with 81 dependencies: {:?}",
-        cost_since(&f, mark)
-    );
+    let guard_cost = cost_since(&f, mark);
+    eprintln!("guardPlan at a successor with 81 dependencies: {guard_cost:?}");
+    // per dependency the successor has: the operation reads no more objects, and touches the
+    // successor's lists only; the transaction hooks read each dependency and predecessor about
+    // once (0.7.0: 1 read and 12 touched in the operation, 5 reads and 31 touched in the hooks)
+    let per = |k: fn(&((usize, usize), (usize, usize))) -> usize| (k(&at[&40]) - k(&at[&20])) / 20;
+    assert_eq!(per(|c| c.0.0), 0, "operation reads");
+    assert!(per(|c| c.0.1) <= 6, "operation touched {}", per(|c| c.0.1));
+    assert!(per(|c| c.1.0) <= 2, "hook reads {}", per(|c| c.1.0));
+    assert!(per(|c| c.1.1) <= 15, "hooks touched {}", per(|c| c.1.1));
+    // the guard reads one end of the successor, not its view with every dependency
+    assert!(guard_cost.0 <= 4 && guard_cost.1 < 81, "{guard_cost:?}");
 }
 
 #[test]
 fn cloning_a_step_with_twenty_dependencies_reads_each_object_about_once() {
     let f = Fake::new();
     let (p, s, preds) = fan_in(&f, 20);
-    let room = f.refs(&p, "room")[0].clone();
     let (mark, orders) = (f.cost(), f.orders().len());
     let caller = f.caller();
     let sys = caller.system().unwrap();
     let out = sys
-        .order(&json!([{ "op": "clone", "id": s, "ref": "c", "room": room }]))
+        .order(&json!([{ "op": "clone", "id": s, "ref": "c", "room": "projects" }]))
         .unwrap();
     let c = out["c"].as_str().unwrap().to_string();
     let settle = cost_since(&f, mark);
@@ -12863,6 +12870,20 @@ fn cloning_a_step_with_twenty_dependencies_reads_each_object_about_once() {
     let on_steps = cost_since(&f, mark);
     eprintln!(
         "clone of a step with 20 dependencies: settleAccess {settle:?} in {settle_orders} orders, checkPlan on the dependencies {on_dependencies:?}, on the steps {on_steps:?} (reads, touched)"
+    );
+    // 0.7.0: settleAccess touched 1122 in 50 orders (two per dependency), checkPlan 2947 on the
+    // dependencies (each read once per dependency) and 2406 on the steps
+    assert!(settle_orders <= 30, "{settle_orders} orders");
+    assert!(settle.1 <= 400, "settleAccess touched {}", settle.1);
+    assert!(
+        on_dependencies.1 <= 300,
+        "checkPlan on dependencies touched {}",
+        on_dependencies.1
+    );
+    assert!(
+        on_steps.1 <= 800,
+        "checkPlan on steps touched {}",
+        on_steps.1
     );
 }
 
