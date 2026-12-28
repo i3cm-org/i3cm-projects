@@ -514,13 +514,26 @@ fn own_group(sys: &dyn Host, area: &str, group: &str) -> Result<bool, String> {
         .is_some_and(|v| attr_str(&v, GROUP, "name").is_some_and(|n| n.starts_with(&prefix))))
 }
 
+/// Whether a viewed object lies through a whole (as a part of another object) in a room other
+/// than `room`.
+fn whole_elsewhere(view: &Value, room: Option<&str>) -> bool {
+    view["placements"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|p| p["origin"] == "whole" && p["room"].as_str().is_some_and(|r| Some(r) != room))
+}
+
 /// `removeArea`: `id`, optional `moveContent` (boolean), `expectVersions` (the area). Whoever
 /// holds `delete` on the area (projects:manager, projects:admin; the hook guardArea refuses
 /// deleting it directly) removes it. Content in its room (documents, mails, tasks) is refused
 /// (`projects.area_not_empty`), unless `moveContent` is true: then it moves to the project's room
 /// "General" in the same order, where more roles may see it. Folders that lie there only because
 /// they name the area at `defaultArea` (or are parts of such a folder) are no content: they lose
-/// the link and stay in the project room; a folder placed there of its own is content.
+/// the link and stay in the project room. A folder placed there of its own that hangs in the
+/// project below another folder (it lies elsewhere through its whole) is no content either: its
+/// own placement in the area's room ends, it stays where its parent lies. A folder placed there
+/// of its own that is a part of nothing is content.
 /// The parties named for the area are emptied and deleted, the groups and assignments in its room
 /// end, then the area (with its entries) and its room are deleted, all in one order (memberships
 /// end with their groups, assignments with the room). Not in an archived project. Refused with
@@ -591,20 +604,31 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
     }
     // a folder that lies there only through its default area (the rule) or as a part of such a
-    // folder is no content: it leaves with the link; one placed there of its own is content
+    // folder is no content: it leaves with the link. A folder that lies there of its own as well
+    // but hangs in the project as a part of another folder (it lies elsewhere through its whole)
+    // is no content either: its own placement there ends in the same order, so that it lies only
+    // where its parent lies and moves nowhere (not to General, where more roles would write it).
+    // A folder placed there of its own that is a part of nothing elsewhere is content
     let mut content: Vec<&String> = vec![];
+    let mut released: Vec<&String> = vec![];
     for (oid, types) in &inside {
         if oid == id || types.iter().any(|t| t == GROUP) || structure(types) {
             continue;
         }
-        if types.iter().any(|t| t == folders::BASE_FOLDER)
-            && !get_live(sys, oid)?.is_some_and(|v| {
-                access::own_rooms(&v)
-                    .iter()
-                    .any(|r| Some(r) == room.as_ref())
-            })
-        {
-            continue;
+        if types.iter().any(|t| t == folders::BASE_FOLDER) {
+            let Some(v) = get_live(sys, oid)? else {
+                continue;
+            };
+            if !access::own_rooms(&v)
+                .iter()
+                .any(|r| Some(r) == room.as_ref())
+            {
+                continue;
+            }
+            if whole_elsewhere(&v, room.as_deref()) {
+                released.push(oid);
+                continue;
+            }
         }
         content.push(oid);
     }
@@ -625,6 +649,9 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     let mut ops: Vec<Value> = vec![];
+    for x in &released {
+        ops.push(json!({ "op": "remove", "id": x, "room": room }));
+    }
     if !content.is_empty() {
         let general = one_ref(&p, "generalRoom").ok_or_else(|| {
             error(

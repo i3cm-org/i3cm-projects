@@ -25,8 +25,9 @@ pub(crate) const BASE_FOLDER: &str = "base:Folder";
 
 /// Most levels the module walks up a chain of folders to find its project folder.
 const MAX_LEVELS: usize = 256;
-/// Most sub-folders the module walks down when a folder is hung into a project.
-const MAX_SUB_FOLDERS: usize = 1000;
+/// Most sub-folders (at every level below it) a folder may bring along when it is hung into a
+/// project: the walk reads each one and its ends, within the time a hook has.
+pub(crate) const MAX_SUB_FOLDERS: usize = 200;
 
 /// The live project folder of `project`, if it has one.
 pub(crate) fn project_folder(sys: &dyn Host, project: &str) -> Result<Option<String>, String> {
@@ -175,10 +176,11 @@ fn rooms_any(view: &Value) -> Vec<String> {
 
 /// Refused (`projects.folder_plain`) if a folder below `id`, at any depth, is not a
 /// `projects:Folder`: a folder hung into a project brings only folders of projects along, also
-/// one that got its type after its sub-folders hung below it. Walks at most [`MAX_SUB_FOLDERS`]
-/// folders (`projects.too_many_folders` beyond).
+/// one that got its type after its sub-folders hung below it. A folder with more than
+/// [`MAX_SUB_FOLDERS`] sub-folders is refused (`projects.too_many_folders`).
 fn only_folders_below(sys: &dyn Host, id: &str) -> Result<(), String> {
     let mut seen: BTreeSet<String> = BTreeSet::from([id.to_string()]);
+    let mut subs = 0usize;
     let mut level = vec![id.to_string()];
     while !level.is_empty() {
         let mut next = vec![];
@@ -194,10 +196,11 @@ fn only_folders_below(sys: &dyn Host, id: &str) -> Result<(), String> {
                     return Err(plain(&c, x));
                 }
                 seen.insert(c.clone());
-                if seen.len() > MAX_SUB_FOLDERS {
+                subs += 1;
+                if subs > MAX_SUB_FOLDERS {
                     return Err(error(
                         "projects.too_many_folders",
-                        "the folder has more sub-folders than the module checks when it is hung into a project",
+                        "the folder has more sub-folders than a folder hung into a project may bring along",
                         json!({ "id": id, "max": MAX_SUB_FOLDERS }),
                         "hang its sub-folders in one by one, or create the folders in the project",
                     ));
@@ -309,7 +312,7 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     if own.iter().any(|r| !allowed.contains(r)) {
                         return Err(error(
                             "projects.folder_room",
-                            "a new folder of a project lies of its own only in rooms its parent folder lies in",
+                            "a folder hung into a project lies of its own only in rooms its parent folder lies in",
                             json!({ "id": id, "rooms": own, "allowed": allowed }),
                             "create it in the project room, or in another room its parent folder lies in; name a default area to have it lie in an area's room as well",
                         ));

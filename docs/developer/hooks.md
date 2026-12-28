@@ -486,9 +486,15 @@ no other module's folders beyond hanging one below another.
   in, of any origin (`projects.folder_room`, 409): the project room, or an area's room the parent
   lies in through a default area. Below the first level a folder lies in its rooms only through
   its whole, so the kernel's route for sub-folders creates the new one in one of the parent's
-  rooms, which may be an area's room, and ends that own placement once it is linked. A folder hung
-  in has only `projects:Folder`s below it (`projects.folder_plain`; the module checks at most 1000,
-  `projects.too_many_folders`, 409), also one that got its type after its sub-folders; a link at
+  rooms, which may be an area's room, and ends that own placement once it is linked. The kernel
+  does so only for a folder created in the order that links it: an existing folder hung in later
+  keeps its own placements, an area's room its parent lies in included. It then lies there of its
+  own after the parent's default area is unlinked or after a move within the project, and that
+  area's roles reach it and its sub-folders there; the module does not end that placement at the
+  hang-in. `removeArea` does: such a folder is no content of the area (see
+  [operations.md](operations.md)). A folder hung
+  in has only `projects:Folder`s below it (`projects.folder_plain`) and at most 200 sub-folders at
+  all levels (`projects.too_many_folders`, 409), also one that got its type after its sub-folders; a link at
   `defaultArea` names an area of the same project (`projects.area_foreign`), and a link or unlink
   at `defaultArea` needs the manager or an administrator as well; detaching the type
   `projects:Folder` is refused (`projects.folder_type_fixed`, 409), a delete passes.

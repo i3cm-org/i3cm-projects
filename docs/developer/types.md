@@ -218,9 +218,18 @@ route `POST /v1/folders/{id}/children` does so by default below a `projects:Fold
 rooms the parent lies in; the kernel ends the new folder's own placement once it is linked), and
 with `"type": "projects:Folder"` below the project folder. A plain `base:Folder` or another
 module's folder is not hung below the module's folders (`projects.folder_plain`), a folder hung
-into a project has only `projects:Folder`s below it (`projects.folder_plain`; at most 1000 are
-checked, `projects.too_many_folders`), and the type `projects:Folder` is not detached
-(`projects.folder_type_fixed`).
+into a project has only `projects:Folder`s below it (`projects.folder_plain`) and at most 200
+sub-folders at all levels (`projects.too_many_folders`), and the type `projects:Folder` is not
+detached (`projects.folder_type_fixed`).
+
+The kernel ends a folder's own placements in the rooms its parent lies in only when the folder is
+created in the same order that links it. An existing folder hung in later keeps its own
+placements, also one in an area's room its parent lies in through a default area; it then lies
+there of its own even after the default area is unlinked or the folder moves within the project,
+and the roles of that area reach it and its sub-folders there. `removeArea` ends such an own
+placement instead of counting the folder as content: a folder that lies elsewhere in the project
+through its parent stays only where its parent lies. To keep a folder out of an area's room, hang
+it in from the project room, or create it in the order that links it.
 
 ## Areas
 

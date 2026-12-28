@@ -11450,6 +11450,120 @@ fn remove_area_releases_the_folders_that_name_it() {
 }
 
 #[test]
+fn remove_area_ends_the_own_placement_of_a_folder_hung_in_below_a_folder_there() {
+    for move_content in [false, true] {
+        let f = Fake::new();
+        let (p, _) = built(&f);
+        let room = f.refs(&p, "room")[0].clone();
+        let general = f.refs(&p, "generalRoom")[0].clone();
+        let costs = area(&f, &p, "Costs");
+        let r = f.refs(&costs, "room")[0].clone();
+        let offers = folder_in(&f, &p, "Offers", None);
+        f.caller()
+            .order(&json!([{ "op": "link", "reference": "projects:Folder.defaultArea", "from": offers, "to": costs }]))
+            .unwrap();
+        // an existing folder, made in the area room in an order of its own and hung in below the
+        // folder that names the area later: the kernel ends own placements only of a folder
+        // created in the order that links it, so this one keeps its own placement there
+        let out = f
+            .caller()
+            .order(&json!([
+                { "op": "create", "ref": "old", "room": r, "types": { FOLDER: { "name": "Old" } } },
+            ]))
+            .unwrap();
+        let old = out["old"].as_str().unwrap().to_string();
+        f.caller()
+            .order(&json!([{ "op": "link", "reference": "base:Folder.parent", "from": old, "to": offers }]))
+            .unwrap();
+        assert_eq!(f.obj(&old).placements(), vec![r.clone()]);
+        let deep = route_sub_folder(&f, &old, "Deep", None, None).unwrap();
+        // a folder of its own in the area room, a part of nothing, stays content
+        let mut loose = obj("base:Folder", &r, json!({ "name": "Loose" }));
+        folder_shape(&mut loose);
+        f.put("loose", loose);
+        if !move_content {
+            let e = op(&f, "removeArea", json!({ "id": costs })).unwrap_err();
+            assert_eq!(error_id(&e), "projects.area_not_empty");
+            // only the loose one counts
+            assert_eq!(
+                serde_json::from_str::<Value>(&e).unwrap()["params"]["content"],
+                json!(1)
+            );
+            f.caller()
+                .order(&json!([{ "op": "delete", "id": "loose" }]))
+                .unwrap();
+        }
+        let out = op(
+            &f,
+            "removeArea",
+            json!({ "id": costs, "moveContent": move_content }),
+        )
+        .unwrap();
+        assert!(!f.exists(&costs) && !f.exists(&r));
+        // the hung-in folder is no content: its own placement ended, it moved nowhere
+        assert_eq!(out["moved"], json!(if move_content { 1 } else { 0 }));
+        assert!(f.obj(&old).placements().is_empty());
+        for x in [&offers, &old, &deep] {
+            assert!(f.exists(x), "{x}");
+            let placed = f.placed(x);
+            assert!(placed.contains(&room), "{x} {placed:?}");
+            assert!(!placed.contains(&general), "{x} {placed:?}");
+            assert!(!placed.contains(&r), "{x} {placed:?}");
+        }
+        if move_content {
+            assert_eq!(f.obj("loose").placements(), vec![general.clone()]);
+        }
+    }
+}
+
+/// A `projects:Folder` `root` in `room`, in no project, with `subs` `projects:Folder`s below it,
+/// four per folder, as the kernel would hold them (built without orders).
+fn folder_tree(f: &Fake, room: &str, root: &str, subs: usize) {
+    let mk = |id: &str| {
+        let mut o = obj(FOLDER, room, json!({ "name": id }));
+        folder_shape(&mut o);
+        f.put(id, o);
+    };
+    mk(root);
+    let mut ids = vec![root.to_string()];
+    for i in 1..=subs {
+        let x = format!("{root}-{i}");
+        mk(&x);
+        f.link("base:Folder.parent", &x, &ids[(i - 1) / 4]);
+        ids.push(x);
+    }
+}
+
+#[test]
+fn a_folder_hung_in_brings_at_most_the_bound_of_sub_folders_along() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let top = f.refs(&p, "projectFolder")[0].clone();
+    let room = f.refs(&p, "room")[0].clone();
+    let max = folders::MAX_SUB_FOLDERS;
+    assert_eq!(max, 200);
+    let hang = |x: &str| json!([{ "op": "link", "reference": "base:Folder.parent", "from": x, "to": top }]);
+    // exactly the bound: hangs in
+    folder_tree(&f, &room, "fits", max);
+    f.caller().order(&hang("fits")).unwrap();
+    assert_eq!(
+        folders::project_of_folder(&f.caller(), &format!("fits-{max}"))
+            .unwrap()
+            .as_deref(),
+        Some(p.as_str())
+    );
+    // one more: refused, nothing hangs in
+    folder_tree(&f, &room, "big", max + 1);
+    let e = f.caller().order(&hang("big")).unwrap_err();
+    assert_eq!(error_id(&e), "projects.too_many_folders");
+    assert_eq!(
+        serde_json::from_str::<Value>(&e).unwrap()["params"]["max"],
+        json!(max)
+    );
+    assert_eq!(f.refs(&top, "children"), vec!["fits".to_string()]);
+}
+
+#[test]
 fn remove_folder_deletes_its_sub_folders_and_keeps_what_they_file() {
     let f = Fake::new();
     let (p, _) = built(&f);

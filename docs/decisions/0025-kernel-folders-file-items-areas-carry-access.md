@@ -66,6 +66,16 @@ are not there yet.
   route creates the new folder in one of the rooms the parent lies in, an area's room included;
   the module accepts any room the parent lies in, since the kernel ends the new folder's own
   placement there once it is linked, and refuses others.
+- The kernel ends those own placements only for a folder created in the order that links it. An
+  existing folder hung in later from an area's room its parent lies in keeps its own placement
+  there, also after the parent's default area is unlinked or a move within the project; that
+  area's roles reach it and its sub-folders there. The manager alone hangs folders in, so this is
+  the manager's choice, but it outlives the parent's default area. The module does not end that
+  placement at the hang-in (a further hook writing placements was not worth it for this case);
+  `removeArea` ends it instead of counting the folder as content, so the folder never moves to
+  "General", where every contributor would write it, and never blocks removing the area.
+- A folder hung into a project brings at most 200 sub-folders along: the hook reads each one and
+  its ends within the time the kernel gives a hook.
 - The upgrade hook fails for an upgrade from 0.7.0 or earlier while a tenant has projects, until
   the conversion is built. The kernel keeps the new package and holds the module in that tenant
   (`module.upgrade_pending`): projects are unusable there, and so is hanging any folder below

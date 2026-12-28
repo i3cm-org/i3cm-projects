@@ -852,9 +852,10 @@ further project P2.
 ### Folders at depth (0.8.0)
 
 Setup: the 0.8.0 package on a kernel with the feature `folders` and the route for sub-folders
-(`POST /v1/folders/{id}/children`), the kernel the CI pins or later. In P: an area "Costs" with a
-party in `projects:contributor` named for it, naming `mem` (so `mem` holds `contributor` in the
-area room and `member` in the project room); a folder F1 below P's project folder, made by `owner`
+(`POST /v1/folders/{id}/children`), the kernel the CI pins or later. In P: `mem` a party of P in
+`projects:contributor` (as in C84, so `mem` holds `member` in the project room), and an area
+"Costs" with a second party in `projects:contributor` named for it, naming `mem` (a party named for
+an area acts in that area only, as in C94: it gives `mem` `contributor` in the area room); a folder F1 below P's project folder, made by `owner`
 with the route and `"type": "projects:Folder"`, with `defaultArea` "Costs"; a folder G1 below the
 project folder without a default area. The kernel lets a right on `projects:Folder` reach the
 `base:Folder` part one level through `parent` only; the module keeps every folder of a project a
@@ -863,19 +864,36 @@ project folder without a default area. The kernel lets a right on `projects:Fold
 - C147. `owner` (the manager) makes F2 below F1 and F3 below F2 with the route, without `type` →
   each is a `projects:Folder` and passes `guardFolder`. Record which room the route created each
   in (from level 2 down the parent lies in no room of its own; the route may take the area room)
-  and that afterwards neither lies in a room of its own (`placements` only `whole` and `rule`).
-  Go on to F5 below F4, and G2 to G4 below G1 the same way.
+  and that afterwards neither lies in a room of its own: F2 to F5 and G2 to G4 have `placements`
+  of origin `whole` only; `rule` appears on F1 only, the folder that names "Costs". Go on to F5
+  below F4, and G2 to G4 below G1 the same way.
 - C148. `mem` reads F1 to F5 and G1 to G4 (`member` in the project room, and in "Costs" for the
   F chain). `mem` files a document it reads into F3, then F5, by plain order (link
   `base:Folder.items`) → works (`contributor` in the area room covers the folders' `base:Folder`
   part at level 3 and deeper); into G3 → `rights.denied` (the project room gives `mem` read only).
   `owner` files into G3 and G4 → works. `outsider` reads none of them.
-- C149. With the route, `"type": "base:Folder"` below F3 → `projects.folder_plain`. A
-  `projects:Folder` X created in the project room and linked nowhere, then a plain folder linked
-  below X → `projects.folder_plain`. A plain folder B with a plain sub-folder C, then
-  `projects:Folder` attached to B, then B linked below G1 → `projects.folder_plain` naming C;
-  without C → works. A `projects:Folder` created in another area's room and linked below F3 →
+- C149. As `tadmin` (the tenant administrator: making a plain `base:Folder` needs `create` on
+  `base:Folder` in the project room, which no profile of the module grants, so `owner` would get
+  `rights.denied` before any hook runs): with the route, `"type": "base:Folder"` below F3 →
+  `projects.folder_plain`. A `projects:Folder` X created in the project room and linked nowhere,
+  then a plain folder linked below X → `projects.folder_plain`. A plain folder B with a plain
+  sub-folder C, both created in the project room, then `projects:Folder` attached to B, then B
+  linked below G1 → `projects.folder_plain` naming C (B lies in the project room, a room G1 lies
+  in, so the room check passes and the check of the folders below comes first); without C →
+  works. As `owner`, a `projects:Folder` created in another area's room and linked below F3 →
   `projects.folder_room`.
+- C150. As `tadmin`: a tree of plain folders in the project room, T with exactly 200 folders below
+  it over four or five levels (a `projects:Folder` is not linked below one that is in no project:
+  `projects.folder_moves`), then `projects:Folder` attached to all of them, then T linked below
+  G1 → works; time that order (the hook reads every folder below T and its ends) and record it
+  next to the kernel's time limit for hooks. With a 201st folder below T →
+  `projects.too_many_folders`.
+- C151. An area "Offers" and a folder F6 below the project folder with `defaultArea` "Offers". A
+  `projects:Folder` H created by `owner` in the room of "Offers" in an order of its own, then
+  linked below F6 in a later order → works; H keeps its own placement in the room of "Offers"
+  (the kernel ends it only for a folder created in the order that links it). `removeArea`
+  "Offers" without `moveContent` → works (H is no content); afterwards H lies in the project room
+  through F6 only, in no room of its own, not in "General".
 
 ### Repair queue (0.6.0)
 
