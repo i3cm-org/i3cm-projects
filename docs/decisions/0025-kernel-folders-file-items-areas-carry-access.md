@@ -1,0 +1,53 @@
+# 0025 — Kernel folders file a project's items; areas carry the access
+
+- Status: proposed, partly built (folders and areas; room kinds and seats to come)
+- Date: 2026-12-28
+- Updates [0019](0019-folders-have-rooms-beside-the-project-room.md)
+
+## Context
+
+Up to 0.7.0 a folder of a project (`projects:Folder`) did two things at once: it divided the
+project's content, and it carried access, through a room of its own below `projects/folders`,
+entries per role and parties named for it, inherited by its subfolders. Filing an item into a
+folder meant placing it in the folder's room.
+
+The kernel now brings folders of its own (`base:Folder`, kernel feature `folders`): a tree of
+structure that files items through a weak link (`items`) without becoming their whole, served
+under `/v1/folders`, with folder types a module declares (`folderTypes`). Access stays with rooms.
+Room kinds and seats, which are to take over the groups and assignments a module keeps in rooms,
+are not there yet.
+
+## Decision
+
+1. Every project gets a project folder (`projects:ProjectFolder`, a subtype of `base:Folder` and
+   the module's folder type), created by the module with the project, a part of it. It stays with
+   its project.
+2. Folders of a project (`projects:Folder`, a subtype of `base:Folder`) form a free tree below the
+   project folder through the kernel's `parent`. They are parts and lie in the project room; they
+   have no room and no access of their own. They stay within their project.
+3. The access part of the former folders becomes the area (`projects:Area`, `projects:AreaAccess`,
+   `Party.area`): a room of its own below `projects/folders`, entries per role, parties named for
+   it, plus rights only, as [0019](0019-folders-have-rooms-beside-the-project-room.md) decided for
+   folders. Areas do not nest and inherit nothing.
+4. A folder may name a default area; a placement rule puts the folder, with its sub-folders, in
+   the area's room as well, and `fileItem` places what it files there.
+5. A copy of a project takes the project folder and its folders, empty and without default
+   areas; areas stay with the source, as before.
+6. Only new data is covered in this step; an upgrade from 0.7.0 follows separately.
+
+## Alternatives considered
+
+- **Keep folders with rooms and inheritance:** duplicates the kernel's folders and keeps the cost
+  of settling every folder room on every party change.
+- **Give each folder a room of its own again, below the project room:** rights would flow down
+  into every folder, and no entry could narrow them; areas keep rooms beside the project room.
+
+## Consequences
+
+- Filing (structure) and access (rooms) are separate: an item can be filed in several folders and
+  lie in an area room or not.
+- Until the kernel applies a right on a folder type to its `base:Folder` part, the profiles name
+  `base:Folder` beside the module's own types.
+- The kernel's generic sub-folder route creates plain `base:Folder` objects, which the module's
+  guard does not see; the module's folders are created as `projects:Folder`.
+- Room kinds and seats are the next step: they replace the groups and assignments at area rooms.

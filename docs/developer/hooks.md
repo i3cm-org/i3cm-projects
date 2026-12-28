@@ -26,7 +26,7 @@ writes outside an explicit transaction.
 | `projects:Dependency` about to be updated, or one of its ends (`successor`, `predecessor`) about to be linked | before | `guardPlan` | built |
 | an item linked at or unlinked from `attachments` of a project or step | after | `settleAttachments` | built |
 | `projects:OnHold`, `projects:Cancelled`, `projects:Archived` or `projects:NeedsRepair` about to be attached or detached (their `create` and `delete` hooks) | before | `guardState` | built |
-| `projects:Project`, `projects:Step`, `projects:Dependency`, `projects:Party`, `projects:Folder`, `projects:FolderAccess` or `projects:RoleKind` about to be frozen (the object named, not the parts frozen with it) | before | `guardFreeze` | built |
+| `projects:Project`, `projects:Step`, `projects:Dependency`, `projects:Party`, `projects:ProjectFolder`, `projects:Folder`, `projects:Area`, `projects:AreaAccess` or `projects:RoleKind` about to be frozen (the object named, not the parts frozen with it) | before | `guardFreeze` | built |
 | `projects:Project` created or updated, linked to or unlinked from `projectMembers` or `projectManager` | after | `settleAccess` | built |
 | `projects:Party` linked to or unlinked from its project (`partyProject`), its role (`role`) or who fills it (`who`) | after | `settleAccess` | built |
 | `projects:Project` created, linked or unlinked, or one of its parties (a part) changed (`part`) | transaction | `checkParties` | built |
@@ -37,8 +37,11 @@ writes outside an explicit transaction.
 | `projects:Archived` attached to or detached from a project | after | `settleAccess` | built |
 | `projects:OnHold` or `projects:Cancelled` attached to a project | after | `settleAccess` (links who attached it) | built (0.6.0) |
 | `projects:Step` linked to or unlinked from `stepLead` or a project (`stepProject`) | after | `settleAccess` | built |
-| `projects:Step`, `projects:Party` or `projects:Dependency` created as a clone (`clonedFrom`; other creates pass) | after | `settleAccess` (moves it from `projects` into the copy's project room; a step's rooms and group `lead`; a party's membership, a party named for a folder deleted) | built (0.7.0) |
+| `projects:Step`, `projects:Party` or `projects:Dependency` created as a clone (`clonedFrom`; other creates pass) | after | `settleAccess` (moves it from `projects` into the copy's project room; a step's rooms and group `lead`; a party's membership, a party named for an area deleted) | built (0.7.0) |
 | `projects:Project` or `projects:Step` deleted | before | `guardDelete` | built |
+| `projects:ProjectFolder` or `projects:Folder` created (a project folder also by the module when a project is created; a clone moved into the copy's project room) | after | `settleAccess` | built (0.8.0-alpha.1) |
+| `projects:ProjectFolder` about to be linked or unlinked at `project`, linked at `parent`, updated or deleted; `projects:Folder` about to be linked or unlinked at `parent`, linked at `defaultArea` or updated | before | `guardFolder` | built (0.8.0-alpha.1) |
+| `projects:Area` about to be linked or unlinked at `areaProject` or deleted; `projects:AreaAccess` about to be linked at `accessArea` or deleted | before | `guardArea` | built |
 | the module is activated in a tenant | lifecycle | `setupRoles` | built |
 | the module is upgraded | lifecycle | `upgradeAccess` (puts the module's roles into the catalog first, then queues every project that is not closed with `NeedsRepair`) | built |
 | every minute | schedule | `repairQueue` (converts and reconciles one queued project per run) | built |
@@ -62,6 +65,7 @@ end of every order:
 | Rule | Type | Does |
 |---|---|---|
 | `stepInRoom` | `projects:Step` | places the step in its step room (`room`) as well; its fallback `projects` applies only when taking back the rule's placement would leave the step in no room |
+| `folderInArea` | `projects:Folder` | places the folder in the room of its default area (`defaultArea.room`) as well, its sub-folders with it as parts; fallback `projects` as above |
 
 The room of an archived project is hung below `projects/archive` by `settleAccess`, not by a rule: a
 placement rule triggers only on an attribute or a data end of its own type, and `Archived` is a type
@@ -222,7 +226,7 @@ client may send a project back as it read it.
 the object, and for the object named, not for the parts frozen with it): a project is frozen only
 by the clerk, in `closeProject` (`projects.use_operation`, 409, for anyone else, the project's
 manager, an administrator of projects or of the tenant and the module's account `system` included,
-who hold `freeze`); a party, step, dependency, folder or entry only with its project
+who hold `freeze`); a party, step, dependency, area or entry only with its project
 (`projects.freeze_with_project`, 409); a role of the catalog never (`projects.role_frozen`, 409).
 A closed project's state is `closed`.
 
@@ -310,10 +314,10 @@ gets `member` there instead the next time its role is settled.
 
 Each of these groups is a member of `participants`, so the block of an archived project reaches
 it. A person in two roles is in both groups: the rights add up, the widest access wins. A role
-without access has no group, unless a folder entry opens a folder to it; then its group holds
-assignments at folder rooms only and is no member of `participants`. An unfilled party (`who`
-empty) gives nobody access. Parties named for a folder (`folder`) are not counted here: they have
-groups of their own ([below](#folders)).
+without access has no group, unless an area entry opens an area to it; then its group holds
+assignments at area rooms only and is no member of `participants`. An unfilled party (`who`
+empty) gives nobody access. Parties named for an area (`area`) are not counted here: they have
+groups of their own ([below](#areas)).
 
 **`settleAccess` on a party** (a link or unlink at `partyProject`, `role` or `who`):
 
@@ -363,7 +367,7 @@ the manager role, only the deprecated `projectManager` counts, and it must name 
   (`projects.party_needs_account`, 422); called for changed parties, it asks this of those
   parties only (the others were checked when they changed).
 
-A project created, or a folder changed, is checked in full, which reads every party of the project
+A project created, or an area changed, is checked in full, which reads every party of the project
 once. A change of parties (the parties themselves, or the project as their whole, `part`, or
 linked or unlinked: the kernel notes both ends of a link, so a party linked to the project links
 the project too) is checked for what it touches: the changed parties, and every party of the project in
@@ -386,7 +390,7 @@ order (unlink `who` of the old party, delete it, add a new one, or relink `who`)
 without a manager, does not count. On an archived project the block stops the manager; an
 administrator of projects hands it over.
 
-Wherever the module deletes a step, dependency, folder or party, in an operation or in a hook
+Wherever the module deletes a step, dependency, area or party, in an operation or in a hook
 (the default party of the manager, replaced), it takes a task attached to it off first, in the
 same order ([operations.md](operations.md#rights)): `tasks` 0.8 marks an open task with
 `tasks:Open`, on which the module's accounts hold no `delete`.
@@ -406,46 +410,71 @@ access, cardinality and minimum and are not deleted, except by the module's acco
 by key, once; a role that exists stays as it is. The module also creates them when it needs one
 that is missing.
 
-### Folders
+### Areas
 
-Folders (`projects:Folder`, [types.md](types.md#folders)) have rooms of their own below
-`projects/folders`. At every folder room of a project the module assigns, from the project's
-parties, the folder entries and the folder parties (every role group lying in the folder room is
+Areas (`projects:Area`, [types.md](types.md#areas)) have rooms of their own below
+`projects/folders`. At every area room of a project the module assigns, from the project's
+parties, the area entries and the area parties (every role group lying in the area room is
 brought in step, so one a party left ends empty):
 
-| Holder | Profile at the folder room |
+| Holder | Profile at the area room |
 |---|---|
-| the project's group `manager` | `manager`, in every folder |
-| the group of every other role of the project | `member` where the role's access there is `read`, `contributor` where it is `write`, nothing for `none`. The access there is the nearest entry for the role up the folders, else the role's own access |
-| a group per folder and role, `projects:<folder id>:role-<role id>` in the folder room, whose members are the parties named for that folder in that role | the same, in that folder and its subfolders only |
-| every holder above, while the project is archived | `archived` as well: the block reaches every folder room |
+| the project's group `manager` | `manager`, in every area |
+| the group of every other role of the project | `member` where the role's access there is `read`, `contributor` where it is `write`, nothing for `none`. The access there is the area's entry for the role, else the role's own access |
+| a group per area and role, `projects:<area id>:role-<role id>` in the area room, whose members are the parties named for that area in that role | the same, in that area only |
+| every holder above, while the project is archived | `archived` as well: the block reaches every area room |
 
 Only plus rights are given, never a block other than `archived`: a person in two roles has the
-wider access. A party named for a folder joins no group of the project, so someone named only
-there sees the folder and its subfolders, not the project.
+wider access. A party named for an area joins no group of the project, so someone named only
+there sees the area, not the project. Areas do not nest: an entry or a party counts in its own
+area only. Room kinds and seats of the kernel are to replace these groups and assignments in a
+later step.
 
-**`settleAccess` on folders**, after a link or unlink at `folderProject` or `parentFolder` of a
-folder, at `accessFolder` or `accessRole` of an entry, an update of an entry, and a link or unlink
-at `folder` of a party: a folder linked to its first project gets its room below
+**`settleAccess` on areas**, after a link or unlink at `areaProject` of an
+area, at `accessArea` or `accessRole` of an entry, an update of an entry, and a link or unlink
+at `area` of a party: an area linked to its first project gets its room below
 `projects/folders` and is placed there; then the role groups of the project are brought in step
-(a role an entry opens gets its group) and every folder room's assignments are made or ended as
-the table above says. An entry, and naming someone for a folder, needs the right to appoint
-([below](#who-may-appoint)). Archiving and reopening bring the folder rooms in step as well.
+(a role an entry opens gets its group) and every area room's assignments are made or ended as
+the table above says. An entry, and naming someone for an area, needs the right to appoint
+([below](#who-may-appoint)). Archiving and reopening bring the area rooms in step as well.
 
-**`guardFolder`** (phase `before`) keeps a folder in its project and an entry at its folder
-(`projects.folder_moves`, 409), refuses every plain delete of a folder by anyone but the module's
-account, also of one without its room (`projects.use_operation`, 409: use `removeFolder`; the
-manager and administrators hold `delete` on folders only for the operation's check), and a delete of an entry still linked to its
-folder (`projects.entry_linked`, 409: unlink `accessFolder` first, in the same order, so that the
+**`guardArea`** (phase `before`) keeps an area in its project and an entry at its area
+(`projects.area_moves`, 409), refuses every plain delete of an area by anyone but the module's
+account, also of one without its room (`projects.use_operation`, 409: use `removeArea`; the
+manager and administrators hold `delete` on areas only for the operation's check), and a delete of an entry still linked to its
+area (`projects.entry_linked`, 409: unlink `accessArea` first, in the same order, so that the
 change reaches the rooms; a delete runs no unlink hook). The module's account passes the last two.
 
-**`checkParties`** runs on folders and entries as well, and checks per project: every folder party
-names a folder of the same project (`projects.folder_foreign`, 409), a subfolder's parent is a
-folder of the same project (the same), no folder party is in the manager role
-(`projects.folder_manager`, 409), and a filled folder party where its role has access in the folder
+**`checkParties`** runs on areas and entries as well, and checks per project: every area party
+names an area of the same project (`projects.area_foreign`, 409), no area party is in the manager role
+(`projects.area_manager`, 409), and a filled area party where its role has access in the area
 names an account or a group (`projects.party_needs_account`); a filled party of a role without
-access in the project that an entry opens a folder to needs an account or group as well. Folder
+access in the project that an entry opens an area to needs an account or group as well. Area
 parties count for no cardinality or minimum.
+
+### Folders
+
+The project folder (`projects:ProjectFolder`) and its folders (`projects:Folder`,
+[types.md](types.md#folders)) are the kernel's folders; they carry no access of their own.
+
+**`settleAccess` on folders**: creating a project (not a copy) creates its project folder in the
+project room, named after the project, and links it at `project`, as the module's account. A
+folder created as a clone (`clonedFrom`) lies afterwards only in the copy's project room.
+
+**`guardFolder`** (phase `before`; the module's account passes):
+
+- on a project folder: a link or unlink at `project`, a link at `parent` and a delete are refused
+  (`projects.folder_fixed`, 409); an update (its name) needs the project's manager or `write` on
+  projects of an administrator (`projects.not_permitted`);
+- on a folder: a link at `parent` to a folder outside the project folder of its project, and every
+  unlink at `parent`, are refused (`projects.folder_moves`, 409); a move within the project and an
+  update need the project's manager or an administrator of projects; a link at `defaultArea` names
+  an area of the same project (`projects.area_foreign`) and needs the manager or an administrator
+  as well.
+
+A folder is deleted directly or with `removeFolder`; its sub-folders go with it as parts, the
+items it files stay. The placement rule `folderInArea` puts a folder with a default area in that
+area's room, and its sub-folders with it.
 
 ### Who may appoint
 
@@ -514,8 +543,8 @@ parties come next). A cloned step, party or dependency moves into the copy's pro
 dependency into the project room of its successor, the step it is a part of) and ends its
 placement in `projects`: the copy already exists when a part's hook runs. A step then gets its
 rooms and group `lead` with its lead, as for a step linked to its first project; a party gives
-`who` the membership of its role, as linking `who` does. A party named for a folder is emptied and
-deleted: folders are not cloned, so it would name the source's folder. The link of a dependency to
+`who` the membership of its role, as linking `who` does. A party named for an area is emptied and
+deleted: areas are not cloned, so it would name the source's area. The link of a dependency to
 the predecessor's copy comes with that step, and `checkPlan` judges it on the end state.
 
 **`guardDelete`** (phase `before`) refuses deleting a project, for everyone, an administrator of
@@ -635,9 +664,9 @@ so the failed runs never come three in a row.
    (up to 500 groups, as before). A holder that is no group (a person's account) has no members;
    a miss reads the memberships of the groups passed through and their members, so its cost
    follows the size of those groups, not the number of projects the writer takes part in. Such a project of 0.5.0 converts in some
-   forty runs, one each minute (three parties per unit). A known risk remains: in a project with folders, every change of a
-   party still settles the folder rooms, which reads all parties of the project; a large project
-   with folders costs more per party.
+   forty runs, one each minute (three parties per unit). A known risk remains: in a project with areas, every change of a
+   party still settles the area rooms, which reads all parties of the project; a large project
+   with areas costs more per party.
 3. A run two or more minutes after the mark counts the attempt as failed, since its run did not
    finish (`failures` + 1, `lastError` names the mark; the error itself is in the kernel's record
    of the run), and marks the next attempt (`phase: failed`). So each work run that was taken back
@@ -667,7 +696,7 @@ checked as usual.)
 repair that the module's account alone changed: `NeedsRepair` attached or taken off in the order,
 or carried by the project. The repair writes to projects whose rooms drifted, and must not fail on
 what it is there to set right. Every other write is checked, also the module account's in
-`removeStep`, `removeFolder` or a hook, and a new project always.
+`removeStep`, `removeArea` or a hook, and a new project always.
 
 The conversion of a project of an earlier build runs first, at the start of every repair (queue
 and `repairAccess`), each step a unit that first looks whether it is done: (1) a removal begun:

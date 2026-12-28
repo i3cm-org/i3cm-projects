@@ -1,14 +1,15 @@
 # Types
 
-The module declares nine types in the namespace `projects:` (`i3cm/types/projects.ts`): the
+The module declares the types of the namespace `projects:` in `i3cm/types/projects.ts`: the
 project, its steps and their dependencies, its parties and the catalog of roles they take
-(`Party`, `RoleKind`), and four types attached to a project for its state (`OnHold`, `Cancelled`,
+(`Party`, `RoleKind`), its folders (`ProjectFolder`, `Folder`, subtypes of the kernel's
+`base:Folder`), its access areas (`Area`, `AreaAccess`), and four types attached to a project for its state (`OnHold`, `Cancelled`,
 `Archived`) and for work still to do (`NeedsRepair`). `i3cm/index.ts`
 re-exports them, so other modules can declare references to them. How types,
 references and decorators work in general is in the kernel's
 [types.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/developer/types.md).
 
-Nothing freezes a project, its parties, steps, dependencies or folders while the project lives: a
+Nothing freezes a project, its parties, steps, dependencies or areas while the project lives: a
 plan is a living record, and a finished project is archived (`Archived` attached). An archived
 project can then be closed for good with `closeProject`: the module's account `clerk` freezes it,
 and the kernel freezes its parts with it ([operations.md](operations.md#closeproject)). The hook
@@ -33,8 +34,10 @@ rooms, groups and access. So the references to the source's rooms are `@noClone`
 (`Project.room`, `attachedRoom`, `generalRoom`, `Step.room`, `attachedRoom`: each room takes one
 such link), and so are the attachments of project and steps, the deprecated `projectManager` and
 `projectMembers`, and `Project.removal`. `OnHold`, `Cancelled`, `Archived` and `NeedsRepair` are
-`@noClone`: a copy is active. `Folder` and `FolderAccess` stay `@notClonable` (`object.no_clone`;
-left out of a project's clone, with the parties named for a folder)
+`@noClone`: a copy is active. `Area` and `AreaAccess` stay `@notClonable` (`object.no_clone`;
+left out of a project's clone, with the parties named for an area). The project folder and its
+folders are cloned with the project, without what they file (`base:Folder.items` is `@noClone`
+in the kernel) and without their default area (`Folder.defaultArea`, `@noClone`)
 ([decision 0024](../decisions/0024-live-references-protect-and-no-clone-yet.md)). A role of the
 catalog (`RoleKind`) may be cloned; its `key` is unique, so the clone names a new one.
 `@notClonable` and `@noClone` are inherited: a subtype of one of these types, also one of another
@@ -134,7 +137,7 @@ role. The roles come from a catalog, `projects:RoleKind`, kept in the module roo
 |---|---|---|
 | `key` | string, indexed, unique in the tenant (a second role with the same key: `value.not_unique`) | with a namespace: `projects:manager`, `tenant:surveyor`, so that roles of modules and of the tenant do not collide |
 | `label` | string, indexed | the name people see |
-| `access` | `none`, `read`, `write` | what a filled party of the role reaches in its project: nothing; reading everything in the project room, its room "General" and its step rooms (profile `member`); the same, and creating and writing documents and tasks in "General" (profile `contributor` there). A folder entry may give the role other access in a folder ([folders](#folders)). The project, its plan, its parties and its state are written by the manager and administrators of projects only, whatever the role. Fixed once a party has the role, and a role parties have is not deleted (`projects.role_in_use`) |
+| `access` | `none`, `read`, `write` | what a filled party of the role reaches in its project: nothing; reading everything in the project room, its room "General" and its step rooms (profile `member`); the same, and creating and writing documents and tasks in "General" (profile `contributor` there). An area entry may give the role other access in an area ([areas](#areas)). The project, its plan, its parties and its state are written by the manager and administrators of projects only, whatever the role. Fixed once a party has the role, and a role parties have is not deleted (`projects.role_in_use`) |
 | `cardinality` | `one`, `many`, optional | `one`: at most one party of the role per project (filled or not). Missing means many |
 | `minimum` | integer, optional | filled parties of the role every project needs. Missing means none. It applies to every project of the tenant, so a tenant role with a minimum makes every project name someone in it |
 
@@ -161,7 +164,7 @@ with access gets a group `role-<role id>` in a project once someone fills it the
 | `who` | reference to any object, end `partyIn`, optional | who fills the role: an account, a group, a person, a company. Empty is a role not filled yet: it gives nobody access. A role with access needs an account or a group here (`projects.party_needs_account`) |
 | `from`, `until` | calendar days, optional | describe only; they change no rights. Deleting the party ends the access |
 | `note` | Markdown text, optional | describes only |
-| `folder` | reference to `projects:Folder`, end `folderParties`, optional | a folder of the same project: the party takes its role in this folder and its subfolders only, not in the project (`projects.folder_foreign` for another project's folder). Never for the manager (`projects.folder_manager`). It counts for no cardinality or minimum of the project |
+| `area` | reference to `projects:Area`, end `areaParties`, optional | an area of the same project: the party takes its role in this area only, not in the project (`projects.area_foreign` for another project's area). Never for the manager (`projects.area_manager`). It counts for no cardinality or minimum of the project |
 | `byDefault` | boolean, optional | set by the module on the manager party it gives the creator of a project that names no manager; a manager party added to the project later replaces it rather than standing beside it |
 
 A party lies in the project room. The manager creates, writes and deletes parties (profile
@@ -173,34 +176,68 @@ How access follows the parties is in [hooks.md](hooks.md#parties).
 
 ## Folders
 
-A folder divides a project's content ("Costs", "Reports", "Letters") and may carry access rules
-of its own. Content without a folder lies in the project's room "General" (`generalRoom` of the
-project, below the project room, built with the project).
+From 0.8.0 the module's folders are the kernel's folders (`base:Folder`, kernel feature
+`folders`): a tree of structure that files items (`items`) without becoming their whole, and that
+the kernel serves under `/v1/folders`. Access does not come from a folder but from the rooms an
+item lies in; a folder can name an area for that ([below](#areas)).
+
+### `projects:ProjectFolder`
+
+The module's folder type (`folderTypes` in `i3cm/module.ts`), a subtype of `base:Folder`. Every
+project gets one when it is created, named after the project; it is the root of the project's
+folders.
+
+| Attribute or reference | Type | Meaning |
+|---|---|---|
+| `project` | reference to `projects:Project`, end `projectFolder` (0..1), `@partOf` | the project; set by the module. A project folder stays with its project, is not hung below another folder and is not deleted on its own (`projects.folder_fixed`); the manager and administrators of projects rename it |
 
 ### `projects:Folder`
 
+A folder below the project folder, a subtype of `base:Folder`. Folders form a free tree through
+the kernel's `base:Folder.parent` (`@partOf`, end `children`); being parts, they lie in the
+project room and need no room of their own.
+
 | Attribute or reference | Type | Meaning |
 |---|---|---|
-| `folderProject` | reference to `projects:Project`, end `folders`, `@partOf` | the project; whoever reads the project sees the folder's name, whatever access they have inside it. A folder stays in its project (`projects.folder_moves`) |
-| `parentFolder` | reference to `projects:Folder`, end `subfolders`, optional | the folder this one is a subfolder of, of the same project |
+| `defaultArea` | reference to `projects:Area`, end `defaultFolders`, optional, `@weak`, `@noClone` | an area of the same project (`projects.area_foreign`). The placement rule `folderInArea` puts the folder, with its sub-folders, in the area's room as well, and `fileItem` places what is filed into the folder there. Removing the area ends the link |
+
+Inherited from `base:Folder`: `name`, `parent`, `items` (`@weak`, `@noClone`, any type, end
+`_folders`) and `compartment`. A folder stays below the project folder of its project
+(`projects.folder_moves`); the manager and administrators of projects create, move within the
+project, rename and delete folders (`removeFolder` or a plain delete: its sub-folders go with it
+as parts, the filed items stay). Who may write a folder files items into it.
+
+## Areas
+
+An area divides a project's content by access ("Costs", "Reports", "Letters"): each has a room of
+its own and may carry access rules. Areas do not nest and inherit nothing from each other. Content
+without an area lies in the project's room "General" (`generalRoom` of the project, below the
+project room, built with the project). Room kinds and seats of the kernel are to take over the
+groups and assignments the module keeps at area rooms in a later step.
+
+### `projects:Area`
+
+| Attribute or reference | Type | Meaning |
+|---|---|---|
+| `areaProject` | reference to `projects:Project`, end `areas`, `@partOf` | the project; whoever reads the project sees the area's name, whatever access they have inside it. An area stays in its project (`projects.area_moves`) |
 | `name` | string, indexed | |
-| `room` | reference to `base:Room`, end `roomFolder` | set by the module: a room of its own below `projects/folders`. The folder lies in it, and documents, mails and tasks are filed into the folder by placing them there; they never become parts of the folder or the project |
+| `room` | reference to `base:Room`, end `roomArea` | set by the module: a room of its own below `projects/folders`. The area lies in it, and documents, mails and tasks are filed into the area by placing them there; they never become parts of the area or the project |
 
-### `projects:FolderAccess`
+### `projects:AreaAccess`
 
 | Attribute or reference | Type | Meaning |
 |---|---|---|
-| `accessFolder` | reference to `projects:Folder`, end `accessEntries`, `@partOf` | the folder; an entry stays at its folder (`projects.folder_moves`) and is unlinked from it before it is deleted (`projects.entry_linked`) |
-| `accessRole` | reference to `projects:RoleKind`, end `folderAccessEntries` | the role |
-| `access` | `none`, `read`, `write` | the role's access in the folder and in its subfolders that have no entry of their own for the role, instead of the access it has above: narrower (`none` for a role that reads the project) or wider (`read` for a role without access to the project) |
+| `accessArea` | reference to `projects:Area`, end `accessEntries`, `@partOf` | the area; an entry stays at its area (`projects.area_moves`) and is unlinked from it before it is deleted (`projects.entry_linked`) |
+| `accessRole` | reference to `projects:RoleKind`, end `areaAccessEntries` | the role |
+| `access` | `none`, `read`, `write` | the role's access in the area, instead of the access it has in the project: narrower (`none` for a role that reads the project) or wider (`read` for a role without access to the project) |
 
 Rights are only ever added: someone in two roles has the wider access, and an entry `none` only
-leaves out what the entry's role would give. The manager reaches every folder; an administrator of
-projects manages folders and entries but does not read their content. Folders are created by the
+leaves out what the entry's role would give. The manager reaches every area; an administrator of
+projects manages areas and entries but does not read their content. Areas are created by the
 manager (profile `manager`) and by administrators of projects; creating an entry, like naming
-someone in a role, needs the right to grant at the project. A folder is deleted through
-`removeFolder` ([operations.md](operations.md#overview)). How the rooms follow is in
-[hooks.md](hooks.md#folders).
+someone in a role, needs the right to grant at the project. An area is deleted through
+`removeArea` ([operations.md](operations.md#overview)). How the rooms follow is in
+[hooks.md](hooks.md#areas).
 
 ## Named filters
 
