@@ -649,8 +649,9 @@ original and the copy's steps carry none; `cloneProject` creates no tasks in the
 project, a step, a party or a dependency over: the operation finds it on the copy and refuses with
 `projects.clone_refused` (409, `params.type` `tasks:Task`); the order goes back. A step with a
 deadline is copied without it: from kernel 0.13.0-beta.3 on a clone also leaves out a type whose
-prerequisite it leaves out (the deadline without its task, listed in the clone's
-`omitted.prerequisite`). Where the kernel still refuses a type left without what it requires
+prerequisite it leaves out (the deadline without its task; the kernel lists it in the clone's
+`omitted.prerequisite`, which `cloneProject` does not pass on: it answers `{project, from,
+room}`). Where the kernel still refuses a type left without what it requires
 (`integrity.violated`, `type.precondition`, for a source that already misses it), the operation
 answers `projects.clone_refused` (`params.type` the type, `params.violations` every violation the
 kernel named).
@@ -748,7 +749,9 @@ whether this call made the link, `placed` whether it placed the item in the proj
 
 - `already`: the item lies in that room already.
 - `subtype`: the item carries another explicit type than document, rendition, task or deadline
-  (for example a mail). It is linked but not placed, because everyone who reads the project room
+  (for example a mail). The types `tasks` attaches to a task later (`tasks:Open` on an open task,
+  `tasks:Escalation`) do not count: from kernel 0.13.0-beta.3 on placing needs the right on one
+  type the item was created with, and they go along. It is linked but not placed, because everyone who reads the project room
   would then read its other parts too.
 - `part`: the item is a part of another object; it is linked but not placed.
 - `frozen`: the item is frozen and can no longer change its `concerns`. It is linked at the

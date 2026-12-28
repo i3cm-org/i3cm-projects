@@ -107,6 +107,10 @@ protect their target.
   the kernel's image bundles it, a document that concerns a step or folder still stops the
   removal. A clone that leaves a task out also leaves out its deadline, so a step with a
   deadline is copied without it, with any `tasks` that marks `tasks:Task` `@noClone`.
+- `fileItem` places an open task, or a document carrying one: the types `tasks` attaches later
+  (`tasks:Open`, `tasks:Escalation`) go along and no longer count as another type (`subtype`).
+- `removeFolder` takes the group of a party named for the folder for the folder's structure, not
+  content: such a folder is removed without `moveContent`, and nothing tries to move the group.
 
 ### Changes in 0.6.1
 

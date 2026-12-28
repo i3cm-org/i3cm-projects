@@ -11,11 +11,10 @@ and `ui/`.
   Cargo fetches.
 - Node 22.18 or later for the kernel's tools and the UI tests.
 - Checkouts of the base and of the required modules `tasks` and `dms`.
-- To run the module: kernel 0.13.0 (0.13.0-alpha.1 or later), which brings transaction hooks
-  (`minKernel` "0.13.0" in the manifest, which takes only MAJOR.MINOR.PATCH; a pre-release
-  kernel counts as its release; CI checks out the kernel at the tag
-  v0.13.0-alpha.1, `kernel-ref` in `.github/workflows/ci.yml`, for its tools typecat and
-  `pack.mjs`). Version 0.5.0 has not yet run on a 0.13 kernel ([operator/README.md](../operator/README.md#requirements)).
+- To run the module: kernel 0.13.0-beta.3 or later with the features `blockers`, `clone` and
+  `weak-references` (`minKernel` and `kernelFeatures` in the manifest; CI checks out the kernel
+  at the tag v0.13.0-beta.3, `kernel-ref` in `.github/workflows/ci.yml`, for its tools typecat
+  and `pack.mjs`) ([operator/README.md](../operator/README.md#requirements)).
   Earlier kernels kept the local names of an order (`ref` of `create`) for the whole order instead
   of one `order` call, which the module still works around (see
   [Local names](#local-names-in-orders)), and did not let a unique name (such as a group name) be
@@ -28,8 +27,8 @@ and `ui/`.
 | `projects-logic` | `ops/logic/` | operations and hooks in plain Rust behind a small host trait; all unit tests live here |
 | `projects-ops` | `ops/component/` | the WebAssembly component (`cdylib`) that implements the trait with the kernel's WIT world; builds only for `wasm32-wasip2` |
 
-`ops/wit/` holds a copy of the kernel's WIT world `i3cm:module` 0.11.0 from kernel v0.12.6 (later kernels still load it); the transaction hook needs no newer WIT, its parameters are JSON.
-CI checks against the kernel v0.13.0-alpha.1.
+`ops/wit/` holds a copy of the kernel's WIT world `i3cm:module` 0.13.0 (kernel v0.13.0-beta.3,
+unchanged since v0.13.0-beta.1). CI checks against the kernel v0.13.0-beta.3.
 
 ## Local names in orders
 
@@ -162,6 +161,9 @@ unsigned.
 `.github/workflows/ci.yml` runs on every push, using the shared workflows of the i3cm
 organisation: format check, the UI tests, clippy, the component build and the unit tests. A tag
 `v<major>.<minor>.<patch>` also packs the module and hands it to the release workflow, which signs
-and publishes it. CI fetches the published packages of the required modules `tasks` and `dms`
+and publishes it. A push to any other branch than the default one (and a manual run) also packs
+the module, unsigned, as the job `package` with the same kernel tools and required modules, and
+keeps it as the run's artifact `i3cm-package-<commit>` for 14 days, for runtime checks before a
+tag. CI fetches the published packages of the required modules `tasks` and `dms`
 (`module-deps` in `ci.yml`, each with its SHA-256); the type check and packing use them. The
 module checkouts above (`--module`) may be given as these package files as well.

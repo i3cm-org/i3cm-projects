@@ -1521,14 +1521,15 @@ impl Handle<'_> {
         let id = op["id"].as_str().unwrap_or("");
         let allowed = match op["op"].as_str().unwrap_or("") {
             "place" => {
-                self.fake.exists(id) && {
-                    let o = self.fake.obj(id);
-                    !o.types.is_empty()
-                        && o.types
-                            .iter()
-                            .filter(|(_, implied)| !implied)
-                            .all(|(t, _)| PLACES.contains(&t.as_str()))
-                }
+                // as the kernel from 0.13.0-beta.3: the right on one type the object was created
+                // with (here its first type); types attached later go along
+                self.fake.exists(id)
+                    && self
+                        .fake
+                        .obj(id)
+                        .types
+                        .first()
+                        .is_some_and(|(t, _)| PLACES.contains(&t.as_str()))
             }
             "detach" => [ON_HOLD, ARCHIVED].contains(&op["type"].as_str().unwrap_or("")),
             // `write` on the state types it takes off, for their `by` link
@@ -2901,7 +2902,13 @@ impl Host for Handle<'_> {
             })
             .filter(|(id, _)| cursor.is_empty() || id.as_str() > cursor)
             .map(|(id, o)| {
-                let types: Vec<&String> = o.types.iter().map(|(t, _)| t).collect();
+                // as the kernel: a group or account is listed with its supertype `base:Carrier`
+                let mut types: Vec<String> = o.types.iter().map(|(t, _)| t.clone()).collect();
+                if o.types.iter().any(|(t, _)| {
+                    t == "base:Group" || (t.starts_with("base:") && t.ends_with("Account"))
+                }) {
+                    types.push("base:Carrier".into());
+                }
                 json!({ "id": id, "types": types })
             })
             .collect();
@@ -3861,6 +3868,50 @@ fn file_item_links_and_places_a_rendered_document() {
         json!({ "linked": false, "placed": false, "reason": "already" })
     );
     assert_eq!(f.refs("doc", "concerns").len(), 1);
+}
+
+/// From kernel 0.13.0-beta.3 on placing needs the right on one type the item was created with;
+/// what `tasks` attaches later (`tasks:Open` on an open task, `tasks:Escalation`, a deadline) goes
+/// along. Such an item is placed; one created as another type (a mail) is not.
+#[test]
+fn file_item_places_an_open_task_and_a_document_carrying_one() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    let mut task = obj(TASK, "room-tasks", json!({ "subject": "Call" }));
+    task.types.push(("tasks:Open".into(), false));
+    task.types.push(("tasks:Escalation".into(), false));
+    f.put("task", task);
+    let out = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "task", "target": "s1" }),
+    )
+    .unwrap();
+    assert_eq!(out["placed"], json!(true), "{out}");
+    assert!(f.placed("task").contains(&"room-s1".to_string()));
+    let mut doc = obj(DOCUMENT, "room-dms", json!({ "title": "Offer" }));
+    for t in [TASK, "tasks:Open", "tasks:Deadline"] {
+        doc.types.push((t.into(), false));
+    }
+    f.put("doc", doc);
+    let out = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "doc", "target": "s1" }),
+    )
+    .unwrap();
+    assert_eq!(out["placed"], json!(true), "{out}");
+    // a later type of another module that is not known to go along still keeps it out
+    let mut other = obj(DOCUMENT, "room-dms", json!({ "title": "Ledger" }));
+    other.types.push(("fibu:Voucher".into(), false));
+    f.put("other", other);
+    let out = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "other", "target": "s1" }),
+    )
+    .unwrap();
+    assert_eq!(out["reason"], json!("subtype"), "{out}");
 }
 
 #[test]
@@ -10286,6 +10337,43 @@ fn folder_party_id(f: &Fake, p: &str, folder: &str) -> String {
         .into_iter()
         .find(|x| f.refs(x, "folder") == vec![folder.to_string()])
         .unwrap()
+}
+
+/// The group of a folder's party lies in the folder room, listed by the kernel with its supertype
+/// `base:Carrier`: it is the folder's structure, not content, so a folder with a party and nothing
+/// else is removed without `moveContent`, and with it nothing moves.
+#[test]
+fn remove_folder_takes_the_group_of_a_folder_party_for_structure() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let auditor = tenant_role(&f, "tenant:auditor", "read", json!({}));
+    person(&f, "kim");
+    f.caller()
+        .order(&folder_party(&f, &p, &costs, &auditor, "kim"))
+        .unwrap();
+    let g = f.find(&costs, &format!("role-{auditor}")).unwrap();
+    let r = f.refs(&costs, "room")[0].clone();
+    let listed = f.caller().room_children(&r, 500, "").unwrap();
+    assert!(
+        listed["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["id"] == json!(g)
+                && o["types"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("base:Carrier"))),
+        "{listed}"
+    );
+    f.put("t1", obj(TASK, "room-dms", json!({ "title": "Audit" })));
+    f.link("tasks:Task.assignees", "t1", &g);
+    let out = op(&f, "removeFolder", json!({ "id": costs })).unwrap();
+    assert_eq!(out["moved"], json!(0));
+    assert_eq!(out["unassignedTasks"], json!(1));
+    assert!(!f.exists(&costs) && !f.exists(&g) && !f.exists(&r));
+    assert!(f.refs("t1", "assignees").is_empty());
 }
 
 #[test]

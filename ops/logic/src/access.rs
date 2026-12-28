@@ -16,6 +16,9 @@ const ASSIGNMENT: &str = "base:Assignment";
 const MEMBERSHIP: &str = "base:GroupMembership";
 /// The types that make up access; they are structure, not content of a room.
 pub(crate) const ACCESS_TYPES: [&str; 3] = [GROUP, MEMBERSHIP, ASSIGNMENT];
+/// Supertypes the kernel may list beside an access type (a group is a `base:Carrier`): they make
+/// no object content.
+pub(crate) const ACCESS_SUPERTYPES: [&str; 1] = ["base:Carrier"];
 
 pub(crate) const MEMBERS: &str = "members";
 pub(crate) const MANAGER: &str = "manager";

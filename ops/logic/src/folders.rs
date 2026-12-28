@@ -18,8 +18,9 @@
 //! - while the project is archived, the block `archived` to every group that gets access there.
 
 use super::access::{
-    GROUP, MANAGER, PROFILE_ARCHIVED, PROFILE_CONTRIBUTOR, PROFILE_MANAGER, PROFILE_MEMBER,
-    assignment_ops, assignments, ensure_group, find_group, membership_ops, memberships, new_room,
+    ACCESS_SUPERTYPES, GROUP, MANAGER, PROFILE_ARCHIVED, PROFILE_CONTRIBUTOR, PROFILE_MANAGER,
+    PROFILE_MEMBER, assignment_ops, assignments, ensure_group, find_group, membership_ops,
+    memberships, new_room,
 };
 use super::parties::{self, KEY_MANAGER, Role, is_carrier, read_role, role_group};
 use super::*;
@@ -500,10 +501,12 @@ fn room_objects(sys: &dyn Host, room: &str) -> Result<Vec<(String, Vec<String>)>
             let Some(oid) = o["id"].as_str() else {
                 continue;
             };
+            // types as names, or as `{type, implied}`: implied ones are left out
             let types: Vec<String> = o["types"]
                 .as_array()
                 .map(|a| {
                     a.iter()
+                        .filter(|t| t["implied"] != true)
                         .filter_map(|t| t.as_str().or(t["type"].as_str()).map(String::from))
                         .collect()
                 })
@@ -519,12 +522,15 @@ fn room_objects(sys: &dyn Host, room: &str) -> Result<Vec<(String, Vec<String>)>
 }
 
 /// Whether an object of these types is the module's structure (rooms' groups, memberships,
-/// assignments, the module's own types) rather than content.
+/// assignments, the module's own types) rather than content. The kernel lists a group with its
+/// supertype `base:Carrier`, which does not make it content; an account (`base:PersonAccount`
+/// beside `base:Carrier`) still is.
 fn structure(types: &[String]) -> bool {
-    !types.is_empty()
+    let own = |t: &String| ACCESS_TYPES.contains(&t.as_str()) || t.starts_with("projects:");
+    types.iter().any(own)
         && types
             .iter()
-            .all(|t| ACCESS_TYPES.contains(&t.as_str()) || t.starts_with("projects:"))
+            .all(|t| own(t) || ACCESS_SUPERTYPES.contains(&t.as_str()))
 }
 
 /// `removeFolder`: `id`, optional `moveContent` (boolean), `expectVersions` (the folder). Whoever

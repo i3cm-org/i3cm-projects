@@ -80,6 +80,11 @@ const PLACEABLE: [&str; 4] = [
     "tasks:Task",
     "tasks:Deadline",
 ];
+/// Types `tasks` attaches to a task later (its marker of an open task and the record of an
+/// escalation, both requiring `tasks:Task`): from kernel 0.13.0-beta.3 on moving needs the right on
+/// one type the object was created with, and such types go along without a right of their own, so
+/// they do not keep an item from being placed.
+const GOES_ALONG: [&str; 2] = ["tasks:Open", "tasks:Escalation"];
 /// The types the read rooms make readable.
 const READABLE: [&str; 5] = [
     "dms:Document",
@@ -377,15 +382,20 @@ fn placeable(view: &Value) -> bool {
 }
 
 fn only_placeable_types(view: &Value) -> bool {
-    explicit_types(view)
-        .iter()
-        .all(|t| PLACEABLE.contains(&t.as_str()))
+    let types = explicit_types(view);
+    types.iter().any(|t| PLACEABLE.contains(&t.as_str()))
+        && types
+            .iter()
+            .all(|t| PLACEABLE.contains(&t.as_str()) || GOES_ALONG.contains(&t.as_str()))
 }
 
 /// Whether the object is a group, membership or assignment: access the module keeps, not content.
 fn is_access(view: &Value) -> bool {
     let types = explicit_types(view);
-    !types.is_empty() && types.iter().all(|t| ACCESS_TYPES.contains(&t.as_str()))
+    types.iter().any(|t| ACCESS_TYPES.contains(&t.as_str()))
+        && types.iter().all(|t| {
+            ACCESS_TYPES.contains(&t.as_str()) || access::ACCESS_SUPERTYPES.contains(&t.as_str())
+        })
 }
 
 fn room_of(view: &Value) -> Option<String> {
