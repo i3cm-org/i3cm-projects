@@ -14,7 +14,7 @@
 //! `projects:clerk`, which holds no `grant`.
 //!
 //! Closing (`closeProject`) freezes an archived project for good, with its parts (parties, steps,
-//! dependencies, folders and their entries): the kernel binds its links to the state of that
+//! dependencies, the project folder with its folders, areas and their entries): the kernel binds its links to the state of that
 //! moment, and nothing attaches a type to it, takes one off or writes it any more. Work goes on in a
 //! copy. Freezing is done by the clerk only, after the operation checked the caller; the hook
 //! `guardFreeze` refuses every other freeze of the module's types.
@@ -563,20 +563,22 @@ fn may_freeze(host: &dyn Host, clerk: &dyn Host, id: &str) -> Result<(), String>
 }
 
 /// The module's types whose freezing `guardFreeze` sees: the project, its parts, the roles.
-pub(crate) const FREEZE_GUARDED: [&str; 7] = [
+pub(crate) const FREEZE_GUARDED: [&str; 9] = [
     PROJECT,
     STEP,
     DEPENDENCY,
     PARTY,
+    PROJECT_FOLDER,
     FOLDER,
-    FOLDER_ACCESS,
+    AREA,
+    AREA_ACCESS,
     ROLE_KIND,
 ];
 
 /// Hook `guardFreeze` (phase `before`, on `freeze` of the module's types; the kernel runs it for
 /// the object named, not for the parts frozen with it, and only for a writer who may freeze it):
 /// - a project is frozen only by `closeProject`, which acts as the clerk (`projects.use_operation`);
-/// - a party, step, dependency, folder or folder entry only with its project
+/// - a party, step, dependency, folder, area or area entry only with its project
 ///   (`projects.freeze_with_project`);
 /// - a role of the catalog never (`projects.role_frozen`).
 pub fn guard_freeze(host: &dyn Host, params: &Value) -> Result<Value, String> {

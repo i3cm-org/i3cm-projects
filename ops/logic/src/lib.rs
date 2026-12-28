@@ -6,7 +6,7 @@
 //! identity what the caller may write directly, and the hooks check those writes as they check any
 //! order. The module's carrier `projects:system`, which grants, writes only in hooks (rooms,
 //! groups, memberships, assignments, placements in read rooms), in the schedule `repairQueue` and in
-//! four operations, after asking the caller's right of its profiles (`removeStep`, `removeFolder`,
+//! four operations, after asking the caller's right of its profiles (`removeStep`, `removeArea`,
 //! `repairAccess`, `retryRepair`); no operation asks whether the caller is a person. The carrier `projects:clerk`, which
 //! never grants, does in some operations, after they checked the caller, what the kernel offers
 //! the caller no right for: placing filed items and moved steps, taking a state type off an
@@ -32,6 +32,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod access;
+mod areas;
 mod copy;
 mod folders;
 mod parties;
@@ -43,8 +44,9 @@ mod tests;
 
 use access::{ACCESS_TYPES, LEAD, PARTICIPANTS, own_rooms};
 pub use access::{guard_delete, settle_access};
+pub use areas::{AREA, AREA_ACCESS, guard_area, remove_area};
 pub use copy::clone_project;
-pub use folders::{FOLDER, FOLDER_ACCESS, guard_folder, remove_folder};
+pub use folders::{FOLDER, PROJECT_FOLDER, guard_folder, remove_folder};
 pub use parties::{
     KEY_CONTRIBUTOR, KEY_MANAGER, KEY_MEMBER, PARTY, ROLE_KIND, check_parties, guard_party,
     guard_role, hand_over_project, setup_roles,
@@ -149,7 +151,7 @@ pub trait Host {
     /// aborts the order.
     fn blockers(&self, ids: &[String]) -> Result<Value, String>;
     /// A handle acting as the module's carrier `projects:system`, which grants: only hooks use it
-    /// (and removeStep, removeFolder and repairAccess, after checking the caller's right).
+    /// (and removeStep, removeArea and repairAccess, after checking the caller's right).
     fn system(&self) -> Result<Box<dyn Host + '_>, String>;
     /// A handle acting as the module's carrier `projects:clerk`, which reads, places items and
     /// steps, and takes state types off an archived project, and never grants.
@@ -177,12 +179,16 @@ fn status_of(id: &str) -> u16 {
         | "projects.role_in_use"
         | "projects.module_role"
         | "projects.party_filled"
-        | "projects.folder_manager"
+        | "projects.area_manager"
+        | "projects.area_foreign"
+        | "projects.area_moves"
+        | "projects.area_not_empty"
+        | "projects.entry_linked"
+        | "projects.too_many_areas"
         | "projects.folder_foreign"
         | "projects.folder_moves"
-        | "projects.folder_not_empty"
-        | "projects.entry_linked"
-        | "projects.too_many_folders"
+        | "projects.folder_fixed"
+        | "projects.area_room_missing"
         | "projects.general_missing"
         | "projects.dependency_exists"
         | "projects.rooms_not_empty"
@@ -322,6 +328,8 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "handOverProject" => hand_over_project(host, params),
         "removeFolder" => remove_folder(host, params),
         "guardFolder" => guard_folder(host, params),
+        "removeArea" => remove_area(host, params),
+        "guardArea" => guard_area(host, params),
         "setupRoles" => setup_roles(host, params),
         other => Err(error(
             "projects.unknown_operation",
@@ -1236,8 +1244,16 @@ fn linked_to(host: &dyn Host, id: &str, end: &str, target: &str) -> Result<bool,
 /// `"already"` means it lies in the room. A frozen item can no longer be linked through its own
 /// `concerns`: it is linked at the target's `attachments` instead, which needs only read on it, and
 /// shared for reading (`"frozen"`), also when it was linked through `concerns` before.
-/// `linked` tells whether this call made the link. Returns `{linked, placed, room}` or
-/// `{linked, placed: false, reason}`.
+/// `linked` tells whether this call made the link.
+///
+/// Optional `folder`: the project folder of the target's project or a folder in it
+/// (`projects.folder_foreign` otherwise). The caller needs write on the folder
+/// (`projects.not_permitted`); the item is filed into it (`base:Folder.items`) as the caller, also a
+/// frozen one; `filed` tells whether this call filed it. Optional `area`: an area of the target's
+/// project (`projects.area_foreign`), for the project's manager or an administrator of projects
+/// (`projects.not_permitted`). The item is placed in the area's room, else in the `defaultArea` of
+/// the folder, else in "General" or the step room. Returns `{linked, placed, room, filed}` or
+/// `{linked, placed: false, reason, filed}`.
 pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let item_id = param_str(params, "item")
         .ok_or_else(|| bad_params("item", "give the ID of a document or task"))?;
@@ -1273,6 +1289,8 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "write",
         "only who may change the project or step files items to it",
     )?;
+    // the folder to file into and the room to place in, checked before anything is written
+    let (folder, area_room) = file_targets(host, params, target_id)?;
     if item["frozen"] == true {
         // also where it was linked through its own `concerns` before it was frozen: that link
         // places nothing, the link at `attachments` shares it for reading
@@ -1285,7 +1303,10 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 expect,
             ))?;
         }
-        return Ok(json!({ "linked": !already, "placed": false, "reason": "frozen" }));
+        let filed = file_into(host, folder.as_deref(), item_id)?;
+        return Ok(
+            json!({ "linked": !already, "placed": false, "reason": "frozen", "filed": filed }),
+        );
     }
     require(
         host,
@@ -1313,11 +1334,15 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys = host.clerk()?;
     let item_sys = sys.get(item_id)?;
     let place_into = if placeable(&item_sys) {
-        // a project's content goes to its room "General", a step's to its step room
+        // an area's content goes to its room; a project's content to its room "General", a step's
+        // to its step room
         let target = sys.get(target_id)?;
-        let room = one_ref(&target, "generalRoom")
-            .or_else(|| one_ref(&target, "room"))
-            .ok_or("the target has no room")?;
+        let room = match &area_room {
+            Some(r) => r.clone(),
+            None => one_ref(&target, "generalRoom")
+                .or_else(|| one_ref(&target, "room"))
+                .ok_or("the target has no room")?,
+        };
         let here = rooms_of(&item_sys).contains(&room);
         Some((room, !here))
     } else {
@@ -1336,22 +1361,126 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
             expect.take(),
         ))?;
     }
+    let filed = file_into(host, folder.as_deref(), item_id)?;
     let Some((room, must_place)) = place_into else {
         let reason = if only_placeable_types(&item_sys) {
             "part"
         } else {
             "subtype"
         };
-        return Ok(json!({ "linked": !already, "placed": false, "reason": reason }));
+        return Ok(
+            json!({ "linked": !already, "placed": false, "reason": reason, "filed": filed }),
+        );
     };
     if !must_place {
-        return Ok(json!({ "linked": !already, "placed": false, "reason": "already" }));
+        return Ok(
+            json!({ "linked": !already, "placed": false, "reason": "already", "filed": filed }),
+        );
     }
     sys.order(&with_versions(
         json!([{ "op": "place", "id": item_id, "room": room }]),
         expect,
     ))?;
-    Ok(json!({ "linked": !already, "placed": true, "room": room }))
+    Ok(json!({ "linked": !already, "placed": true, "room": room, "filed": filed }))
+}
+
+/// The folder `fileItem` files into (`folder`) and the area room it places in (`area`, else the
+/// folder's `defaultArea`), checked against the target's project and the caller, read as the
+/// clerk.
+fn file_targets(
+    host: &dyn Host,
+    params: &Value,
+    target_id: &str,
+) -> Result<(Option<String>, Option<String>), String> {
+    let folder = match &params["folder"] {
+        Value::Null => None,
+        Value::String(f) if !f.is_empty() => Some(f.clone()),
+        _ => {
+            return Err(bad_params(
+                "folder",
+                "give the ID of a folder of the project, or leave it out",
+            ));
+        }
+    };
+    let area = match &params["area"] {
+        Value::Null => None,
+        Value::String(a) if !a.is_empty() => Some(a.clone()),
+        _ => {
+            return Err(bad_params(
+                "area",
+                "give the ID of an area of the project, or leave it out",
+            ));
+        }
+    };
+    if folder.is_none() && area.is_none() {
+        return Ok((None, None));
+    }
+    let clerk = host.clerk()?;
+    let sys = clerk.as_ref();
+    let target = sys.get(target_id)?;
+    let project = if carries(&target, PROJECT) {
+        target_id.to_string()
+    } else {
+        one_ref(&target, "stepProject")
+            .ok_or_else(|| bad_params("target", "the step belongs to no project"))?
+    };
+    let default_area = match &folder {
+        Some(f) => folders::check_target_folder(host, sys, f, &project)?,
+        None => None,
+    };
+    let area = match area {
+        Some(a) => {
+            if areas::project_of_area(sys, &a)?.as_deref() != Some(project.as_str()) {
+                return Err(error(
+                    "projects.area_foreign",
+                    "the area belongs to another project",
+                    json!({ "project": project, "area": a }),
+                    "name an area of the project or step the item is filed to",
+                ));
+            }
+            if !access::role_or_right(sys, host, &project, &format!("write@{PROJECT}"), false)? {
+                return Err(error(
+                    "projects.not_permitted",
+                    "only the project's manager or an administrator of projects files items into an area",
+                    json!({ "id": a, "art": "fileItem" }),
+                    "file into a folder that names the area, or ask the project's manager",
+                ));
+            }
+            Some(a)
+        }
+        None => default_area,
+    };
+    let room = match &area {
+        Some(a) => Some(
+            get_live(sys, a)?
+                .and_then(|v| one_ref(&v, "room"))
+                .ok_or_else(|| {
+                    error(
+                        "projects.area_room_missing",
+                        "the area has no room yet",
+                        json!({ "area": a }),
+                        "ask an administrator of projects to run repairAccess for the project",
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    Ok((folder, room))
+}
+
+/// Files `item` into `folder` as the caller (write on the folder, read on the item), unless it is
+/// filed there already; whether this call filed it.
+fn file_into(host: &dyn Host, folder: Option<&str>, item: &str) -> Result<bool, String> {
+    let Some(folder) = folder else {
+        return Ok(false);
+    };
+    if linked_to(host, folder, "items", item)? {
+        return Ok(false);
+    }
+    host.order(
+        &json!([{ "op": "link", "reference": "base:Folder.items", "from": folder, "to": item }]),
+    )?;
+    Ok(true)
 }
 
 // ---------- hooks ----------
@@ -1499,7 +1628,7 @@ const ROOM_ENDS: [&str; 6] = [
     "roomStep",
     "attachedOfStep",
     "generalOfProject",
-    "roomFolder",
+    "roomArea",
 ];
 
 fn foreign_room(holder: &str, room: &str, hint: &str) -> String {

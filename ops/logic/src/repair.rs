@@ -821,12 +821,12 @@ fn sync_assignments(rec: &mut Rec, holder: &str, want: &[(&str, &str)]) -> Resul
             continue;
         }
         let wanted = want.iter().any(|(p, r)| p == profile && r == room);
-        // the assignments at folder rooms are kept in step by the hooks of the folders
+        // the assignments at area rooms are kept in step by the hooks of the areas
         if !wanted
             && !dry_id(room)
             && rec
                 .view(room)?
-                .is_some_and(|v| one_ref(&v, "roomFolder").is_some())
+                .is_some_and(|v| one_ref(&v, "roomArea").is_some())
         {
             continue;
         }
@@ -896,7 +896,7 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
         &attached,
     )?;
     sync_own_placement(rec, id, &own, &room)?;
-    // the room "General" for content without a folder, below the project room
+    // the room "General" for content without an area, below the project room
     sync_room(
         rec,
         id,
@@ -936,10 +936,10 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
         }
         sync_assignments(rec, g, &want)?;
     }
-    // the folder rooms: groups, memberships and assignments, the block included. Only when
+    // the area rooms: groups, memberships and assignments, the block included. Only when
     // writing; these writes are outside the budget (one per change, few per project)
     if !rec.dry {
-        folders::settle_folders(rec.sys, id)?;
+        areas::settle_areas(rec.sys, id)?;
     }
     Ok(Some(Ctx {
         room,
@@ -1000,7 +1000,7 @@ fn fill_unit(
                 let Some(v) = rec.view(x)? else {
                     continue;
                 };
-                if one_ref(&v, "folder").is_some() {
+                if one_ref(&v, "area").is_some() {
                     continue;
                 }
                 let (Some(role), Some(who)) = (one_ref(&v, "role"), one_ref(&v, "who")) else {
@@ -1823,7 +1823,7 @@ fn scan_unit(rec: &mut Rec, stage: usize, at: &str) -> Result<Option<(usize, Str
             ROOM_ARCHIVE,
             ROOM_ATTACHED,
             parties::ROOM_ROLES,
-            folders::ROOM_FOLDERS,
+            areas::ROOM_AREAS,
         ]
         .iter()
         .filter_map(|n| module_room(rec.sys, n).ok().flatten())

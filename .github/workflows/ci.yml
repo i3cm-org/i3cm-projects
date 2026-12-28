@@ -14,9 +14,11 @@ permissions:
 
 # One source for the kernel and the required modules, for the checks and the branch package.
 env:
-  # the kernel release the module needs: `object.referenced`, `blockers`, `clone` and weak
-  # references (typecat knows `@noClone`, `@notClonable` and `@weak` from there)
-  KERNEL_REF: v0.13.0-beta.3
+  # the kernel the module needs: `object.referenced`, `blockers`, `clone`, weak references and
+  # folders (typecat knows `@noClone`, `@notClonable`, `@weak`, `base:Folder` and `folderTypes`
+  # from there). Folders are not released yet: pinned to a commit of the kernel's development
+  # branch for rooms and seats; switch back to the kernel's tag once it releases folders.
+  KERNEL_REF: 29e900faad72b7a95b5648209a72cef4620a2917
   # packages of the required modules tasks and dms (URL and SHA-256): typecat and pack.mjs build
   # the catalog with them, so a release can be packed
   MODULE_DEPS: |

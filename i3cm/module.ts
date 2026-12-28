@@ -1,10 +1,10 @@
-import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, ScheduleDef } from "@i3cm/lib";
+import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, ScheduleDef, FolderTypeDef } from "@i3cm/lib";
 
 /**
  * Project management with graphical planning. Rights come from room assignments, which the module
  * keeps in step with the data: every project has a project room below `projects`, a room "General"
- * below that for content without a folder, every step a step room below the project room, and
- * every folder a room below `projects/folders`; groups in these rooms (one per role with access, among them `manager` and
+ * below that for content without an area, every step a step room below the project room, and
+ * every area a room below `projects/folders`; groups in these rooms (one per role with access, among them `manager` and
  * `members`; `participants`; and `lead` per step) follow the project's parties (`Party`, in a role of
  * the catalog `RoleKind` in `projects/roles`) and `stepLead`, and the module's account assigns the
  * profiles below at these rooms (hook settleAccess). Items attached to a project or step lie,
@@ -12,17 +12,20 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * types attached to it (`OnHold`, `Cancelled`, `Archived`); while `Archived` is attached its room
  * lies below `projects/archive` and carries a block on writing for everyone taking part. An
  * archived project can be closed: frozen for good with its parts, through closeProject only.
+ * Every project has a project folder (`ProjectFolder`, a folder type of the kernel's `base:Folder`)
+ * with folders in it (`Folder`): they order documents, mails and tasks without giving rights.
  */
 /*
- * The kernel: from 0.13.0-beta.3 on, with the features `blockers` (a delete keeps links, live
+ * The kernel: from 0.13.0-beta.3 on, with the features `folders` (`base:Folder`, folder types),
+ * `blockers` (a delete keeps links, live
  * references protect their target, `blockers` in module code, i3cm:module 0.13.0), `clone` and
  * `weak-references` (the records of who put a project on hold, cancelled or archived it are
  * `@weak`). Module code reads an object its order deleted as `"deleted": true` (from 0.13.0-beta.2
  * on, for a module naming such a `minKernel`), and moving an object needs the right on one type
  * it was created with (0.13.0-beta.3). Transaction hooks come with every such kernel.
  */
-export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.7.0",
-  minKernel: "0.13.0-beta.3", kernelFeatures: ["blockers", "clone", "weak-references"] };
+export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.8.0-alpha.1",
+  minKernel: "0.13.0-beta.3", kernelFeatures: ["folders", "blockers", "clone", "weak-references"] };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
 
 /*
@@ -37,17 +40,19 @@ export const profiles: ProfileDef[] = [
   /**
    * Reads everything in its room and creates and writes documents and tasks there. Assigned to the
    * group of a role with access write other than the manager's at the project's room "General"
-   * (the project room itself they read through `member`), and at a folder room where the role has
-   * access write.
+   * (the project room itself they read through `member`), and at an area room where the role has
+   * access write. There it also files into the folders that lie in the area (`defaultArea`).
    */
   { name: "contributor", assign: "data", rights: [
     { sign: "+", art: ["read"], types: ["*"] },
-    { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"] } ] },
+    { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"] },
+    { sign: "+", art: ["write"], types: ["projects:ProjectFolder", "projects:Folder", "base:Folder"] } ] },
   /**
    * Writes the project, creates and writes steps, dependencies, documents and tasks in its rooms,
    * names the parties, puts the project on hold, cancels and archives it (attaches the state types;
-   * takes off OnHold and Archived). Deletes steps and folders, through removeStep and removeFolder
-   * (the hooks guardDelete and guardFolder refuse deleting them directly). Holds `freeze` on the
+   * takes off OnHold and Archived). Creates, renames, moves and deletes the folders of the project,
+   * files into every folder, and creates areas and their entries. Deletes steps and areas through
+   * removeStep and removeArea (the hooks guardDelete and guardArea refuse deleting them directly). Holds `freeze` on the
    * project and its state types, for closeProject: the hook guardFreeze lets only the module's
    * account `clerk` freeze a project, so the right counts only as the operation's check. Assigned
    * to the group `manager`.
@@ -56,8 +61,9 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read"], types: ["*"] },
     { sign: "+", art: ["write"], types: ["projects:Project"] },
     { sign: "+", art: ["create", "write", "delete"], types: ["projects:Party"] },
-    { sign: "+", art: ["create"], types: ["projects:Folder", "projects:FolderAccess"] },
-    { sign: "+", art: ["delete"], types: ["projects:Folder", "projects:FolderAccess"] },
+    { sign: "+", art: ["create", "write", "delete"], types: ["projects:Folder", "base:Folder"] },
+    { sign: "+", art: ["write"], types: ["projects:ProjectFolder"] },
+    { sign: "+", art: ["create", "delete"], types: ["projects:Area", "projects:AreaAccess"] },
     { sign: "+", art: ["create", "write"], types: ["projects:Step", "projects:Dependency"] },
     { sign: "+", art: ["delete"], types: ["projects:Step", "projects:Dependency"] },
     { sign: "+", art: ["create"], types: ["projects:OnHold", "projects:Cancelled", "projects:Archived"] },
@@ -89,8 +95,8 @@ export const profiles: ProfileDef[] = [
   { name: "planner", includes: ["projects:directory"], rights: [
     { sign: "+", art: ["create"], types: ["projects:Project"], room: "projects" } ] },
   /**
-   * Administers every project of the tenant. Deletes steps and folders only through the operations
-   * (removeStep, removeFolder); projects are archived, never deleted. Attaches and takes off the
+   * Administers every project of the tenant. Deletes steps and areas only through the operations
+   * (removeStep, removeArea); projects are archived, never deleted. Attaches and takes off the
    * state types and NeedsRepair (Cancelled is never taken off). Names the parties of every project,
    * also of an archived one, and keeps the tenant's roles in the catalog: `create` on RoleKind in
    * `projects/roles` is the right repairAccess asks for, since no other profile of people holds it.
@@ -99,7 +105,8 @@ export const profiles: ProfileDef[] = [
   { name: "admin", includes: ["projects:directory"], rights: [
     { sign: "+", art: ["read", "write", "create"], types: ["projects:Project", "projects:Step", "projects:Dependency"], room: "projects" },
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["projects:Party"], room: "projects" },
-    { sign: "+", art: ["read", "write", "create", "delete"], types: ["projects:Folder", "projects:FolderAccess"], room: "projects" },
+    { sign: "+", art: ["read", "write", "create", "delete"], types: ["projects:Folder", "base:Folder", "projects:Area", "projects:AreaAccess"], room: "projects" },
+    { sign: "+", art: ["read", "write"], types: ["projects:ProjectFolder"], room: "projects" },
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["projects:RoleKind"], room: "projects/roles" },
     { sign: "+", art: ["read", "create"], types: ["projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
@@ -109,8 +116,9 @@ export const profiles: ProfileDef[] = [
   /**
    * Only for the module's account `system`, which acts in hooks, in the schedule repairQueue and
    * in the operations that act on rooms, groups and content in ways no direct right covers
-   * (removeStep, removeFolder, repairAccess, retryRepair, settleFinding, each after checking the caller's right):
-   * builds and removes rooms, groups, memberships and assignments, places items in read rooms,
+   * (removeStep, removeArea, repairAccess, retryRepair, settleFinding, each after checking the caller's right):
+   * builds and removes rooms, groups, memberships and assignments, creates the project folder,
+   * places items in read rooms and folders in their areas (the rule folderInArea),
    * hangs the room of an archived project below `projects/archive`. Holds every right of the
    * profiles it assigns, except the block, so also `freeze` on projects (the manager's); the hook
    * guardFreeze refuses it all the same. Reads every type in the root room, so that it sees every
@@ -123,7 +131,8 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["create", "write", "delete", "place", "remove"], types: ["base:Room"], room: "projects" },
     { sign: "+", art: ["grant"], types: ["base:Group", "base:GroupMembership", "base:Assignment"], room: "projects" },
     { sign: "+", art: ["create", "write"], types: ["projects:Project"], room: "projects" },
-    { sign: "+", art: ["create", "write", "delete"], types: ["projects:Step", "projects:Dependency", "projects:Party", "projects:Folder", "projects:FolderAccess"], room: "projects" },
+    { sign: "+", art: ["create", "write", "delete"], types: ["projects:Step", "projects:Dependency", "projects:Party", "projects:Area", "projects:AreaAccess"], room: "projects" },
+    { sign: "+", art: ["create", "write", "delete"], types: ["projects:ProjectFolder", "projects:Folder", "base:Folder"], room: "projects" },
     { sign: "+", art: ["create", "write"], types: ["projects:RoleKind"], room: "projects/roles" },
     { sign: "+", art: ["create", "write"], types: ["projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
@@ -161,13 +170,23 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] }
 /**
  * Placement rules, applied by the kernel as the module's account at the end of every order:
  * - stepInRoom: a step lies in its step room as well.
+ * - folderInArea: a folder that names an area at `defaultArea` lies in that area's room as well,
+ *   with its sub-folders (parts go where their whole goes).
  * The room of an archived project is hung below `projects/archive` by the hook settleAccess, not by
  * a rule: a rule triggers only on an attribute or a data end of its own type, not on a type
  * attached to the object.
  */
 export const placements = [
   { name: "stepInRoom", type: "projects:Step", on: "room", action: "place", target: "room", fallback: "@projects" },
+  { name: "folderInArea", type: "projects:Folder", on: "defaultArea", action: "place", target: "defaultArea.room", fallback: "@projects" },
 ];
+
+/**
+ * The folder type of the module: the project folder, a subtype of the kernel's `base:Folder`. It
+ * has no compartments and takes any type. Uploading into it (`upload`) comes with a kernel that
+ * calls an upload operation of the module.
+ */
+export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder" } ];
 
 /**
  * Code in ops/. Rights come from the profiles and rooms: whoever holds the right writes directly,
@@ -178,12 +197,12 @@ export const placements = [
  * caller may write directly, bundled in one call. The account `system`, which grants, writes only
  * in hooks and in three operations that act through it on content and rooms in ways no direct
  * right covers yet, after checking the caller's right: removeStep (`delete` on the step),
- * removeFolder (`delete` on the folder), repairAccess (`create` on RoleKind in `projects/roles`,
+ * removeArea (`delete` on the area), repairAccess (`create` on RoleKind in `projects/roles`,
  * which only projects:admin holds). The kernel refuses module code acting for an invited agent to
  * create or end assignments, groups, memberships or tokens and to move rooms (404 grant.reserved,
  * reason delegated), and the whole order goes back. So such an agent, whatever rights were copied
  * to it, does not create projects, add, move or remove steps, name a step's lead, create or remove
- * folders (every folder room holds an assignment of the project's group manager), fill or empty a
+ * areas (every area room holds an assignment of the project's group manager), fill or empty a
  * role with access, hand a project over, archive or reopen it, nor take Archived off directly;
  * repairAccess run by it stops where it would write an assignment or a membership. Each call is
  * one order: an operation that runs in several calls (removeStep, repairAccess with a cursor)
@@ -194,15 +213,17 @@ export const placements = [
  * administrator of projects, the profiles that hold `delete` on Archived and OnHold; closeProject
  * freezes for whoever holds `freeze` on the project.
  * - createProject, addStep, addDependency: as the caller; the hook settleAccess builds the rooms,
- *   groups and assignments of a new project or step in the same order. The parties a new project
+ *   groups and assignments of a new project or step in the same order, and the project folder of
+ *   a new project. The parties a new project
  *   names are written by `system`: the kernel fixes a call's rights when it starts, so the
  *   manager's group the caller has just got acts only from its next call.
  * - cloneProject: the project's manager or an administrator of projects, who may create a project,
  *   copies a project as `system` (the kernel's clone, which creates every object in `projects`):
- *   values, steps, dependencies and parties, not its state types, attachments, folders and folder
- *   parties; the create hooks settleAccess of the copy and of each cloned step, party and
- *   dependency (`clonedFrom`) build its rooms, groups and access and move each part into the
- *   copy's project room. The copy is active, also of an archived or closed project.
+ *   values, steps, dependencies, parties and the project folder with its folders (without what
+ *   they file and without `defaultArea`), not its state types, attachments, areas and area
+ *   parties; the create hooks settleAccess of the copy and of each cloned step, party,
+ *   dependency and folder (`clonedFrom`) build its rooms, groups and access and move each part
+ *   into the copy's project room. The copy is active, also of an archived or closed project.
  * - moveStep: the clerk places the step in the new project room; the caller relinks it (guardPlan);
  *   the hook settleAccess moves its placements, rooms and group.
  * - removeStep (`delete` on the step): refuses while live references from outside that protect
@@ -210,9 +231,11 @@ export const placements = [
  *   group as assignee are counted, `unassignedTasks`); the deletion runs in sections within a budget of reads and writes (`done: false` asks
  *   the caller to call again), and the step's content moves to the project's room "General", where
  *   more roles write it than in the step room. Projects are not deleted: they are archived.
- * - fileItem: links a document or task to a project or step as the caller; the clerk places it in
- *   the room "General" or the step room; a frozen item it links at `attachments` instead. A link
- *   at `concerns` alone places nothing.
+ * - fileItem: links a document or task to a project or step as the caller, and with `folder` files
+ *   it into a folder of the project as the caller (write on the folder); the clerk places it in
+ *   the area given (`area`, for the project's manager or an administrator of projects), else in
+ *   the folder's `defaultArea`, else in the room "General" or the step room; a frozen item it
+ *   links at `attachments` instead. A link at `concerns` alone places nothing.
  * - archiveProject, holdProject, resumeProject, cancelProject: attach or take off Archived, OnHold
  *   or Cancelled as the caller (guardState); reopenProject, and resumeProject on an archived
  *   project, take the type off as the clerk after checking that the caller manages the project or
@@ -220,17 +243,19 @@ export const placements = [
  *   the archived project stops its manager, also from `may`.
  * - closeProject (`freeze` on the project, which the block does not stop): whoever holds it, the
  *   project's manager or an administrator of projects, closes an archived project for good; the
- *   clerk freezes it with its parts (parties, steps, dependencies,
- *   folders and entries). Refused for a project an earlier build left in its old form. A closed
+ *   clerk freezes it with its parts (parties, steps, dependencies, the project folder with its
+ *   folders, areas and entries). Refused for a project an earlier build left in its old form. A closed
  *   project refuses reopenProject, resumeProject and fileItem (`projects.closed`); the kernel
  *   refuses every other change to it. Work goes on in a copy.
  * - handOverProject: the project's manager or an administrator of projects names the next manager
  *   in its own order; the hook settleAccess checks it and ends the earlier `who`.
- * - removeFolder (`delete` on the folder): the project's manager or an administrator of projects
- *   removes a folder without subfolders; its content is refused, or with moveContent moved to the project's
+ * - removeFolder (`delete` on the folder): deletes a folder of a project with its sub-folders, as
+ *   the caller; what they file stays where it lies. The project folder goes only with its project.
+ * - removeArea (`delete` on the area): the project's manager or an administrator of projects
+ *   removes an area; its content is refused, or with moveContent moved to the project's
  *   room "General" in the same order, where more roles read it; its parties, groups and room go
- *   with it (refused while a protecting reference points at them; tasks that lose a group as
- *   assignee are counted, `unassignedTasks`).
+ *   with it, and folders naming it as `defaultArea` lose it (refused while a protecting reference
+ *   points at them; tasks that lose a group as assignee are counted, `unassignedTasks`).
  * - setupRoles (lifecycle activate; upgradeAccess does it too): puts the module's roles
  *   projects:manager, projects:member and projects:contributor into the catalog, by key, once.
  * - projectState (data source): progress() and state() of a project, computed from its steps and
@@ -262,16 +287,22 @@ export const placements = [
  *   at the project (its manager, an administrator of projects).
  * - guardParty (phase before): a party that names someone in a role with access does not leave
  *   its project or move to another one.
- * - settleAccess on folders, entries and a party's folder: a folder gets its room below
- *   projects/folders; the assignments at every folder room of the project follow the roles, the
- *   entries and the parties named for a folder (plus rights only; the manager reaches every
- *   folder; the block of an archived project reaches every folder room).
- * - guardFolder (phase before): a folder stays in its project and an entry at its folder; a folder
- *   is deleted through removeFolder; an entry is unlinked from its folder before it is deleted.
- * - checkParties (phase transaction, on projects, parties, folders and entries): exactly one
- *   manager, the cardinality and minimum of every role (parties named for a folder do not count),
- *   and an account or group at every filled party of a role with access, in the project or in a
- *   folder; a party named for a folder never as manager and only for a folder of its project.
+ * - settleAccess on areas, entries and a party's area: an area gets its room below
+ *   projects/folders; the assignments at every area room of the project follow the roles, the
+ *   entries and the parties named for an area (plus rights only, nothing inherited from another
+ *   area; the manager reaches every area; the block of an archived project reaches every area
+ *   room). A new project gets its project folder; a cloned folder moves into the copy's project
+ *   room.
+ * - guardArea (phase before): an area stays in its project and an entry at its area; an area
+ *   is deleted through removeArea; an entry is unlinked from its area before it is deleted.
+ * - guardFolder (phase before): a folder stays below the project folder of its project, and only
+ *   the project's manager and administrators of projects rename or move it or name its
+ *   `defaultArea` (an area of the same project); the project folder is linked to its project,
+ *   deleted and hung below another folder by the module's account only.
+ * - checkParties (phase transaction, on projects, parties, areas and entries): exactly one
+ *   manager, the cardinality and minimum of every role (parties named for an area do not count),
+ *   and an account or group at every filled party of a role with access, in the project or in an
+ *   area; a party named for an area never as manager and only for an area of its project.
  * - guardRole (phase before): the access of a role is fixed once a party has it; the module's own
  *   roles are changed and deleted by the module's account only.
  * - settleAttachments: places an item linked at `attachments` in the read room of the project or
@@ -289,12 +320,12 @@ export const placements = [
  *   manager or an administrator.
  * - guardFreeze (phase before, on freeze): a project is frozen only by the clerk (closeProject),
  *   never directly, also not by its manager or an administrator, who hold `freeze` for the
- *   operation's check; a party, step, dependency, folder or entry only with its project; a role of
- *   the catalog never.
+ *   operation's check; a party, step, dependency, folder, area or entry only with its project; a
+ *   role of the catalog never.
  * - guardDelete refuses deleting a project, for everyone, a step by anyone but the module's account
  *   (removeStep), and a party that still names someone in a role with access (unlink `who` first,
- *   in the same order). guardFolder refuses deleting a folder by anyone but the module's account
- *   (removeFolder). The manager and administrators hold `delete` on steps and folders only for the
+ *   in the same order). guardArea refuses deleting an area by anyone but the module's account
+ *   (removeArea). The manager and administrators hold `delete` on steps and areas only for the
  *   check of these operations.
  * - upgradeAccess (lifecycle upgrade): the module's roles, then NeedsRepair on every project that
  *   is not closed, in sections; repairQueue does the rest after the upgrade.
@@ -314,7 +345,8 @@ export const operations: OperationDef[] = [
   { name: "reopenProject", impersonates: ["clerk"] },
   { name: "closeProject", impersonates: ["clerk"] },
   { name: "handOverProject", impersonates: ["clerk"] },
-  { name: "removeFolder", impersonates: ["system"] },
+  { name: "removeFolder" },
+  { name: "removeArea", impersonates: ["system"] },
   { name: "projectState", dataSource: true },
   { name: "repairAccess", impersonates: ["system"] },
   { name: "retryRepair", impersonates: ["system"] },
@@ -331,6 +363,7 @@ export const operations: OperationDef[] = [
   { name: "guardRole", impersonates: ["system"], hookOnly: true },
   { name: "guardParty", impersonates: ["system"], hookOnly: true },
   { name: "guardFolder", impersonates: ["system"], hookOnly: true },
+  { name: "guardArea", impersonates: ["system"], hookOnly: true },
   { name: "setupRoles", impersonates: ["system"], hookOnly: true },
   { name: "upgradeAccess", impersonates: ["system"], hookOnly: true },
 ];
@@ -349,23 +382,23 @@ export const hooks: HookDef[] = [
   { type: "projects:Party", on: "unlink", end: "role", phase: "after", op: "settleAccess" },
   { type: "projects:Party", on: "link", end: "who", phase: "after", op: "settleAccess" },
   { type: "projects:Party", on: "unlink", end: "who", phase: "after", op: "settleAccess" },
-  { type: "projects:Party", on: "link", end: "folder", phase: "after", op: "settleAccess" },
-  { type: "projects:Party", on: "unlink", end: "folder", phase: "after", op: "settleAccess" },
-  { type: "projects:Folder", on: "link", end: "folderProject", phase: "after", op: "settleAccess" },
-  { type: "projects:Folder", on: "unlink", end: "folderProject", phase: "after", op: "settleAccess" },
-  { type: "projects:Folder", on: "link", end: "parentFolder", phase: "after", op: "settleAccess" },
-  { type: "projects:Folder", on: "unlink", end: "parentFolder", phase: "after", op: "settleAccess" },
-  { type: "projects:FolderAccess", on: "link", end: "accessFolder", phase: "after", op: "settleAccess" },
-  { type: "projects:FolderAccess", on: "unlink", end: "accessFolder", phase: "after", op: "settleAccess" },
-  { type: "projects:FolderAccess", on: "link", end: "accessRole", phase: "after", op: "settleAccess" },
-  { type: "projects:FolderAccess", on: "unlink", end: "accessRole", phase: "after", op: "settleAccess" },
-  { type: "projects:FolderAccess", on: "update", phase: "after", op: "settleAccess" },
+  { type: "projects:Party", on: "link", end: "area", phase: "after", op: "settleAccess" },
+  { type: "projects:Party", on: "unlink", end: "area", phase: "after", op: "settleAccess" },
+  { type: "projects:Area", on: "link", end: "areaProject", phase: "after", op: "settleAccess" },
+  { type: "projects:Area", on: "unlink", end: "areaProject", phase: "after", op: "settleAccess" },
+  { type: "projects:AreaAccess", on: "link", end: "accessArea", phase: "after", op: "settleAccess" },
+  { type: "projects:AreaAccess", on: "unlink", end: "accessArea", phase: "after", op: "settleAccess" },
+  { type: "projects:AreaAccess", on: "link", end: "accessRole", phase: "after", op: "settleAccess" },
+  { type: "projects:AreaAccess", on: "unlink", end: "accessRole", phase: "after", op: "settleAccess" },
+  { type: "projects:AreaAccess", on: "update", phase: "after", op: "settleAccess" },
   /**
    * A copy (`clone`): the kernel creates every object of a clone in `projects`; a cloned step,
-   * party and dependency move into the copy's project room and build their access. Other creates
-   * pass.
+   * party, dependency and folder move into the copy's project room and build their access. Other
+   * creates pass.
    */
   { type: "projects:Step", on: "create", phase: "after", op: "settleAccess" },
+  { type: "projects:ProjectFolder", on: "create", phase: "after", op: "settleAccess" },
+  { type: "projects:Folder", on: "create", phase: "after", op: "settleAccess" },
   { type: "projects:Party", on: "create", phase: "after", op: "settleAccess" },
   { type: "projects:Dependency", on: "create", phase: "after", op: "settleAccess" },
   { type: "projects:Step", on: "link", end: "stepLead", phase: "after", op: "settleAccess" },
@@ -381,11 +414,20 @@ export const hooks: HookDef[] = [
   { type: "projects:Party", on: "delete", phase: "before", op: "guardDelete" },
   { type: "projects:Party", on: "link", end: "partyProject", phase: "before", op: "guardParty" },
   { type: "projects:Party", on: "unlink", end: "partyProject", phase: "before", op: "guardParty" },
-  { type: "projects:Folder", on: "link", end: "folderProject", phase: "before", op: "guardFolder" },
-  { type: "projects:Folder", on: "unlink", end: "folderProject", phase: "before", op: "guardFolder" },
-  { type: "projects:Folder", on: "delete", phase: "before", op: "guardFolder" },
-  { type: "projects:FolderAccess", on: "link", end: "accessFolder", phase: "before", op: "guardFolder" },
-  { type: "projects:FolderAccess", on: "delete", phase: "before", op: "guardFolder" },
+  { type: "projects:ProjectFolder", on: "link", end: "project", phase: "before", op: "guardFolder" },
+  { type: "projects:ProjectFolder", on: "unlink", end: "project", phase: "before", op: "guardFolder" },
+  { type: "projects:ProjectFolder", on: "link", end: "parent", phase: "before", op: "guardFolder" },
+  { type: "projects:ProjectFolder", on: "update", phase: "before", op: "guardFolder" },
+  { type: "projects:ProjectFolder", on: "delete", phase: "before", op: "guardFolder" },
+  { type: "projects:Folder", on: "link", end: "parent", phase: "before", op: "guardFolder" },
+  { type: "projects:Folder", on: "unlink", end: "parent", phase: "before", op: "guardFolder" },
+  { type: "projects:Folder", on: "link", end: "defaultArea", phase: "before", op: "guardFolder" },
+  { type: "projects:Folder", on: "update", phase: "before", op: "guardFolder" },
+  { type: "projects:Area", on: "link", end: "areaProject", phase: "before", op: "guardArea" },
+  { type: "projects:Area", on: "unlink", end: "areaProject", phase: "before", op: "guardArea" },
+  { type: "projects:Area", on: "delete", phase: "before", op: "guardArea" },
+  { type: "projects:AreaAccess", on: "link", end: "accessArea", phase: "before", op: "guardArea" },
+  { type: "projects:AreaAccess", on: "delete", phase: "before", op: "guardArea" },
   { type: "projects:RoleKind", on: "update", phase: "before", op: "guardRole" },
   { type: "projects:RoleKind", on: "delete", phase: "before", op: "guardRole" },
   { type: "projects:Step", on: "link", end: "stepProject", phase: "before", op: "guardPlan" },
@@ -398,8 +440,8 @@ export const hooks: HookDef[] = [
   { type: "projects:Dependency", phase: "transaction", on: ["create", "attach", "update", "link", "unlink"], op: "checkPlan" },
   { type: "projects:Project", phase: "transaction", on: ["create", "link", "unlink", "part"], op: "checkParties" },
   { type: "projects:Party", phase: "transaction", on: ["create", "update", "link", "unlink", "delete"], op: "checkParties" },
-  { type: "projects:Folder", phase: "transaction", on: ["create", "link", "unlink"], op: "checkParties" },
-  { type: "projects:FolderAccess", phase: "transaction", on: ["create", "update", "link", "unlink"], op: "checkParties" },
+  { type: "projects:Area", phase: "transaction", on: ["create", "link", "unlink"], op: "checkParties" },
+  { type: "projects:AreaAccess", phase: "transaction", on: ["create", "update", "link", "unlink"], op: "checkParties" },
   { type: "projects:Project", on: "create", phase: "before", op: "guardState" },
   { type: "projects:Project", on: "update", phase: "before", op: "guardState" },
   { type: "projects:OnHold", on: "create", phase: "before", op: "guardState" },
@@ -418,8 +460,10 @@ export const hooks: HookDef[] = [
   { type: "projects:Step", on: "freeze", phase: "before", op: "guardFreeze" },
   { type: "projects:Dependency", on: "freeze", phase: "before", op: "guardFreeze" },
   { type: "projects:Party", on: "freeze", phase: "before", op: "guardFreeze" },
+  { type: "projects:ProjectFolder", on: "freeze", phase: "before", op: "guardFreeze" },
   { type: "projects:Folder", on: "freeze", phase: "before", op: "guardFreeze" },
-  { type: "projects:FolderAccess", on: "freeze", phase: "before", op: "guardFreeze" },
+  { type: "projects:Area", on: "freeze", phase: "before", op: "guardFreeze" },
+  { type: "projects:AreaAccess", on: "freeze", phase: "before", op: "guardFreeze" },
   { type: "projects:RoleKind", on: "freeze", phase: "before", op: "guardFreeze" },
   { on: "activate", op: "setupRoles" },
   { on: "upgrade", op: "upgradeAccess" },

@@ -24,7 +24,7 @@ pub(crate) const MEMBERS: &str = "members";
 pub(crate) const MANAGER: &str = "manager";
 pub(crate) const PARTICIPANTS: &str = "participants";
 pub(crate) const LEAD: &str = "lead";
-/// The name of a project's room for content without a folder.
+/// The name of a project's room for content without an area.
 pub(crate) const GENERAL: &str = "General";
 
 pub(crate) const PROFILE_MEMBER: &str = "projects:member";
@@ -628,9 +628,11 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             }
             check_attached_before(host, sys.as_ref(), id)?;
             build_project(sys.as_ref(), id)?;
-            // a copy brings its parties with it, created after the project (the kernel clones the
-            // whole first): no default manager for the one who copies
+            // a copy brings its parties and its project folder with it, created after the project
+            // (the kernel clones the whole first): no default manager for the one who copies, no
+            // second project folder
             if !params["clonedFrom"].is_string() {
+                folders::ensure_project_folder(sys.as_ref(), id)?;
                 parties::give_creator(host, sys.as_ref(), id)?;
             }
         }
@@ -686,16 +688,22 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             settle_archive_block(sys.as_ref(), id)?;
             settle_archive_room(sys.as_ref(), id)?;
             end_removal(sys.as_ref(), id)?;
-            // the block reaches the folder rooms, which lie outside the project room; an update
+            // the block reaches the area rooms, which lie outside the project room; an update
             // too, since a project of an earlier build is archived by its status
-            folders::settle_folders(sys.as_ref(), id)?;
+            areas::settle_areas(sys.as_ref(), id)?;
         }
-        (Some(folders::FOLDER), "link" | "unlink", "folderProject" | "parentFolder", _)
-        | (Some(folders::FOLDER_ACCESS), "link" | "unlink", "accessFolder" | "accessRole", _)
-        | (Some(folders::FOLDER_ACCESS), "update", _, _)
-        | (Some(PARTY), "link" | "unlink", "folder", _) => {
+        (Some(areas::AREA), "link" | "unlink", "areaProject", _)
+        | (Some(areas::AREA_ACCESS), "link" | "unlink", "accessArea" | "accessRole", _)
+        | (Some(areas::AREA_ACCESS), "update", _, _)
+        | (Some(PARTY), "link" | "unlink", "area", _) => {
             let t = params["type"].as_str().unwrap_or("");
-            folders::settle_folder_change(host, sys.as_ref(), t, id, end, other)?;
+            areas::settle_area_change(host, sys.as_ref(), t, id, end, other)?;
+        }
+        // a cloned folder: in the copy's project room (it lies there as a part as well)
+        (Some(folders::PROJECT_FOLDER | folders::FOLDER), "create", _, _)
+            if params["clonedFrom"].is_string() =>
+        {
+            folders::settle_cloned_folder(sys.as_ref(), id)?;
         }
         (Some(PROJECT), "link" | "unlink", "projectMembers" | "projectManager", Some(_)) => {
             check_appoint(host, sys.as_ref(), id, None, end)?;

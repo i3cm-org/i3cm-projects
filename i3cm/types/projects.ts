@@ -1,5 +1,5 @@
 import { ns, indexed, unique, partOf, noFreeze, noClone, notClonable, requires, weak, Ref, Text, LocalDate, DateTime, Int, Enum, AnyObject } from "@i3cm/lib";
-import { Carrier, Room } from "@i3cm/base";
+import { Carrier, Room, Folder as BaseFolder } from "@i3cm/base";
 
 /**
  * A project. The module gives it two rooms when it is created: the project room below `projects`
@@ -12,12 +12,15 @@ import { Carrier, Room } from "@i3cm/base";
  * Frozen only when it is closed (closeProject): an archived project frozen for good with its
  * parties, steps, dependencies and folders. Its links then show the state of that moment; nothing
  * is attached to it any more. Work goes on in a copy.
+ * Every project has one project folder (`ProjectFolder`), created with it: a folder that orders the
+ * project's documents, mails and tasks without giving rights. Areas (`Area`) give rights other
+ * than the project's, in rooms beside the project room.
  * Copied through `cloneProject` (the kernel's `clone`): the copy takes the project's values, steps,
- * dependencies and parties, and the module builds its rooms, groups and access in the create hooks
- * (`clonedFrom`), so the references to the source's rooms, its attachments and the deprecated
- * manager and members are `@noClone`. The state types and `NeedsRepair` are `@noClone` too: a copy
- * is active. Folders and their entries are not copied yet (`@notClonable`), nor the parties named
- * for a folder.
+ * dependencies and parties, and its project folder with the folders in it but without what they
+ * file; the module builds its rooms, groups and access in the create hooks (`clonedFrom`), so the
+ * references to the source's rooms, its attachments and the deprecated manager and members are
+ * `@noClone`. The state types and `NeedsRepair` are `@noClone` too: a copy is active. Areas and
+ * their entries are not copied (`@notClonable`), nor the parties named for an area.
  */
 @ns("projects")
 export class Project {
@@ -228,10 +231,10 @@ export class Party {
   until?: LocalDate;
   note?: Text<"MD">;
   /**
-   * A folder of the same project: the party takes its role in this folder and its subfolders
-   * only, not in the project. Never for the manager.
+   * An area of the same project: the party takes its role in this area only, not in the project.
+   * Never for the manager.
    */
-  folder?: Ref<Folder, "folderParties">;
+  area?: Ref<Area, "areaParties">;
   /**
    * Set by the module on the manager party it gives the creator of a project that names no
    * manager. A manager party added to the project later replaces it, rather than standing beside it.
@@ -240,33 +243,64 @@ export class Party {
 }
 
 /**
- * A folder of a project ("Costs", "Reports"): part of the project, with a room of its own below
- * `projects/folders`, where the folder lies and where documents, mails and tasks are filed into
- * it. They do not become parts of the folder or the project. A subfolder names its parent at
- * `parentFolder`; the rooms of all folders lie side by side. Access in a folder follows the roles
- * of the project unless an entry (`FolderAccess`) gives a role other access there; the manager
- * reaches every folder. Deleted through `removeFolder`, empty.
+ * The folder of a project: created with the project (`createProject`, or any create of a project),
+ * a part of it, and the top of the project's folders. A folder orders documents, mails and tasks
+ * without giving rights: filing an object (`base:Folder.items`) needs write on the folder and read
+ * on the object, and the object stays in its rooms. The project folder lies in the project's rooms
+ * as a part of the project; it goes only with the project, so never (projects are not deleted).
+ * Copied with the project, with its folders and without what they file.
  */
 @ns("projects")
-@notClonable
-export class Folder {
-  @partOf folderProject!: Ref<Project, "folders">;
-  /** The folder this one is a subfolder of, of the same project. Missing: directly in the project. */
-  parentFolder?: Ref<Folder, "subfolders">;
-  @indexed name!: string;
-  /** The folder room below `projects/folders`; set by the module only. */
-  room!: Ref<Room, "roomFolder", "0..1">;
+export class ProjectFolder extends BaseFolder {
+  /** The project; set by the module when it creates the folder. */
+  @partOf project?: Ref<Project, "projectFolder", "0..1">;
 }
 
 /**
- * The access a role has in a folder and, unless they have an entry of their own, its subfolders,
- * instead of the access it has above: narrower (none) or wider. Part of its folder. Only plus
- * rights: someone in two roles has the wider access.
+ * A folder in the folder of a project ("Costs", "Reports"): a sub-folder (`base:Folder.parent`)
+ * of the project folder or of another folder of the same project, and a part of it, so it lies
+ * where the project folder lies, the project room. It stays below the project folder of its
+ * project; the project's manager and administrators of projects rename and move it. Naming an
+ * area at `defaultArea` places the folder in that area's room as well (the placement rule
+ * `folderInArea`): who takes part only in the area sees the folder there, and `fileItem` places
+ * what it files into the folder in that area unless told otherwise. Deleting a folder deletes its
+ * sub-folders; what they file stays where it lies.
+ */
+@ns("projects")
+export class Folder extends BaseFolder {
+  /**
+   * The area this folder lies in as well, and where fileItem places what it files into this
+   * folder. An area of the same project. Not copied; ends when the area is deleted.
+   */
+  @weak @noClone defaultArea?: Ref<Area, "defaultFolders">;
+}
+
+/**
+ * An area of a project ("Costs", "Board"): a room of its own below `projects/folders`, beside the
+ * project room, where roles get other access than in the project. Part of the project. Access in
+ * an area follows the roles of the project unless an entry (`AreaAccess`) gives a role other
+ * access there; parties named for the area (`Party.area`) take their role there only; the manager
+ * reaches every area. Areas lie side by side and inherit nothing from each other. Documents and
+ * tasks lie in an area when they are created there or filed there (`fileItem`); they do not
+ * become parts of the area or the project. Deleted through `removeArea`.
  */
 @ns("projects")
 @notClonable
-export class FolderAccess {
-  @partOf accessFolder!: Ref<Folder, "accessEntries">;
-  accessRole!: Ref<RoleKind, "folderAccessEntries">;
+export class Area {
+  @partOf areaProject!: Ref<Project, "areas">;
+  @indexed name!: string;
+  /** The area room below `projects/folders`; set by the module only. */
+  room!: Ref<Room, "roomArea", "0..1">;
+}
+
+/**
+ * The access a role has in an area instead of the access it has in the project: narrower (none) or
+ * wider. Part of its area. Only plus rights: someone in two roles has the wider access.
+ */
+@ns("projects")
+@notClonable
+export class AreaAccess {
+  @partOf accessArea!: Ref<Area, "accessEntries">;
+  accessRole!: Ref<RoleKind, "areaAccessEntries">;
   access!: Enum<"none" | "read" | "write">;
 }
