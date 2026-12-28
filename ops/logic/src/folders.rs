@@ -98,7 +98,7 @@ pub(crate) fn settle_cloned_folder(sys: &dyn Host, id: &str) -> Result<(), Strin
     let Some(project) = project_of_folder(sys, id)? else {
         return Ok(());
     };
-    if let Some(room) = get_live(sys, &project)?.and_then(|p| one_ref(&p, "room")) {
+    if let Some(room) = one_end(sys, &project, "room")? {
         access::lie_only_in(sys, id, &room)?;
     }
     Ok(())

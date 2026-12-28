@@ -1,12 +1,13 @@
 # Operating the module
 
-> **Status:** 0.7.0 is released for kernel 0.13.0-beta.3 (features `blockers`, `clone` and
-> `weak-references`), after 0.6.1 (kernel 0.13.0, 0.13.0-alpha.1 or later, which brings transaction
-> hooks), 0.6.0 (folders) and 0.5.0. 0.7.0 adds live references that protect their target, weak
-> records of who changed a project's state, and copies of projects (`cloneProject`). It is
-> unit-tested and has passed its runtime checks, except those under the known limitation below, on a
-> kernel 0.13.0-beta.3 test tenant, fresh and
-> upgraded from 0.5.0.
+> **Status:** 0.7.1 for kernel 0.13.0-beta.3 (features
+> `blockers`, `clone` and `weak-references`), after 0.6.1 (kernel 0.13.0, 0.13.0-alpha.1 or later,
+> which brings transaction hooks), 0.6.0 (folders) and 0.5.0. 0.7.0 adds live references that
+> protect their target, weak records of who changed a project's state, and copies of projects
+> (`cloneProject`); 0.7.1 makes its hooks and `removeStep` cheaper. 0.7.0 is unit-tested and has
+> passed its runtime checks, except those under the known limitation below, on a kernel
+> 0.13.0-beta.3 test tenant, fresh and upgraded from 0.5.0; 0.7.1 is unit-tested and has passed its runtime checks on a kernel
+> 0.13.0-beta.4 test tenant, fresh and upgraded from 0.5.0, without a timeout.
 > Before any use, check that `checkPlan` appears in the kernel log (runtime check C64). Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
@@ -14,12 +15,16 @@
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
 >
-> **Known limitation:** on kernel 0.13.0-beta.3, operations that write many objects in one request
-> (creating a project with many parties, copying a project with many steps, the first call of
-> `removeStep` for a step with many dependencies) can exceed the kernel's time limit for module
-> code and answer `module.timeout`; nothing is written then. Create a project with fewer parties
-> and add the rest afterwards, copy smaller projects, and remove dependencies before removing a
-> heavily linked step. This is expected to improve with a later kernel.
+> **Known limitation:** on kernel 0.13.0-beta.3 and the betas after it, operations that write or
+> check many objects in one request (creating a project with many parties, copying a project with
+> many steps or a step with many dependencies, adding a dependency to a step that has many, the
+> first call of `removeStep` for a step with many dependencies) can exceed the kernel's time limit
+> for module code and answer `module.timeout`; nothing is written then. 0.7.1 makes this rarer, not
+> impossible: its hooks read each object about once instead of once per dependency, and
+> `removeStep` deletes at most 16 dependencies per call. How large a case still fits depends on the
+> kernel's cost per read and write, which is expected to drop with a later kernel. Create a project
+> with fewer parties and add the rest afterwards, copy smaller projects, and remove dependencies
+> before removing a heavily linked step.
 
 The module needs nothing of its own to run: no service, no container, no configuration file, no
 database table outside the kernel's. It is a package that the kernel loads. Running the kernel
@@ -30,7 +35,7 @@ itself is described in the kernel's
 
 | Requirement | Value |
 |---|---|
-| Kernel | 0.13.0 (0.13.0-alpha.1 or later) for 0.5.0 to 0.6.1; 0.13.0-beta.3 or later, with the features `blockers`, `clone` and `weak-references`, for 0.7.0; additionally the feature `folders` for 0.8.0 (in development); the 0.11 line for 0.4.0 |
+| Kernel | 0.13.0 (0.13.0-alpha.1 or later) for 0.5.0 to 0.6.1; 0.13.0-beta.3 or later, with the features `blockers`, `clone` and `weak-references`, for 0.7.0 and 0.7.1; additionally the feature `folders` for 0.8.0 (in development); the 0.11 line for 0.4.0 |
 | Required modules | `base`, `tasks`, `dms` (the kernel brings all three) |
 | Languages | German and English texts (`de`, `en`) |
 | Configuration | none |
@@ -39,7 +44,7 @@ itself is described in the kernel's
 The two lines do not mix: 0.5.0 does not load on the kernel 0.11 line, and 0.4.0 does not load on
 the kernel 0.12 line, which refuses profiles with conditions, as 0.4.0 uses them.
 
-> **Older releases.** 0.5.0 to 0.6.1 never ran on a kernel with data; use 0.7.0 on kernel
+> **Older releases.** 0.5.0 to 0.6.1 never ran on a kernel with data; use 0.7.0 or 0.7.1 on kernel
 > 0.13.0-beta.3 or later. The upgrade of 0.4.0 data is built, but it was tested only from 0.5.0:
 > keep instances with data on the kernel 0.11 line with 0.4.0 until you have tried the upgrade on a
 > copy of the instance.

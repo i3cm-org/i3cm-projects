@@ -31,6 +31,10 @@ const STEP_COST: usize = 10;
 /// What one carrier named at `projectMembers`, `projectManager` or `stepLead` adds to the deletion
 /// that ends its group: its membership there, and room for what else ends with it.
 const PER_MEMBER: usize = 3;
+/// What deleting one dependency costs in the write budget. The kernel's work for a delete (the
+/// dependency, its links, the check of what still points at it, the versions of its whole) is
+/// several times that of a placement, so a call deletes at most `BUDGET / DEPENDENCY_COST` of them.
+pub const DEPENDENCY_COST: usize = 3;
 
 /// The `cursor` of the deletion phase: a call with it deletes where the earlier ones stopped.
 const GO_ON: &str = "continue";
@@ -1022,7 +1026,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             if written.contains(d) {
                 continue;
             }
-            if !spend.take(1) {
+            if !spend.take(DEPENDENCY_COST) {
                 complete = false;
                 break;
             }

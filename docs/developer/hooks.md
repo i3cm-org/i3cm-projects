@@ -59,6 +59,15 @@ state type off an archived project), the operation checks the caller itself firs
 rule reads the groups and assignments of each account the kernel names as a writer of the new
 project (`by`); a new project for which the kernel names no account is refused.
 
+The schedule rules of a dependency's successor run in the call on steps: the kernel gives the
+successor `part` whenever a dependency of it is created, changed or linked to it, and the steps
+at both ends of a new link `link`, so the call on dependencies checks only the dependency's own
+rules (its room, two different steps, no second dependency between them, no cycle). Only for a
+dependency type attached to an object that existed already does it check the successor itself
+(0.7.1). Within one call, `checkPlan`, `checkParties`, `guardPlan` and `settleAccess` read each
+object once and remember it until they write (every write forgets it all: it runs hooks that may
+change anything); where they need one reference of an object, they read that end alone.
+
 Besides the hooks, the kernel applies the module's placement rules as the module's account at the
 end of every order:
 

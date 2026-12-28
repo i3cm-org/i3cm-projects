@@ -425,6 +425,9 @@ struct State {
     locals: BTreeSet<String>,
     /// Reads so far: `get`, `ends`, `query`, `may` and `room_children`, each call one.
     reads: usize,
+    /// What those reads touched, as the kernel's cost grows with it: each read one, and on top a
+    /// `get` one per reference target it answers and `ends` one per ID it answers.
+    touched: usize,
     /// Most child rooms `room_children` lists (the kernel: 500), `roomsMore` beyond.
     rooms_cap: Option<usize>,
     /// Most objects one page of `room_children` holds, whatever the limit asked (the kernel: 500).
@@ -1474,6 +1477,12 @@ impl Fake {
 
     fn reads(&self) -> usize {
         self.state.borrow().reads
+    }
+
+    /// Reads and what they touched so far (`State::touched`).
+    fn cost(&self) -> (usize, usize) {
+        let st = self.state.borrow();
+        (st.reads, st.touched)
     }
 
     /// Whether the project `id` has a step whose status is one of `statuses`.
@@ -2624,7 +2633,14 @@ impl Handle<'_> {
 
 impl Handle<'_> {
     fn tick(&self) {
-        self.fake.state.borrow_mut().reads += 1;
+        let mut st = self.fake.state.borrow_mut();
+        st.reads += 1;
+        st.touched += 1;
+    }
+
+    /// `n` objects more that a read answered.
+    fn touch(&self, n: usize) {
+        self.fake.state.borrow_mut().touched += n;
     }
 }
 
@@ -2697,60 +2713,69 @@ impl Host for Handle<'_> {
         if gone.is_some() {
             view["deleted"] = json!(true);
         }
+        let answered: usize = refs.values().map(|t| t.len().min(100)).sum();
+        drop(s);
+        self.touch(answered);
         Ok(view)
     }
 
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
         self.tick();
-        let s = self.fake.state.borrow();
-        if self.carrier && s.park.contains(id) {
-            return Err(not_found(id));
-        }
-        if s.broken_ends.contains(&(id.to_string(), end.to_string())) {
-            return Err(kernel_error("store.unavailable", json!({ "id": id })));
-        }
-        // an object the open order deleted lists its links to live objects
-        let gone = match s.objects.get(id) {
-            Some(_) => None,
-            None => GONE.with(|g| g.borrow().get(id).map(|(o, _)| o.clone())),
-        };
-        if let Some(o) = &gone {
+        let out = (|| -> Result<Vec<String>, String> {
+            let s = self.fake.state.borrow();
+            if self.carrier && s.park.contains(id) {
+                return Err(not_found(id));
+            }
+            if s.broken_ends.contains(&(id.to_string(), end.to_string())) {
+                return Err(kernel_error("store.unavailable", json!({ "id": id })));
+            }
+            // an object the open order deleted lists its links to live objects
+            let gone = match s.objects.get(id) {
+                Some(_) => None,
+                None => GONE.with(|g| g.borrow().get(id).map(|(o, _)| o.clone())),
+            };
+            if let Some(o) = &gone {
+                if !carries_end(o, end) {
+                    return Err(kernel_error("reference.unknown_end", json!({ "end": end })));
+                }
+                return Ok(o
+                    .refs
+                    .get(end)
+                    .map(|v| {
+                        v.iter()
+                            .filter(|x| s.objects.contains_key(*x))
+                            .skip(offset as usize)
+                            .take(limit as usize)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default());
+            }
+            let o = s.objects.get(id).ok_or_else(|| not_found(id))?;
+            // as the kernel: an end the object's types lack is an error, not an empty list
             if !carries_end(o, end) {
                 return Err(kernel_error("reference.unknown_end", json!({ "end": end })));
             }
-            return Ok(o
-                .refs
+            // as the kernel from 0.13.0-beta.1: `concerns` of a document that carries a task too is
+            // declared by two other modules, so the bare name is ambiguous for this module
+            if end == "concerns" && o.has(TASK) && o.has(DOCUMENT) {
+                return Err(kernel_error("path.ambiguous", json!({ "end": end })));
+            }
+            Ok(o.refs
                 .get(end)
                 .map(|v| {
                     v.iter()
-                        .filter(|x| s.objects.contains_key(*x))
                         .skip(offset as usize)
                         .take(limit as usize)
                         .cloned()
                         .collect()
                 })
-                .unwrap_or_default());
+                .unwrap_or_default())
+        })();
+        if let Ok(v) = &out {
+            self.touch(v.len());
         }
-        let o = s.objects.get(id).ok_or_else(|| not_found(id))?;
-        // as the kernel: an end the object's types lack is an error, not an empty list
-        if !carries_end(o, end) {
-            return Err(kernel_error("reference.unknown_end", json!({ "end": end })));
-        }
-        // as the kernel from 0.13.0-beta.1: `concerns` of a document that carries a task too is
-        // declared by two other modules, so the bare name is ambiguous for this module
-        if end == "concerns" && o.has(TASK) && o.has(DOCUMENT) {
-            return Err(kernel_error("path.ambiguous", json!({ "end": end })));
-        }
-        Ok(o.refs
-            .get(end)
-            .map(|v| {
-                v.iter()
-                    .skip(offset as usize)
-                    .take(limit as usize)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default())
+        out
     }
 
     fn order(&self, ops: &Value) -> Result<Value, String> {
@@ -4740,7 +4765,11 @@ fn check_plan_rules() {
     f.put("x", obj(STEP, "room-p", json!({ "name": "x", "start": "2026-12-20", "finish": "2026-12-21", "status": "planned" })));
     f.link("projects:Step.stepProject", "x", "q");
     f.dependency("dx", "s1", "x", 0);
-    assert_eq!(rule(&check("dx", DEPENDENCY).unwrap_err()), "project");
+    // the call on dependencies checks the dependency's own rules; its successor, which gets
+    // `part` in the same order, is checked in the call on steps
+    check("dx", DEPENDENCY).unwrap();
+    let e = self::check(&f, &tx(STEP, "x", &["part"])).unwrap_err();
+    assert_eq!(rule(&e), "project");
     // the same when the cancelled step itself is checked, e.g. after it moved to another project
     assert_eq!(rule(&check("s1", STEP).unwrap_err()), "project");
     f.delete("dx");
@@ -4753,7 +4782,8 @@ fn check_plan_rules() {
         .get_mut(STEP)
         .unwrap()
         .insert("status".into(), json!("active"));
-    // a lag of -1 makes it valid again, and a changed lag is checked through the dependency hook
+    // a lag of -1 makes it valid again; a changed lag is checked at the successor, which the
+    // kernel gives `part` when a dependency of it changes
     f.state
         .borrow_mut()
         .objects
@@ -4773,7 +4803,9 @@ fn check_plan_rules() {
         .get_mut(DEPENDENCY)
         .unwrap()
         .insert("lag".into(), json!(2));
-    assert_eq!(rule(&check("d", DEPENDENCY).unwrap_err()), "dependency");
+    check("d", DEPENDENCY).unwrap();
+    let e = self::check(&f, &tx(STEP, "s2", &["part"])).unwrap_err();
+    assert_eq!(rule(&e), "dependency");
     // own rules
     f.state
         .borrow_mut()
@@ -5024,11 +5056,48 @@ fn check_plan_refuses_cycle_and_foreign_project() {
     f.put("x", obj(STEP, "room-q", json!({ "name": "x", "start": "2026-12-20", "finish": "2026-12-21", "status": "planned" })));
     f.link("projects:Step.stepProject", "x", "q");
     f.dependency("bx", "b", "x", 0);
-    let e = check(&f, &tx(DEPENDENCY, "bx", &["link"])).unwrap_err();
+    // the dependency's own rules hold; its successor, which the kernel gives `link` and `part` in
+    // the same order, is of another project
+    check(&f, &tx(DEPENDENCY, "bx", &["link"])).unwrap();
+    let e = check(
+        &f,
+        &tx_all(STEP, &[("x", &["link", "part"][..]), ("b", &["link"][..])]),
+    )
+    .unwrap_err();
     assert_eq!(
         (error_id(&e).as_str(), rule(&e).as_str()),
         ("projects.schedule_violated", "project")
     );
+}
+
+#[test]
+fn the_schedule_of_a_new_dependency_is_checked_at_its_steps() {
+    let f = Fake::new();
+    f.project(&[
+        ("a", "2026-12-01", "2026-12-05", "planned"),
+        ("b", "2026-12-03", "2026-12-08", "planned"),
+    ]);
+    f.dependency("ab", "a", "b", 0);
+    // the call on dependencies checks the dependency's own rules
+    check(&f, &tx(DEPENDENCY, "ab", &["create", "link"])).unwrap();
+    // the successor gets `part` and `link` in the same order: its call refuses the dates
+    let e = check(&f, &tx(STEP, "b", &["link", "part"])).unwrap_err();
+    assert_eq!(
+        (error_id(&e).as_str(), rule(&e).as_str()),
+        ("projects.schedule_violated", "dependency")
+    );
+    // so does the call on the predecessor, linked at its other end
+    let e = check(&f, &tx(STEP, "a", &["link"])).unwrap_err();
+    assert_eq!(rule(&e), "dependency");
+    // a dependency type attached to an object that existed already: its successor is checked in
+    // the call on dependencies
+    let mut dep = tx(DEPENDENCY, "ab", &["attach"]);
+    dep["changed"][0]["attached"] = json!([DEPENDENCY]);
+    let e = check(&f, &dep).unwrap_err();
+    assert_eq!(rule(&e), "dependency");
+    // another type attached to a dependency: its successor's call checks the schedule, not this one
+    dep["changed"][0]["attached"] = json!(["other:Facet"]);
+    check(&f, &dep).unwrap();
 }
 
 #[test]
@@ -5944,7 +6013,10 @@ fn remove_step_works_in_sections_and_the_step_goes_last() {
     let params = json!({ "id": "s0", "expectVersions": { "s0": 3, "d01": 1 } });
     let first = dispatch(&f.caller(), "removeStep", &params).unwrap();
     assert_eq!(first["done"], json!(false));
-    assert_eq!(first["removedDependencies"], json!(BUDGET));
+    assert_eq!(
+        first["removedDependencies"],
+        json!(BUDGET / DEPENDENCY_COST)
+    );
     assert!(first["deletedRoom"].is_null());
     assert!(f.exists("s0") && f.exists("room-s0"), "the step goes last");
     let (_, ops) = f.orders()[0].clone();
@@ -5962,7 +6034,7 @@ fn remove_step_works_in_sections_and_the_step_goes_last() {
         rest.iter()
             .map(|a| a["removedDependencies"].as_u64().unwrap())
             .sum::<u64>(),
-        60 - BUDGET as u64
+        (60 - BUDGET / DEPENDENCY_COST) as u64
     );
     assert!(!f.exists("s0") && !f.exists("room-s0") && !f.exists("att-s0"));
     assert!((1..=60).all(|i| !f.exists(&format!("d{i:02}")) && f.exists(&format!("t{i:02}"))));
@@ -8455,7 +8527,7 @@ fn a_remove_step_cursor_without_its_mark_or_with_another_one_is_refused() {
         &json!({ "id": "s0", "cursor": cursor(&f, "s0", "continue") }),
     )
     .unwrap();
-    assert_eq!(out["removedDependencies"], json!(BUDGET));
+    assert_eq!(out["removedDependencies"], json!(BUDGET / DEPENDENCY_COST));
 }
 
 /// A person account `id`.
@@ -13738,4 +13810,229 @@ fn a_task_at_a_party_or_a_dependency_counts_as_well() {
     let e = copy_of(&f, &p, json!({})).unwrap_err();
     assert_eq!(error_id(&e), "projects.clone_has_subtasks");
     assert!(e.contains(&d), "{e}");
+}
+
+// ---------- what an operation and its hooks read ----------
+//
+// The kernel's cost of a read grows with what it answers (`State::touched`): a `get` with every
+// reference target, `ends` with every ID. These tests pin how that grows with the size of the
+// plan, so that a hook does not read the same objects again for every dependency.
+
+/// Reads and what they touched (`Fake::cost`).
+type Cost = (usize, usize);
+
+/// Reads and touches since `mark`.
+fn cost_since(f: &Fake, mark: Cost) -> Cost {
+    let (r, t) = f.cost();
+    (r - mark.0, t - mark.1)
+}
+
+/// A new step before the step `s` of `p` (it ends before `s` starts).
+fn step_before(f: &Fake, p: &str, i: usize) -> String {
+    op(
+        f,
+        "addStep",
+        json!({ "project": p, "name": format!("V{i}"), "start": "2026-11-01", "finish": "2026-11-02" }),
+    )
+    .unwrap()["step"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A project as `built` makes it, its step with `n` predecessors.
+fn fan_in(f: &Fake, n: usize) -> (String, String, Vec<String>) {
+    let (p, s) = built(f);
+    let mut preds = vec![];
+    for i in 0..n {
+        let v = step_before(f, &p, i);
+        op(
+            f,
+            "addDependency",
+            json!({ "predecessor": v, "successor": s }),
+        )
+        .unwrap();
+        preds.push(v);
+    }
+    (p, s, preds)
+}
+
+/// The cost of one more predecessor of `s`: of `addDependency` with its `before` hooks
+/// (`guardPlan` on both ends), and of the transaction hooks the kernel runs at the end of that
+/// order (`checkPlan` on the dependency and on both steps, `checkParties` on the project, which
+/// gets `part`).
+fn add_dependency_cost(f: &Fake, p: &str, s: &str, i: usize) -> (Cost, Cost) {
+    let v = step_before(f, p, 1000 + i);
+    let mark = f.cost();
+    let d = op(
+        f,
+        "addDependency",
+        json!({ "predecessor": v, "successor": s }),
+    )
+    .unwrap()["dependency"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let operation = cost_since(f, mark);
+    let mark = f.cost();
+    check(f, &tx_all(DEPENDENCY, &[(&d, &["create", "link"][..])])).unwrap();
+    check(
+        f,
+        &tx_all(STEP, &[(s, &["link", "part"][..]), (&v, &["link"][..])]),
+    )
+    .unwrap();
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    dispatch(sys.as_ref(), "checkParties", &tx(PROJECT, p, &["part"])).unwrap();
+    (operation, cost_since(f, mark))
+}
+
+#[test]
+fn adding_a_dependency_reads_little_more_for_each_dependency_the_successor_has() {
+    let f = Fake::new();
+    let (p, s, _) = fan_in(&f, 0);
+    let mut at = BTreeMap::new();
+    for i in 0..=40 {
+        at.insert(i, add_dependency_cost(&f, &p, &s, i));
+    }
+    for n in [0, 10, 20, 40] {
+        let (operation, hooks) = at[&n];
+        eprintln!(
+            "addDependency, {n} dependencies at the successor: operation {operation:?}, transaction hooks {hooks:?} (reads, touched)"
+        );
+    }
+    // the guard before a link at the successor, on its own
+    let mark = f.cost();
+    guard(&f, DEPENDENCY, "link", "new", "successor", &s).unwrap();
+    let guard_cost = cost_since(&f, mark);
+    eprintln!("guardPlan at a successor with 81 dependencies: {guard_cost:?}");
+    // per dependency the successor has: the operation reads no more objects, and touches the
+    // successor's lists only; the transaction hooks read each dependency and predecessor about
+    // once (0.7.0: 1 read and 12 touched in the operation, 5 reads and 31 touched in the hooks;
+    // 0.7.1: 0 and 5, 2 and 13; at 40 dependencies the hooks 110 reads and 598 touched, the guard
+    // 3 reads and 51 touched). The bounds leave about a fifth above the values measured.
+    let per = |k: fn(&(Cost, Cost)) -> usize| (k(&at[&40]) - k(&at[&20])) / 20;
+    assert_eq!(per(|c| c.0.0), 0, "operation reads");
+    assert!(per(|c| c.0.1) <= 6, "operation touched {}", per(|c| c.0.1));
+    assert!(per(|c| c.1.0) <= 2, "hook reads {}", per(|c| c.1.0));
+    assert!(per(|c| c.1.1) <= 15, "hooks touched {}", per(|c| c.1.1));
+    let hooks_at_40 = at[&40].1;
+    assert!(
+        hooks_at_40.0 <= 135 && hooks_at_40.1 <= 720,
+        "hooks at 40 dependencies {hooks_at_40:?}"
+    );
+    // the guard reads one end of the successor, not its view with every dependency
+    assert!(guard_cost.0 <= 4 && guard_cost.1 <= 65, "{guard_cost:?}");
+}
+
+#[test]
+fn cloning_a_step_with_twenty_dependencies_reads_each_object_about_once() {
+    let f = Fake::new();
+    let (_, s, preds) = fan_in(&f, 20);
+    let (mark, orders) = (f.cost(), f.orders().len());
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    let out = sys
+        .order(&json!([{ "op": "clone", "id": s, "ref": "c", "room": "projects" }]))
+        .unwrap();
+    let c = out["c"].as_str().unwrap().to_string();
+    let settle = cost_since(&f, mark);
+    let settle_orders = f.orders().len() - orders;
+    let deps = f.refs(&c, "predecessorLinks");
+    assert_eq!(deps.len(), 20);
+    let mark = f.cost();
+    let entries: Vec<(&str, &[&str])> =
+        deps.iter().map(|d| (d.as_str(), &["create"][..])).collect();
+    check(&f, &tx_all(DEPENDENCY, &entries)).unwrap();
+    let on_dependencies = cost_since(&f, mark);
+    let mark = f.cost();
+    let mut entries: Vec<(&str, &[&str])> = vec![(c.as_str(), &["create", "part"][..])];
+    entries.extend(preds.iter().map(|v| (v.as_str(), &["link"][..])));
+    check(&f, &tx_all(STEP, &entries)).unwrap();
+    let on_steps = cost_since(&f, mark);
+    eprintln!(
+        "clone of a step with 20 dependencies: settleAccess {settle:?} in {settle_orders} orders, checkPlan on the dependencies {on_dependencies:?}, on the steps {on_steps:?} (reads, touched)"
+    );
+    // 0.7.0: settleAccess touched 1122 in 50 orders (two per dependency), checkPlan 2947 on the
+    // dependencies (each read once per dependency) and 2406 on the steps. 0.7.1: settleAccess 73
+    // reads and 214 touched in 29 orders, checkPlan 64 and 166 on the dependencies, 147 and 546 on
+    // the steps. The bounds leave about a fifth above these.
+    assert!(settle_orders <= 30, "{settle_orders} orders");
+    assert!(settle.0 <= 90 && settle.1 <= 260, "settleAccess {settle:?}");
+    assert!(
+        on_dependencies.0 <= 80 && on_dependencies.1 <= 200,
+        "checkPlan on dependencies {on_dependencies:?}"
+    );
+    assert!(
+        on_steps.0 <= 180 && on_steps.1 <= 660,
+        "checkPlan on steps {on_steps:?}"
+    );
+}
+
+#[test]
+fn remove_step_with_seventy_dependencies_takes_calls_of_few_deletes() {
+    let f = Fake::new();
+    f.project(&[("s0", "2026-12-01", "2026-12-02", "planned")]);
+    for i in 1..=70 {
+        f.step(
+            &format!("t{i:02}"),
+            "p",
+            "2026-12-03",
+            "2026-12-04",
+            "planned",
+        );
+        f.dependency(&format!("d{i:02}"), "s0", &format!("t{i:02}"), 0);
+    }
+    let out = until_done(&f, "removeStep", json!({ "id": "s0" }), 0);
+    let per: Vec<u64> = out
+        .iter()
+        .map(|a| a["removedDependencies"].as_u64().unwrap())
+        .collect();
+    eprintln!(
+        "removeStep with 70 dependencies: {} calls, dependencies deleted per call {per:?}",
+        out.len()
+    );
+    assert_eq!(per.iter().sum::<u64>(), 70);
+    assert!(
+        per.iter().all(|n| *n as usize <= BUDGET / DEPENDENCY_COST),
+        "{per:?}"
+    );
+    assert!(!f.exists("s0"));
+}
+
+#[test]
+fn a_second_dependency_is_found_from_both_lists_without_reading_the_dependencies() {
+    let f = Fake::new();
+    let mut steps = vec![("v", "2026-11-01", "2026-11-02", "planned")];
+    let names: Vec<String> = (0..30).map(|i| format!("x{i:02}")).collect();
+    for n in &names {
+        steps.push((n.as_str(), "2026-11-01", "2026-11-02", "planned"));
+    }
+    steps.push(("s", "2026-12-01", "2026-12-05", "planned"));
+    f.project(&steps);
+    // the predecessor has many successors, the successor many predecessors
+    for (i, n) in names.iter().enumerate() {
+        f.dependency(&format!("vx{i:02}"), "v", n, 0);
+        f.dependency(&format!("xs{i:02}"), n, "s", 0);
+    }
+    f.dependency("vs", "v", "s", 0);
+    check(&f, &tx(DEPENDENCY, "vs", &["create"])).unwrap();
+    f.dependency("vs2", "v", "s", 0);
+    let mark = f.cost();
+    let e = check(&f, &tx(DEPENDENCY, "vs2", &["create"])).unwrap_err();
+    let reads = cost_since(&f, mark).0;
+    assert_eq!(error_id(&e), "projects.dependency_exists");
+    assert_eq!(
+        serde_json::from_str::<Value>(&e).unwrap()["params"]["dependency"],
+        json!("vs")
+    );
+    assert!(reads < 15, "{reads} reads");
+    // the operation finds it the same way
+    let e = op(
+        &f,
+        "addDependency",
+        json!({ "predecessor": "v", "successor": "s" }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.dependency_exists");
 }

@@ -9,6 +9,7 @@
 //! kernel keeps group names unique in the tenant, so each name carries the ID of the project or
 //! step the group belongs to (`projects:<id>:members`).
 
+use super::memo::Memo;
 use super::*;
 
 pub(crate) const GROUP: &str = "base:Group";
@@ -61,11 +62,9 @@ pub(crate) fn find_group(
     role: &str,
 ) -> Result<Option<String>, String> {
     // only a group in the owner's own room counts: a group of that name elsewhere was made by
-    // someone else and must not receive the module's assignments
-    let Some(view) = get_live(sys, owner)? else {
-        return Ok(None);
-    };
-    let Some(room) = one_ref(&view, "room") else {
+    // someone else and must not receive the module's assignments. The room is read as one end,
+    // not with the owner's view (a project's view holds every step and party)
+    let Some(room) = one_end(sys, owner, "room")? else {
         return Ok(None);
     };
     let found = sys.query(
@@ -366,27 +365,29 @@ pub(crate) fn build_project(sys: &dyn Host, id: &str) -> Result<usize, String> {
     Ok(created)
 }
 
-/// Places `id` in `room` and ends every other placement of its own there, `room` first so that the
-/// object lies somewhere throughout. Placements through a rule or a whole stay.
+/// Places `id` in `room` and ends every other placement of its own there, in one order, `room`
+/// first so that the object lies somewhere throughout. Placements through a rule or a whole stay.
 pub(crate) fn lie_only_in(sys: &dyn Host, id: &str, room: &str) -> Result<(), String> {
     let own = own_rooms(&sys.get(id)?);
+    let mut ops = vec![];
     if !own.iter().any(|r| r == room) {
-        sys.order(&json!([{ "op": "place", "id": id, "room": room }]))?;
+        ops.push(json!({ "op": "place", "id": id, "room": room }));
     }
-    let others: Vec<Value> = own
-        .iter()
-        .filter(|r| *r != room)
-        .map(|r| json!({ "op": "remove", "id": id, "room": r }))
-        .collect();
-    if !others.is_empty() {
-        sys.order(&Value::Array(others))?;
+    ops.extend(
+        own.iter()
+            .filter(|r| *r != room)
+            .map(|r| json!({ "op": "remove", "id": id, "room": r })),
+    );
+    if !ops.is_empty() {
+        sys.order(&Value::Array(ops))?;
     }
     Ok(())
 }
 
-/// The project room of `project`, read as the module's account; `None` while it has none.
+/// The project room of `project`, read as the module's account; `None` while it has none. One end,
+/// not the project's view (a project is never deleted, it is archived).
 fn project_room(sys: &dyn Host, project: &str) -> Result<Option<String>, String> {
-    Ok(get_live(sys, project)?.and_then(|p| one_ref(&p, "room")))
+    one_end(sys, project, "room")
 }
 
 /// Everything a step needs: its step room below its project's room and its read room below the
@@ -609,16 +610,19 @@ fn settle_member(
 /// - a step unlinked from a project: `lead` leaves that project's `participants`.
 pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
-    let sys = host.system()?;
+    // reads through a memo, which forgets with every write
+    let boxed = host.system()?;
+    let memo = Memo::new(boxed.as_ref());
+    let sys: &dyn Host = &memo;
     let on = params["on"].as_str().unwrap_or("");
     let end = params["end"].as_str().unwrap_or("");
     let other = param_str(params, "other");
     match (params["type"].as_str(), on, end, other) {
         (Some(PROJECT), "create", _, _) => {
-            let Some(p) = get_live(sys.as_ref(), id)? else {
+            let Some(p) = get_live(sys, id)? else {
                 return Ok(json!({}));
             };
-            let projects = need_module_room(sys.as_ref(), ROOM_PROJECTS)?;
+            let projects = need_module_room(sys, ROOM_PROJECTS)?;
             if own_rooms(&p) != vec![projects.clone()] {
                 return Err(foreign_room(
                     id,
@@ -626,14 +630,14 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     "create a project directly in the room projects, or use createProject",
                 ));
             }
-            check_attached_before(host, sys.as_ref(), id)?;
-            build_project(sys.as_ref(), id)?;
+            check_attached_before(host, sys, id)?;
+            build_project(sys, id)?;
             // a copy brings its parties and its project folder with it, created after the project
             // (the kernel clones the whole first): no default manager for the one who copies, no
             // second project folder
             if !params["clonedFrom"].is_string() {
-                folders::ensure_project_folder(sys.as_ref(), id)?;
-                parties::give_creator(host, sys.as_ref(), id)?;
+                folders::ensure_project_folder(sys, id)?;
+                parties::give_creator(host, sys, id)?;
             }
         }
         // A part of a copy. The kernel creates every object of a clone in the rooms of the
@@ -642,110 +646,104 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         // A cloned step: in its project room (its step room through the rule `stepInRoom`), its
         // rooms and group `lead`, as for a step linked to its first project.
         (Some(STEP), "create", _, _) if params["clonedFrom"].is_string() => {
-            let Some(s) = get_live(sys.as_ref(), id)? else {
+            let Some(s) = get_live(sys, id)? else {
                 return Ok(json!({}));
             };
             if let Some(project) = one_ref(&s, "stepProject")
-                && let Some(room) = project_room(sys.as_ref(), &project)?
+                && let Some(room) = project_room(sys, &project)?
             {
-                lie_only_in(sys.as_ref(), id, &room)?;
+                lie_only_in(sys, id, &room)?;
                 if one_ref(&s, "room").is_none() {
-                    if !all_ends(sys.as_ref(), id, "stepLead")?.is_empty() {
-                        check_appoint(host, sys.as_ref(), &project, Some(id), "stepLead")?;
+                    if !all_ends(sys, id, "stepLead")?.is_empty() {
+                        check_appoint(host, sys, &project, Some(id), "stepLead")?;
                     }
-                    build_step(sys.as_ref(), id)?;
+                    build_step(sys, id)?;
                 }
             }
         }
         // a cloned party: in its project room, with the membership of its role
         (Some(PARTY), "create", _, _) if params["clonedFrom"].is_string() => {
-            parties::settle_cloned_party(host, sys.as_ref(), id)?;
+            parties::settle_cloned_party(host, sys, id)?;
         }
         // a cloned dependency: in the project room of its successor, the step it is a part of
+        // (the successor is created before its parts and is live: one end of it, not its view)
         (Some(DEPENDENCY), "create", _, _) if params["clonedFrom"].is_string() => {
-            let project = get_live(sys.as_ref(), id)?
-                .and_then(|d| one_ref(&d, "successor"))
-                .and_then(|s| get_live(sys.as_ref(), &s).ok().flatten())
-                .and_then(|s| one_ref(&s, "stepProject"));
+            let project = match get_live(sys, id)?.and_then(|d| one_ref(&d, "successor")) {
+                Some(s) => one_end(sys, &s, "stepProject").ok().flatten(),
+                None => None,
+            };
             if let Some(p) = project
-                && let Some(room) = project_room(sys.as_ref(), &p)?
+                && let Some(room) = project_room(sys, &p)?
             {
-                lie_only_in(sys.as_ref(), id, &room)?;
+                lie_only_in(sys, id, &room)?;
             }
         }
         (Some(ON_HOLD | CANCELLED), "create", _, _) => {
-            state::settle_by(
-                host,
-                sys.as_ref(),
-                params["type"].as_str().unwrap_or(""),
-                id,
-            )?;
+            state::settle_by(host, sys, params["type"].as_str().unwrap_or(""), id)?;
         }
         (Some(PROJECT), "update", _, _) | (Some(ARCHIVED), "create" | "delete", _, _) => {
             if on == "create" {
-                state::settle_by(host, sys.as_ref(), ARCHIVED, id)?;
+                state::settle_by(host, sys, ARCHIVED, id)?;
             }
-            settle_archive_block(sys.as_ref(), id)?;
-            settle_archive_room(sys.as_ref(), id)?;
-            end_removal(sys.as_ref(), id)?;
+            settle_archive_block(sys, id)?;
+            settle_archive_room(sys, id)?;
+            end_removal(sys, id)?;
             // the block reaches the area rooms, which lie outside the project room; an update
             // too, since a project of an earlier build is archived by its status
-            areas::settle_areas(sys.as_ref(), id)?;
+            areas::settle_areas(sys, id)?;
         }
         (Some(areas::AREA), "link" | "unlink", "areaProject", _)
         | (Some(areas::AREA_ACCESS), "link" | "unlink", "accessArea" | "accessRole", _)
         | (Some(areas::AREA_ACCESS), "update", _, _)
         | (Some(PARTY), "link" | "unlink", "area", _) => {
             let t = params["type"].as_str().unwrap_or("");
-            areas::settle_area_change(host, sys.as_ref(), t, id, end, other)?;
+            areas::settle_area_change(host, sys, t, id, end, other)?;
         }
         // a cloned folder: in the copy's project room (it lies there as a part as well)
         (Some(folders::PROJECT_FOLDER | folders::FOLDER), "create", _, _)
             if params["clonedFrom"].is_string() =>
         {
-            folders::settle_cloned_folder(sys.as_ref(), id)?;
+            folders::settle_cloned_folder(sys, id)?;
         }
         (Some(PROJECT), "link" | "unlink", "projectMembers" | "projectManager", Some(_)) => {
-            check_appoint(host, sys.as_ref(), id, None, end)?;
-            parties::settle_legacy(sys.as_ref(), id, end, on, other)?;
+            check_appoint(host, sys, id, None, end)?;
+            parties::settle_legacy(sys, id, end, on, other)?;
         }
         (Some(PARTY), "link" | "unlink", "partyProject" | "role" | "who", Some(other)) => {
-            parties::settle_party(host, sys.as_ref(), id, on, end, other)?;
+            parties::settle_party(host, sys, id, on, end, other)?;
         }
         (Some(STEP), "link" | "unlink", "stepLead", Some(other)) => {
             // a step without a project has no group yet; its first project checks the lead
-            if let Some(project) =
-                get_live(sys.as_ref(), id)?.and_then(|s| one_ref(&s, "stepProject"))
-            {
-                check_appoint(host, sys.as_ref(), &project, Some(id), end)?;
+            if let Some(project) = get_live(sys, id)?.and_then(|s| one_ref(&s, "stepProject")) {
+                check_appoint(host, sys, &project, Some(id), end)?;
             }
-            settle_member(sys.as_ref(), id, LEAD, other, on == "link")?;
+            settle_member(sys, id, LEAD, other, on == "link")?;
         }
         (Some(STEP), "link", "stepProject", Some(project)) => {
-            let Some(s) = get_live(sys.as_ref(), id)? else {
+            let Some(s) = get_live(sys, id)? else {
                 return Ok(json!({}));
             };
             if one_ref(&s, "room").is_none() {
-                if !all_ends(sys.as_ref(), id, "stepLead")?.is_empty() {
+                if !all_ends(sys, id, "stepLead")?.is_empty() {
                     // the step has no group `lead` yet, so no current lead may hand over here
-                    check_appoint(host, sys.as_ref(), project, Some(id), "stepLead")?;
+                    check_appoint(host, sys, project, Some(id), "stepLead")?;
                 }
-                check_attached_before(host, sys.as_ref(), id)?;
-                build_step(sys.as_ref(), id)?;
+                check_attached_before(host, sys, id)?;
+                build_step(sys, id)?;
             } else {
                 // a step moved here: its lead joins this project's participants, which must exist
-                if find_group(sys.as_ref(), project, PARTICIPANTS)?.is_none() {
+                if find_group(sys, project, PARTICIPANTS)?.is_none() {
                     return Err(group_missing(project));
                 }
-                if let Some(lead) = find_group(sys.as_ref(), id, LEAD)? {
-                    settle_member(sys.as_ref(), project, PARTICIPANTS, &lead, true)?;
+                if let Some(lead) = find_group(sys, id, LEAD)? {
+                    settle_member(sys, project, PARTICIPANTS, &lead, true)?;
                 }
-                settle_moved_step(sys.as_ref(), id, &s, project)?;
+                settle_moved_step(sys, id, &s, project)?;
             }
         }
         (Some(STEP), "unlink", "stepProject", Some(project)) => {
-            if let Some(lead) = find_group(sys.as_ref(), id, LEAD)? {
-                settle_member(sys.as_ref(), project, PARTICIPANTS, &lead, false)?;
+            if let Some(lead) = find_group(sys, id, LEAD)? {
+                settle_member(sys, project, PARTICIPANTS, &lead, false)?;
             }
         }
         _ => {}
