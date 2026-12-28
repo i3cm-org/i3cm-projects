@@ -96,13 +96,15 @@ that converts existing projects.
   an administrator of projects moves it within the project, renames it and removes it
   (`removeFolder`, which deletes it with its sub-folders as the caller; filed items stay). The
   manager creates folders in the project room; the type `projects:Folder` is not taken off a
-  folder. A plain `base:Folder` does not hang in a project (`projects.folder_plain`): the kernel's
-  route for sub-folders (`POST /v1/folders/{id}/children`) creates plain folders and cannot be used
-  for the folders of a project until the kernel creates the parent's folder type there.
+  folder. A plain `base:Folder` does not hang in a project (`projects.folder_plain`). The kernel's
+  route for sub-folders (`POST /v1/folders/{id}/children`) creates a `projects:Folder` below a
+  `projects:Folder` by default; below the project folder the caller names
+  `"type": "projects:Folder"`.
 - The profiles name the module's folder types only: a right on them covers their `base:Folder`
   part (kernel feature `folders`), so no profile names the folders of other modules. Through
-  `parent` the kernel still lets these rights reach the sub-folders of another module's folder
-  lying in the same room, until it checks the type of the whole. The manager
+  `parent` the kernel lets them reach one level down, and only below folders of the module's own
+  types; every folder of a project carries `projects:Folder` itself, so the rights reach the whole
+  tree, and nothing of another module's folders. The manager
   and administrators create, write and delete folders; a role with write access files into the
   folders that lie in its areas; only the manager and administrators rename, move or set and
   unset a folder's default area.

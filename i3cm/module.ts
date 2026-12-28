@@ -42,10 +42,10 @@ export const profiles: ProfileDef[] = [
    * group of a role with access write other than the manager's at the project's room "General"
    * (the project room itself they read through `member`), and at an area room where the role has
    * access write. There it also files into the folders that lie in the area (`defaultArea`): the
-   * right on the module's folder type covers their `base:Folder` part. The kernel lets it reach,
-   * through `parent`, also the sub-folders of another module's folder lying in the same room,
-   * until it checks the type of the whole. Renaming and moving folders, and their `defaultArea`,
-   * the hook guardFolder keeps to the manager and administrators.
+   * right on the module's folder type covers their `base:Folder` part, at every level, since every
+   * folder of a project carries `projects:Folder` (the kernel carries the right through `parent`
+   * one level down only, and never into another module's folders). Renaming and moving folders,
+   * and their `defaultArea`, the hook guardFolder keeps to the manager and administrators.
    */
   { name: "contributor", assign: "data", rights: [
     { sign: "+", art: ["read"], types: ["*"] },
@@ -423,7 +423,8 @@ export const hooks: HookDef[] = [
   { type: "projects:Party", on: "link", end: "partyProject", phase: "before", op: "guardParty" },
   { type: "projects:Party", on: "unlink", end: "partyProject", phase: "before", op: "guardParty" },
   // on base:Folder only hanging a folder below another: so that no other folder hangs in a
-  // project; every other hook on the module's own folder types, which no other module's
+  // project (every folder of a project stays a projects:Folder, which the profiles' rights reach
+  // at every level); every other hook on the module's own folder types, which no other module's
   // orders touch
   { type: "base:Folder", on: "link", end: "parent", phase: "before", op: "guardFolder" },
   { type: "projects:ProjectFolder", on: "link", end: "project", phase: "before", op: "guardFolder" },

@@ -18,7 +18,7 @@ env:
   # folders (typecat knows `@noClone`, `@notClonable`, `@weak`, `base:Folder` and `folderTypes`
   # from there). Folders are not released yet: pinned to a commit of the kernel's development
   # branch for rooms and seats; switch back to the kernel's tag once it releases folders.
-  KERNEL_REF: c17001e32d64cc9fddf34fdee412c0cee38e8f20
+  KERNEL_REF: 8af56927a89bbb2d3d720ee52dfd2fed7ffb03f9
   # packages of the required modules tasks and dms (URL and SHA-256): typecat and pack.mjs build
   # the catalog with them, so a release can be packed
   MODULE_DEPS: |

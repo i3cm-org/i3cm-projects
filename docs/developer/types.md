@@ -207,10 +207,15 @@ Inherited from `base:Folder`: `name`, `parent`, `items` (`@weak`, `@noClone`, an
 project, rename and delete folders (`removeFolder` or a plain delete: its sub-folders go with it
 as parts, the filed items stay). Who may write a folder files items into it. The profiles name
 `projects:ProjectFolder` and `projects:Folder`, never `base:Folder`: a right on a folder type
-covers the `base:Folder` part of its objects (kernel feature `folders`). The kernel still lets such
-a right reach, through `parent`, the `base:Folder` part of the sub-folders of another module's
-folder that lies in the same room, until it checks the type of the whole. A folder of the project is created as `projects:Folder` in the project room; a
-plain `base:Folder` is not hung below it (`projects.folder_plain`).
+covers the `base:Folder` part of its objects (kernel feature `folders`), and one level down the
+`base:Folder` part of the sub-folders of folders that carry it, never of another module's folders.
+Deeper levels need a right on `base:Folder` or on the folder type there; since every folder of a
+project carries `projects:Folder` itself, the profiles reach the whole tree without one. A folder
+of the project is created as `projects:Folder` in the project room (the kernel's route
+`POST /v1/folders/{id}/children` does so by default below a `projects:Folder`, and with
+`"type": "projects:Folder"` below the project folder); a plain `base:Folder` or another module's
+folder is not hung below it (`projects.folder_plain`), and the type `projects:Folder` is not
+detached (`projects.folder_type_fixed`).
 
 ## Areas
 

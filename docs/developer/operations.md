@@ -869,7 +869,7 @@ Every error carries a `hint` in English with the next step.
 | `projects.area_room_missing` | 409 | `fileItem`: the area to place the item in has no room yet; an administrator of projects runs `repairAccess` for the project |
 | `projects.folder_foreign` | 409 | `fileItem`: the folder is not the project folder or a folder of the target's project |
 | `projects.folder_moves` | 409 | a folder unlinked from its parent, or hung below a folder outside the project folder of its project |
-| `projects.folder_plain` | 409 | a folder that is not a `projects:Folder` (a plain `base:Folder`, as the kernel's route for sub-folders creates it, or another module's folder) hung below a folder of a project |
+| `projects.folder_plain` | 409 | a folder that is not a `projects:Folder` (a plain `base:Folder`, as the kernel's route for sub-folders creates it with `"type": "base:Folder"`, or another module's folder) hung below a folder of a project |
 | `projects.folder_room` | 409 | a new folder hung below a project's folder lies of its own in another room than the project room |
 | `projects.folder_type_fixed` | 409 | the type `projects:Folder` detached from a folder |
 | `projects.upgrade_unsupported` | 409 | the upgrade hook, for an upgrade from a version before 0.8.0 to 0.8.0 or later while the tenant has projects: the conversion of existing projects is not built yet. The kernel keeps the new package and holds the module in that tenant (`module.upgrade_pending`) until the hook succeeds; the data stays, nobody gains rights. Install the earlier package again or restore the backup |

@@ -468,8 +468,12 @@ other hook is on the module's own folder types, so a held module (`module.upgrad
 no other module's folders beyond hanging one below another.
 
 - on a folder of another type, a plain `base:Folder` included: a link at `parent` to a folder of a
-  project is refused (`projects.folder_plain`, 409). The kernel's route for sub-folders creates plain folders, so it
-  cannot be used below a project's folder until the kernel creates the parent's folder type there;
+  project is refused (`projects.folder_plain`, 409). The kernel checks only that the parent is
+  writable, not frozen and no cycle arises; this rule keeps every folder of a project a
+  `projects:Folder`, which is what lets the profiles' rights on that type reach every level (the
+  kernel carries a right on a folder type one level down only). The kernel's route for sub-folders
+  creates a `projects:Folder` below a `projects:Folder` by default; below the project folder its
+  default would be a project folder, so the caller names `"type": "projects:Folder"`;
 - on a project folder: a link or unlink at `project`, a link at `parent` and a delete are refused
   (`projects.folder_fixed`, 409); an update (its name) needs the project's manager or `write` on
   projects of an administrator (`projects.not_permitted`);

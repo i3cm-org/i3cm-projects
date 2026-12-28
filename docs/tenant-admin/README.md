@@ -131,13 +131,17 @@ empty.
 
 The profiles name only the module's folder types (`projects:ProjectFolder`, `projects:Folder`),
 never `base:Folder`: the kernel lets a right on a folder type cover the `base:Folder` part of its
-own folders. One reach remains: through `parent`, the kernel lets the module's folder rights reach
-the sub-folders of another module's folder that lies in a project's rooms, until it checks the type
-of the whole. Create the folders of a project as `projects:Folder` in the project room,
-linked at `parent` in the same order (`POST /v1/orders`); the kernel's route for sub-folders
-(`POST /v1/folders/{id}/children`) creates plain `base:Folder` objects, which the module refuses
-below a project's folder (`projects.folder_plain`) until the kernel creates the parent's folder
-type there.
+own folders, and, one level down, of the sub-folders of folders that carry the type; never those
+of another module's folder that lies in a project's rooms. Every folder of a project, at any depth,
+carries `projects:Folder` itself (a plain folder is refused below it and the type is not taken
+off), so the profiles reach the whole tree. Create a folder of a project with the kernel's route
+for sub-folders (`POST /v1/folders/{id}/children`): below a `projects:Folder` it makes a
+`projects:Folder` by default; below the project folder name the type
+(`{"name": "…", "type": "projects:Folder"}`), since the default there would be a second project
+folder, which the profiles do not allow to create. A plain order works as well: create the
+`projects:Folder` in the project room and link it at `parent` in the same order
+(`POST /v1/orders`). A plain `base:Folder` or another module's folder is refused below a
+project's folder (`projects.folder_plain`).
 
 Writing the project is not enough to change who takes part, because such a link grants rights.
 Members and the manager are named by a member of the project's group `manager` or by a holder of

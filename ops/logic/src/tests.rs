@@ -441,6 +441,11 @@ struct State {
     hidden: BTreeSet<String>,
 }
 
+/// How many levels of wholes the fake follows for the rooms of an object: as the kernel, a whole
+/// spreads its rooms to every level of parts (a chain of folders included); the bound only keeps
+/// a cycle the fake does not refuse from running on.
+const WHOLE_DEPTH: u8 = 32;
+
 impl State {
     /// The rooms an object lies in through its wholes, over up to `depth` levels.
     fn whole_rooms(&self, id: &str, depth: u8) -> Vec<String> {
@@ -1223,7 +1228,7 @@ impl Fake {
 
     /// Every room the object lies in, through its wholes as well.
     fn placed(&self, id: &str) -> Vec<String> {
-        self.state.borrow().all_rooms(id, 4)
+        self.state.borrow().all_rooms(id, WHOLE_DEPTH)
     }
 
     /// Ends an own placement the way the kernel does: only an own one; one the object has solely
@@ -1236,7 +1241,7 @@ impl Fake {
             .ok_or_else(|| not_found(id))?
             .placements();
         if !own.iter().any(|r| r == room) {
-            let id_err = if st.whole_rooms(id, 4).iter().any(|r| r == room) {
+            let id_err = if st.whole_rooms(id, WHOLE_DEPTH).iter().any(|r| r == room) {
                 "placement.owned"
             } else {
                 "object.not_in_room"
@@ -1245,7 +1250,7 @@ impl Fake {
         }
         let mut after = st.objects[id].clone();
         after.drop_own(room);
-        let still = !after.placements().is_empty() || !st.whole_rooms(id, 4).is_empty();
+        let still = !after.placements().is_empty() || !st.whole_rooms(id, WHOLE_DEPTH).is_empty();
         if !still {
             return Err(kernel_error("object.last_room", json!({ "id": id })));
         }
@@ -1332,7 +1337,7 @@ impl Fake {
             let rooms = if o.is_room() {
                 vec![o.room.clone()]
             } else {
-                s.all_rooms(id, 4)
+                s.all_rooms(id, WHOLE_DEPTH)
             };
             GONE.with(|g| g.borrow_mut().insert(id.to_string(), (o.clone(), rooms)));
         }
@@ -2034,7 +2039,7 @@ impl Handle<'_> {
                         if o.is_room() {
                             o.room == id
                         } else {
-                            st.all_rooms(oid, 4) == vec![id.clone()]
+                            st.all_rooms(oid, WHOLE_DEPTH) == vec![id.clone()]
                         }
                     });
                     if blocked {
@@ -2627,7 +2632,7 @@ impl Host for Handle<'_> {
         let (o, rooms) = match (&gone, s.objects.get(id)) {
             (Some((o, rooms)), _) => (o, rooms.clone()),
             (None, Some(o)) if o.is_room() => (o, vec![o.room.clone()]),
-            (None, Some(o)) => (o, s.all_rooms(id, 4)),
+            (None, Some(o)) => (o, s.all_rooms(id, WHOLE_DEPTH)),
             (None, None) => return Err(not_found(id)),
         };
         let live = |t: &String| gone.is_none() || s.objects.contains_key(t);
@@ -2655,7 +2660,7 @@ impl Host for Handle<'_> {
                         .map(|r| json!({ "room": r, "origin": "rule" })),
                 )
                 .chain(
-                    s.whole_rooms(id, 4)
+                    s.whole_rooms(id, WHOLE_DEPTH)
                         .iter()
                         .map(|r| json!({ "room": r, "origin": "whole" })),
                 )
@@ -3084,7 +3089,10 @@ impl Host for Handle<'_> {
             .objects
             .iter()
             .filter(|(id, o)| {
-                !o.is_room() && s.rooms_with(id, &wholes, 4).iter().any(|r| r == room)
+                !o.is_room()
+                    && s.rooms_with(id, &wholes, WHOLE_DEPTH)
+                        .iter()
+                        .any(|r| r == room)
             })
             .filter(|(id, _)| cursor.is_empty() || id.as_str() > cursor)
             .map(|(id, o)| {
@@ -11127,6 +11135,80 @@ fn a_new_folder_is_hung_in_by_the_manager_and_lies_in_the_project_room() {
     f.state.borrow_mut().caller_as = None;
     f.caller().order(&new_folder(&room, "x3")).unwrap();
     assert_eq!(f.refs(&top, "children").len(), 1);
+}
+
+/// As the kernel's route for sub-folders (`POST /v1/folders/{id}/children`) makes one: a folder of
+/// type `ty` (the caller's `type`, else the parent's own folder type) lying of its own where the
+/// parent lies of its own, linked at `parent` in the same order.
+fn sub_folder(f: &Fake, parent: &str, name: &str, ty: &str) -> Result<String, String> {
+    let room = f.obj(parent).placements()[0].clone();
+    let x = format!("sub-{name}");
+    let out = f.caller().order(&json!([
+        { "op": "create", "ref": x, "room": room, "types": { ty: { "name": name } } },
+        { "op": "link", "reference": "base:Folder.parent", "from": x, "to": parent },
+    ]))?;
+    Ok(out[x.as_str()].as_str().unwrap().to_string())
+}
+
+#[test]
+fn the_sub_folder_route_makes_folders_of_the_project_at_every_level() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let top = f.refs(&p, "projectFolder")[0].clone();
+    let room = f.refs(&p, "room")[0].clone();
+    // below the project folder the route's default type is the project folder's own: refused,
+    // with a hint to name projects:Folder
+    let e = sub_folder(&f, &top, "Second", PROJECT_FOLDER).unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_fixed");
+    let hint = serde_json::from_str::<Value>(&e).unwrap()["hint"].clone();
+    assert!(hint.as_str().unwrap().contains("projects:Folder"), "{hint}");
+    assert_eq!(f.refs(&top, "children").len(), 0);
+    // named: a folder of the project
+    let costs = sub_folder(&f, &top, "Costs", FOLDER).unwrap();
+    // below it the default is projects:Folder again, level after level, deeper than the four
+    // levels rights once reached through wholes
+    let mut chain = vec![costs.clone()];
+    for i in 0..6 {
+        let x = sub_folder(&f, chain.last().unwrap(), &format!("L{i}"), FOLDER).unwrap();
+        chain.push(x);
+    }
+    let deepest = chain.last().unwrap().clone();
+    for x in &chain {
+        // every level carries projects:Folder itself, so a right on that type covers its folder
+        // part without the kernel's one level through `parent`
+        assert!(f.obj(x).has(FOLDER), "{x}");
+        assert_eq!(
+            folders::project_of_folder(&f.caller(), x)
+                .unwrap()
+                .as_deref(),
+            Some(p.as_str()),
+            "{x}"
+        );
+        assert!(f.placed(x).contains(&room), "{x}");
+    }
+    // a default area on the top folder places every level in the area room
+    let costs_area = area(&f, &p, "Costs");
+    let area_room = f.refs(&costs_area, "room")[0].clone();
+    f.caller()
+        .order(&json!([{ "op": "link", "reference": "projects:Folder.defaultArea", "from": costs, "to": costs_area }]))
+        .unwrap();
+    for x in &chain {
+        assert!(f.placed(x).contains(&area_room), "{x}");
+    }
+    // a sub-folder of such a folder lies of its own in the project room only (the area room it
+    // has through its whole), as the route makes it: it passes the room check
+    let late = sub_folder(&f, &chain[1], "Late", FOLDER).unwrap();
+    assert_eq!(f.obj(&late).placements(), vec![room.clone()]);
+    assert!(f.placed(&late).contains(&area_room));
+    // a plain folder (`"type": "base:Folder"`) stays out at any depth
+    let e = sub_folder(&f, &deepest, "Loose", folders::BASE_FOLDER).unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_plain");
+    let hint = serde_json::from_str::<Value>(&e).unwrap()["hint"].clone();
+    assert!(hint.as_str().unwrap().contains("type"), "{hint}");
+    // only the manager hangs a new folder in, at any depth
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = sub_folder(&f, &deepest, "Mine", FOLDER).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
 }
 
 #[test]

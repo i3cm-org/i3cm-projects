@@ -106,7 +106,12 @@ fn fixed(id: &str, end: &str) -> String {
         "projects.folder_fixed",
         "the folder of a project belongs to its project, is created and deleted with it, and hangs below no other folder",
         json!({ "id": id, "end": end }),
-        "file into the project folder, or create folders in it",
+        if end == "parent" {
+            // the kernel's route for sub-folders makes one below the project folder by default
+            "create folders in it as projects:Folder (the route for sub-folders with \"type\": \"projects:Folder\")"
+        } else {
+            "file into the project folder, or create folders in it"
+        },
     )
 }
 
@@ -143,7 +148,7 @@ fn plain(id: &str, target: &str) -> String {
         "projects.folder_plain",
         "only folders of projects (projects:Folder) hang below the folder of a project",
         json!({ "id": id, "parent": target }),
-        "create a projects:Folder in the project room and link it at parent in the same order; the kernel's route for sub-folders creates plain folders",
+        "create it as projects:Folder: the route for sub-folders does so by default below a projects:Folder, and with \"type\": \"projects:Folder\" below the project folder",
     )
 }
 
@@ -157,7 +162,10 @@ fn other_end(params: &Value) -> Result<&str, String> {
 /// included), and on the module's folder types for their own ends, `parent`, updates and deletes:
 /// - a folder of another type (a plain `base:Folder` included) is not hung below a folder of a
 ///   project (`projects.folder_plain`); with a new parent that is none of the module's folders it
-///   passes after one read;
+///   passes after one read. The kernel checks the parent itself (writable, not frozen, no cycle),
+///   not this: it keeps every folder of a project a `projects:Folder`, which the profiles' rights
+///   reach at every level, while the kernel carries a right on a folder type through `parent` one
+///   level down only;
 /// - the project folder (`projects:ProjectFolder`) is linked to its project and unlinked from it,
 ///   deleted and hung below another folder by the module only (`projects.folder_fixed`); renamed
 ///   by the project's manager or an administrator of projects;
