@@ -729,29 +729,42 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
 ### Live references and cloning (0.7.0, kernel 0.13.0-beta.3)
 
 Setup: the 0.7.0 package on a kernel with `object.referenced`, `blockers`, `clone` and
-`weak-references` (0.13.0-beta.3 or later, bundling `tasks` 0.8.0-alpha.8 and `dms`
-0.7.0-alpha.22, whose `concerns` and a task's assignees are weak: C127, C130 and C132 then expect
-the step removed and those links ended instead of `projects.referenced`; run them with an item of a
-module whose reference protects, where one is installed, or record the new answer); P as above with steps S1 to S7 and a
-folder F; `owner` the manager, `tadmin` the tenant administrator.
+`weak-references` (0.13.0-beta.3 or later), with `tasks` 0.8.0-alpha.8 (bundled) and `dms`
+0.7.0-alpha.22 installed (the image bundles `dms` 0.5.4: install 0.7.0-alpha.22 explicitly). With
+those, an item's `concerns` and a task's assignees are weak and keep nothing from being removed;
+the protecting reference in these checks is a clone's `clonedFrom` (and, for groups, a party's
+`who`). With `dms` 0.5.4 a document's `concerns` still protects: record it where a check is run
+on such a tenant. P as above with steps S1 to S7 and a folder F; Q a copy of P made with
+`cloneProject` (as in C139) while P had those steps, so that each copied step holds `clonedFrom`
+to its source; another project R with a party whose `who` can name a group; `owner` the manager,
+`tadmin` the tenant administrator.
 
-- C127. A live document D1 concerns S1 (its `concerns`). `removeStep` S1 → 409
-  `projects.referenced`, `params.blockers` `[{object: D1, type: "dms:Document", field: "concerns",
-  target: S1}]`, `total` 1, `more_hidden` false; nothing written (S1's rooms keep what lay there).
-  Unlink D1's `concerns` to S1 → `removeStep` works. The same with a live task.
+- C127. Q's copy of S1 holds `clonedFrom` → S1. `removeStep` S1 → 409 `projects.referenced`,
+  `params.blockers` `[{object: <copy of S1>, type: "projects:Step", field: "clonedFrom", target:
+  S1}]`, `total` 1, `more_hidden` false; nothing written (S1's rooms keep what lay there). Remove
+  the copy of S1 from Q with `removeStep` → `removeStep` S1 works. A live document D1 and a live
+  task that concern S1 (`concerns`) do not stop it: after the removal their `concerns` no longer
+  name S1.
 - C128. A frozen document D2 concerns S2 → `removeStep` S2 works (frozen references do not count).
   Record what `GET` of D2 shows at `concerns` afterwards (the link to the deleted step stays).
 - C129. A step S3 with 70 dependencies: the first call answers `<mark>:continue`; then `tadmin`
-  links a live document to S3 through `concerns`; the next call → `projects.referenced`, its order
-  goes back (the dependencies it would have deleted still exist).
-- C130. `tadmin` assigns a task to the group `lead` of S4 (`assignees`). `removeStep` S4 → the first
-  call answers `projects.referenced` naming the task (`field` `assignees`, `target` the group) and
-  `params.ids` `[S4]` only; nothing written. With a caller who does not read the group, the call
-  that deletes the step answers it instead, and its order goes back.
-- C131. A document concerns F. `removeFolder` F → `projects.referenced`; nothing written (F, its
-  room, groups and parties still exist; content with `moveContent` stays where it was).
-- C132. Hidden blockers: a task that only `tadmin` reads concerns S5. `owner` calls `removeStep` S5
-  → `projects.referenced` with `blockers` `[]` and `more_hidden` true.
+  makes a protecting reference to S3 (a direct clone of S3 by `padmin`, as in C142, holding
+  `clonedFrom`); the next call → `projects.referenced`, its order goes back (the dependencies it
+  would have deleted still exist). A document linked to S3 through `concerns` instead does not
+  stop it: the removal finishes and the link ends.
+- C130. R's party names the group `lead` of S4 at `who` → `removeStep` S4 → the first call answers
+  `projects.referenced` naming the party (`field` `who`, `target` the group) and `params.ids`
+  `[S4]` only; nothing written. With a caller who does not read the group, the call that deletes
+  the step answers it instead, and its order goes back. Then unlink that `who`, and `tadmin`
+  assigns a task to the group `lead` (`assignees`) → `removeStep` S4 works, its last call answers
+  `unassignedTasks` 1, and the task no longer names the group.
+- C131. R's party names a group of F at `who` → `removeFolder` F → `projects.referenced`; nothing
+  written (F, its room, groups and parties still exist; content with `moveContent` stays where it
+  was). With only a document that concerns F and a task assigned to a group of F → `removeFolder`
+  works, answers `unassignedTasks` 1, and both links end.
+- C132. Hidden blockers: a copy of S5 that only `tadmin` reads (Q's copy, Q's room readable only
+  by `tadmin`) holds `clonedFrom` → S5. `owner` calls `removeStep` S5 → `projects.referenced` with
+  `blockers` `[]` and `more_hidden` true.
 - C133. The kernel's own refusal: `tadmin` deletes an account that a live party of P names at `who`
   → 409 `object.referenced`, the party named (`field` `who`); an account that only a closed project
   names → deleted (frozen references do not count); a role a party of the closed project has →
@@ -804,7 +817,7 @@ folder F; `owner` the manager, `tadmin` the tenant administrator.
   `@noClone` (0.8.0-alpha.5) → `projects.clone_refused` naming `tasks:Deadline` (the kernel's
   `type.precondition`) on kernels before 0.13.0-beta.3; from 0.13.0-beta.3 on → the copy without
   the deadline (the clone's `omitted.prerequisite` names `tasks:Deadline`). Record the versions.
-- C144. Weak records (kernel 0.13.0-beta.3): an account `acc` that `owner` lets hold P (through a
+- C144. Weak records (`@weak`, kernel 0.13.0-beta.2 on; the module needs 0.13.0-beta.3): an account `acc` that `owner` lets hold P (through a
   profile with `create` on `OnHold`, or as P's manager) puts P on hold → `heldBy` = `acc`.
   `tadmin` deletes `acc` → works, no `object.referenced`; P still carries `OnHold`, `heldBy` is
   empty, and P's history shows a version of kind `reference` by `tadmin`'s order. `resumeProject`
@@ -812,7 +825,7 @@ folder F; `owner` the manager, `tadmin` the tenant administrator.
   `cancelledBy`. An account named at a live party's `who` or as a step's lead is still refused
   (`object.referenced`, as C133).
 - C145. Deleted in the same order: `removeFolder` of a folder with parties, and `removeStep` of a
-  step with dependencies → work as in C131 and C127 (the hooks that run after the deletes read the
+  step with dependencies, nothing pointing at them that protects → both work (the hooks that run after the deletes read the
   deleted parties, entries and dependencies as `"deleted": true` and pass them over); the kernel log
   shows no `object.not_found` from the module.
 - C146. Moving with the right on one original type: a document that a task was attached to later

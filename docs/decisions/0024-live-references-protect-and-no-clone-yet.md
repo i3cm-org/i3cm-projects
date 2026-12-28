@@ -63,14 +63,18 @@ over, links of the source's own rooms included, and the create hooks run per obj
 
 ## Consequences
 
-- A step that a live document or task concerns is removed only after those links are released or
-  the items deleted; otherwise it is set to cancelled.
+- A step that a live reference protecting its target points at (a clone's `clonedFrom`, a
+  reference of another module not marked `@weak`) is removed only after those links are released
+  or their holders deleted; otherwise it is set to cancelled. Weak references (an item's
+  `concerns` and a task's assignees from `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 on) end
+  with the step instead; `removeStep` and `removeFolder` count the tasks that lose a group as
+  assignee (`unassignedTasks`), without refusing.
 - What a closed project points to can be deleted again (frozen references do not count); only roles
   a party has stay, through `guardRole` (`projects.role_in_use`).
 - An account or group that a live project names (a party's `who`, `stepLead`, the deprecated
   `projectManager` and `projectMembers`) cannot be deleted while the project names it: those
   references are module data, not records of rights. The records `heldBy`, `cancelledBy` and
-  `archivedBy` are `@weak` from kernel 0.13.0-beta.3 on (see the open points).
+  `archivedBy` are `@weak` (kernel 0.13.0-beta.2 on; see the open points).
 - The module relies on two answers of the kernel: a delete runs the `delete` hooks of every type
   the object carries, and of their supertypes, whichever type gave the right (so `guardDelete`
   refuses a project deleted through the right on a state type); and `ends` and `get` list no
@@ -81,7 +85,8 @@ over, links of the source's own rooms included, and the create hooks run per obj
 
 ## Open points
 
-- Settled with kernel 0.13.0-beta.3: `heldBy`, `cancelledBy` and `archivedBy` are `@weak`
+- Settled with weak references (kernel 0.13.0-beta.2 on; the module needs 0.13.0-beta.3):
+  `heldBy`, `cancelledBy` and `archivedBy` are `@weak`
   (kernel feature `weak-references`). Deleting the account ends the link; the state type stays.
   (Before, such an account could not be deleted while the project was not closed.)
 - An item attached to a live project or step (`attachments`) cannot be deleted by its owner until

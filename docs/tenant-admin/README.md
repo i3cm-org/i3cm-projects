@@ -304,9 +304,13 @@ add them again with `addStep` if they are needed. Archive the project again if i
   there, is ignored by the module but stops it from creating its own group, because group names
   are unique in a tenant; the order is then refused. `repairAccess` reports such groups as
   `decoyGroups`.
-- A step that live documents or tasks concern (their `concerns`), or a folder they concern, or
-  whose group `lead` or folder groups a task is assigned to, is not removed
-  (`projects.referenced`, naming the blockers): release those links first, or cancel the step.
+- A step or folder that a live reference protecting its target points at (a clone's
+  `clonedFrom`, a document's `concerns` with `dms` before 0.7.0-alpha.22, a task's with `tasks`
+  before 0.8.0-alpha.8, and with those a task assigned to its group `lead` or a folder group) is
+  not removed (`projects.referenced`, naming the blockers): release those links first, or cancel
+  the step. Weak references (`concerns` and assignees from `tasks` 0.8.0-alpha.8 and `dms`
+  0.7.0-alpha.22 on) end with the step or folder instead; the answer counts the tasks that lost a
+  group as assignee (`unassignedTasks`).
   A task attached to the step or folder that has subtasks or occurrences of other tasks stops it
   too (`projects.task_linked`): take those off in `tasks` first.
   Frozen items no longer hinder (kernel 0.13.0-beta.1 on). Something

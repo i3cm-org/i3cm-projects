@@ -205,8 +205,9 @@ export const placements = [
  *   copy's project room. The copy is active, also of an archived or closed project.
  * - moveStep: the clerk places the step in the new project room; the caller relinks it (guardPlan);
  *   the hook settleAccess moves its placements, rooms and group.
- * - removeStep (`delete` on the step): refuses while live references from outside point at the
- *   step (blockers); the deletion runs in sections within a budget of reads and writes (`done: false` asks
+ * - removeStep (`delete` on the step): refuses while live references from outside that protect
+ *   their target point at the step (blockers; weak ones end with it, and the tasks that lose its
+ *   group as assignee are counted, `unassignedTasks`); the deletion runs in sections within a budget of reads and writes (`done: false` asks
  *   the caller to call again), and the step's content moves to the project's room "General", where
  *   more roles write it than in the step room. Projects are not deleted: they are archived.
  * - fileItem: links a document or task to a project or step as the caller; the clerk places it in
@@ -228,7 +229,8 @@ export const placements = [
  * - removeFolder (`delete` on the folder): the project's manager or an administrator of projects
  *   removes a folder without subfolders; its content is refused, or with moveContent moved to the project's
  *   room "General" in the same order, where more roles read it; its parties, groups and room go
- *   with it.
+ *   with it (refused while a protecting reference points at them; tasks that lose a group as
+ *   assignee are counted, `unassignedTasks`).
  * - setupRoles (lifecycle activate; upgradeAccess does it too): puts the module's roles
  *   projects:manager, projects:member and projects:contributor into the catalog, by key, once.
  * - projectState (data source): progress() and state() of a project, computed from its steps and

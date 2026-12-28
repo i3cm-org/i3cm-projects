@@ -60,15 +60,17 @@ German and English (`de`, `en`).
 
 Built against kernel 0.13.0-beta.3; the package needs kernel 0.13.0-beta.3 or later, which lists
 the features `blockers`, `clone` and `weak-references`, and the component imports `i3cm:module`
-0.13.0. CI checks the catalog with `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22, the versions
-that kernel bundles.
+0.13.0. CI checks the catalog with `tasks` 0.8.0-alpha.8, the version that kernel bundles, and
+`dms` 0.7.0-alpha.22; the kernel's image bundles `dms` 0.5.4, whose document `concerns` still
+protect their target.
 
 - From that kernel on a delete keeps the links of what it deletes, and a live reference protects
   its target (`object.referenced` at the end of the order). `removeStep` asks the kernel's
   `blockers` before it writes and right after its deletes, as does `removeFolder`, and refuses with
-  `projects.referenced`, naming what is in the way (documents and tasks that concern the step or
-  folder, a task assigned to one of their groups). Live items that concern a step now keep it from
-  being removed; they no longer lose the link. A task attached to what the module deletes is taken
+  `projects.referenced`, naming what is in the way: a live reference that protects its target,
+  such as a clone's `clonedFrom`, or a document's `concerns` with `dms` before 0.7.0-alpha.22.
+  Weak references (an item's `concerns` and a task's assignees with `tasks` 0.8.0-alpha.8 and
+  `dms` 0.7.0-alpha.22) do not stop the removal; the kernel ends those links (see below). A task attached to what the module deletes is taken
   off with the links it holds itself; while other tasks hold links to it (subtasks, occurrences),
   the removal refuses with `projects.task_linked`.
 - Frozen items no longer hinder removing a step (`projects.has_frozen_items` is gone), and a closed
@@ -97,10 +99,13 @@ that kernel bundles.
   accounts hold `place` on documents, tasks and steps, the types such objects are created with, so
   filing an item and moving a step work as before; an item that carries a task or deadline as well
   no longer needs a right on those.
-- With `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22, which mark `concerns` and a task's
-  assignees weak, documents and tasks that concern a step or folder, or a task assigned to one of
-  its groups, no longer keep `removeStep` or `removeFolder` from deleting it: the kernel ends
-  those links. A clone that leaves a task out also leaves out its deadline, so a step with a
+- `tasks` 0.8.0-alpha.8 marks a task's `concerns` and assignees weak, `dms` 0.7.0-alpha.22 a
+  document's `concerns`: such items that concern a step or folder, or tasks assigned to one of its
+  groups, no longer keep `removeStep` or `removeFolder` from deleting it; the kernel ends those
+  links. Both operations answer `unassignedTasks`, the number of tasks that lost a group of the
+  step or folder as assignee (the module's account counts those it reads). With `dms` 0.5.4, as
+  the kernel's image bundles it, a document that concerns a step or folder still stops the
+  removal. A clone that leaves a task out also leaves out its deadline, so a step with a
   deadline is copied without it, with any `tasks` that marks `tasks:Task` `@noClone`.
 
 ### Changes in 0.6.1

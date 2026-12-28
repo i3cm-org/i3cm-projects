@@ -21,9 +21,10 @@ points to: references held by frozen objects do not count. Only a role a party h
 `guardRole` (`projects.role_in_use`); on earlier kernels the kernel kept every target at a data
 end of a closed project (`object.frozen`) ([operations.md](operations.md#closeproject)). A live
 project does keep its targets: a delete keeps the object's links, and a reference from a live
-object protects its target (`object.referenced`), so an account a live party names, a step lead
-is not deleted while the project names it. The records of who attached a state type (`heldBy`,
-`cancelledBy`, `archivedBy`) are `@weak` (kernel feature `weak-references`): they protect no
+object protects its target (`object.referenced`), so an account or group that a live party names
+at `who`, or that leads a step, is not deleted while the project names it. The records of who
+attached a state type (`heldBy`, `cancelledBy`, `archivedBy`) are `@weak` (kernel feature
+`weak-references`, kernel 0.13.0-beta.2 on; the module needs 0.13.0-beta.3): they protect no
 target, and deleting the account ends the link.
 
 Cloning (`clone`, kernel 0.13.0-beta.1 on; [cloneProject](operations.md#cloneproject)): a project
