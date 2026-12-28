@@ -2,13 +2,14 @@
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
-> **Status:** 0.7.1 (candidate; 0.7.0 is the current release) for kernel 0.13.0-beta.3 (features
+> **Status:** 0.7.1 for kernel 0.13.0-beta.3 (features
 > `blockers`, `clone` and `weak-references`), after 0.6.1 (kernel 0.13.0, 0.13.0-alpha.1 or later,
 > which brings transaction hooks), 0.6.0 (folders) and 0.5.0. 0.7.0 adds live references that
 > protect their target, weak records of who changed a project's state, and copies of projects
 > (`cloneProject`); 0.7.1 makes its hooks and `removeStep` cheaper. 0.7.0 is unit-tested and has
 > passed its runtime checks, except those under the known limitation below, on a kernel
-> 0.13.0-beta.3 test tenant, fresh and upgraded from 0.5.0; 0.7.1 is unit-tested.
+> 0.13.0-beta.3 test tenant, fresh and upgraded from 0.5.0; 0.7.1 is unit-tested and has passed its runtime checks on a kernel
+> 0.13.0-beta.4 test tenant, fresh and upgraded from 0.5.0, without a timeout.
 > Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
@@ -65,8 +66,8 @@ or a step and are shared for reading with the project's members and manager, and
 step also with its lead; mails and other frozen items
 can be attached as well.
 
-Version 0.7.1 for kernel 0.13.0-beta.3 (cheaper hooks and `removeStep`), a candidate; the current release is 0.7.0
-(live references protect their target, weak records, cloning), for the same kernel; the release before, 0.6.1, runs on a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later);
+Version 0.7.1 for kernel 0.13.0-beta.3 (cheaper hooks and `removeStep`); the release before, 0.7.0
+(live references protect their target, weak records, cloning), runs on the same kernel; the release before, 0.6.1, runs on a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later);
 [docs/](docs/README.md) says per feature what is built. The last release for the kernel 0.11 line, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).

@@ -1,12 +1,13 @@
 # Operating the module
 
-> **Status:** 0.7.1 (candidate; 0.7.0 is the current release) for kernel 0.13.0-beta.3 (features
+> **Status:** 0.7.1 for kernel 0.13.0-beta.3 (features
 > `blockers`, `clone` and `weak-references`), after 0.6.1 (kernel 0.13.0, 0.13.0-alpha.1 or later,
 > which brings transaction hooks), 0.6.0 (folders) and 0.5.0. 0.7.0 adds live references that
 > protect their target, weak records of who changed a project's state, and copies of projects
 > (`cloneProject`); 0.7.1 makes its hooks and `removeStep` cheaper. 0.7.0 is unit-tested and has
 > passed its runtime checks, except those under the known limitation below, on a kernel
-> 0.13.0-beta.3 test tenant, fresh and upgraded from 0.5.0; 0.7.1 is unit-tested.
+> 0.13.0-beta.3 test tenant, fresh and upgraded from 0.5.0; 0.7.1 is unit-tested and has passed its runtime checks on a kernel
+> 0.13.0-beta.4 test tenant, fresh and upgraded from 0.5.0, without a timeout.
 > Before any use, check that `checkPlan` appears in the kernel log (runtime check C64). Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
