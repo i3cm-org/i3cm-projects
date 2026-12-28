@@ -13,7 +13,16 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * lies below `projects/archive` and carries a block on writing for everyone taking part. An
  * archived project can be closed: frozen for good with its parts, through closeProject only.
  */
-export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.6.1", minKernel: "0.13.0" };
+/*
+ * The kernel: from 0.13.0-beta.3 on, with the features `blockers` (a delete keeps links, live
+ * references protect their target, `blockers` in module code, i3cm:module 0.13.0), `clone` and
+ * `weak-references` (the records of who put a project on hold, cancelled or archived it are
+ * `@weak`). Module code reads an object its order deleted as `"deleted": true` (from 0.13.0-beta.2
+ * on, for a module naming such a `minKernel`), and moving an object needs the right on one type
+ * it was created with (0.13.0-beta.3). Transaction hooks come with every such kernel.
+ */
+export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.7.0",
+  minKernel: "0.13.0-beta.3", kernelFeatures: ["blockers", "clone", "weak-references"] };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
 
 /*
@@ -188,10 +197,17 @@ export const placements = [
  *   groups and assignments of a new project or step in the same order. The parties a new project
  *   names are written by `system`: the kernel fixes a call's rights when it starts, so the
  *   manager's group the caller has just got acts only from its next call.
+ * - cloneProject: the project's manager or an administrator of projects, who may create a project,
+ *   copies a project as `system` (the kernel's clone, which creates every object in `projects`):
+ *   values, steps, dependencies and parties, not its state types, attachments, folders and folder
+ *   parties; the create hooks settleAccess of the copy and of each cloned step, party and
+ *   dependency (`clonedFrom`) build its rooms, groups and access and move each part into the
+ *   copy's project room. The copy is active, also of an archived or closed project.
  * - moveStep: the clerk places the step in the new project room; the caller relinks it (guardPlan);
  *   the hook settleAccess moves its placements, rooms and group.
- * - removeStep (`delete` on the step): refuses while frozen items are attached through concerns; this check
- *   and then the deletion run in sections within a budget of reads and writes (`done: false` asks
+ * - removeStep (`delete` on the step): refuses while live references from outside that protect
+ *   their target point at the step (blockers; weak ones end with it, and the tasks that lose its
+ *   group as assignee are counted, `unassignedTasks`); the deletion runs in sections within a budget of reads and writes (`done: false` asks
  *   the caller to call again), and the step's content moves to the project's room "General", where
  *   more roles write it than in the step room. Projects are not deleted: they are archived.
  * - fileItem: links a document or task to a project or step as the caller; the clerk places it in
@@ -213,7 +229,8 @@ export const placements = [
  * - removeFolder (`delete` on the folder): the project's manager or an administrator of projects
  *   removes a folder without subfolders; its content is refused, or with moveContent moved to the project's
  *   room "General" in the same order, where more roles read it; its parties, groups and room go
- *   with it.
+ *   with it (refused while a protecting reference points at them; tasks that lose a group as
+ *   assignee are counted, `unassignedTasks`).
  * - setupRoles (lifecycle activate; upgradeAccess does it too): puts the module's roles
  *   projects:manager, projects:member and projects:contributor into the catalog, by key, once.
  * - projectState (data source): progress() and state() of a project, computed from its steps and
@@ -284,6 +301,7 @@ export const placements = [
  */
 export const operations: OperationDef[] = [
   { name: "createProject", impersonates: ["system"] },
+  { name: "cloneProject", impersonates: ["system"] },
   { name: "addStep" },
   { name: "addDependency" },
   { name: "moveStep", impersonates: ["clerk"] },
@@ -342,6 +360,14 @@ export const hooks: HookDef[] = [
   { type: "projects:FolderAccess", on: "link", end: "accessRole", phase: "after", op: "settleAccess" },
   { type: "projects:FolderAccess", on: "unlink", end: "accessRole", phase: "after", op: "settleAccess" },
   { type: "projects:FolderAccess", on: "update", phase: "after", op: "settleAccess" },
+  /**
+   * A copy (`clone`): the kernel creates every object of a clone in `projects`; a cloned step,
+   * party and dependency move into the copy's project room and build their access. Other creates
+   * pass.
+   */
+  { type: "projects:Step", on: "create", phase: "after", op: "settleAccess" },
+  { type: "projects:Party", on: "create", phase: "after", op: "settleAccess" },
+  { type: "projects:Dependency", on: "create", phase: "after", op: "settleAccess" },
   { type: "projects:Step", on: "link", end: "stepLead", phase: "after", op: "settleAccess" },
   { type: "projects:Step", on: "unlink", end: "stepLead", phase: "after", op: "settleAccess" },
   { type: "projects:Step", on: "link", end: "stepProject", phase: "after", op: "settleAccess" },

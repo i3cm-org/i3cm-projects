@@ -32,6 +32,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod access;
+mod copy;
 mod folders;
 mod parties;
 mod remove;
@@ -42,6 +43,7 @@ mod tests;
 
 use access::{ACCESS_TYPES, LEAD, PARTICIPANTS, own_rooms};
 pub use access::{guard_delete, settle_access};
+pub use copy::clone_project;
 pub use folders::{FOLDER, FOLDER_ACCESS, guard_folder, remove_folder};
 pub use parties::{
     KEY_CONTRIBUTOR, KEY_MANAGER, KEY_MEMBER, PARTY, ROLE_KIND, check_parties, guard_party,
@@ -78,6 +80,11 @@ const PLACEABLE: [&str; 4] = [
     "tasks:Task",
     "tasks:Deadline",
 ];
+/// Types `tasks` attaches to a task later (its marker of an open task and the record of an
+/// escalation, both requiring `tasks:Task`): from kernel 0.13.0-beta.3 on moving needs the right on
+/// one type the object was created with, and such types go along without a right of their own, so
+/// they do not keep an item from being placed.
+const GOES_ALONG: [&str; 2] = ["tasks:Open", "tasks:Escalation"];
 /// The types the read rooms make readable.
 const READABLE: [&str; 5] = [
     "dms:Document",
@@ -130,6 +137,17 @@ pub trait Host {
     fn may(&self, id: &str, art: &str) -> Result<bool, String>;
     /// What lies directly in a room: `{objects, rooms, roomsMore, next}`.
     fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String>;
+    /// What stands in the way of deleting `ids` if the open order deleted them now (`blockers`,
+    /// i3cm:module 0.13.0): `{blockers: [{object, type, field, target, transaction?}], total,
+    /// more_hidden, hidden_settings?, total_capped?}`, at most 100 blockers the handle's identity
+    /// may read, `total` counted up to 1000 (`total_capped` then). For an id this order deleted
+    /// already, what still points at it (no read right needed); any other id is deleted on trial
+    /// without hooks and undone, and one the identity cannot read answers `object.not_found`. An
+    /// empty list answers what the order's own deletes so far leave in the way. A trial refused for
+    /// another reason answers that error (`object.frozen`, `room.not_empty`, …), or
+    /// `blockers.unavailable` where it would name what the identity cannot read. Read-only: never
+    /// aborts the order.
+    fn blockers(&self, ids: &[String]) -> Result<Value, String>;
     /// A handle acting as the module's carrier `projects:system`, which grants: only hooks use it
     /// (and removeStep, removeFolder and repairAccess, after checking the caller's right).
     fn system(&self) -> Result<Box<dyn Host + '_>, String>;
@@ -170,9 +188,13 @@ fn status_of(id: &str) -> u16 {
         | "projects.rooms_not_empty"
         | "projects.use_operation"
         | "projects.has_frozen_items"
+        | "projects.referenced"
+        | "projects.task_linked"
         | "projects.closed"
         | "projects.not_converted"
         | "projects.open_finding"
+        | "projects.clone_has_subtasks"
+        | "projects.clone_refused"
         | "projects.freeze_with_project"
         | "projects.role_frozen"
         | "projects.group_missing"
@@ -189,6 +211,54 @@ fn status_of(id: &str) -> u16 {
         | "projects.party_needs_account" => 422,
         _ => 400,
     }
+}
+
+/// Refuses with `projects.referenced` (409) while live references from outside point at what the
+/// open order deletes, as `blockers` reads them for `host`: asked with the caller's handle, it names
+/// only what the caller may read (`more_hidden` for the rest). `ask` empty asks about the whole
+/// order so far: every delete in it, the parts and records of rights that went along included,
+/// which is what the kernel checks at the end of the order (`object.referenced`); otherwise the
+/// kernel deletes the ids of `ask` on trial (or, for one the order deleted already, lists what
+/// still points at it). `named` is what `params.ids` names: only the object the caller asked to
+/// remove, never a room or group of the module. Blockers of `skip` (type, field) are passed over:
+/// references the call releases itself later. A list that holds only those, with more beyond it,
+/// passes too: the kernel's check at the end of the order still stands.
+pub(crate) fn refuse_referenced(
+    host: &dyn Host,
+    ask: &[String],
+    named: &[&str],
+    skip: &[(&str, &str)],
+    description: &str,
+    hint: &str,
+) -> Result<(), String> {
+    let answer = host.blockers(ask)?;
+    let listed = answer["blockers"].as_array().cloned().unwrap_or_default();
+    let n = listed.len();
+    let kept: Vec<Value> = listed
+        .into_iter()
+        .filter(|b| {
+            !skip
+                .iter()
+                .any(|(t, f)| b["type"] == *t && b["field"] == *f)
+        })
+        .collect();
+    let hidden = answer["more_hidden"] == true;
+    if kept.is_empty() && !hidden {
+        return Ok(());
+    }
+    let total = answer["total"].as_u64().unwrap_or(n as u64);
+    let mut params = json!({
+        "ids": named,
+        "blockers": kept,
+        "total": total.saturating_sub((n - kept.len()) as u64),
+        "more_hidden": hidden,
+    });
+    for flag in ["hidden_settings", "total_capped"] {
+        if answer[flag] == true {
+            params[flag] = json!(true);
+        }
+    }
+    Err(error("projects.referenced", description, params, hint))
 }
 
 /// A module error: JSON with `error_id`, `description`, `params`, `hint` and `status`.
@@ -210,10 +280,18 @@ fn is_not_found(e: &str) -> bool {
     e.contains("\"object.not_found\"")
 }
 
+/// Whether a view of `get` is of an object the open order deleted: the kernel answers such an
+/// object (one that existed before the order) as it was, marked `"deleted": true`, where it once
+/// answered `object.not_found`. Both mean "gone" to the module.
+fn is_deleted(view: &Value) -> bool {
+    view["deleted"] == true
+}
+
 /// Run an operation or hook by name.
 pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, String> {
     match op {
         "createProject" => create_project(host, params),
+        "cloneProject" => clone_project(host, params),
         "addStep" => add_step(host, params),
         "addDependency" => add_dependency(host, params),
         "moveStep" => move_step(host, params),
@@ -304,15 +382,74 @@ fn placeable(view: &Value) -> bool {
 }
 
 fn only_placeable_types(view: &Value) -> bool {
-    explicit_types(view)
-        .iter()
-        .all(|t| PLACEABLE.contains(&t.as_str()))
+    let types = explicit_types(view);
+    types.iter().any(|t| PLACEABLE.contains(&t.as_str()))
+        && types
+            .iter()
+            .all(|t| PLACEABLE.contains(&t.as_str()) || GOES_ALONG.contains(&t.as_str()))
 }
 
 /// Whether the object is a group, membership or assignment: access the module keeps, not content.
+/// A group stays one whatever other modules attach to it (`tasks:Tray` on an assignee, say).
 fn is_access(view: &Value) -> bool {
     let types = explicit_types(view);
-    !types.is_empty() && types.iter().all(|t| ACCESS_TYPES.contains(&t.as_str()))
+    types.iter().any(|t| t == access::GROUP)
+        || types.iter().any(|t| ACCESS_TYPES.contains(&t.as_str()))
+            && types.iter().all(|t| {
+                ACCESS_TYPES.contains(&t.as_str())
+                    || access::ACCESS_SUPERTYPES.contains(&t.as_str())
+            })
+}
+
+/// Page size and pages of the count of tasks assigned to a group the module deletes.
+const ASSIGNED_PAGE: u32 = 100;
+const ASSIGNED_PAGES: u32 = 2;
+
+/// The tasks assigned to groups a removal deletes, which lose that assignee with them (a weak
+/// reference): counted for the answer only, at most `ASSIGNED_PAGES` pages per group (`capped`
+/// then), and never in the way of the delete: a read that fails makes the count unknown.
+#[derive(Default)]
+pub(crate) struct Unassigned {
+    count: usize,
+    capped: bool,
+    unknown: bool,
+}
+
+impl Unassigned {
+    /// Counts the tasks assigned to `group`, as far as `sys` reads them.
+    pub(crate) fn count(&mut self, sys: &dyn Host, group: &str) {
+        if self.unknown {
+            return;
+        }
+        for page in 0..ASSIGNED_PAGES {
+            match sys.ends(group, "assignedTasks", page * ASSIGNED_PAGE, ASSIGNED_PAGE) {
+                Ok(v) => {
+                    self.count += v.len();
+                    if v.len() < ASSIGNED_PAGE as usize {
+                        return;
+                    }
+                }
+                Err(_) => {
+                    self.unknown = true;
+                    return;
+                }
+            }
+        }
+        self.capped = true;
+    }
+
+    /// Puts `unassignedTasks` (`null` when unknown) and, when capped, `unassignedTasksCapped`
+    /// into `out`.
+    pub(crate) fn answer(&self, out: &mut Value) {
+        out["unassignedTasks"] = if self.unknown {
+            Value::Null
+        } else {
+            json!(self.count)
+        };
+        if self.capped && !self.unknown {
+            out["unassignedTasksCapped"] = json!(true);
+        }
+    }
 }
 
 fn room_of(view: &Value) -> Option<String> {
@@ -647,6 +784,7 @@ fn check_dependency(
 /// same-project rule). A step that no longer exists passes.
 fn check_step(sys: &dyn Host, id: &str) -> Result<(), String> {
     let step = match sys.get(id) {
+        Ok(v) if is_deleted(&v) => return Ok(()),
         Ok(v) => v,
         Err(e) if is_not_found(&e) => return Ok(()),
         Err(e) => return Err(e),
@@ -1089,7 +1227,12 @@ fn linked_to(host: &dyn Host, id: &str, end: &str, target: &str) -> Result<bool,
 /// kernel has no check on placing into a module's rooms yet, and a `place` right there would let
 /// anyone who writes in "General" put any item they only read into it, where every contributor
 /// writes it. So this operation stays the rule for filing. An item with another explicit type
-/// (`reason: "subtype"`) or that is a part of another object (`"part"`) is linked but not placed;
+/// (`reason: "subtype"`; types known to go along, `GOES_ALONG`, do not count) or that is a part
+/// of another object (`"part"`) is linked but not placed. The module cannot see which types an
+/// item was created with: where the kernel still refuses the placement (`rights.denied`), that
+/// error is the answer. It is not turned into a `reason`: link and placement are one order, and a
+/// refused write aborts the whole order whatever the module answers, so answering success would
+/// claim a link that goes back;
 /// `"already"` means it lies in the room. A frozen item can no longer be linked through its own
 /// `concerns`: it is linked at the target's `attachments` instead, which needs only read on it, and
 /// shared for reading (`"frozen"`), also when it was linked through `concerns` before.
@@ -1150,7 +1293,20 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
         &format!("write@{item_type}"),
         "only who may change the item files it; attaching does not make it writable",
     )?;
-    let already = linked_to(host, item_id, "concerns", target_id)?;
+    // an item that carries both a document and a task has two ends `concerns`, neither of the
+    // module nor of the base: the kernel answers `path.ambiguous` for the bare name, so the link
+    // is looked up from the target, at the end of the reference the item is filed through
+    let already = match linked_to(host, item_id, "concerns", target_id) {
+        Err(e) if repair::is_error(&e, "path.ambiguous") => {
+            let back = if item_type == DOCUMENT {
+                "documents"
+            } else {
+                "relatedTasks"
+            };
+            linked_to(host, target_id, back, item_id)?
+        }
+        other => other?,
+    };
     // Whether the item carries other types is decided on the clerk's view, not the caller's: a
     // view lists only the types its identity may read, so a caller who cannot read a mail part
     // would see a plain document. The clerk reads every type in the root room, so it sees them all.
@@ -1205,9 +1361,10 @@ fn hook_id(params: &Value) -> Result<&str, String> {
         .ok_or_else(|| bad_params("id", "hooks are called by the kernel with the object's ID"))
 }
 
-/// The object's view, or `None` if it is gone by the end of the order.
+/// The object's view, or `None` if it is gone: not found, or deleted by the open order.
 fn get_live(sys: &dyn Host, id: &str) -> Result<Option<Value>, String> {
     match sys.get(id) {
+        Ok(v) if is_deleted(&v) => Ok(None),
         Ok(v) => Ok(Some(v)),
         Err(e) if is_not_found(&e) => Ok(None),
         Err(e) => Err(e),
@@ -1656,7 +1813,8 @@ fn changed(params: &Value) -> Result<Vec<Changed>, String> {
 /// "Created" below also means that the type was attached to an object that existed already.
 ///
 /// - A project: when created, the manager rule for every account that wrote it other than the
-///   module's own; a new project for which the kernel names no account is refused. Then its rooms
+///   module's own, unless the module's own account created it (a copy); a new project for which
+///   the kernel names no account is refused. Then its rooms
 ///   (`check_project_rooms`), unless only the module's own account changed an existing project
 ///   under repair (`NeedsRepair` attached, taken off in the order, or carried): the repair writes
 ///   to projects whose rooms drifted, and must not fail on what it repairs.
@@ -1681,8 +1839,19 @@ pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                             "create the project through createProject or an order of your own account",
                         ));
                     }
-                    for account in c.by.iter().filter(|a| **a != own) {
-                        access::check_manager_rule(sys, account, &c.id)?;
+                    // a project the module's own account created in this order (`cloneProject`,
+                    // which checked the caller before) answers to no one else's manager rule:
+                    // other accounts in `by` wrote parts of it in their hooks (the account of
+                    // `tasks` on a copied task), they did not create it. Only a create counts:
+                    // the module's account created many objects (parties, roles, parts of
+                    // copies), and attaching `projects:Project` to one of them stays checked
+                    let made_by_module = c.has("create")
+                        && get_live(sys, &c.id)?
+                            .is_some_and(|v| v["created_by"].as_str() == Some(own.as_str()));
+                    if !made_by_module {
+                        for account in c.by.iter().filter(|a| **a != own) {
+                            access::check_manager_rule(sys, account, &c.id)?;
+                        }
                     }
                 }
                 // the module's account alone wrote a project under repair (NeedsRepair attached,

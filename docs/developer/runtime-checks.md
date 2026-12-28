@@ -268,18 +268,19 @@ Each case is: action → expected. "Plain order" means not through an operation.
   room, lying only there; the next call with that cursor reaches the rooms and answers
   `projects.rooms_not_empty` naming it, nothing written (the remaining 20 dependencies still
   exist).
-- C38c. The kernel's refusal for frozen items, not yet run: a step S4 with 70 dependencies; the
-  first `removeStep` call answers `<mark>:continue`; then `tadmin` links a frozen document to S4
-  through `concerns`; the next call with that cursor → refused (`object.frozen`), nothing written
-  by that call (the remaining dependencies of S4 still exist).
+- C38c. Up to 0.6.x (kernel before 0.13.0-beta.1), not yet run: a step S4 with 70 dependencies;
+  the first `removeStep` call answers `<mark>:continue`; then `tadmin` links a frozen document to
+  S4 through `concerns`; the next call with that cursor → refused (`object.frozen`), nothing
+  written by that call. From 0.7.0 see C129: a live document linked meanwhile is refused with
+  `projects.referenced`, a frozen one no longer hinders.
 - C38d. A step room holding 600 documents filed there that also lie in their own rooms:
   `removeStep` takes several calls; the documents lose only their placement in the step room;
   the step goes in the last call. Then `upgradeAccess` run again from 0.5.0 (or `repairAccess`)
   for a project with a document linked only through `concerns` → it is not linked at
   `attachments`.
-- C39. A frozen document attached to S1 through `concerns`. `removeStep` S1 →
+- C39. Up to 0.6.x: a frozen document attached to S1 through `concerns`. `removeStep` S1 →
   `projects.has_frozen_items` with the list; nothing written. A frozen
-  item attached only through `attachments` does not hinder.
+  item attached only through `attachments` does not hinder. From 0.7.0 see C127 and C128.
 - C40. `mem` holds a delete lock on S1, then a write lock on S1 → S2. `owner` calls `removeStep` →
   the kernel's `lock.held`. (There is no pre-check for locks and no
   `breakLocks`; skip that part.)
@@ -643,7 +644,9 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   that `owner` invited (no copy of the manager's profile, which comes from a group) → refused
   (`object.not_found` or `projects.not_permitted`). With a further archived project P10 the
   `padmin` agent calls `removeStep` on a step and `removeFolder` on an empty folder of a project
-  that is not archived → both `grant.reserved` (`reason: delegated`): the step's group `lead`,
+  that is not archived → both `grant.reserved` (`reason: delegated`; for `removeStep`
+  `type: base:Group`; up to kernel 0.13.0-beta.2 that one came as `rights.denied` with the same
+  `reason`): the step's group `lead`,
   its memberships and the assignments at its rooms would end, and every folder room holds an
   assignment of the project's group `manager`. The step stays; record what the earlier sections
   of `removeStep` left behind (its dependencies gone, its content moved to "General"),
@@ -722,6 +725,127 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   and to a folder of P. `removeStep` S2 → `done: true`, step and dependency gone; `removeFolder`
   → works; the finding of P3 with `tasks:Open` → `settleFinding` `removed: true`. With `tasks`
   0.7 the same works (no marker).
+
+### Live references and cloning (0.7.0, kernel 0.13.0-beta.3)
+
+Setup: the 0.7.0 package on a kernel with `object.referenced`, `blockers`, `clone` and
+`weak-references` (0.13.0-beta.3 or later), with `tasks` 0.8.0-alpha.8 (bundled) and `dms`
+0.7.0-alpha.22 installed (the image bundles `dms` 0.5.4: install 0.7.0-alpha.22 explicitly). With
+those, an item's `concerns` and a task's assignees are weak and keep nothing from being removed;
+the protecting reference in these checks is a clone's `clonedFrom` (and, for groups, a party's
+`who`). With `dms` 0.5.4 a document's `concerns` still protects: record it where a check is run
+on such a tenant. The kernel gives `clonedFrom` only to the object a clone names: a copy made by
+`cloneProject` holds it at the copied project (Q → P), its copied steps hold none, so it never
+protects the steps of the original. The holder here is a direct clone of the step: `padmin`
+orders `{op: "clone", id: S, ref: "c"}` without `room` (with `room` the kernel refuses a part
+with `clone.room_at_part`); the clone lies with the step's project and holds `clonedFrom` → S.
+P as above with steps S1 to S7 and a folder F; another project R with a party whose `who` can
+name a group; `owner` the manager, `tadmin` the tenant administrator, `second` the manager of a
+further project P2.
+
+- C127. `padmin` clones S1 directly (as above) → S1c holds `clonedFrom` → S1. `removeStep` S1 →
+  409 `projects.referenced`, `params.blockers` `[{object: S1c, type: "projects:Step", field:
+  "clonedFrom", target: S1}]`, `total` 1, `more_hidden` false; nothing written (S1's rooms keep
+  what lay there). Remove S1c with `removeStep` → `removeStep` S1 works. A live document D1 and a live
+  task that concern S1 (`concerns`) do not stop it: after the removal their `concerns` no longer
+  name S1.
+- C128. A frozen document D2 concerns S2 → `removeStep` S2 works (frozen references do not count).
+  Afterwards `GET` of D2 shows no S2 at `concerns`: the link stays, but a reference end lists no
+  deleted target.
+- C129. A step S3 with 70 dependencies: the first call answers `<mark>:continue`; then `tadmin`
+  makes a protecting reference to S3 (a direct clone of S3 by `padmin`, as in C127, holding
+  `clonedFrom`); the next call → `projects.referenced`, its order goes back (the dependencies it
+  would have deleted still exist). A document linked to S3 through `concerns` instead does not
+  stop it: the removal finishes and the link ends. Known limitation on kernel 0.13.0-beta.3: the
+  first call for a step with 70 dependencies can exceed the kernel's time limit for module code and
+  answer `module.timeout`; nothing is written. Until a later kernel, remove some dependencies first
+  (fewer than 70) and check the rest of C129 with them.
+- C130. R's party names the group `lead` of S4 at `who` → `removeStep` S4 → the first call answers
+  `projects.referenced` naming the party (`field` `who`, `target` the group) and `params.ids`
+  `[S4]` only; nothing written. With a caller who does not read the group, the call that deletes
+  the step answers it instead, and its order goes back. Then unlink that `who`, and `tadmin`
+  assigns a task to the group `lead` (`assignees`) → `removeStep` S4 works, its last call answers
+  `unassignedTasks` 1, and the task no longer names the group.
+- C131. R's party names a group of F at `who` → `removeFolder` F → `projects.referenced`; nothing
+  written (F, its room, groups and parties still exist; content with `moveContent` stays where it
+  was). With only a document that concerns F and a task assigned to a group of F → `removeFolder`
+  works, answers `unassignedTasks` 1, and both links end.
+- C132. Hidden blockers: `padmin` clones S5 directly (as in C127) and moves the clone with
+  `moveStep` into P2, which `owner` does not read; it still holds `clonedFrom` → S5. `owner` calls
+  `removeStep` S5 → `projects.referenced` with `blockers` `[]` and `more_hidden` true.
+- C133. The kernel's own refusal: `tadmin` deletes an account that a live party of P names at `who`
+  → 409 `object.referenced`, the party named (`field` `who`); an account that only a closed project
+  names → deleted (frozen references do not count); a role a party of the closed project has →
+  `projects.role_in_use`.
+- C134. Reads after deletes: after C127, `GET` of P and `ends` of P's `steps`, and of a step's
+  `predecessorLinks`, list no deleted objects (as the kernel documents it; the module relies on it).
+- C135. Clone marks: `GET /v1/types/projects:OnHold` (and `Cancelled`, `Archived`, `NeedsRepair`)
+  shows `noClone`, `projects:Folder` and `projects:FolderAccess` `notClonable`; an order `{op:
+  "clone", id: F, ref: "c"}` → 409 `object.no_clone`; a clone of a role of the catalog with a new
+  `key` → works.
+- C136. Deleting a project through a part type: `owner` (who holds `delete` on `OnHold` and
+  `Archived`) puts P on hold and deletes P with a plain delete → `projects.not_deletable`; the same
+  for `tadmin` and for a project with `NeedsRepair` (the kernel runs the delete hooks of every type
+  the object carries, whichever type gave the right).
+- C137. Install: the 0.7.0 package on a kernel 0.13.0-beta.2 → refused with
+  `module.kernel_too_old` (`minKernel` 0.13.0-beta.3); on 0.13.0-beta.3 → installs, `GET
+  /v1/version` lists `blockers`, `clone` and `weak-references`.
+- C139. `cloneProject` of P (archived, with steps S1 to S3, a dependency S1 → S2, a manager, a
+  member and a contributor party, a folder F with a party for F, an attachment) by `owner`, with
+  `name` "P copy" → `project` Q, `room`: Q is active (no state type), lies in its own project room
+  below `projects` (not the archive), has a read room and "General", and the groups `manager`,
+  `members`, `participants` with the same accounts as P's; the copies of S1 to S3 have rooms below
+  Q's rooms and groups `lead` with their leads; the dependency links the copies of S1 and S2; Q
+  has no folder, no party for F and no attachment. Every copied step, party and dependency lies
+  of its own in Q's project room only, none in `projects` (`GET /v1/objects/<id>` placements; a
+  step also in its step room through the rule). `mem` reads each of them. P is unchanged. Record
+  the clone's answer (`cloned.omitted`) and the time.
+- C140. The members of Q work in it: `mem` (a member of P) reads Q and its steps; `owner` adds a
+  step to Q, moves a step's dates in the Gantt and removes a step of Q; the copies keep working
+  after P is closed.
+- C141. `cloneProject` of a closed project → an open, active copy. Of a project with its finding →
+  `projects.open_finding`. By `mem` (a member only) → `projects.not_permitted`. With an old
+  `expectVersions` → `version.changed`. By an agent `owner` invited, holding copies of its
+  assignments → refused (`grant.reserved`), nothing written. By a manager without `planner` →
+  `projects.not_permitted`. A task at a step: with `tasks` before 0.8.0-alpha.4 →
+  `projects.clone_refused` (`type: tasks:Task`), nothing written. Subtasks of a step's task and a
+  finding made by hand cannot be set up through `tasks` (`tasks.subtask_not_allowed`,
+  `tasks.role_reserved`): not reachable, recorded as such.
+- C142. A direct clone of P by `tadmin` (not through the operation), in `projects` → 404
+  `projects.not_permitted` (`art: appoint`, `end: who`, from `settleAccess`): a cloned party that
+  gives access names someone, and only the copy's manager or an administrator of projects may
+  appoint; nothing written. Copies go through `cloneProject`. The same clone by `padmin` (who
+  holds `create` on the module's types in `projects` and may appoint) → works: record where each
+  part lies (the copy's project room only).
+- C143. `cloneProject` of a project with a step carrying an open task with a deadline (and an
+  escalation, where `tasks` attached one): with `tasks` 0.8.0-alpha.4 or later → the copy, whose
+  steps carry no task, deadline or escalation, and the original task, its deadline and its links
+  unchanged; with an older `tasks` (0.8.0-alpha.3) → `projects.clone_refused` naming
+  `tasks:Task`, nothing written. With a `tasks` that marks `tasks:Task` but not `tasks:Deadline`
+  `@noClone` (0.8.0-alpha.5) → `projects.clone_refused` naming `tasks:Deadline` (the kernel's
+  `type.precondition`) on kernels before 0.13.0-beta.3. From 0.13.0-beta.3 on, with any `tasks`
+  that marks `tasks:Task` `@noClone`, the copy succeeds and its steps carry no type of `tasks`;
+  the operation answers `{project, from, room}` only (the kernel's `omitted.prerequisite` is not
+  passed on). Record the versions.
+- C144. Weak records (`@weak`, kernel 0.13.0-beta.2 on; the module needs 0.13.0-beta.3): an account `acc` that `owner` lets hold P (through a
+  profile with `create` on `OnHold`, or as P's manager) puts P on hold → `heldBy` = `acc`.
+  `tadmin` deletes `acc` → works, no `object.referenced`; P still carries `OnHold`, `heldBy` is
+  empty, and P's history shows a version of kind `reference` by `tadmin`'s order. `resumeProject`
+  on P then works. The same for `archivedBy` (P archived by `acc`, then `reopenProject`) and
+  `cancelledBy`. An account named at a live party's `who` or as a step's lead is still refused
+  (`object.referenced`, as C133).
+- C145. Deleted in the same order: `removeFolder` of a folder with parties, and `removeStep` of a
+  step with dependencies, nothing pointing at them that protects → both work (the hooks that run after the deletes read the
+  deleted parties, entries and dependencies as `"deleted": true` and pass them over); the kernel log
+  shows no `object.not_found` from the module.
+- C146. Moving with the right on one original type: a document that a task was attached to later
+  (`tasks:Task` and a deadline on a `dms:Document`) is filed into a step with `fileItem` → placed;
+  a step that carries a task moves to another project with `moveStep` → placed, its rule
+  placement in its step room follows. An agent `padmin` invited calls `removeStep` → `grant.reserved`
+  (`reason: delegated`), not `rights.denied` (as C116).
+- C138. A task attached to a folder F2 has an occurrence of a series by `tadmin` (`series`) →
+  `removeFolder` F2 → `projects.task_linked` (`ends` `["occurrences"]`); nothing written. The same
+  for a dependency of S7 whose task has an occurrence (`removeStep` S7).
 
 ### Repair queue (0.6.0)
 
@@ -846,13 +970,17 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
 ### Package and user interface
 
 - C57. `typecat check` against the kernel with `tasks` and `dms` → no errors; no
-  `profile.user_moves`, `placement.no_carrier_right`, `placement.into_block`. The right `freeze` of
+  `placement.no_carrier_right`, `placement.into_block`. `profile.user_moves` is expected for
+  `projects:manager` and `projects:admin`: they hold `freeze` on projects, which only
+  `closeProject` uses as its check (the hook `guardFreeze` lets only the clerk freeze; see
+  [decision 0021](../decisions/0021-projects-are-frozen-only-when-closed.md)), and no carrier
+  holds those profiles. The right `freeze` of
   the clerk on the `@noFreeze` type `projects:NeedsRepair` brings no warning (checked with
   0.13.0-alpha.1; record whether the kernel's own check at sync warns), nor does the schedule
   `repairQueue`. The warning
   `operation.grants_without_human` is expected for 0.5.0 and in 0.6.0 for the six operations that
   act as `system` (`createProject`, `removeStep`, `removeFolder`, `repairAccess`, `retryRepair`,
-  `settleFinding`; see [building.md](building.md)). The 0.4.0
+  `settleFinding`; see [building.md](building.md)), from 0.7.0 also for `cloneProject`. The 0.4.0
   package is refused by the kernel with `module.conditions_unsupported`. No right in
   `i3cm/module.ts` carries `when`.
 - C58. Pages per level, zoom as a personal setting, type icons and colours from the kernel's
@@ -867,7 +995,8 @@ The testers can confirm these on the way.
   for a replacement, because there is none. This holds for `projectManager`, `stepLead` and
   `stepProject` (C16 to C19, C28). The cardinality is counted only at the end of the order, so the
   new target may be linked before the old one is unlinked.
-- Deleting an object ends its references silently. Only the delete hooks run, no unlink hooks
-  (C37, C38, C41).
+- Up to kernel 0.13.0-alpha.4, deleting an object ends its references silently. Only the delete
+  hooks run, no unlink hooks (C37, C38, C41). From 0.13.0-beta.1 on a delete keeps the links, and
+  a live reference refuses the order (C127 to C134).
 - `assignment.alone` concerns only an object that carries another type beside `base:Assignment`.
   A plain assignment may share an order with other operations (C1, C5).

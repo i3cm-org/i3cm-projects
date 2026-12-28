@@ -16,12 +16,29 @@ and the kernel freezes its parts with it ([operations.md](operations.md#closepro
 frozen. Up to 0.5.x project, step and dependency carried `@noFreeze`; from 0.6.0 only
 `NeedsRepair` does, as work still to do: a project is not closed while it hangs there.
 
-A closed project keeps from deletion whatever it or a part points to at a data end: the targets of
-`Party.who`, the roles at `Party.role` and `FolderAccess.accessRole` (a role a closed project uses
-is never deletable again), `stepLead`, the accounts at `heldBy`, `cancelledBy` and `archivedBy`,
-the items at `attachments` of the project and its steps, and the rooms at `room`, `attachedRoom`
-and `generalRoom` of the project, `room` and `attachedRoom` of its steps and `room` of its folders
-([operations.md](operations.md#closeproject)).
+From kernel 0.13.0-beta.1 on, a closed project no longer keeps from deletion what it or a part
+points to: references held by frozen objects do not count. Only a role a party has stays, through
+`guardRole` (`projects.role_in_use`); on earlier kernels the kernel kept every target at a data
+end of a closed project (`object.frozen`) ([operations.md](operations.md#closeproject)). A live
+project does keep its targets: a delete keeps the object's links, and a reference from a live
+object protects its target (`object.referenced`), so an account or group that a live party names
+at `who`, or that leads a step, is not deleted while the project names it. The records of who
+attached a state type (`heldBy`, `cancelledBy`, `archivedBy`) are `@weak` (kernel feature
+`weak-references`, kernel 0.13.0-beta.2 on; the module needs 0.13.0-beta.3): they protect no
+target, and deleting the account ends the link.
+
+Cloning (`clone`, kernel 0.13.0-beta.1 on; [cloneProject](operations.md#cloneproject)): a project
+is copied with its steps, dependencies and parties, and the module's create hooks build the copy's
+rooms, groups and access. So the references to the source's rooms are `@noClone`
+(`Project.room`, `attachedRoom`, `generalRoom`, `Step.room`, `attachedRoom`: each room takes one
+such link), and so are the attachments of project and steps, the deprecated `projectManager` and
+`projectMembers`, and `Project.removal`. `OnHold`, `Cancelled`, `Archived` and `NeedsRepair` are
+`@noClone`: a copy is active. `Folder` and `FolderAccess` stay `@notClonable` (`object.no_clone`;
+left out of a project's clone, with the parties named for a folder)
+([decision 0024](../decisions/0024-live-references-protect-and-no-clone-yet.md)). A role of the
+catalog (`RoleKind`) may be cloned; its `key` is unique, so the clone names a new one.
+`@notClonable` and `@noClone` are inherited: a subtype of one of these types, also one of another
+module, is not cloned either, and its state types are left out the same way.
 
 ## `projects:Project`
 

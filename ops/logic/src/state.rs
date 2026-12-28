@@ -624,8 +624,10 @@ pub fn guard_freeze(host: &dyn Host, params: &Value) -> Result<Value, String> {
 ///   earlier build left cancelled.
 ///
 /// On `create` and `update` of `projects:Project` it guards the deprecated `status`
-/// (`guard_status`). Deleting the object itself runs the `delete` hooks too; that is left to
-/// `guardDelete`.
+/// (`guard_status`). Deleting the object itself runs the `delete` hooks of every type it carries,
+/// these state types included, whichever type gave the right (a detach only those of the detached
+/// type); such a delete passes here and is left to `guardDelete`, which the kernel runs for
+/// `projects:Project` as well and which refuses it.
 pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let t = params["type"].as_str().unwrap_or("");
     let on = params["on"].as_str().unwrap_or("");

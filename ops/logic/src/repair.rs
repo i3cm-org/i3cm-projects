@@ -571,7 +571,7 @@ fn unreached(project: &str, art: &str) -> String {
     )
 }
 
-fn is_error(e: &str, id: &str) -> bool {
+pub(crate) fn is_error(e: &str, id: &str) -> bool {
     serde_json::from_str::<Value>(e).is_ok_and(|v| v["error_id"] == id)
 }
 
@@ -2385,10 +2385,7 @@ pub(crate) const DEADLINE: &str = "tasks:Deadline";
 /// carries (`reference.type_lost`), and no type whose required type went (`type.precondition`);
 /// the module's account holds `write` on `tasks:Task` and `delete` on `tasks:Deadline` for it.
 pub(crate) fn finding_detach_ops(view: &Value, id: &str) -> Vec<Value> {
-    let mut ops: Vec<Value> = TASK_ENDS
-        .iter()
-        .map(|end| json!({ "op": "unlink", "id": id, "end": end }))
-        .collect();
+    let mut ops: Vec<Value> = TASK_ENDS.iter().map(|end| task_unlink(id, end)).collect();
     if carries(view, DEADLINE) {
         ops.push(json!({ "op": "detach", "id": id, "type": DEADLINE }));
     }
@@ -2396,16 +2393,75 @@ pub(crate) fn finding_detach_ops(view: &Value, id: &str) -> Vec<Value> {
     ops
 }
 
+/// Unlinking every link at `end` of the task on `id`, with the reference named: a bare end that
+/// another type at the object also declares (a document's `concerns`) is ambiguous for the module.
+/// The ends other tasks hold to it belong to the references `parent`, `series` and `current`.
+fn task_unlink(id: &str, end: &str) -> Value {
+    let field = match end {
+        "subtasks" => "parent",
+        "occurrences" => "series",
+        "currentOf" => "current",
+        e => e,
+    };
+    json!({ "op": "unlink", "id": id, "end": end, "reference": format!("{TASK}.{field}") })
+}
+
+/// The ends of `tasks:Task` that other tasks hold to the object: as their parent (a subtask, a part
+/// of it), series or current occurrence. They are data of those tasks.
+const FOREIGN_TASK_ENDS: [&str; 3] = ["subtasks", "occurrences", "currentOf"];
+
 /// The operations, before deleting `id` in the same order, that take a task someone attached to
 /// it off first: the kernel asks `delete` on every type of an object it deletes, and `tasks` (from
 /// 0.8) gives a task its marker `tasks:Open` and the record `tasks:Escalation`, on which the
 /// module's accounts hold no right. Taken off with `tasks:Task`, they go with it (the account of
-/// `tasks` detaches them in the same order). Nothing for an object without a task.
+/// `tasks` detaches them in the same order). Nothing for an object without a task. Only what the
+/// object holds itself is unlinked (assignees, editor, parent, series, current, concerns,
+/// escalation targets); while other tasks hold links to it (subtasks, occurrences of a series, a
+/// series whose current occurrence it is), it refuses with `projects.task_linked` and names the
+/// ends: those links are data of other tasks, which the module does not change, and the kernel
+/// would not take the type off while they stand. With `tasks` 0.8.0-alpha.8 or later, whose
+/// `concerns`, assignees, editor and escalation targets are `@weak`, unlinking those is redundant
+/// (the kernel ends them with their target); kept for earlier versions.
 pub(crate) fn task_off(sys: &dyn Host, id: &str) -> Result<Vec<Value>, String> {
-    Ok(match get_live(sys, id)? {
-        Some(v) if carries(&v, TASK) => finding_detach_ops(&v, id),
-        _ => vec![],
-    })
+    let Some(v) = get_live(sys, id)? else {
+        return Ok(vec![]);
+    };
+    if !carries(&v, TASK) {
+        return Ok(vec![]);
+    }
+    let truncated = |end: &str| {
+        v["referencesTruncated"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|e| e == end))
+    };
+    let linked: Vec<&str> = FOREIGN_TASK_ENDS
+        .iter()
+        .copied()
+        .filter(|end| {
+            v["references"][*end]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+                || truncated(end)
+        })
+        .collect();
+    if !linked.is_empty() {
+        return Err(error(
+            "projects.task_linked",
+            "other tasks hold links to the task on this object",
+            json!({ "id": id, "ends": linked }),
+            "take the subtasks off the task, or end the series or its current occurrence, in tasks first",
+        ));
+    }
+    let mut ops: Vec<Value> = TASK_ENDS
+        .iter()
+        .filter(|end| !FOREIGN_TASK_ENDS.contains(end))
+        .map(|end| task_unlink(id, end))
+        .collect();
+    if carries(&v, DEADLINE) {
+        ops.push(json!({ "op": "detach", "id": id, "type": DEADLINE }));
+    }
+    ops.push(json!({ "op": "detach", "id": id, "type": TASK }));
+    Ok(ops)
 }
 
 /// The operations that take the point `key` out of the project's finding; the finding goes when

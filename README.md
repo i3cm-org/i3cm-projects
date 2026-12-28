@@ -2,19 +2,30 @@
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
-> **Status:** 0.6.1 is released for kernel 0.13.0, after 0.6.0 (folders) and 0.5.0. They need
-> kernel 0.13.0
-> (0.13.0-alpha.1 or later), which brings transaction hooks. Its access hooks, the removal of steps in sections, the repair of drifted access
+> **Status:** 0.7.0 is released for kernel 0.13.0-beta.3 (features `blockers`, `clone` and
+> `weak-references`), after 0.6.1 (kernel 0.13.0, 0.13.0-alpha.1 or later, which brings transaction
+> hooks), 0.6.0 (folders) and 0.5.0. 0.7.0 adds live references that protect their target, weak
+> records of who changed a project's state, and copies of projects (`cloneProject`). It is
+> unit-tested and has passed its runtime checks, except those under the known limitation below, on a
+> kernel 0.13.0-beta.3 test tenant, fresh and
+> upgraded from 0.5.0.
+> Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
 > project's state is types attached to it, its progress is computed from its steps), names who takes part as parties in roles of a
 > catalog (manager, member, contributor and roles of the tenant), and creates,
 > changes, moves and removes steps, keeping their groups and assignments. Projects are archived,
 > never deleted. 0.6.0 adds folders with access rules of their own and a room "General" for the
-> rest of a project's content. It is
-> unit-tested and has passed runtime checks on a kernel 0.13.0 test tenant, fresh and upgraded from 0.5.0. For production use
+> rest of a project's content. For production use
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
+>
+> **Known limitation:** on kernel 0.13.0-beta.3, operations that write many objects in one request
+> (creating a project with many parties, copying a project with many steps, the first call of
+> `removeStep` for a step with many dependencies) can exceed the kernel's time limit for module
+> code and answer `module.timeout`; nothing is written then. Create a project with fewer parties
+> and add the rest afterwards, copy smaller projects, and remove dependencies before removing a
+> heavily linked step. This is expected to improve with a later kernel.
 
 **i3cm brings agentic work to systems of record.** AI agents are fast, flexible and productive. Business software has to be traceable, true to its data and reliable. i3cm joins the two. Every change is a transaction and creates a new version, nothing is overwritten, and every state can be traced and restored. That makes it safe to let agents work directly on the data a business depends on. The same base scales from one person's knowledge store to replacing an ERP.
 
@@ -50,10 +61,68 @@ or a step and are shared for reading with the project's members and manager, and
 step also with its lead; mails and other frozen items
 can be attached as well.
 
-Version 0.6.1 for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later), released;
+Version 0.7.0 for kernel 0.13.0-beta.3 (live references protect their target, weak records, cloning), released;
+the previous release 0.6.1 runs on a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later);
 [docs/](docs/README.md) says per feature what is built. The last release for the kernel 0.11 line, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).
+
+### Changes in 0.7.0
+
+Built against kernel 0.13.0-beta.3; the package needs kernel 0.13.0-beta.3 or later, which lists
+the features `blockers`, `clone` and `weak-references`, and the component imports `i3cm:module`
+0.13.0. CI checks the catalog with `tasks` 0.8.0-alpha.8, the version that kernel bundles, and
+`dms` 0.7.0-alpha.22; the kernel's image bundles `dms` 0.5.4, whose document `concerns` still
+protect their target.
+
+- From that kernel on a delete keeps the links of what it deletes, and a live reference protects
+  its target (`object.referenced` at the end of the order). `removeStep` asks the kernel's
+  `blockers` before it writes and right after its deletes, as does `removeFolder`, and refuses with
+  `projects.referenced`, naming what is in the way: a live reference that protects its target,
+  such as a clone's `clonedFrom`, or a document's `concerns` with `dms` before 0.7.0-alpha.22.
+  Weak references (an item's `concerns` and a task's assignees with `tasks` 0.8.0-alpha.8 and
+  `dms` 0.7.0-alpha.22) do not stop the removal; the kernel ends those links (see below). A task attached to what the module deletes is taken
+  off with the links it holds itself; while other tasks hold links to it (subtasks, occurrences),
+  the removal refuses with `projects.task_linked`.
+- Frozen items no longer hinder removing a step (`projects.has_frozen_items` is gone), and a closed
+  project no longer keeps what it names from being deleted, but for the roles its parties have.
+- `cloneProject` copies a project, also an archived or closed one, as a new active project: its
+  values, steps, dependencies and parties, with rooms, groups and access of its own, built by the
+  create hooks of the copy and of each cloned step and party. Not copied: state types,
+  `NeedsRepair`, attachments, the finding, folders and the parties named for a folder
+  (folders stay `@notClonable`). The kernel creates every object of a clone in `projects`; the
+  hooks move each part into the copy's project room. Tasks at the steps are not copied; copies need
+  `tasks` 0.8.0-alpha.4 or later (and one that marks `tasks:Deadline` too, for steps with a
+  deadline). With an older `tasks` a task at the project or one of its parts refuses the copy
+  (`projects.clone_refused`, `tasks:Task`), as does any type of another module the module may not
+  create; refused also while a task at a part has subtasks from an earlier `tasks`
+  (`projects.clone_has_subtasks`). A direct clone is refused for anyone who may not appoint in the
+  copy; copies go through `cloneProject`.
+- The records of who put a project on hold, cancelled or archived it (`heldBy`, `cancelledBy`,
+  `archivedBy`) are weak references: they no longer keep the account from being deleted. Deleting
+  the account ends the link, and the state type stays without it. A party's `who` and a step's
+  lead still protect their target.
+- Module code reads an object its order deleted as the kernel now answers it (`"deleted": true`);
+  the module treats that as gone, as it treats `object.not_found`.
+- An invited agent's order that would end a group (as `removeStep` does with the step's group
+  `lead`) is refused with `grant.reserved` (`reason: delegated`), as every other write of access.
+- Moving and placing need the right on one type the object was created with; types attached later
+  go along. The module's accounts hold `place` on documents, tasks and steps, the types such
+  objects are created with. `fileItem` places a document or task also when it carries a task, a
+  deadline or what `tasks` attaches later (`tasks:Open`, `tasks:Escalation`); an item created as
+  another type (a mail) is linked but not placed (`subtype`).
+- `tasks` 0.8.0-alpha.8 marks a task's `concerns` and assignees weak, `dms` 0.7.0-alpha.22 a
+  document's `concerns`: such items that concern a step or folder, or tasks assigned to one of its
+  groups, no longer keep `removeStep` or `removeFolder` from deleting it; the kernel ends those
+  links. Both operations answer `unassignedTasks`, the number of tasks that lost a group of the
+  step or folder as assignee (the module's account counts those it reads, at most 200 per group,
+  `unassignedTasksCapped` beyond; `null` when that read fails, which never stops the removal).
+  `removeFolder` deletes the groups it made for the folder's parties, whatever other modules
+  attached to them, and refuses a group someone else made in the folder's room
+  (`projects.folder_not_empty`, `params.groups`). With `dms` 0.5.4, as
+  the kernel's image bundles it, a document that concerns a step or folder still stops the
+  removal. A clone that leaves a task out also leaves out its deadline, so a step with a
+  deadline is copied without it, with any `tasks` that marks `tasks:Task` `@noClone`.
 
 ### Changes in 0.6.1
 

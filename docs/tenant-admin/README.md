@@ -1,14 +1,25 @@
 # Setting up the module in a tenant
 
-> **Status:** 0.6.1 is released for kernel 0.13.0, after 0.6.0 (folders) and 0.5.0, and has passed
-> runtime checks on a kernel 0.13.0 test tenant. They need kernel 0.13.0
-> (0.13.0-alpha.1 or later), which brings transaction hooks. Its access hooks, the removal of steps in sections, the repair of drifted access
+> **Status:** 0.7.0 is released for kernel 0.13.0-beta.3 (features `blockers`, `clone` and
+> `weak-references`), after 0.6.1 (kernel 0.13.0, 0.13.0-alpha.1 or later, which brings transaction
+> hooks), 0.6.0 (folders) and 0.5.0. 0.7.0 adds live references that protect their target, weak
+> records of who changed a project's state, and copies of projects (`cloneProject`). It is
+> unit-tested and has passed its runtime checks, except those under the known limitation below, on a
+> kernel 0.13.0-beta.3 test tenant, fresh and
+> upgraded from 0.5.0.
+> Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
-> steps, keeping their groups and assignments. Projects are archived, never deleted. It is
-> unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use
+> steps, keeping their groups and assignments. Projects are archived, never deleted. For production use
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
+>
+> **Known limitation:** on kernel 0.13.0-beta.3, operations that write many objects in one request
+> (creating a project with many parties, copying a project with many steps, the first call of
+> `removeStep` for a step with many dependencies) can exceed the kernel's time limit for module
+> code and answer `module.timeout`; nothing is written then. Create a project with fewer parties
+> and add the rest afterwards, copy smaller projects, and remove dependencies before removing a
+> heavily linked step. This is expected to improve with a later kernel.
 
 A tenant administrator activates the module and assigns three of its profiles. The rights of the
 people who work in projects follow from the data: the module keeps groups in each project's rooms
@@ -17,9 +28,8 @@ profiles, rooms, groups and assignments work in general is in the kernel's
 [tenant administration guide](https://github.com/i3cm-org/i3cm-base/blob/main/docs/tenant-admin/README.md)
 and [profiles-and-rights.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/tenant-admin/profiles-and-rights.md).
 
-This page describes version 0.5.0 of the module, for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later); 0.5.0 is released and has not yet run on such a kernel. Keeping the
-groups and assignments, repairing them and the upgrade from 0.4.0 are built but have not run on a
-kernel yet; do not activate 0.5.0 in a tenant used for production.
+This page describes version 0.7.0 of the module, for kernel 0.13.0-beta.3 or later. Its status
+and known limitation are in the box at the top of this page.
 
 ## Activating
 
@@ -136,10 +146,23 @@ projects as well, deliberately. `closeProject` (the manager or `admin`, who hold
 frozen with its parts and shows the state of that moment; work goes on in a copy. Nothing else
 freezes a project; while it needs repair it is not closed. Access to a closed project ends
 through its groups, which you keep: a membership or assignment you end there stays ended, since
-`repairAccess` creates no access at a closed project again. The items attached to it can no
-longer be deleted, nor a role one of its parties has (`projects.role_in_use`). A role used only
-at a folder entry, or an account, that only a closed project names can be deleted (the kernel's frozen references no longer protect their targets); the closed
-project then names a deleted target. The kernel keeps agents a person invited from changing
+`repairAccess` creates no access at a closed project again. A role one of its parties has can no
+longer be deleted (`projects.role_in_use`). From kernel 0.13.0-beta.1 on everything else a closed
+project names (the items attached to it, accounts, a role used only at a folder entry) can be
+deleted: references held by frozen objects do not protect their targets; the closed project then
+names a deleted target. A project that is not closed does protect what it names: from that kernel
+on a delete keeps the links, and the kernel refuses to delete an account, group, room or item that
+a live project, step or party points to (`409 object.referenced`, naming the
+`blockers`). End the party, name another step lead, or have the project's manager take the
+attachment off first. Two consequences to plan for:
+
+- An account that put a project on hold, cancelled or archived it (`heldBy`, `cancelledBy`,
+  `archivedBy`) can be deleted: these records are weak references, the link ends and the state
+  type stays without it. Up to the 0.7.0 builds for kernel 0.13.0-beta.1 such an account could
+  not be deleted while the project was not closed.
+- An item attached to a live project or step (`attachments`), a document or a mail, cannot be
+  deleted by its owner until the project's manager takes it off the project or step.
+ The kernel keeps agents a person invited from changing
 access: module code acting for one creates and ends no assignment, group, membership or token and
 moves no room (404 `grant.reserved`, `reason` `delegated`), and that call's order goes back. So they fail at every
 order that would create or end one (creating projects, adding, moving and removing steps, creating
@@ -291,7 +314,18 @@ add them again with `addStep` if they are needed. Archive the project again if i
   there, is ignored by the module but stops it from creating its own group, because group names
   are unique in a tenant; the order is then refused. `repairAccess` reports such groups as
   `decoyGroups`.
-- A step with frozen items attached through `concerns` cannot be removed, only cancelled. Something
+- A step or folder that a live reference protecting its target points at (a clone's
+  `clonedFrom`, a document's `concerns` with `dms` before 0.7.0-alpha.22, a task's with `tasks`
+  before 0.8.0-alpha.8, and with those a task assigned to its group `lead` or a folder group) is
+  not removed (`projects.referenced`, naming the blockers): release those links first, or cancel
+  the step. Weak references (`concerns` and assignees from `tasks` 0.8.0-alpha.8 and `dms`
+  0.7.0-alpha.22 on) end with the step or folder instead; the answer counts the tasks that lost a
+  group as assignee (`unassignedTasks`). `removeFolder` deletes only the groups the module made
+  for the folder's parties; a group you made in a folder's room stops it
+  (`projects.folder_not_empty`, `params.groups`): move or delete that group first.
+  A task attached to the step or folder that has subtasks or occurrences of other tasks stops it
+  too (`projects.task_linked`): take those off in `tasks` first.
+  Frozen items no longer hinder (kernel 0.13.0-beta.1 on). Something
   put into one of its rooms meanwhile, lying only there, stops the removal
   (`projects.rooms_not_empty`) instead of being deleted. A room you hung outside `projects` stops
   it as well (`projects.out_of_reach`); hang it back first.

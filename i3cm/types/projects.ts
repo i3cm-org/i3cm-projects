@@ -1,4 +1,4 @@
-import { ns, indexed, unique, partOf, noFreeze, requires, Ref, Text, LocalDate, DateTime, Int, Enum, AnyObject } from "@i3cm/lib";
+import { ns, indexed, unique, partOf, noFreeze, noClone, notClonable, requires, weak, Ref, Text, LocalDate, DateTime, Int, Enum, AnyObject } from "@i3cm/lib";
 import { Carrier, Room } from "@i3cm/base";
 
 /**
@@ -12,6 +12,12 @@ import { Carrier, Room } from "@i3cm/base";
  * Frozen only when it is closed (closeProject): an archived project frozen for good with its
  * parties, steps, dependencies and folders. Its links then show the state of that moment; nothing
  * is attached to it any more. Work goes on in a copy.
+ * Copied through `cloneProject` (the kernel's `clone`): the copy takes the project's values, steps,
+ * dependencies and parties, and the module builds its rooms, groups and access in the create hooks
+ * (`clonedFrom`), so the references to the source's rooms, its attachments and the deprecated
+ * manager and members are `@noClone`. The state types and `NeedsRepair` are `@noClone` too: a copy
+ * is active. Folders and their entries are not copied yet (`@notClonable`), nor the parties named
+ * for a folder.
  */
 @ns("projects")
 export class Project {
@@ -25,29 +31,29 @@ export class Project {
    */
   @indexed status?: Enum<"planned" | "active" | "on_hold" | "done" | "cancelled" | "archived">;
   /** The project room; set by the module only. */
-  room!: Ref<Room, "roomProject", "0..1">;
+  @noClone room!: Ref<Room, "roomProject", "0..1">;
   /**
    * The read room of the project below `projects/attached`; set by the module only. Optional: a
    * project of an earlier build lacks it until the repair makes it, and a required end would make
    * the kernel refuse every write to such a project, the upgrade included.
    */
-  attachedRoom?: Ref<Room, "attachedOfProject", "0..1">;
+  @noClone attachedRoom?: Ref<Room, "attachedOfProject", "0..1">;
   /**
    * The room "General" below the project room, for what belongs to the project but to no folder:
    * where roles with access `write` file documents and tasks. Set by the module only; optional
    * for the same reason as `attachedRoom`.
    */
-  generalRoom?: Ref<Room, "generalOfProject", "0..1">;
+  @noClone generalRoom?: Ref<Room, "generalOfProject", "0..1">;
   /**
    * Deprecated: the manager is the party in the role `projects:manager`. Projects of earlier builds
    * keep the link until they are converted; until then it counts as a manager party.
    */
-  projectManager?: Ref<Carrier, "managedProjects">;
+  @noClone projectManager?: Ref<Carrier, "managedProjects">;
   /**
    * Deprecated: members are parties in the role `projects:member`. Projects of earlier builds keep
    * the links until they are converted; until then each counts as a member party.
    */
-  projectMembers?: Ref<Carrier, "projectMemberships">[];
+  @noClone projectMembers?: Ref<Carrier, "projectMemberships">[];
   /**
    * Whether a step's current lead may hand the step over, changing `stepLead` itself. Missing means
    * no: then only the manager, a member and an administrator of projects name a step's lead.
@@ -57,13 +63,13 @@ export class Project {
    * Items shared with the project for reading, also frozen ones (a mail): whoever writes the
    * project and reads the item may attach it; it is placed in the project's read room.
    */
-  attachments?: Ref<AnyObject, "attachedToProjects">[];
+  @noClone attachments?: Ref<AnyObject, "attachedToProjects">[];
   /**
    * A removal begun by an earlier build, which removed projects in sections; projects are no longer
    * removed, and nothing sets it any more. Taking the project out of the archive clears it.
    * Missing on projects that no removal has begun.
    */
-  removal?: string;
+  @noClone removal?: string;
 }
 
 /**
@@ -86,11 +92,11 @@ export class Step {
   progress?: Int;
   stepLead?: Ref<Carrier, "ledSteps">;
   /** The step room; set by the module only. */
-  room!: Ref<Room, "roomStep", "0..1">;
+  @noClone room!: Ref<Room, "roomStep", "0..1">;
   /** The read room of the step; set by the module only, optional as at the project. */
-  attachedRoom?: Ref<Room, "attachedOfStep", "0..1">;
+  @noClone attachedRoom?: Ref<Room, "attachedOfStep", "0..1">;
   /** Items shared with the step for reading, as at the project. */
-  attachments?: Ref<AnyObject, "attachedToSteps">[];
+  @noClone attachments?: Ref<AnyObject, "attachedToSteps">[];
 }
 
 /**
@@ -115,11 +121,15 @@ export class Dependency {
  * the project's versions keep it.
  */
 @ns("projects")
+@noClone
 @requires(Project)
 export class OnHold {
   heldSince!: DateTime;
-  /** Who put the project on hold; set by the module's operations. */
-  heldBy?: Ref<Carrier, "heldProjects">;
+  /**
+   * Who put the project on hold; set by the module's operations. `@weak`: a record, so deleting
+   * the account ends the link instead of being refused.
+   */
+  @weak heldBy?: Ref<Carrier, "heldProjects">;
   holdReason?: Text<"MD">;
 }
 
@@ -129,11 +139,12 @@ export class OnHold {
  * archived. Not on an archived project.
  */
 @ns("projects")
+@noClone
 @requires(Project)
 export class Cancelled {
   cancelledAt!: DateTime;
-  /** Who cancelled the project; set by the module's operations. */
-  cancelledBy?: Ref<Carrier, "cancelledProjects">;
+  /** Who cancelled the project; set by the module's operations. `@weak`, as `heldBy`. */
+  @weak cancelledBy?: Ref<Carrier, "cancelledProjects">;
   cancelReason?: Text<"MD">;
 }
 
@@ -143,11 +154,12 @@ export class Cancelled {
  * creates or deletes in the project's rooms, the manager included.
  */
 @ns("projects")
+@noClone
 @requires(Project)
 export class Archived {
   archivedAt!: DateTime;
-  /** Who archived the project; set by the module's operations. */
-  archivedBy?: Ref<Carrier, "archivedProjects">;
+  /** Who archived the project; set by the module's operations. `@weak`, as `heldBy`. */
+  @weak archivedBy?: Ref<Carrier, "archivedProjects">;
   archiveReason?: Text<"MD">;
 }
 
@@ -157,6 +169,7 @@ export class Archived {
  * and a closed project takes it no more.
  */
 @ns("projects")
+@noClone
 @requires(Project)
 @noFreeze
 export class NeedsRepair {
@@ -235,6 +248,7 @@ export class Party {
  * reaches every folder. Deleted through `removeFolder`, empty.
  */
 @ns("projects")
+@notClonable
 export class Folder {
   @partOf folderProject!: Ref<Project, "folders">;
   /** The folder this one is a subfolder of, of the same project. Missing: directly in the project. */
@@ -250,6 +264,7 @@ export class Folder {
  * rights: someone in two roles has the wider access.
  */
 @ns("projects")
+@notClonable
 export class FolderAccess {
   @partOf accessFolder!: Ref<Folder, "accessEntries">;
   accessRole!: Ref<RoleKind, "folderAccessEntries">;

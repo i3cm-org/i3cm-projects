@@ -575,6 +575,39 @@ pub(crate) fn replace_default(
     Ok(())
 }
 
+/// `settleAccess` for a cloned party (`clonedFrom`), created after its project in the rooms of the
+/// clone (`projects`): it moves into its project room, where every party of the project lies, and
+/// gives its `who` the membership of its role, as linking `who` does. A party named for a folder is
+/// not copied (folders are not cloned, so it would name the source's folder): it is emptied and
+/// deleted in the same order.
+pub(crate) fn settle_cloned_party(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<(), String> {
+    let Some(v) = get_live(sys, id)? else {
+        return Ok(());
+    };
+    let who = one_ref(&v, "who");
+    if one_ref(&v, "folder").is_some() {
+        let mut ops = vec![];
+        if let Some(w) = &who {
+            ops.push(json!({ "op": "unlink", "id": id, "end": "who", "target": w }));
+        }
+        ops.extend(super::repair::task_off(sys, id)?);
+        ops.push(json!({ "op": "delete", "id": id }));
+        sys.order(&Value::Array(ops))?;
+        return Ok(());
+    }
+    let project = one_ref(&v, "partyProject");
+    if let Some(p) = &project
+        && let Some(room) = get_live(sys, p)?.and_then(|p| one_ref(&p, "room"))
+    {
+        super::access::lie_only_in(sys, id, &room)?;
+    }
+    match (who, project) {
+        (Some(w), _) => settle_party(host, sys, id, "link", "who", &w),
+        (None, Some(p)) => settle_party(host, sys, id, "link", "partyProject", &p),
+        _ => Ok(()),
+    }
+}
+
 /// `settleAccess` for a link or unlink at `partyProject`, `role` or `who` of a party: the groups of
 /// the roles and projects involved (the party's current ones and, on unlink or relink, the one
 /// named at `other`). Naming someone in a role with access, or giving a filled party such a role or
@@ -1011,6 +1044,8 @@ pub fn guard_role(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "change the label only, or add a role of your own",
         ));
     }
+    // deleted parties are not listed (a delete keeps their links, but the kernel lists no deleted
+    // objects at an end); frozen parties of a closed project are, and keep the role
     let in_use = !all_ends(sys.as_ref(), id, "roleParties")?.is_empty();
     if on == "update" && changes("access") && in_use {
         return Err(error(

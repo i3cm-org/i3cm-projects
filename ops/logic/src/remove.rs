@@ -2,8 +2,9 @@
 //! refuses it, and they are archived instead.
 //!
 //! The removal works in phases, and each call does what fits into one budget of writes (`BUDGET`)
-//! and reads (`READ_BUDGET`), then answers where to go on (`cursor`). First the checks run, reading
-//! only: frozen items attached through `concerns`. Nothing is written before they pass. Then the
+//! and reads (`READ_BUDGET`), then answers where to go on (`cursor`). First the check runs, reading
+//! only: live references to the step from outside (`blockers`), which would keep the kernel from
+//! deleting it. Nothing is written before it passes. Then the
 //! step moves what lies only in its rooms out of them and is deleted. Every unit of work reads a
 //! bounded amount (a page of a reference end or of a room, one step), so that no call grows with
 //! the size of the project; the first unit of a call always runs, so that every call makes
@@ -94,6 +95,10 @@ impl Host for Counted<'_> {
     fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String> {
         self.tick();
         self.inner.room_children(room, limit, cursor)
+    }
+    fn blockers(&self, ids: &[String]) -> Result<Value, String> {
+        self.tick();
+        self.inner.blockers(ids)
     }
     fn system(&self) -> Result<Box<dyn Host + '_>, String> {
         self.inner.system()
@@ -394,63 +399,16 @@ fn check_mark(
     }
 }
 
-/// The stages of checking a step: frozen items at `documents` and at `relatedTasks` (from an
-/// offset).
+/// The stages of the check in a cursor of an earlier build (`check:<holder>:<stage>:<at>`); such a
+/// cursor starts the check again.
 const STAGES: usize = 2;
-const FROZEN_ENDS: [&str; 2] = ["documents", "relatedTasks"];
 
-/// The checks before removing a step.
-struct Checker<'a> {
-    sys: &'a Counted<'a>,
-    frozen: Vec<Value>,
-    frozen_total: usize,
-}
+/// What to do about live references to a step.
+const REFERENCED_HINT: &str = "release or delete what points at the step first (the blockers name it), or set the step to cancelled instead of removing it";
 
-impl Checker<'_> {
-    /// One unit at `holder`, `stage`, `at`; returns the next stage and place in this holder, `None`
-    /// when the holder is done.
-    fn unit(
-        &mut self,
-        holder: &str,
-        stage: usize,
-        at: &str,
-    ) -> Result<Option<(usize, String)>, String> {
-        if stage >= STAGES {
-            return Ok(None);
-        }
-        let offset: u32 = at.parse().unwrap_or(0);
-        let page = self
-            .sys
-            .ends(holder, FROZEN_ENDS[stage], offset, PAGE_SMALL)?;
-        for item in &page {
-            if get_live(self.sys, item)?.is_some_and(|v| v["frozen"] == true) {
-                self.frozen_total += 1;
-                if self.frozen.len() < MAX_LISTED {
-                    self.frozen.push(json!({ "id": item, "holder": holder }));
-                }
-            }
-        }
-        Ok(Some(if page.len() == PAGE_SMALL as usize {
-            (stage, (offset + PAGE_SMALL).to_string())
-        } else {
-            (stage + 1, String::new())
-        }))
-    }
-
-    /// Refuses with the frozen items the checks found. `complete` tells whether every holder was
-    /// checked.
-    fn refuse(&self, hint_frozen: &str, complete: bool) -> Result<(), String> {
-        if self.frozen_total > 0 {
-            return Err(error(
-                "projects.has_frozen_items",
-                "frozen items are attached, and they cannot be unlinked",
-                json!({ "items": self.frozen, "total": self.frozen_total, "complete": complete }),
-                hint_frozen,
-            ));
-        }
-        Ok(())
-    }
-}
+/// References the removal releases itself: the dependencies of other steps on this one, deleted
+/// in its last phase.
+const RELEASED: [(&str, &str); 1] = [(DEPENDENCY, "predecessor")];
 
 /// Whether a listed object (`{id, types}` of `room-children`) is part of the plan or of access by
 /// the types it shows.
@@ -701,55 +659,12 @@ fn lead_memberships(sys: &dyn Host, lead: &str) -> Result<Vec<String>, String> {
     all_ends(sys, lead, "groupMemberships")
 }
 
-/// Runs the checks from `holder`, `stage`, `at` on over `holders` (in this order; a holder that is
-/// gone is passed over), unit by unit while the budget lasts. Returns where they stand, `None` when
-/// they are done; refuses with what they found once the call checks no more.
-fn run_checks(
-    checker: &mut Checker,
-    spend: &mut Spend,
-    holders: &[String],
-    start: (String, usize, String),
-    hint_frozen: &str,
-) -> Result<Option<(String, usize, String)>, String> {
-    let (holder, mut stage, mut at) = start;
-    // the holder to go on with: the one named, or the first after it by ID (the project first)
-    let mut i = match holders.iter().position(|h| *h == holder) {
-        Some(i) => i,
-        None => {
-            stage = 0;
-            at = String::new();
-            match holders.iter().skip(1).position(|h| *h > holder) {
-                Some(i) => i + 1,
-                None => holders.len(),
-            }
-        }
-    };
-    let mut pos = None;
-    while i < holders.len() {
-        if !spend.room() {
-            pos = Some((holders[i].clone(), stage, at));
-            break;
-        }
-        let next = checker.unit(&holders[i], stage, &at)?;
-        spend.units += 1;
-        match next {
-            Some((s, a)) => (stage, at) = (s, a),
-            None => {
-                i += 1;
-                (stage, at) = (0, String::new());
-            }
-        }
-    }
-    checker.refuse(hint_frozen, pos.is_none())?;
-    Ok(pos)
-}
-
 /// The first call of a removal checks every entry of `expectVersions` against the live objects
 /// before it writes anything, also those it does not write itself (it may only check or move items,
 /// or find the project archived): later calls leave the entries out, and the mark in the cursor
 /// guards the step or the project between the calls (`check_mark`). A mismatch is refused as the
 /// kernel refuses it, with `version.changed`.
-fn check_versions(
+pub(crate) fn check_versions(
     host: &dyn Host,
     sys: &dyn Host,
     expect: &Option<Map<String, Value>>,
@@ -824,9 +739,15 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 /// whose block names `delete` and `write`).
 /// Every call refuses with `projects.closed` while the project
 /// (or the step with it) is closed, before anything is written. Works as the carrier, in sections
-/// within the budget; while `done` is `false`, call again with `cursor`. The phases: (1) the check (`cursor` `check:…`):
-/// refuses with `projects.has_frozen_items` while a frozen item is attached to the step through
-/// `concerns`, before anything is written; (2) moving (`move:…`): what lies only in the step room
+/// within the budget; while `done` is `false`, call again with `cursor`. The phases: (1) the check
+/// (first call; a `check:…` cursor of an earlier build starts it again): refuses with
+/// `projects.referenced` while live references from outside that protect their target point at
+/// the step (clones at `clonedFrom`, references of other modules not marked `@weak`; the
+/// dependencies of other steps on it are deleted by the removal and pass), as the kernel's
+/// `blockers` names them to the caller, before anything is written; frozen items and weak
+/// references do not count (from `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 on an item's
+/// `concerns` and a task's assignees are weak: the kernel ends those links with the step or the
+/// group); (2) moving (`move:…`): what lies only in the step room
 /// goes into the project room, what lies only in the step's read room into the module room
 /// `projects/attached` (read by the carrier only), and rooms below them are hung there as well;
 /// (3) deleting (`continue`): the step's dependencies, on both sides, and in the last call the
@@ -838,6 +759,12 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 /// budget, those placements are ended first, over calls of their own (`settle_rooms`). Every call
 /// first refuses with `projects.out_of_reach` while a room of the step hangs outside `projects`.
 /// Every state between two calls is a valid step with less in its rooms and fewer dependencies.
+/// Each call that deletes asks `blockers` again right after its deletes and refuses with
+/// `projects.referenced` (its order goes back) while a live reference that protects points at
+/// what it deletes: the step, its dependencies, its group `lead` or its rooms. Tasks assigned to
+/// the group `lead` lose that assignee with it (weak); the last call counts them first, as far as
+/// the module's account reads them, at most 200 (`unassignedTasksCapped` beyond), and answers the
+/// count as `unassignedTasks`, `null` when that read failed: the count never stops the delete.
 ///
 /// `expectVersions` is checked by the first call only (without `cursor`), and each entry goes
 /// with the order of the first call that writes its object there; calls with `cursor` leave it
@@ -847,7 +774,8 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 /// that deletes the step also expects its `_version` as the call read it (the kernel compares only
 /// where an order writes the object); each call sends one order.
 ///
-/// Returns `{done, cursor, deletedRoom, moved, removedDependencies}`, the counts of this call.
+/// Returns `{done, cursor, deletedRoom, moved, removedDependencies}`, the counts of this call, and
+/// in the last call `unassignedTasks`.
 pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the step"))?;
     let step = get_kind(host, id, STEP, "id")?;
@@ -915,6 +843,8 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         Some(id),
         &step_rooms,
     )?;
+    // the kernel lists no deleted objects at an end: dependencies an earlier call deleted are gone
+    // from these lists, though a delete keeps their links
     let outgoing = all_ends(&sys, id, "successorLinks")?;
     let incoming = all_ends(&sys, id, "predecessorLinks")?;
     let expect = if phase == Phase::Start {
@@ -940,36 +870,40 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "removedDependencies": removed,
         })
     };
-    // (1) the check. A cursor of a later phase is taken as it comes: what the check guards against
-    // the kernel refuses as well (it deletes no step a frozen item points to), and the last call
-    // reads the rooms again before it deletes them
+    // (1) the check, reading only: what else points at the step stays live and would keep the
+    // kernel from deleting it (`object.referenced` at the end of the order), so it is refused
+    // before anything moves. The kernel deletes the step and its group `lead` on trial for it (a
+    // protecting reference to the group keeps it); the dependencies of other steps on this one are
+    // passed over, the removal deletes them. The rooms wait for the check after the deletes. A
+    // cursor of a later phase is taken as it comes: each call that deletes asks again right after
+    // its deletes
     let mut phase = phase;
     if let Phase::Start | Phase::Check(..) = phase {
-        let start = match &phase {
-            Phase::Check(h, s, at) if h == id && *s < STAGES => (h.clone(), *s, at.clone()),
-            Phase::Check(..) => {
-                return Err(bad_params(
-                    "cursor",
-                    "pass the cursor the previous call answered, or leave it out to start",
-                ));
-            }
-            _ => (id.to_string(), 0, String::new()),
-        };
-        let mut checker = Checker {
-            sys: &sys,
-            frozen: vec![],
-            frozen_total: 0,
-        };
-        let holders = [id.to_string()];
-        if let Some(at) = run_checks(
-            &mut checker,
-            &mut spend,
-            &holders,
-            start,
-            "set the step to cancelled instead of removing it",
-        )? {
-            return Ok(answer(Some(Phase::Check(at.0, at.1, at.2)), 0, 0, None));
+        if let Phase::Check(h, s, _) = &phase
+            && (h != id || *s >= STAGES)
+        {
+            return Err(bad_params(
+                "cursor",
+                "pass the cursor the previous call answered, or leave it out to start",
+            ));
         }
+        let mut ask = vec![id.to_string()];
+        // the group only where the caller reads it: the kernel answers `object.not_found` for an
+        // id the caller cannot read; the check after the deletes covers it all the same
+        if let Some(lead) = find_group(&sys, id, LEAD)?
+            && get_live(host, &lead)?.is_some()
+        {
+            ask.push(lead);
+        }
+        refuse_referenced(
+            host,
+            &ask,
+            &[id],
+            &RELEASED,
+            "live references point at the step: objects whose references protect it",
+            REFERENCED_HINT,
+        )?;
+        spend.units += 1;
         phase = Phase::Move(0, String::new());
     }
     // content goes to the project's room "General", or for a project of an earlier build without
@@ -1126,10 +1060,14 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             Fate::Later => {}
         }
     }
+    let mut unassigned = Unassigned::default();
     if last {
         let mut tail = vec![];
-        // the group first: while it exists, the hook guardDelete refuses deleting the step
+        // the group first: while it exists, the hook guardDelete refuses deleting the step. Tasks
+        // assigned to it lose that assignee with it (a weak reference): counted for the answer,
+        // at most two pages, read through the counted handle like every read of the call
         if let Some(lead) = find_group(&sys, id, LEAD)? {
+            unassigned.count(&sys, &lead);
             for m in lead_memberships(&sys, &lead)? {
                 tail.push(json!({ "op": "delete", "id": m }));
                 gone.insert(m);
@@ -1147,13 +1085,27 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 .map(|r| json!({ "op": "delete", "id": r })),
         );
     }
+    let deletes = ops.iter().any(|o| o["op"] == "delete");
     if !ops.is_empty() {
         sys.order(&with_versions(
             Value::Array(ops),
             only_written(&expect, &written),
         ))?;
     }
-    Ok(answer(
+    // asked right after the deletes about the whole order (the parts and records of rights that
+    // went along included), by the caller's rights: the kernel would refuse the order the same
+    // way at its end, without saying what to do
+    if deletes {
+        refuse_referenced(
+            host,
+            &[],
+            &[id],
+            &[],
+            "live references point at what the removal deletes: objects whose references protect the step, its dependencies, its group or its rooms",
+            REFERENCED_HINT,
+        )?;
+    }
+    let mut out = answer(
         (!last).then_some(Phase::Delete),
         moved,
         removed,
@@ -1162,5 +1114,9 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         } else {
             None
         },
-    ))
+    );
+    if last {
+        unassigned.answer(&mut out);
+    }
+    Ok(out)
 }

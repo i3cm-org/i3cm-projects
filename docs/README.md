@@ -1,27 +1,38 @@
 # Documentation
 
-> **Status:** 0.6.1 is released for kernel 0.13.0, after 0.6.0 (folders) and 0.5.0, and has passed
-> runtime checks on a kernel 0.13.0 test tenant. They need kernel 0.13.0
-> (0.13.0-alpha.1 or later), which brings transaction hooks. Its access hooks, the removal of steps in sections, the repair of drifted access
+> **Status:** 0.7.0 is released for kernel 0.13.0-beta.3 (features `blockers`, `clone` and
+> `weak-references`), after 0.6.1 (kernel 0.13.0, 0.13.0-alpha.1 or later, which brings transaction
+> hooks), 0.6.0 (folders) and 0.5.0. 0.7.0 adds live references that protect their target, weak
+> records of who changed a project's state, and copies of projects (`cloneProject`). It is
+> unit-tested and has passed its runtime checks, except those under the known limitation below, on a
+> kernel 0.13.0-beta.3 test tenant, fresh and
+> upgraded from 0.5.0.
+> Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
 > project's state is types attached to it, its progress is computed from its steps), names who takes part as parties in roles of a
 > catalog (manager, member, contributor and roles of the tenant), and creates,
 > changes, moves and removes steps, keeping their groups and assignments. Projects are archived,
 > never deleted. 0.6.0 adds folders with access rules of their own and a room "General" for the
-> rest of a project's content. It is
-> unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use
+> rest of a project's content. For production use
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
+>
+> **Known limitation:** on kernel 0.13.0-beta.3, operations that write many objects in one request
+> (creating a project with many parties, copying a project with many steps, the first call of
+> `removeStep` for a step with many dependencies) can exceed the kernel's time limit for module
+> code and answer `module.timeout`; nothing is written then. Create a project with fewer parties
+> and add the rest afterwards, copy smaller projects, and remove dependencies before removing a
+> heavily linked step. This is expected to improve with a later kernel.
 
 The `projects` module of i3cm: projects and project steps with their own rooms, dependencies and
 milestones, rights derived from who manages, takes part in or leads something, and a Gantt chart
-in which steps are moved by drag and drop. This documentation describes version 0.6.1 (folders are new in 0.6.0) of the
-module, for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later); 0.5.0 is released and has not yet run on such a kernel
-yet. Each page
+in which steps are moved by drag and drop. This documentation describes version 0.7.0 of the
+module, for kernel 0.13.0-beta.3 (folders are new in 0.6.0; 0.5.0 to 0.6.1 run on a kernel with
+transaction hooks: 0.13.0, 0.13.0-alpha.1 or later). Each page
 says per feature whether it is **built** or **not built yet**. **Built** means implemented and
-unit-tested against a stand-in for the kernel; nothing of 0.5.0 has run on a kernel yet. Version
-0.4.0, the last release, runs on the kernel 0.11 line only.
+unit-tested against a stand-in for the kernel; the runtime checks show what has run on a kernel.
+Version 0.4.0 runs on the kernel 0.11 line only.
 
 Where to start, by what you want to do:
 

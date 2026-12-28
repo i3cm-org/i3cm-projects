@@ -22,14 +22,123 @@ use std::cell::RefCell;
 thread_local! {
     /// The operations running, innermost last: a hook runs as an operation of its own.
     static RUNNING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// How deep in one order the fake is: an operation and every `order` inside it, hooks
+    /// included. Back at 0 the order ends.
+    static LEVEL: RefCell<usize> = const { RefCell::new(0) };
+    /// Live references to what the open order deleted, as (holder, declaring type, field,
+    /// target): the kernel keeps the links of a deleted object and refuses the order at its end
+    /// with `object.referenced` while one is left. An entry goes when its holder is deleted too
+    /// or lets go of the target.
+    static PENDING: RefCell<Vec<(String, String, String, String)>> = const { RefCell::new(Vec::new()) };
+    /// What the open order deleted: `blockers` answers for these without a read right.
+    static DELETED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+    /// What the open order created: deleted again in the same order, it stays not found.
+    static MADE: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+    /// As the kernel for a module naming `minKernel` 0.13.0-beta.2 or later: an object that
+    /// existed before the open order and that the order deleted is still read by module code, as
+    /// it was (here: just before its delete) with the rooms it lay in, marked `"deleted": true`,
+    /// and `ends` lists its links to live objects.
+    static GONE: RefCell<BTreeMap<String, (Obj, Vec<String>)>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Weak references (`@weak`, kernel feature `weak-references`): they keep no target from being
+/// deleted, `blockers` does not list them, and the delete ends their links (as the fake ends every
+/// link to a deleted object). The module's records of who attached a state type, and the
+/// references `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 mark so.
+const WEAK_REFS: [&str; 8] = [
+    "projects:OnHold.heldBy",
+    "projects:Cancelled.cancelledBy",
+    "projects:Archived.archivedBy",
+    "dms:Document.concerns",
+    "tasks:Task.concerns",
+    "tasks:Task.assignees",
+    "tasks:Task.escalateTo",
+    "tasks:Task.editor",
+];
+
+/// References the kernel keeps for itself: the room tree and the records of rights, which never
+/// keep their target from being deleted.
+const KERNEL_REFS: [&str; 4] = [
+    "base:Room.parent",
+    "base:GroupMembership.group",
+    "base:GroupMembership.member",
+    "base:Assignment.holder",
+];
+
+/// The blocker entries as the kernel names them.
+fn blocker_list(entries: &[(String, String, String, String)]) -> Value {
+    Value::Array(
+        entries
+            .iter()
+            .take(100)
+            .map(|(o, t, f, x)| json!({ "object": o, "type": t, "field": f, "target": x }))
+            .collect(),
+    )
+}
+
+/// One level of the open order. `leave` ends it with the check at the end of the order; dropped
+/// without `leave` (a test that panics in between), it still goes back a level and, at the end,
+/// forgets what the order left pending.
+struct Level {
+    left: bool,
+}
+
+impl Level {
+    fn enter() -> Self {
+        LEVEL.with(|l| *l.borrow_mut() += 1);
+        Level { left: false }
+    }
+
+    /// Back one level; at the end of the order a live reference to something it deleted refuses
+    /// it, as the kernel does after the hooks (`object.referenced` with `params.blockers`).
+    fn leave<T>(mut self, out: Result<T, String>) -> Result<T, String> {
+        self.left = true;
+        let Some(pending) = Self::back() else {
+            return out;
+        };
+        match out {
+            Ok(_) if !pending.is_empty() => Err(kernel_error(
+                "object.referenced",
+                json!({ "blockers": blocker_list(&pending), "total": pending.len(), "more_hidden": false }),
+            )),
+            out => out,
+        }
+    }
+
+    /// Goes back a level; at 0 the order ends: what it left pending, and the record of what it
+    /// deleted goes.
+    fn back() -> Option<Vec<(String, String, String, String)>> {
+        let end = LEVEL.with(|l| {
+            let mut l = l.borrow_mut();
+            *l -= 1;
+            *l == 0
+        });
+        end.then(|| {
+            DELETED.with(|d| d.borrow_mut().clear());
+            MADE.with(|m| m.borrow_mut().clear());
+            GONE.with(|g| g.borrow_mut().clear());
+            PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()))
+        })
+    }
+}
+
+impl Drop for Level {
+    fn drop(&mut self) {
+        if !self.left {
+            Self::back();
+        }
+    }
 }
 
 /// The module's `dispatch`, as the kernel calls it: while it runs, the fake knows the operation,
 /// and `system()` and `clerk()` are refused unless module.ts declares the carrier for it
-/// (`impersonates`), as the kernel refuses them (`module.impersonate_denied`).
+/// (`impersonates`), as the kernel refuses them (`module.impersonate_denied`). An operation called
+/// from outside an order is an order of its own.
 fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, String> {
     RUNNING.with(|r| r.borrow_mut().push(op.to_string()));
+    let level = Level::enter();
     let out = super::dispatch(host, op, params);
+    let out = level.leave(out);
     RUNNING.with(|r| r.borrow_mut().pop());
     out
 }
@@ -109,12 +218,19 @@ fn reference(name: &str) -> (&'static str, &'static str, bool) {
         "projects:Folder.room" => ("room", "roomFolder", false),
         "projects:FolderAccess.accessFolder" => ("accessFolder", "accessEntries", true),
         "projects:FolderAccess.accessRole" => ("accessRole", "folderAccessEntries", false),
+        // a reference of another module that protects its target (not `@weak`)
+        "other:Record.about" => ("about", "aboutRecords", false),
         other => panic!("unknown reference {other}"),
     }
 }
 
 /// Every reference the fake knows, by name.
-const REFERENCES: [&str; 32] = [
+const REFERENCES: [&str; 38] = [
+    "tasks:Task.series",
+    "tasks:Task.current",
+    "tasks:Task.escalateTo",
+    "tasks:Task.editor",
+    "tasks:Task.assignees",
     "projects:Project.projectManager",
     "projects:Project.projectMembers",
     "projects:Project.room",
@@ -147,6 +263,7 @@ const REFERENCES: [&str; 32] = [
     "projects:Folder.room",
     "projects:FolderAccess.accessFolder",
     "projects:FolderAccess.accessRole",
+    "other:Record.about",
 ];
 
 /// The end at the target of the reference whose end at the holder `o` is `end`.
@@ -156,6 +273,37 @@ fn target_end(o: &Obj, end: &str) -> Option<&'static str> {
         let t = name.rsplit_once('.').unwrap().0;
         (fe == end && (o.has(t) || o.attrs.contains_key(t))).then_some(te)
     })
+}
+
+/// The live references from outside `set` to objects of `set` that keep them from being deleted:
+/// held at a data end of a live object that is not frozen, but for the kernel's own references.
+fn live_holders(
+    objects: &BTreeMap<String, Obj>,
+    set: &BTreeSet<String>,
+) -> Vec<(String, String, String, String)> {
+    let mut out = vec![];
+    for (hid, o) in objects
+        .iter()
+        .filter(|(h, o)| !set.contains(*h) && !o.frozen)
+    {
+        for (end, ids) in &o.refs {
+            let Some(name) = REFERENCES.iter().find(|name| {
+                let (fe, _, _) = reference(name);
+                let t = name.rsplit_once('.').unwrap().0;
+                fe == end && (o.has(t) || o.attrs.contains_key(t))
+            }) else {
+                continue;
+            };
+            if KERNEL_REFS.contains(name) || WEAK_REFS.contains(name) {
+                continue;
+            }
+            let t = name.rsplit_once('.').unwrap().0;
+            for x in ids.iter().filter(|x| set.contains(*x)) {
+                out.push((hid.clone(), t.to_string(), end.clone(), x.clone()));
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Default)]
@@ -236,6 +384,15 @@ struct State {
     no_read: BTreeSet<String>,
     /// Types the caller's views leave out (it may not read those parts).
     hidden_from_caller: BTreeSet<String>,
+    /// Types nobody may create (as the kernel answers a clone that takes over a type the module's
+    /// account holds no `create` for in `projects`): `rights.denied`.
+    create_denied: BTreeSet<String>,
+    /// Rights (`art@type`) the caller does not hold anywhere, as `may` answers them.
+    caller_lacks: BTreeSet<String>,
+    /// Types of other modules marked `@noClone` (as `tasks` from 0.8.0-alpha.4 marks its own).
+    foreign_no_clone: BTreeSet<String>,
+    /// Who created each object (`created_by` of a view).
+    created_by: BTreeMap<String, String>,
     /// Every order as (carrier?, ops); `carrier` is true for both carriers.
     log: Vec<(bool, Value)>,
     /// Every order as (who wrote: `caller`, `system` or `clerk`; how deep in hooks; ops).
@@ -253,6 +410,8 @@ struct State {
     cascade: usize,
     /// Objects whose reading fails, and objects an operation on which refuses the order.
     broken_reads: BTreeSet<String>,
+    /// Reference ends (object, end) whose reading through `ends` fails.
+    broken_ends: BTreeSet<(String, String)>,
     broken_writes: BTreeSet<String>,
     /// Every local name an order used (`ref` of `create`).
     locals: BTreeSet<String>,
@@ -269,6 +428,9 @@ struct State {
     tenant_admin: bool,
     /// The time the clock shows, where a test moves it on (else `NOW`).
     clock: Option<String>,
+    /// Objects the caller does not read: `get` and `blockers` answer `object.not_found` for them,
+    /// and `blockers` counts them as holders in `more_hidden` only.
+    hidden: BTreeSet<String>,
 }
 
 impl State {
@@ -381,9 +543,23 @@ fn stored(t: &str, k: &str, v: &Value) -> Value {
     }
 }
 
-/// Whether the object's types have the end: those of groups and carriers checked, the others
-/// taken as present.
+/// Whether the object's types have the end: those of groups and carriers checked, and those of
+/// `tasks:Task` (what a task holds, and what other tasks hold to one: subtasks, occurrences,
+/// currentOf) only on an object that carries it; the others taken as present.
 fn carries_end(o: &Obj, end: &str) -> bool {
+    match end {
+        "parent" if o.is_room() => return true,
+        "parent" | "series" | "current" | "escalateTo" | "editor" | "assignees" | "subtasks"
+        | "occurrences" | "currentOf" => return o.has(TASK),
+        // a document, or a subtype of one (`mail:Mail`), or a task
+        "concerns" => {
+            return o.has(TASK)
+                || o.has(DOCUMENT)
+                || o.types.iter().any(|(t, _)| t.starts_with("mail:"));
+        }
+        "documents" | "relatedTasks" => return true,
+        _ => {}
+    }
     let carrier = o.types.iter().any(|(t, _)| {
         t == "base:Group"
             || t == "base:Carrier"
@@ -720,6 +896,9 @@ impl Fake {
     }
 
     fn put(&self, id: &str, o: Obj) {
+        if LEVEL.with(|l| *l.borrow() > 0) {
+            MADE.with(|m| m.borrow_mut().insert(id.to_string()));
+        }
         self.state.borrow_mut().objects.insert(id.into(), o);
     }
 
@@ -1081,8 +1260,9 @@ impl Fake {
         out
     }
 
-    /// As the kernel: a frozen object refuses writing its data; deleting it, a whole with a frozen
-    /// part, or an object a frozen object points to through one of its data ends.
+    /// As the kernel: a frozen object refuses writing its data, and deleting it or a whole with a
+    /// frozen part. What a frozen object points to is no longer kept by it (references held by
+    /// frozen objects do not count).
     fn refuse_frozen_delete(&self, id: &str) -> Result<(), String> {
         let frozen = |x: &str| -> Result<(), String> {
             if self.exists(x) && self.obj(x).frozen {
@@ -1093,15 +1273,6 @@ impl Fake {
         frozen(id)?;
         for p in self.parts_of(id) {
             frozen(&p)?;
-        }
-        let st = self.state.borrow();
-        for (holder, o) in st.objects.iter().filter(|(_, o)| o.frozen) {
-            for (end, ids) in &o.refs {
-                let datum = target_end(o, end).is_some() || o.parts.contains(end);
-                if datum && ids.iter().any(|x| x == id) {
-                    return Err(kernel_error("object.frozen", json!({ "id": holder })));
-                }
-            }
         }
         Ok(())
     }
@@ -1139,8 +1310,25 @@ impl Fake {
             }
         }
         let mut s = self.state.borrow_mut();
+        // only within an order: a test's setup deletes outside of one, and leaves nothing behind
+        let in_order = LEVEL.with(|l| *l.borrow() > 0);
+        if in_order && !MADE.with(|m| m.borrow().contains(id)) {
+            let rooms = if o.is_room() {
+                vec![o.room.clone()]
+            } else {
+                s.all_rooms(id, 4)
+            };
+            GONE.with(|g| g.borrow_mut().insert(id.to_string(), (o.clone(), rooms)));
+        }
         s.objects.remove(id);
         s.cascade += 1;
+        // the deleted holder no longer keeps anything; its live holders do, at their data ends
+        if in_order {
+            DELETED.with(|d| d.borrow_mut().insert(id.to_string()));
+        }
+        PENDING.with(|p| p.borrow_mut().retain(|(h, ..)| h != id));
+        let blockers = live_holders(&s.objects, &BTreeSet::from([id.to_string()]));
+        PENDING.with(|p| p.borrow_mut().extend(blockers));
         for other in s.objects.values_mut() {
             for v in other.refs.values_mut() {
                 v.retain(|x| x != id);
@@ -1335,14 +1523,15 @@ impl Handle<'_> {
         let id = op["id"].as_str().unwrap_or("");
         let allowed = match op["op"].as_str().unwrap_or("") {
             "place" => {
-                self.fake.exists(id) && {
-                    let o = self.fake.obj(id);
-                    !o.types.is_empty()
-                        && o.types
-                            .iter()
-                            .filter(|(_, implied)| !implied)
-                            .all(|(t, _)| PLACES.contains(&t.as_str()))
-                }
+                // as the kernel from 0.13.0-beta.3: the right on one type the object was created
+                // with (here its first type); types attached later go along
+                self.fake.exists(id)
+                    && self
+                        .fake
+                        .obj(id)
+                        .types
+                        .first()
+                        .is_some_and(|(t, _)| PLACES.contains(&t.as_str()))
             }
             "detach" => [ON_HOLD, ARCHIVED].contains(&op["type"].as_str().unwrap_or("")),
             // `write` on the state types it takes off, for their `by` link
@@ -1471,6 +1660,12 @@ impl Handle<'_> {
                 let mut o = obj(t, &rooms[0], a.clone());
                 o.more = rooms[1..].to_vec();
                 self.fake.put(&id, o);
+                let me = self.me();
+                self.fake
+                    .state
+                    .borrow_mut()
+                    .created_by
+                    .insert(id.clone(), me);
                 created.insert(op["ref"].as_str().unwrap().into(), json!(id));
             }
             "link" => {
@@ -1497,6 +1692,11 @@ impl Handle<'_> {
             }
             "unlink" => {
                 let (id, end) = (s("id").unwrap(), s("end").unwrap());
+                // as the kernel: a reference named beside the end narrows it, and must hold it
+                if let Some(r) = s("reference") {
+                    let (from, to, _) = reference(&r);
+                    assert!(from == end || to == end, "{r} has no end {end}");
+                }
                 // without a target: every link at the end, none an error
                 let targets = match s("target") {
                     Some(t) => vec![t],
@@ -2008,6 +2208,220 @@ impl Handle<'_> {
     }
 }
 
+/// The clone marks of the module's types, read from `i3cm/types/projects.ts` as typecat reads
+/// them: types marked `@notClonable`, types marked `@noClone`, and attributes and references
+/// marked `@noClone` as (type, name).
+struct CloneMarks {
+    not_clonable: BTreeSet<String>,
+    no_clone: BTreeSet<String>,
+    fields: BTreeSet<(String, String)>,
+}
+
+fn clone_marks() -> CloneMarks {
+    let src = include_str!("../../../i3cm/types/projects.ts");
+    let mut marks = CloneMarks {
+        not_clonable: BTreeSet::new(),
+        no_clone: BTreeSet::new(),
+        fields: BTreeSet::new(),
+    };
+    let (mut pending, mut class) = (vec![], String::new());
+    for line in src.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("export class ") {
+            class = format!("projects:{}", rest.split_whitespace().next().unwrap());
+            for d in pending.drain(..) {
+                if d == "@notClonable" {
+                    marks.not_clonable.insert(class.clone());
+                } else if d == "@noClone" {
+                    marks.no_clone.insert(class.clone());
+                }
+            }
+        } else if l.starts_with('@') && !l.contains(':') {
+            pending.push(l.split_whitespace().next().unwrap().to_string());
+        } else if line.starts_with("  ") && l.starts_with("@noClone ") {
+            let name = l.split_whitespace().find(|w| !w.starts_with('@')).unwrap();
+            let name = name.split(['?', '!', ':']).next().unwrap();
+            marks.fields.insert((class.clone(), name.to_string()));
+        }
+    }
+    marks
+}
+
+impl Handle<'_> {
+    /// As the kernel's `clone`, as far as the module needs it: refused for a source with a type
+    /// marked `@notClonable` (`object.no_clone`); the source and its parts, but for parts of such
+    /// types, cloned parent first, every one created in the rooms of the operation (`room`), fixed
+    /// before any hook runs, without the types marked `@noClone` and the attributes and references
+    /// marked so; the links each holds taken over, to the clone of a target that is cloned as well
+    /// (one cloned later comes with that part), else to the target itself. Per object: its
+    /// `before` create hook (`guardState`), the right to create each type (`create_denied`:
+    /// `rights.denied`), the create, then its `after` create hooks (`settleAccess` for a project,
+    /// a step, a party and a dependency) with `clonedFrom`. `types` gives values to the clone of
+    /// the source.
+    fn clone_op(&self, op: &Value, created: &mut Map<String, Value>) -> Result<(), String> {
+        let marks = clone_marks();
+        let source = op["id"].as_str().unwrap().to_string();
+        if !self.fake.exists(&source) {
+            return Err(not_found(&source));
+        }
+        let refuse = |id: &str| -> Option<String> {
+            let o = self.fake.obj(id);
+            o.types
+                .iter()
+                .map(|(t, _)| t.clone())
+                .find(|t| marks.not_clonable.contains(t))
+        };
+        if let Some(t) = refuse(&source) {
+            return Err(kernel_error(
+                "object.no_clone",
+                json!({ "id": source, "type": t }),
+            ));
+        }
+        // the objects of the clone, parent first
+        fn walk(f: &Fake, id: &str, skip: &dyn Fn(&str) -> bool, out: &mut Vec<String>) {
+            out.push(id.to_string());
+            let o = f.obj(id);
+            for end in &o.parts {
+                for p in o.refs.get(end).cloned().unwrap_or_default() {
+                    if f.exists(&p) && !skip(&p) && !out.contains(&p) {
+                        walk(f, &p, skip, out);
+                    }
+                }
+            }
+        }
+        let mut order = vec![];
+        walk(self.fake, &source, &|p| refuse(p).is_some(), &mut order);
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        let mut later: Vec<(String, String, String)> = vec![];
+        for (i, src) in order.iter().enumerate() {
+            let o = self.fake.obj(src);
+            let id = {
+                let mut st = self.fake.state.borrow_mut();
+                st.next += 1;
+                format!("00000000-0000-4000-8000-{:012x}", st.next)
+            };
+            // as the kernel: the rooms of the operation, for the whole and every part
+            let room = match op["room"].as_str().unwrap() {
+                "projects" => "room-projects".to_string(),
+                r => r.to_string(),
+            };
+            let types: Vec<(String, bool)> = o
+                .types
+                .iter()
+                .filter(|(t, _)| {
+                    !marks.no_clone.contains(t)
+                        && !self.fake.state.borrow().foreign_no_clone.contains(t)
+                })
+                .cloned()
+                .collect();
+            // as the kernel at the end state: a type whose required type was left out
+            if types.iter().any(|(t, _)| t == "tasks:Deadline")
+                && !types.iter().any(|(t, _)| t == TASK)
+            {
+                return Err(kernel_error(
+                    "integrity.violated",
+                    json!({ "violations": [{ "error_id": "type.precondition", "type": "tasks:Deadline", "requires": [TASK] }] }),
+                ));
+            }
+            let mut attrs = BTreeMap::new();
+            for (t, a) in &o.attrs {
+                if !types.iter().any(|(x, _)| x == t) {
+                    continue;
+                }
+                let mut a = a.clone();
+                a.retain(|k, _| !marks.fields.contains(&(t.clone(), k.clone())));
+                if i == 0
+                    && let Some(given) = op["types"][t.as_str()].as_object()
+                {
+                    for (k, v) in given {
+                        a.insert(k.clone(), v.clone());
+                    }
+                }
+                attrs.insert(t.clone(), a);
+            }
+            let given: Map<String, Value> =
+                attrs.iter().map(|(t, a)| (t.clone(), json!(a))).collect();
+            if let Some((hook, p)) = self.before_hook(
+                &json!({ "op": "create", "ref": "", "types": given }),
+                created,
+            ) {
+                self.run_hook(hook, p)?;
+            }
+            if let Some((t, _)) = types
+                .iter()
+                .find(|(t, _)| self.fake.state.borrow().create_denied.contains(t))
+            {
+                return Err(kernel_error(
+                    "rights.denied",
+                    json!({ "art": "create", "type": t, "op_index": 0 }),
+                ));
+            }
+            let mut c = Obj {
+                room,
+                types,
+                attrs,
+                ..Obj::default()
+            };
+            c.version = None;
+            self.fake.put(&id, c);
+            let me = self.me();
+            self.fake
+                .state
+                .borrow_mut()
+                .created_by
+                .insert(id.clone(), me);
+            map.insert(src.clone(), id.clone());
+            // the links it holds, at its data ends
+            for (end, targets) in &o.refs {
+                let Some(name) = REFERENCES.iter().find(|name| {
+                    let (fe, _, _) = reference(name);
+                    let t = name.rsplit_once('.').unwrap().0;
+                    fe == end && o.has(t)
+                }) else {
+                    continue;
+                };
+                let t = name.rsplit_once('.').unwrap().0;
+                if marks.fields.contains(&(t.to_string(), end.clone()))
+                    || KERNEL_REFS.contains(name)
+                {
+                    continue;
+                }
+                for x in targets {
+                    match map.get(x) {
+                        Some(cx) => self.fake.link(name, &id, cx),
+                        None if order.contains(x) => {
+                            later.push((name.to_string(), id.clone(), x.clone()))
+                        }
+                        None => self.fake.link(name, &id, x),
+                    }
+                }
+            }
+            // links of earlier clones to this one come with it
+            let (now, rest): (Vec<_>, Vec<_>) = later.into_iter().partition(|(_, _, x)| x == src);
+            later = rest;
+            for (name, holder, _) in now {
+                self.fake.link(&name, &holder, &id);
+            }
+            if i == 0 {
+                created.insert(op["ref"].as_str().unwrap().into(), json!(id));
+            }
+            if self.hooks_on() {
+                let o = self.fake.obj(&id);
+                for t in [PROJECT, STEP, PARTY, DEPENDENCY] {
+                    if o.has(t) {
+                        self.run_hook(
+                            "settleAccess",
+                            json!({ "phase": "after", "on": "create", "type": t, "id": id,
+                                "op": { "op": "create", "types": o.attrs }, "clonedFrom": src }),
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Handle<'_> {
     fn tick(&self) {
         self.fake.state.borrow_mut().reads += 1;
@@ -2018,18 +2432,35 @@ impl Host for Handle<'_> {
     fn get(&self, id: &str) -> Result<Value, String> {
         self.tick();
         let s = self.fake.state.borrow();
-        if self.carrier && s.park.contains(id) {
+        if (self.carrier && s.park.contains(id)) || (!self.carrier && s.hidden.contains(id)) {
             return Err(not_found(id));
         }
         if s.broken_reads.contains(id) {
             return Err(kernel_error("store.unavailable", json!({ "id": id })));
         }
-        let o = s.objects.get(id).ok_or_else(|| not_found(id))?;
-        let rooms = if o.is_room() {
-            vec![o.room.clone()]
-        } else {
-            s.all_rooms(id, 4)
+        // an object the open order deleted: as it was, marked, with its links to live objects
+        let gone = match s.objects.get(id) {
+            Some(_) => None,
+            None => GONE.with(|g| g.borrow().get(id).cloned()),
         };
+        let (o, rooms) = match (&gone, s.objects.get(id)) {
+            (Some((o, rooms)), _) => (o, rooms.clone()),
+            (None, Some(o)) if o.is_room() => (o, vec![o.room.clone()]),
+            (None, Some(o)) => (o, s.all_rooms(id, 4)),
+            (None, None) => return Err(not_found(id)),
+        };
+        let live = |t: &String| gone.is_none() || s.objects.contains_key(t);
+        let refs: BTreeMap<String, Vec<String>> = o
+            .refs
+            .iter()
+            .map(|(e, t)| {
+                (
+                    e.clone(),
+                    t.iter().filter(|x| live(x)).cloned().collect::<Vec<_>>(),
+                )
+            })
+            .filter(|(_, t)| gone.is_none() || !t.is_empty())
+            .collect();
         let shown = |t: &str| self.carrier || !s.hidden_from_caller.contains(t);
         let placements: Vec<Value> = if o.is_room() {
             vec![json!({ "room": o.room, "origin": "own" })]
@@ -2049,7 +2480,7 @@ impl Host for Handle<'_> {
                 )
                 .collect()
         };
-        Ok(json!({
+        let mut view = json!({
             "id": id,
             "room": rooms.first(),
             "rooms": rooms,
@@ -2057,11 +2488,16 @@ impl Host for Handle<'_> {
             "types": o.types.iter().filter(|(t, _)| shown(t)).map(|(t, i)| json!({ "type": t, "implied": i })).collect::<Vec<_>>(),
             "parts": o.attrs.iter().map(|(t, a)| json!({ "type": t, "attributes": a })).collect::<Vec<_>>(),
             // as the kernel: at most 100 targets per end, the ends with more named apart
-            "references": o.refs.iter().map(|(e, t)| (e.clone(), json!(t.iter().take(100).collect::<Vec<_>>()))).collect::<Map<String, Value>>(),
-            "referencesTruncated": o.refs.iter().filter(|(_, t)| t.len() > 100).map(|(e, _)| e.clone()).collect::<Vec<_>>(),
+            "references": refs.iter().map(|(e, t)| (e.clone(), json!(t.iter().take(100).collect::<Vec<_>>()))).collect::<Map<String, Value>>(),
+            "referencesTruncated": refs.iter().filter(|(_, t)| t.len() > 100).map(|(e, _)| e.clone()).collect::<Vec<_>>(),
             "frozen": o.frozen,
             "_version": o.version,
-        }))
+            "created_by": s.created_by.get(id),
+        });
+        if gone.is_some() {
+            view["deleted"] = json!(true);
+        }
+        Ok(view)
     }
 
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
@@ -2070,10 +2506,40 @@ impl Host for Handle<'_> {
         if self.carrier && s.park.contains(id) {
             return Err(not_found(id));
         }
+        if s.broken_ends.contains(&(id.to_string(), end.to_string())) {
+            return Err(kernel_error("store.unavailable", json!({ "id": id })));
+        }
+        // an object the open order deleted lists its links to live objects
+        let gone = match s.objects.get(id) {
+            Some(_) => None,
+            None => GONE.with(|g| g.borrow().get(id).map(|(o, _)| o.clone())),
+        };
+        if let Some(o) = &gone {
+            if !carries_end(o, end) {
+                return Err(kernel_error("reference.unknown_end", json!({ "end": end })));
+            }
+            return Ok(o
+                .refs
+                .get(end)
+                .map(|v| {
+                    v.iter()
+                        .filter(|x| s.objects.contains_key(*x))
+                        .skip(offset as usize)
+                        .take(limit as usize)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default());
+        }
         let o = s.objects.get(id).ok_or_else(|| not_found(id))?;
         // as the kernel: an end the object's types lack is an error, not an empty list
         if !carries_end(o, end) {
             return Err(kernel_error("reference.unknown_end", json!({ "end": end })));
+        }
+        // as the kernel from 0.13.0-beta.1: `concerns` of a document that carries a task too is
+        // declared by two other modules, so the bare name is ambiguous for this module
+        if end == "concerns" && o.has(TASK) && o.has(DOCUMENT) {
+            return Err(kernel_error("path.ambiguous", json!({ "end": end })));
         }
         Ok(o.refs
             .get(end)
@@ -2088,6 +2554,7 @@ impl Host for Handle<'_> {
     }
 
     fn order(&self, ops: &Value) -> Result<Value, String> {
+        let level = Level::enter();
         let out = (|| -> Result<Value, String> {
             self.fake
                 .state
@@ -2182,6 +2649,10 @@ impl Host for Handle<'_> {
                 {
                     return Err(kernel_error("store.refused", json!({ "id": op["id"] })));
                 }
+                if op["op"] == "clone" {
+                    self.clone_op(op, &mut created)?;
+                    continue;
+                }
                 if let Some((hook, p)) = self.before_hook(op, &created) {
                     self.run_hook(hook, p)?;
                 }
@@ -2199,10 +2670,52 @@ impl Host for Handle<'_> {
             }
             Ok(Value::Object(created))
         })();
+        let out = level.leave(out);
         if out.is_err() {
             self.fake.state.borrow_mut().refused_orders += 1;
         }
         out
+    }
+
+    /// As the kernel: for an id the open order deleted, the live references still pointing at it
+    /// (no read right needed); for any other id a trial delete of it with its parts (refused for a
+    /// frozen one or a whole with a frozen part, `object.frozen`), and `object.not_found` for an id
+    /// that is unknown or that the caller does not read (`hidden`). The empty list answers what
+    /// the order's own deletes leave in the way. Holders in `hidden` are not named to the caller
+    /// (`more_hidden`).
+    fn blockers(&self, ids: &[String]) -> Result<Value, String> {
+        self.tick();
+        let pending = PENDING.with(|p| p.borrow().clone());
+        let mut found: Vec<(String, String, String, String)> = vec![];
+        if ids.is_empty() {
+            found = pending.clone();
+        }
+        for id in ids {
+            if DELETED.with(|d| d.borrow().contains(id)) {
+                found.extend(pending.iter().filter(|(.., x)| x == id).cloned());
+                continue;
+            }
+            let unreadable = !self.carrier && self.fake.state.borrow().hidden.contains(id);
+            if !self.fake.exists(id) || unreadable {
+                return Err(not_found(id));
+            }
+            self.fake.refuse_frozen_delete(id)?;
+            let set: BTreeSet<String> = std::iter::once(id.clone())
+                .chain(self.fake.parts_of(id))
+                .collect();
+            found.extend(live_holders(&self.fake.state.borrow().objects, &set));
+        }
+        let hidden = &self.fake.state.borrow().hidden;
+        let total = found.len();
+        let seen: Vec<_> = found
+            .into_iter()
+            .filter(|(h, ..)| self.carrier || !hidden.contains(h))
+            .collect();
+        Ok(json!({
+            "blockers": blocker_list(&seen),
+            "total": seen.len(),
+            "more_hidden": seen.len() < total,
+        }))
     }
 
     fn me(&self) -> String {
@@ -2358,6 +2871,9 @@ impl Host for Handle<'_> {
             }
             return Ok(true);
         }
+        if self.fake.state.borrow().caller_lacks.contains(art) {
+            return Ok(false);
+        }
         // rooms in the module's rooms: the module's account creates them, no person
         if art == "create@base:Room" {
             return Ok(false);
@@ -2391,7 +2907,13 @@ impl Host for Handle<'_> {
             })
             .filter(|(id, _)| cursor.is_empty() || id.as_str() > cursor)
             .map(|(id, o)| {
-                let types: Vec<&String> = o.types.iter().map(|(t, _)| t).collect();
+                // as the kernel: a group or account is listed with its supertype `base:Carrier`
+                let mut types: Vec<String> = o.types.iter().map(|(t, _)| t.clone()).collect();
+                if o.types.iter().any(|(t, _)| {
+                    t == "base:Group" || (t.starts_with("base:") && t.ends_with("Account"))
+                }) {
+                    types.push("base:Carrier".into());
+                }
                 json!({ "id": id, "types": types })
             })
             .collect();
@@ -3082,7 +3604,6 @@ fn remove_step_deletes_it_with_dependencies_and_rooms_and_keeps_what_lay_only_th
     f.dependency("d23", "s2", "s3", 0);
     // only in the step room; there and elsewhere; only in the step's read room; a room below
     f.put("doc", obj(DOCUMENT, "room-s2", json!({ "title": "Plan" })));
-    f.link("dms:Document.concerns", "doc", "s2");
     f.put(
         "shared",
         obj(DOCUMENT, "room-dms", json!({ "title": "Offer" })),
@@ -3095,7 +3616,7 @@ fn remove_step_deletes_it_with_dependencies_and_rooms_and_keeps_what_lay_only_th
     let out = dispatch(&f.caller(), "removeStep", &json!({ "id": "s2" })).unwrap();
     assert_eq!(
         out,
-        json!({ "done": true, "cursor": null, "deletedRoom": "room-s2", "moved": 3, "removedDependencies": 2 })
+        json!({ "done": true, "cursor": null, "deletedRoom": "room-s2", "moved": 3, "removedDependencies": 2, "unassignedTasks": 0 })
     );
     assert!(!f.exists("s2") && !f.exists("d12") && !f.exists("d23"));
     assert!(!f.exists("room-s2") && !f.exists("att-s2"));
@@ -3193,6 +3714,106 @@ fn removing_a_folder_with_an_open_task_takes_the_task_off_first() {
 }
 
 #[test]
+fn remove_folder_refuses_while_a_protecting_reference_points_at_the_folder() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    f.put(
+        "bill",
+        obj("other:Record", "room-dms", json!({ "title": "Bill" })),
+    );
+    f.link("other:Record.about", "bill", &costs);
+    let e = op(&f, "removeFolder", json!({ "id": costs })).unwrap_err();
+    assert_eq!(
+        (error_id(&e), status(&e)),
+        ("projects.referenced".into(), 409)
+    );
+    let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+    assert_eq!(
+        params["blockers"],
+        json!([{ "object": "bill", "type": "other:Record", "field": "about", "target": costs }])
+    );
+    assert!(hint(&e).contains("blockers"), "{e}");
+}
+
+/// Weak references (an item's `concerns`, a task's assignees, from `tasks` 0.8.0-alpha.8 and `dms`
+/// 0.7.0-alpha.22 on) keep nothing from being removed: the links end with what is deleted, and
+/// the tasks assigned to a group that goes are counted.
+#[test]
+fn remove_folder_ends_weak_links_and_counts_the_tasks_that_lose_their_assignee() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    f.put(
+        "bill",
+        obj(DOCUMENT, "room-dms", json!({ "title": "Bill" })),
+    );
+    f.link("dms:Document.concerns", "bill", &costs);
+    let out = op(&f, "removeFolder", json!({ "id": costs })).unwrap();
+    assert!(!f.exists(&costs));
+    assert!(f.refs("bill", "concerns").is_empty(), "the link ended");
+    assert_eq!(out["unassignedTasks"], json!(0));
+}
+
+#[test]
+fn the_fake_keeps_links_on_delete_and_refuses_the_order_at_its_end() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.put(
+        "offer",
+        obj("other:Record", "room-dms", json!({ "title": "Offer" })),
+    );
+    f.link("other:Record.about", "offer", "s1");
+    let sys = f.caller();
+    let sys = sys.system().unwrap();
+    // what still points at it, before and after the delete in the same order
+    let b = sys.blockers(&["s1".to_string()]).unwrap();
+    assert_eq!(b["blockers"][0]["object"], json!("offer"), "{b}");
+    let e = sys
+        .order(&json!([{ "op": "delete", "id": "s1" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "object.referenced");
+    let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+    assert_eq!(params["blockers"][0]["field"], json!("about"));
+    // deleting the referencing object in the same order passes
+    f.project(&[("s2", "2026-12-01", "2026-12-05", "planned")]);
+    f.put(
+        "memo",
+        obj("other:Record", "room-dms", json!({ "title": "Memo" })),
+    );
+    f.link("other:Record.about", "memo", "s2");
+    sys.order(&json!([{ "op": "delete", "id": "s2" }, { "op": "delete", "id": "memo" }]))
+        .unwrap();
+    assert!(!f.exists("s2") && !f.exists("memo"));
+}
+
+#[test]
+fn deleting_a_project_through_the_right_on_one_of_its_state_types_is_refused() {
+    // the kernel deletes the whole object when the delete right comes through a part type
+    // (`delete` on OnHold, Archived or NeedsRepair) and runs the delete hooks of its types:
+    // guardState lets a delete of the object pass to guardDelete, which refuses every project
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    for t in [ON_HOLD, ARCHIVED, NEEDS_REPAIR] {
+        let params = json!({ "phase": "before", "on": "delete", "type": t, "id": p,
+            "op": { "op": "delete", "id": p } });
+        dispatch(&f.caller(), "guardState", &params).unwrap();
+    }
+    let params = json!({ "phase": "before", "on": "delete", "type": PROJECT, "id": p,
+        "op": { "op": "delete", "id": p } });
+    let e = dispatch(&f.caller(), "guardDelete", &params).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_deletable");
+    // the fake runs guardDelete for the object as the kernel does, whatever type gives the right
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "delete", "id": p }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_deletable");
+    assert!(f.exists(&p));
+}
+
+#[test]
 fn remove_step_needs_delete_on_the_step() {
     // write on the project alone is not enough: the right is `delete` on the step
     let f = Fake::new();
@@ -3252,6 +3873,50 @@ fn file_item_links_and_places_a_rendered_document() {
         json!({ "linked": false, "placed": false, "reason": "already" })
     );
     assert_eq!(f.refs("doc", "concerns").len(), 1);
+}
+
+/// From kernel 0.13.0-beta.3 on placing needs the right on one type the item was created with;
+/// what `tasks` attaches later (`tasks:Open` on an open task, `tasks:Escalation`, a deadline) goes
+/// along. Such an item is placed; one created as another type (a mail) is not.
+#[test]
+fn file_item_places_an_open_task_and_a_document_carrying_one() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    let mut task = obj(TASK, "room-tasks", json!({ "subject": "Call" }));
+    task.types.push(("tasks:Open".into(), false));
+    task.types.push(("tasks:Escalation".into(), false));
+    f.put("task", task);
+    let out = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "task", "target": "s1" }),
+    )
+    .unwrap();
+    assert_eq!(out["placed"], json!(true), "{out}");
+    assert!(f.placed("task").contains(&"room-s1".to_string()));
+    let mut doc = obj(DOCUMENT, "room-dms", json!({ "title": "Offer" }));
+    for t in [TASK, "tasks:Open", "tasks:Deadline"] {
+        doc.types.push((t.into(), false));
+    }
+    f.put("doc", doc);
+    let out = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "doc", "target": "s1" }),
+    )
+    .unwrap();
+    assert_eq!(out["placed"], json!(true), "{out}");
+    // a later type of another module that is not known to go along still keeps it out
+    let mut other = obj(DOCUMENT, "room-dms", json!({ "title": "Ledger" }));
+    other.types.push(("fibu:Voucher".into(), false));
+    f.put("other", other);
+    let out = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "other", "target": "s1" }),
+    )
+    .unwrap();
+    assert_eq!(out["reason"], json!("subtype"), "{out}");
 }
 
 #[test]
@@ -3382,6 +4047,35 @@ fn file_item_already_linked_checks_the_version_on_the_placement() {
     let (carrier, ops) = f.orders().last().unwrap().clone();
     assert!(carrier);
     assert_eq!(ops["expectVersions"], json!({ "doc": 4 }));
+}
+
+#[test]
+fn file_item_finds_the_link_of_a_document_with_a_task_from_the_target() {
+    let f = Fake::new();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.put("doc", obj(DOCUMENT, "room-dms", json!({ "title": "Plan" })));
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("doc")
+        .unwrap()
+        .types
+        .push((TASK.into(), false));
+    f.set("doc", TASK, "title", json!("Review the plan"));
+    f.link("dms:Document.concerns", "doc", "s1");
+    // the bare end is ambiguous for the module, as the kernel answers it
+    assert_eq!(
+        error_id(&f.caller().ends("doc", "concerns", 0, 10).unwrap_err()),
+        "path.ambiguous"
+    );
+    let out = dispatch(
+        &f.caller(),
+        "fileItem",
+        &json!({ "item": "doc", "target": "s1" }),
+    )
+    .unwrap();
+    assert_eq!(out["linked"], json!(false), "{out}");
+    assert_eq!(f.refs("s1", "documents"), vec!["doc"]);
 }
 
 // ---------- settleAttachments ----------
@@ -3903,6 +4597,40 @@ fn check_plan_reads_as_carrier_and_ignores_deleted_steps() {
     f.set("s1", STEP, "finish", json!("2026-11-01"));
     check(&f, &deleted).unwrap();
     assert!(f.orders().is_empty(), "the check writes nothing");
+}
+
+/// From kernel 0.13.0-beta.2 on (for a module naming such a `minKernel`), module code reads an
+/// object its order deleted as it was, marked `"deleted": true`, and `ends` lists its links; the
+/// module takes that as gone, as it takes `object.not_found`. An object the order created and
+/// deleted again, and any deleted object once the order is over, stays not found.
+#[test]
+fn an_object_the_order_deleted_reads_as_gone() {
+    let f = Fake::new();
+    f.project(&[
+        ("s1", "2026-12-01", "2026-12-05", "planned"),
+        ("s2", "2026-12-06", "2026-12-09", "planned"),
+    ]);
+    let level = Level::enter();
+    let h = f.caller();
+    f.delete("s1");
+    let view = h.get("s1").unwrap();
+    assert_eq!(view["deleted"], json!(true));
+    assert_eq!(view["references"]["stepProject"], json!(["p"]));
+    assert!(get_live(&h, "s1").unwrap().is_none());
+    assert_eq!(
+        h.ends("s1", "stepProject", 0, 10).unwrap(),
+        vec!["p".to_string()]
+    );
+    check_step(&h, "s1").unwrap();
+    // the live step reads as before
+    assert!(get_live(&h, "s2").unwrap().is_some());
+    // made and deleted in the same order: not found
+    f.put("new", obj(STEP, "room-p", json!({ "name": "new" })));
+    f.delete("new");
+    assert!(is_not_found(&h.get("new").unwrap_err()));
+    drop(level);
+    assert!(is_not_found(&h.get("s1").unwrap_err()));
+    assert!(get_live(&h, "s1").unwrap().is_none());
 }
 
 #[test]
@@ -5056,33 +5784,154 @@ fn a_remove_step_cursor_of_the_callers_own_making_is_refused() {
 }
 
 #[test]
-fn remove_step_refuses_frozen_attachments_first() {
+fn remove_step_refuses_live_references_first_and_frozen_ones_do_not_count() {
     let f = Fake::new();
     f.admin();
     f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    // a frozen item that concerns the step does not keep it: frozen references do not count
     let mut signed = obj(DOCUMENT, "room-dms", json!({ "title": "Signed" }));
     signed.frozen = true;
     f.put("signed", signed);
     f.link("dms:Document.concerns", "signed", "s1");
-    // a frozen item attached through attachments does not hinder: the link lies on the step's side
-    let mut mail = obj(DOCUMENT, "room-mail", json!({ "title": "Re: plan" }));
-    mail.frozen = true;
-    f.put("mail", mail);
-    f.link("projects:Project.attachments", "p", "mail");
+    // a live document that concerns it does not either: `concerns` is weak
+    f.put(
+        "memo",
+        obj(DOCUMENT, "room-dms", json!({ "title": "Memo" })),
+    );
+    f.link("dms:Document.concerns", "memo", "s1");
+    // a live reference that protects does, and the kernel would refuse the order at its end
+    f.put(
+        "offer",
+        obj("other:Record", "room-dms", json!({ "title": "Offer" })),
+    );
+    f.link("other:Record.about", "offer", "s1");
     let e = dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap_err();
     assert_eq!(
         (error_id(&e), status(&e)),
-        ("projects.has_frozen_items".into(), 409),
+        ("projects.referenced".into(), 409),
     );
     assert!(hint(&e).contains("cancelled"), "{e}");
     let p = &serde_json::from_str::<Value>(&e).unwrap()["params"];
-    assert_eq!(p["items"], json!([{ "id": "signed", "holder": "s1" }]));
-    assert_eq!(p["total"], json!(1));
+    assert_eq!(
+        p["blockers"],
+        json!([{ "object": "offer", "type": "other:Record", "field": "about", "target": "s1" }])
+    );
+    assert_eq!(
+        (p["total"].clone(), p["more_hidden"].clone()),
+        (json!(1), json!(false))
+    );
     assert!(f.orders().is_empty(), "nothing written");
-    assert_eq!(f.attr("p", PROJECT, "status"), json!("active"));
-    f.unlink("signed", "concerns", "s1");
+    f.unlink("offer", "about", "s1");
     dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap();
     assert!(!f.exists("s1"));
+    assert!(f.refs("memo", "concerns").is_empty(), "the weak link ended");
+}
+
+#[test]
+fn remove_step_says_that_hidden_items_point_at_the_step_without_naming_them() {
+    let f = Fake::new();
+    f.admin();
+    f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
+    f.put(
+        "t1",
+        obj("other:Record", "room-dms", json!({ "title": "Call" })),
+    );
+    f.link("other:Record.about", "t1", "s1");
+    f.state.borrow_mut().hidden.insert("t1".into());
+    let e = dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.referenced");
+    let p = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+    assert_eq!(p["blockers"], json!([]));
+    assert_eq!(p["more_hidden"], json!(true));
+    assert!(f.orders().is_empty());
+}
+
+#[test]
+fn remove_step_refuses_a_protecting_reference_to_the_group_lead_before_it_writes() {
+    let f = Fake::new();
+    let (_, s1) = built(&f);
+    let lead = f.find(&s1, LEAD).expect("the step's group lead");
+    // a protecting reference to the group: the trial delete names step and group together
+    f.put(
+        "t1",
+        obj("other:Record", "room-dms", json!({ "title": "Review" })),
+    );
+    f.link("other:Record.about", "t1", &lead);
+    f.forget_writes();
+    let before = f.orders().len();
+    let e = dispatch(&f.caller(), "removeStep", &json!({ "id": s1 })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.referenced", "{e}");
+    let p = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+    assert_eq!(
+        p["blockers"],
+        json!([{ "object": "t1", "type": "other:Record", "field": "about", "target": lead }])
+    );
+    assert_eq!(
+        p["ids"],
+        json!([s1]),
+        "only the step is named, not its group"
+    );
+    assert_eq!(f.orders().len(), before, "nothing written");
+}
+
+/// A task assigned to the group `lead` (a weak reference from `tasks` 0.8.0-alpha.8 on) keeps the
+/// step from nothing: the removal goes on, the assignee link ends with the group, and the last
+/// call counts the tasks that lost it.
+#[test]
+fn remove_step_counts_the_tasks_that_lose_the_group_lead_as_assignee() {
+    let f = Fake::new();
+    let (_, s1) = built(&f);
+    let lead = f.find(&s1, LEAD).expect("the step's group lead");
+    for t in ["t1", "t2"] {
+        f.put(t, obj(TASK, "room-dms", json!({ "title": t })));
+        f.link("tasks:Task.assignees", t, &lead);
+    }
+    let out = dispatch(&f.caller(), "removeStep", &json!({ "id": s1 })).unwrap();
+    assert_eq!(out["done"], json!(true), "{out}");
+    assert_eq!(out["unassignedTasks"], json!(2));
+    assert!(!f.exists(&s1) && !f.exists(&lead));
+    assert!(f.refs("t1", "assignees").is_empty() && f.refs("t2", "assignees").is_empty());
+}
+
+#[test]
+fn the_check_after_the_deletes_asks_about_the_whole_order() {
+    // the group lead the caller does not read: the first check leaves it out, the check after the
+    // deletes finds what points at it all the same, and names only the step
+    let f = Fake::new();
+    let (_, s1) = built(&f);
+    let lead = f.find(&s1, LEAD).expect("the step's group lead");
+    f.put(
+        "t1",
+        obj("other:Record", "room-dms", json!({ "title": "Review" })),
+    );
+    f.link("other:Record.about", "t1", &lead);
+    f.state.borrow_mut().hidden.insert(lead.clone());
+    let e = dispatch(&f.caller(), "removeStep", &json!({ "id": s1 })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.referenced", "{e}");
+    let p = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+    assert_eq!(p["blockers"][0]["object"], json!("t1"), "{p}");
+    assert_eq!(p["ids"], json!([s1]));
+}
+
+#[test]
+fn a_task_with_subtasks_of_other_tasks_is_not_taken_off_before_a_delete() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    person(&f, "ann");
+    open_task_on(&f, &costs);
+    // a task of someone else is an occurrence of the folder's task as a series: its `series` is
+    // that task's data
+    f.put("sub", obj(TASK, "room-dms", json!({ "title": "Next" })));
+    f.link("tasks:Task.series", "sub", &costs);
+    let e = op(&f, "removeFolder", json!({ "id": costs })).unwrap_err();
+    assert_eq!(
+        (error_id(&e), status(&e)),
+        ("projects.task_linked".into(), 409)
+    );
+    let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+    assert_eq!(params["ends"], json!(["occurrences"]));
+    assert!(f.exists(&costs) && f.refs("sub", "series") == vec![costs.clone()]);
 }
 
 #[test]
@@ -7520,28 +8369,31 @@ fn a_resumed_removal_refuses_changed_references_of_the_step() {
 }
 
 #[test]
-fn a_remove_step_changed_between_two_calls_of_its_checks_is_refused() {
+fn a_remove_step_cursor_of_the_check_of_an_earlier_build_checks_again() {
     let f = Fake::new();
     f.project(&[("s0", "2026-12-01", "2026-12-02", "planned")]);
-    for i in 0..300 {
-        let d = format!("c{i:03}");
-        f.put(&d, obj(DOCUMENT, "room-dms", json!({ "title": d })));
-        f.concern(&d, "s0");
-    }
-    let first = dispatch(&f.caller(), "removeStep", &json!({ "id": "s0" })).unwrap();
-    assert!(
-        first["cursor"].as_str().unwrap().contains(":check:"),
-        "{first}"
+    f.put(
+        "c1",
+        obj("other:Record", "room-dms", json!({ "title": "c1" })),
     );
-    f.set("s0", STEP, "name", json!("Renamed"));
+    f.link("other:Record.about", "c1", "s0");
+    let c = cursor(&f, "s0", "check:s0:1:40");
     let e = dispatch(
         &f.caller(),
         "removeStep",
-        &json!({ "id": "s0", "cursor": first["cursor"] }),
+        &json!({ "id": "s0", "cursor": c }),
     )
     .unwrap_err();
-    assert_eq!(error_id(&e), "version.changed");
+    assert_eq!(error_id(&e), "projects.referenced");
     assert!(f.orders().is_empty());
+    f.unlink("c1", "about", "s0");
+    let out = dispatch(
+        &f.caller(),
+        "removeStep",
+        &json!({ "id": "s0", "cursor": c }),
+    )
+    .unwrap();
+    assert_eq!(out["done"], json!(true), "{out}");
 }
 
 #[test]
@@ -7722,6 +8574,73 @@ fn hold_attaches_on_hold_and_resume_takes_it_off() {
     assert!(f.refs(&p, "heldBy").is_empty());
     let again = op(&f, "resumeProject", json!({ "project": p })).unwrap();
     assert_eq!(again["changed"], json!(false));
+}
+
+/// The records of who attached a state type are `@weak`: deleting the account they name is not
+/// refused, the link ends, the state type stays, and the operations that take it off work with an
+/// empty `by` end.
+#[test]
+fn an_account_named_as_who_held_cancelled_or_archived_is_deleted_and_the_link_ends() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    // swaps the account at the `by` end for `who` and deletes `who` in an order of its own
+    let delete_who = |end: &str, reference: &str, who: &str| {
+        person(&f, who);
+        f.unlink(&p, end, "me");
+        f.link(reference, &p, who);
+        let sys = f.caller();
+        let sys = sys.system().unwrap();
+        let b = sys.blockers(&[who.to_string()]).unwrap();
+        assert_eq!(b["blockers"], json!([]), "{b}");
+        sys.order(&json!([{ "op": "delete", "id": who }])).unwrap();
+        assert!(!f.exists(who));
+        assert!(f.refs(&p, end).is_empty(), "the link at {end} ended");
+    };
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    delete_who("heldBy", "projects:OnHold.heldBy", "ann2");
+    assert!(f.obj(&p).has(ON_HOLD), "the state type stays");
+    let out = op(&f, "resumeProject", json!({ "project": p })).unwrap();
+    assert_eq!(out["changed"], json!(true));
+    assert!(!f.obj(&p).has(ON_HOLD));
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    delete_who("archivedBy", "projects:Archived.archivedBy", "ann3");
+    assert!(f.obj(&p).has(ARCHIVED));
+    let out = op(&f, "reopenProject", json!({ "project": p })).unwrap();
+    assert_eq!(out["changed"], json!(true));
+    assert!(!f.obj(&p).has(ARCHIVED));
+    op(&f, "cancelProject", json!({ "project": p })).unwrap();
+    delete_who("cancelledBy", "projects:Cancelled.cancelledBy", "ann4");
+    assert!(
+        f.obj(&p).has(CANCELLED),
+        "a cancelled project stays cancelled"
+    );
+}
+
+/// Taking a state type off unlinks every link at its `by` end, none an error: an end the kernel
+/// emptied (a weak link ended with its account) is taken off all the same.
+#[test]
+fn detach_ops_unlink_the_by_end_without_naming_a_target() {
+    assert_eq!(
+        super::state::detach_ops(ON_HOLD, "p"),
+        vec![
+            json!({ "op": "unlink", "id": "p", "end": "heldBy" }),
+            json!({ "op": "detach", "id": "p", "type": ON_HOLD }),
+        ]
+    );
+    assert_eq!(
+        super::state::detach_ops(NEEDS_REPAIR, "p"),
+        vec![json!({ "op": "detach", "id": "p", "type": NEEDS_REPAIR })]
+    );
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    f.unlink(&p, "heldBy", "me");
+    let clerk = f.caller();
+    let clerk = clerk.clerk().unwrap();
+    clerk
+        .order(&Value::Array(super::state::detach_ops(ON_HOLD, &p)))
+        .unwrap();
+    assert!(!f.obj(&p).has(ON_HOLD));
 }
 
 #[test]
@@ -9425,6 +10344,129 @@ fn folder_party_id(f: &Fake, p: &str, folder: &str) -> String {
         .unwrap()
 }
 
+/// The group of a folder's party lies in the folder room, listed by the kernel with its supertype
+/// `base:Carrier`: it is the folder's structure, not content, so a folder with a party and nothing
+/// else is removed without `moveContent`, and with it nothing moves.
+#[test]
+fn remove_folder_takes_the_group_of_a_folder_party_for_structure() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let auditor = tenant_role(&f, "tenant:auditor", "read", json!({}));
+    person(&f, "kim");
+    f.caller()
+        .order(&folder_party(&f, &p, &costs, &auditor, "kim"))
+        .unwrap();
+    let g = f.find(&costs, &format!("role-{auditor}")).unwrap();
+    let r = f.refs(&costs, "room")[0].clone();
+    let listed = f.caller().room_children(&r, 500, "").unwrap();
+    assert!(
+        listed["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["id"] == json!(g)
+                && o["types"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("base:Carrier"))),
+        "{listed}"
+    );
+    f.put("t1", obj(TASK, "room-dms", json!({ "title": "Audit" })));
+    f.link("tasks:Task.assignees", "t1", &g);
+    let out = op(&f, "removeFolder", json!({ "id": costs })).unwrap();
+    assert_eq!(out["moved"], json!(0));
+    assert_eq!(out["unassignedTasks"], json!(1));
+    assert!(!f.exists(&costs) && !f.exists(&g) && !f.exists(&r));
+    assert!(f.refs("t1", "assignees").is_empty());
+}
+
+/// The folder's own group stays its structure when another module attaches a type to it
+/// (`tasks:Tray` on an assignee); a group someone else made in the folder room is refused, also
+/// with `moveContent`, and nothing is written.
+#[test]
+fn remove_folder_deletes_its_own_groups_only() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let auditor = tenant_role(&f, "tenant:auditor", "read", json!({}));
+    person(&f, "kim");
+    f.caller()
+        .order(&folder_party(&f, &p, &costs, &auditor, "kim"))
+        .unwrap();
+    let g = f.find(&costs, &format!("role-{auditor}")).unwrap();
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(&g)
+        .unwrap()
+        .types
+        .push(("tasks:Tray".into(), false));
+    let r = f.refs(&costs, "room")[0].clone();
+    f.put(
+        "alien",
+        obj(
+            "base:Group",
+            &r,
+            json!({ "name": "auditors of the tenant" }),
+        ),
+    );
+    let n = f.orders().len();
+    for params in [
+        json!({ "id": costs }),
+        json!({ "id": costs, "moveContent": true }),
+    ] {
+        let e = op(&f, "removeFolder", params).unwrap_err();
+        assert_eq!(error_id(&e), "projects.folder_not_empty", "{e}");
+        let p = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+        assert_eq!(p["groups"], json!(["alien"]));
+        assert_eq!(
+            p["content"],
+            json!(0),
+            "the folder's own group is no content"
+        );
+    }
+    assert_eq!(f.orders().len(), n, "nothing written");
+    f.delete("alien");
+    let out = op(&f, "removeFolder", json!({ "id": costs })).unwrap();
+    assert_eq!(out["moved"], json!(0));
+    assert!(!f.exists(&costs) && !f.exists(&g));
+}
+
+/// The count of tasks that lose a group as assignee stops at 200 per group, and a failed read
+/// makes it unknown (`null`) without stopping the removal.
+#[test]
+fn the_count_of_unassigned_tasks_is_capped_and_never_fails_the_removal() {
+    let f = Fake::new();
+    let (_, s1) = built(&f);
+    let lead = f.find(&s1, LEAD).expect("the step's group lead");
+    for i in 0..201 {
+        let t = format!("t{i:03}");
+        f.put(&t, obj(TASK, "room-dms", json!({ "title": t })));
+        f.link("tasks:Task.assignees", &t, &lead);
+    }
+    let out = dispatch(&f.caller(), "removeStep", &json!({ "id": s1 })).unwrap();
+    assert_eq!(out["done"], json!(true), "{out}");
+    assert_eq!(out["unassignedTasks"], json!(200));
+    assert_eq!(out["unassignedTasksCapped"], json!(true));
+    assert!(!f.exists(&s1));
+
+    let f = Fake::new();
+    let (_, s1) = built(&f);
+    let lead = f.find(&s1, LEAD).expect("the step's group lead");
+    f.put("t1", obj(TASK, "room-dms", json!({ "title": "t1" })));
+    f.link("tasks:Task.assignees", "t1", &lead);
+    f.state
+        .borrow_mut()
+        .broken_ends
+        .insert((lead.clone(), "assignedTasks".into()));
+    let out = dispatch(&f.caller(), "removeStep", &json!({ "id": s1 })).unwrap();
+    assert_eq!(out["done"], json!(true), "{out}");
+    assert_eq!(out["unassignedTasks"], Value::Null);
+    assert!(out.get("unassignedTasksCapped").is_none());
+    assert!(!f.exists(&s1) && !f.exists(&lead));
+}
+
 #[test]
 fn folder_party_unlinked_from_its_folder_leaves_the_folder_group() {
     let f = Fake::new();
@@ -10244,14 +11286,14 @@ fn a_closed_project_refuses_reopening_and_further_work() {
     // the module says why before it asks for the right, which the freeze takes away
     let e = op(&f, "handOverProject", json!({ "project": p, "to": "lee" })).unwrap_err();
     assert_eq!(error_id(&e), "projects.closed");
-    // nobody deletes what a closed project points to at its data ends: a party's `who`
-    let e = f
-        .caller()
+    // what a closed project points to is no longer kept by it: references held by frozen
+    // objects do not count, so a party's `who` may be deleted
+    f.caller()
         .system()
         .unwrap()
         .order(&json!([{ "op": "delete", "id": "ann" }]))
-        .unwrap_err();
-    assert_eq!(error_id(&e), "object.frozen");
+        .unwrap();
+    assert!(!f.exists("ann"));
 }
 
 #[test]
@@ -11208,4 +12250,423 @@ fn a_new_version_puts_projects_the_queue_gave_up_on_back_into_it() {
         !f.obj("q").has(NEEDS_REPAIR),
         "repaired by the queue after the upgrade"
     );
+}
+
+// ---------- cloneProject ----------
+
+/// The copy `cloneProject` answers for `p`.
+fn copy_of(f: &Fake, p: &str, params: Value) -> Result<Value, String> {
+    let mut params = params;
+    params["project"] = json!(p);
+    op(f, "cloneProject", params)
+}
+
+#[test]
+fn clone_project_copies_steps_dependencies_and_parties_with_rooms_and_groups_of_its_own() {
+    let f = Fake::new();
+    let (p, parts) = closable(&f);
+    let (s, t, d) = (parts[0].clone(), parts[1].clone(), parts[2].clone());
+    let out = copy_of(&f, &p, json!({ "name": "Alpha 2" })).unwrap();
+    let c = out["project"].as_str().unwrap().to_string();
+    assert_ne!(c, p);
+    assert_eq!(out["from"], json!(p));
+    assert_eq!(f.attr(&c, PROJECT, "name"), json!("Alpha 2"));
+    // an active copy: no state types, in a project room below `projects`, not the archive
+    assert!(state_types(&f, &c).is_empty(), "{:?}", state_types(&f, &c));
+    let room = f.refs(&c, "room");
+    assert_eq!(room.len(), 1);
+    assert_ne!(room, f.refs(&p, "room"));
+    assert_eq!(f.refs(&room[0], "parent"), vec!["room-projects"]);
+    assert_eq!(out["room"], json!(room[0]));
+    assert_eq!(f.refs(&c, "attachedRoom").len(), 1);
+    assert_eq!(f.refs(&c, "generalRoom").len(), 1);
+    // the same people in the same roles, through the copy's own groups
+    assert_eq!(f.members(&f.find(&c, "manager").unwrap()), vec!["me"]);
+    assert_eq!(f.members(&f.find(&c, "members").unwrap()), vec!["ann"]);
+    assert_eq!(f.refs(&c, "parties").len(), f.refs(&p, "parties").len());
+    // the steps with rooms and leads of their own, the dependency between the copies
+    let steps = f.refs(&c, "steps");
+    assert_eq!(steps.len(), 2);
+    for x in &steps {
+        assert!(!f.refs(&p, "steps").contains(x));
+        let r = f.refs(x, "room");
+        assert_eq!(r.len(), 1, "{x}");
+        assert_eq!(f.refs(&r[0], "parent"), room, "below the copy's room");
+        assert!(f.find(x, LEAD).is_some(), "{x}");
+    }
+    let lead_of = |x: &str| f.members(&f.find(x, LEAD).unwrap());
+    let cs = steps
+        .iter()
+        .find(|x| f.attr(x, STEP, "name") == f.attr(&s, STEP, "name"))
+        .unwrap();
+    assert_eq!(lead_of(cs), vec!["lee"]);
+    let ct = steps.iter().find(|x| *x != cs).unwrap();
+    let deps = f.refs(ct, "predecessorLinks");
+    assert_eq!(deps.len(), 1);
+    assert_ne!(deps[0], d);
+    assert_eq!(f.refs(&deps[0], "predecessor"), vec![cs.clone()]);
+    // the kernel created every part in `projects`; each lies in the copy's project room now, and
+    // only there of its own, where the copy's members read it
+    for x in steps.iter().chain(&deps).chain(&f.refs(&c, "parties")) {
+        assert_eq!(f.obj(x).placements(), room, "{x}");
+    }
+    let members = f.find(&c, "members").unwrap();
+    assert_eq!(profiles_at(&f, &members, &room[0]), vec!["projects:member"]);
+    // the end state holds: plan, rooms and the manager rule, and the parties
+    check(&f, &tx(PROJECT, &c, &["create"])).unwrap();
+    for x in &steps {
+        check(&f, &tx(STEP, x, &["create"])).unwrap();
+    }
+    check(&f, &tx(DEPENDENCY, &deps[0], &["create"])).unwrap();
+    check_parties_of(&f, &c).unwrap();
+    // folders are not copied; the source is as it was
+    assert!(f.refs(&c, "folders").is_empty());
+    assert_eq!(f.refs(&p, "steps"), vec![s.clone(), t.clone()]);
+    assert_eq!(state_types(&f, &p), vec![ARCHIVED]);
+}
+
+#[test]
+fn clone_project_copies_a_closed_project_as_an_active_one_without_attachments() {
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    f.put("mail", obj(DOCUMENT, "room-dms", json!({ "title": "Re" })));
+    f.link("projects:Project.attachments", &p, "mail");
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    let c = copy_of(&f, &p, json!({})).unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!f.obj(&c).frozen);
+    assert!(state_types(&f, &c).is_empty());
+    assert!(f.refs(&c, "attachments").is_empty());
+    assert_eq!(f.attr(&c, PROJECT, "name"), f.attr(&p, PROJECT, "name"));
+}
+
+#[test]
+fn clone_project_leaves_out_the_parties_named_for_a_folder() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let auditor = tenant_role(&f, "tenant:auditor", "read", json!({}));
+    person(&f, "kim");
+    f.caller()
+        .order(&folder_party(&f, &p, &costs, &auditor, "kim"))
+        .unwrap();
+    let before = f.refs(&p, "parties").len();
+    let c = copy_of(&f, &p, json!({})).unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(f.refs(&c, "parties").len(), before - 1);
+    // the source's folder keeps its party and group
+    let g = f.find(&costs, &format!("role-{auditor}")).unwrap();
+    assert_eq!(f.members(&g), vec!["kim"]);
+    assert_eq!(f.refs(&p, "parties").len(), before);
+}
+
+#[test]
+fn clone_project_needs_the_manager_or_an_administrator() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert!(
+        f.orders()
+            .iter()
+            .all(|(_, o)| !o.to_string().contains("\"clone\""))
+    );
+}
+
+#[test]
+fn clone_project_refuses_a_finding_and_a_changed_version() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.state.borrow_mut().objects.get_mut(&p).unwrap().version = Some(4);
+    let e = copy_of(&f, &p, json!({ "expectVersions": { p.clone(): 3 } })).unwrap_err();
+    assert_eq!(error_id(&e), "version.changed");
+    finding_on(&f, &p, "open", "- [ ] check");
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.open_finding");
+}
+
+#[test]
+fn a_folder_is_not_cloned_directly() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    let e = f
+        .caller()
+        .system()
+        .unwrap()
+        .order(&json!([{ "op": "clone", "id": costs, "ref": "c", "room": "projects" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "object.no_clone");
+}
+
+#[test]
+fn the_fake_reads_the_clone_marks_of_the_types() {
+    let m = clone_marks();
+    assert!(m.not_clonable.contains(FOLDER) && m.not_clonable.contains(FOLDER_ACCESS));
+    assert!(!m.not_clonable.contains(PROJECT));
+    for t in [ON_HOLD, CANCELLED, ARCHIVED, NEEDS_REPAIR] {
+        assert!(m.no_clone.contains(t), "{t}");
+    }
+    for (t, k) in [
+        (PROJECT, "room"),
+        (PROJECT, "generalRoom"),
+        (PROJECT, "attachments"),
+        (PROJECT, "removal"),
+        (STEP, "attachedRoom"),
+    ] {
+        assert!(
+            m.fields.contains(&(t.to_string(), k.to_string())),
+            "{t}.{k}"
+        );
+    }
+}
+
+#[test]
+fn clone_project_needs_the_right_to_create_a_project() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.state
+        .borrow_mut()
+        .caller_lacks
+        .insert(format!("create@{PROJECT}"));
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert!(e.contains("create@projects:Project"), "{e}");
+}
+
+#[test]
+fn clone_project_refuses_a_step_whose_task_has_subtasks() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(&s)
+        .unwrap()
+        .types
+        .push((TASK.into(), false));
+    f.set(&s, TASK, "title", json!("Review"));
+    f.put(
+        "sub",
+        obj(TASK, "room-projects", json!({ "title": "Part" })),
+    );
+    f.link("tasks:Task.parent", "sub", &s);
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.clone_has_subtasks");
+    assert_eq!(status(&e), 409);
+    assert!(e.contains(&s), "{e}");
+}
+
+#[test]
+fn a_foreign_type_the_module_may_not_create_refuses_the_copy_by_name() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(&s)
+        .unwrap()
+        .types
+        .push(("tasks:Escalation".into(), false));
+    f.state
+        .borrow_mut()
+        .create_denied
+        .insert("tasks:Escalation".into());
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.clone_refused");
+    assert!(e.contains("tasks:Escalation"), "{e}");
+}
+
+#[test]
+fn clone_project_copies_a_step_with_a_task_and_one_without() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let plain = op(
+        &f,
+        "addStep",
+        json!({ "project": p, "name": "Plain", "start": "2026-12-06", "finish": "2026-12-08" }),
+    )
+    .unwrap()["step"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(&s)
+        .unwrap()
+        .types
+        .push((TASK.into(), false));
+    f.set(&s, TASK, "title", json!("Review"));
+    // as the kernel: only a step with a task has the task's ends
+    assert_eq!(
+        error_id(&f.caller().ends(&plain, "subtasks", 0, 10).unwrap_err()),
+        "reference.unknown_end"
+    );
+    // `tasks` from 0.8.0-alpha.4: the task stays with the original
+    tasks_marks_its_types(&f);
+    let c = copy_of(&f, &p, json!({})).unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let steps = f.refs(&c, "steps");
+    assert_eq!(steps.len(), 2);
+    assert!(steps.iter().all(|x| !f.obj(x).has(TASK)));
+    assert!(f.obj(&s).has(TASK), "the original keeps its task");
+}
+
+#[test]
+fn a_refusal_for_a_type_of_the_module_passes_as_the_kernel_gave_it() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.state.borrow_mut().create_denied.insert(STEP.into());
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "rights.denied");
+}
+
+/// As `tasks` from 0.8.0-alpha.4: its task types are `@noClone`.
+fn tasks_marks_its_types(f: &Fake) {
+    for t in [TASK, "tasks:Open", "tasks:Escalation", "tasks:Tray"] {
+        f.state.borrow_mut().foreign_no_clone.insert(t.into());
+    }
+}
+
+/// `s` carries a task (types and values).
+fn task_at(f: &Fake, s: &str) {
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(s)
+        .unwrap()
+        .types
+        .push((TASK.into(), false));
+    f.set(s, TASK, "subject", json!("Review"));
+}
+
+#[test]
+fn a_copy_that_would_take_a_task_over_is_refused_naming_the_task() {
+    // `tasks` before 0.8.0-alpha.4: the clone would take the task at the step along
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    task_at(&f, &s);
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.clone_refused");
+    assert!(e.contains(TASK), "{e}");
+    // the same for a task at the project
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    task_at(&f, &p);
+    assert_eq!(
+        error_id(&copy_of(&f, &p, json!({})).unwrap_err()),
+        "projects.clone_refused"
+    );
+}
+
+#[test]
+fn a_deadline_left_without_its_task_refuses_the_copy_naming_the_deadline() {
+    // `tasks` 0.8.0-alpha.5: Task is `@noClone`, Deadline is not
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    task_at(&f, &s);
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(&s)
+        .unwrap()
+        .types
+        .push(("tasks:Deadline".into(), false));
+    f.state.borrow_mut().foreign_no_clone.insert(TASK.into());
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.clone_refused");
+    assert!(e.contains("tasks:Deadline"), "{e}");
+    // every violation the kernel named comes along
+    let v: Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(
+        v["params"]["violations"][0]["error_id"],
+        "type.precondition"
+    );
+}
+
+#[test]
+fn the_manager_rule_leaves_out_a_project_the_module_created() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    tasks_marks_its_types(&f);
+    let c = copy_of(&f, &p, json!({})).unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // the account of `tasks` wrote a part of the copy in its hook
+    let by = |id: &str| {
+        json!({ "phase": "transaction", "type": PROJECT, "page": 0, "pages": 1,
+            "changed": [{ "id": id, "kinds": ["create", "part"], "deleted": false, "by": ["tasks-account", CARRIER] }] })
+    };
+    check(&f, &by(&c)).unwrap();
+    // a project a person created still answers to the rule for every account that wrote it
+    let e = check(&f, &by(&p)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    // attaching `projects:Project` to an object the module created is no copy: still checked
+    let attach = json!({ "phase": "transaction", "type": PROJECT, "page": 0, "pages": 1,
+        "changed": [{ "id": c, "kinds": ["attach"], "attached": [PROJECT], "deleted": false, "by": ["tasks-account", CARRIER] }] });
+    let e = check(&f, &attach).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+}
+
+#[test]
+fn a_direct_clone_by_someone_who_may_not_appoint_is_refused() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "clone", "id": p, "ref": "c", "room": "projects" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert!(e.contains("appoint"), "{e}");
+}
+
+#[test]
+fn a_task_at_a_party_or_a_dependency_counts_as_well() {
+    // a party with a task: the copy would take it over
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let party = f.refs(&p, "parties")[0].clone();
+    task_at(&f, &party);
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.clone_refused");
+    // a dependency whose task has subtasks: refused before the clone
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let t = op(
+        &f,
+        "addStep",
+        json!({ "project": p, "name": "Next", "start": "2026-12-06", "finish": "2026-12-08" }),
+    )
+    .unwrap()["step"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let d = op(
+        &f,
+        "addDependency",
+        json!({ "predecessor": s, "successor": t }),
+    )
+    .unwrap()["dependency"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    task_at(&f, &d);
+    f.put(
+        "sub",
+        obj(TASK, "room-projects", json!({ "subject": "Part" })),
+    );
+    f.link("tasks:Task.parent", "sub", &d);
+    let e = copy_of(&f, &p, json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "projects.clone_has_subtasks");
+    assert!(e.contains(&d), "{e}");
 }

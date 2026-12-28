@@ -7,12 +7,35 @@ on:
   push:
     branches: ["**"]
     tags: ["v[0-9]*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# One source for the kernel and the required modules, for the checks and the branch package.
+env:
+  # the kernel release the module needs: `object.referenced`, `blockers`, `clone` and weak
+  # references (typecat knows `@noClone`, `@notClonable` and `@weak` from there)
+  KERNEL_REF: v0.13.0-beta.3
+  # packages of the required modules tasks and dms (URL and SHA-256): typecat and pack.mjs build
+  # the catalog with them, so a release can be packed
+  MODULE_DEPS: |
+    https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.8.0-alpha.8/tasks-0.8.0-alpha.8.tar.gz d5598628ad58e10b51dc27e5a1c8d70c43b0b048aa74ba5a13368836e771dd70
+    https://github.com/i3cm-org/i3cm-dms/releases/download/v0.7.0-alpha.22/dms-0.7.0-alpha.22.tar.gz 58a621f1e24d6d7c5519070f5a5a14024eeda3f5e3945faade5074941d42d0d8
+
 jobs:
+  # hands the values above to the shared workflow, whose inputs cannot read `env`
+  config:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      kernel-ref: ${{ env.KERNEL_REF }}
+      module-deps: ${{ env.MODULE_DEPS }}
+    steps:
+      - run: echo "kernel $KERNEL_REF"
+
   ci:
+    needs: config
     uses: i3cm-org/.github/.github/workflows/push.yml@29bc570e83d6ad6dc507e58fe564dd6b85eaf7f2
     with:
       kind: module
@@ -21,17 +44,78 @@ jobs:
       rust-toolchain: stable
       # typecat checks the module against the kernel with the packages of tasks and dms below
       typecat: true
-      kernel-ref: v0.13.0-alpha.1        # minKernel "0.13.0": a pre-release kernel counts as its release
-      # packages of the required modules tasks and dms (URL and SHA-256): typecat and pack.mjs build
-      # the catalog with them, so a release can be packed
-      module-deps: |
-        https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.12/tasks-0.7.0-alpha.12.tar.gz 13ecee39ef65af54cb162920aa27c830902b2b76b23bb27759487865b5c7a427
-        https://github.com/i3cm-org/i3cm-dms/releases/download/v0.6.0-alpha.5/dms-0.6.0-alpha.5.tar.gz 3f3d5cebfa909e3696f1ab019a64c3cfc3c73f39f49c1460043ff5d454463f18
+      kernel-ref: ${{ needs.config.outputs.kernel-ref }}
+      module-deps: ${{ needs.config.outputs.module-deps }}
       # the tests of the browser code run on Node against the frame of the checked-out base
       lint-command: I3CM_BASE="$PWD/.i3cm-kernel" node --import ./ui-tests/setup.mjs --test ui-tests/*.test.mjs
       # the component crate only builds for wasm32-wasip2; the logic crate holds the tests
       test-command: cargo test --locked -p projects-logic
       clippy-args: -p projects-logic --all-targets -- -D warnings
+
+  # An unsigned package of every push to a branch other than the default one, and of a manual
+  # run on any branch, for runtime checks before a tag: the shared workflow packs only tags. The
+  # tag path below is unchanged; this package is never signed or released. Same kernel tools,
+  # dependencies and version as module.ts names.
+  package:
+    needs: ci
+    if: >-
+      github.ref_type == 'branch' &&
+      (github.event_name == 'workflow_dispatch' || github.ref_name != github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: i3cm-org/i3cm-base
+          ref: ${{ env.KERNEL_REF }}
+          path: .i3cm-kernel
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+        with:
+          toolchain: stable
+          targets: wasm32-wasip2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Build the component
+        working-directory: ops
+        run: |
+          RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$GITHUB_WORKSPACE=/src" \
+            cargo build --locked --release --target wasm32-wasip2
+      - name: Pack (unsigned)
+        run: |
+          (cd .i3cm-kernel/tools/typecat && npm ci --no-audit --no-fund)
+          mkdir -p "$RUNNER_TEMP/deps"
+          set --
+          while read -r url sum; do
+            [ -n "$url" ] || continue
+            f="$RUNNER_TEMP/deps/$(basename "$url")"
+            curl -fsSL --proto '=https' -o "$f" "$url"
+            echo "$sum  $f" | sha256sum -c -
+            set -- "$@" --module "$f"
+          done <<EOF_DEPS
+          $MODULE_DEPS
+          EOF_DEPS
+          set -- ops/target/wasm32-wasip2/release/*.wasm "$@"
+          wasm="$1"; shift
+          [ -f "$wasm" ] || { echo "::error::no component in ops/target/wasm32-wasip2/release"; exit 1; }
+          if grep -aqF "$HOME/" "$wasm"; then echo "::error::component contains local paths"; exit 1; fi
+          out="$RUNNER_TEMP/i3cm-package"
+          env -u I3CM_SIGNING_KEY node .i3cm-kernel/tools/typecat/pack.mjs .i3cm-kernel/types . \
+            --wasm "$wasm" --out "$out" "$@"
+          ls "$out"/*.sig >/dev/null 2>&1 && { echo "::error::package unexpectedly signed"; exit 1; }
+          (cd "$out" && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: i3cm-package-${{ github.sha }}
+          path: ${{ runner.temp }}/i3cm-package
+          if-no-files-found: error
+          retention-days: 14
 
   release:
     needs: ci
