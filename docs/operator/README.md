@@ -4,7 +4,8 @@
 > `weak-references`), after 0.6.1 (kernel 0.13.0, 0.13.0-alpha.1 or later, which brings transaction
 > hooks), 0.6.0 (folders) and 0.5.0. 0.7.0 adds live references that protect their target, weak
 > records of who changed a project's state, and copies of projects (`cloneProject`). It is
-> unit-tested and has passed runtime checks on a kernel 0.13.0-beta.3 test tenant, fresh and
+> unit-tested and has passed its runtime checks, except those under the known limitation below, on a
+> kernel 0.13.0-beta.3 test tenant, fresh and
 > upgraded from 0.5.0.
 > Before any use, check that `checkPlan` appears in the kernel log (runtime check C64). Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
@@ -38,12 +39,10 @@ itself is described in the kernel's
 The two lines do not mix: 0.5.0 does not load on the kernel 0.11 line, and 0.4.0 does not load on
 the kernel 0.12 line, which refuses profiles with conditions, as 0.4.0 uses them.
 
-> **Not yet run on kernel 0.13.** Version 0.5.0 is released for kernel 0.13.0. The hooks that keep a project's rooms,
-> groups and assignments are built, and so are the placement rules, archiving and reopening,
-> removing in sections within a budget, repairing drifted groups and assignments
-> (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`). A first run on a kernel of the
-> 0.12 line showed findings; the fixes and the changes for 0.13 have not run on a kernel yet. Keep
-> instances with data on the kernel 0.11 line with 0.4.0 until a run on 0.13 is reported here.
+> **Older releases.** 0.5.0 to 0.6.1 never ran on a kernel with data; use 0.7.0 on kernel
+> 0.13.0-beta.3 or later. The upgrade of 0.4.0 data is built, but it was tested only from 0.5.0:
+> keep instances with data on the kernel 0.11 line with 0.4.0 until you have tried the upgrade on a
+> copy of the instance.
 
 ## Installing
 
