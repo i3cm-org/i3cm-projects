@@ -18,16 +18,20 @@
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
 >
-> **Known limitation:** on kernel 0.13.0-beta.3, operations that write many objects in one request
-> (creating a project with many parties, copying a project with many steps, the first call of
-> `removeStep` for a step with many dependencies) can exceed the kernel's time limit for module
-> code and answer `module.timeout`; nothing is written then. Create a project with fewer parties
-> and add the rest afterwards, copy smaller projects, and remove dependencies before removing a
-> heavily linked step. This is expected to improve with a later kernel.
+> **Known limitation:** on kernel 0.13.0-beta.3 and the betas after it, operations that write or
+> check many objects in one request (creating a project with many parties, copying a project with
+> many steps or a step with many dependencies, adding a dependency to a step that has many, the
+> first call of `removeStep` for a step with many dependencies) can exceed the kernel's time limit
+> for module code and answer `module.timeout`; nothing is written then. 0.7.1 makes this rarer, not
+> impossible: its hooks read each object about once instead of once per dependency, and
+> `removeStep` deletes at most 16 dependencies per call. How large a case still fits depends on the
+> kernel's cost per read and write, which is expected to drop with a later kernel. Create a project
+> with fewer parties and add the rest afterwards, copy smaller projects, and remove dependencies
+> before removing a heavily linked step.
 
 The `projects` module of i3cm: projects and project steps with their own rooms, dependencies and
 milestones, rights derived from who manages, takes part in or leads something, and a Gantt chart
-in which steps are moved by drag and drop. This documentation describes version 0.7.0 of the
+in which steps are moved by drag and drop. This documentation describes version 0.7.1 of the
 module, for kernel 0.13.0-beta.3 (folders are new in 0.6.0; 0.5.0 to 0.6.1 run on a kernel with
 transaction hooks: 0.13.0, 0.13.0-alpha.1 or later). Each page
 says per feature whether it is **built** or **not built yet**. **Built** means implemented and

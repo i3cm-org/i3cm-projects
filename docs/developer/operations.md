@@ -316,7 +316,7 @@ is a valid one: a step with fewer dependencies, a project with part of its acces
 The removal of a step estimates what a write sets off besides itself, since the kernel ends it with what is
 deleted: deleting a step counts 10 (the step, its group `lead` with its membership in
 `participants` and its assignments, its two rooms and the placements that end with them) and 3 for
-each carrier named at `stepLead`; each dependency 1; each placement or room moved 1; each placement that ends with a deleted room, of an item that also lies elsewhere, 1.
+each carrier named at `stepLead`; each dependency 3 (from 0.7.1: the kernel's work for deleting one is several times that of a placement, so a call deletes at most 16); each placement or room moved 1; each placement that ends with a deleted room, of an item that also lies elsewhere, 1.
 
 `repairAccess` and `repairQueue` count each operation of their orders as a write (a party the
 conversion creates as 3 more, for the memberships its hooks write), each read as a

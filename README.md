@@ -20,12 +20,16 @@ Due to limitations in my Claude plan, work on the next milestone is paused: this
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
 >
-> **Known limitation:** on kernel 0.13.0-beta.3, operations that write many objects in one request
-> (creating a project with many parties, copying a project with many steps, the first call of
-> `removeStep` for a step with many dependencies) can exceed the kernel's time limit for module
-> code and answer `module.timeout`; nothing is written then. Create a project with fewer parties
-> and add the rest afterwards, copy smaller projects, and remove dependencies before removing a
-> heavily linked step. This is expected to improve with a later kernel.
+> **Known limitation:** on kernel 0.13.0-beta.3 and the betas after it, operations that write or
+> check many objects in one request (creating a project with many parties, copying a project with
+> many steps or a step with many dependencies, adding a dependency to a step that has many, the
+> first call of `removeStep` for a step with many dependencies) can exceed the kernel's time limit
+> for module code and answer `module.timeout`; nothing is written then. 0.7.1 makes this rarer, not
+> impossible: its hooks read each object about once instead of once per dependency, and
+> `removeStep` deletes at most 16 dependencies per call. How large a case still fits depends on the
+> kernel's cost per read and write, which is expected to drop with a later kernel. Create a project
+> with fewer parties and add the rest afterwards, copy smaller projects, and remove dependencies
+> before removing a heavily linked step.
 
 **i3cm brings agentic work to systems of record.** AI agents are fast, flexible and productive. Business software has to be traceable, true to its data and reliable. i3cm joins the two. Every change is a transaction and creates a new version, nothing is overwritten, and every state can be traced and restored. That makes it safe to let agents work directly on the data a business depends on. The same base scales from one person's knowledge store to replacing an ERP.
 
@@ -66,6 +70,25 @@ the previous release 0.6.1 runs on a kernel with transaction hooks: 0.13.0 (0.13
 [docs/](docs/README.md) says per feature what is built. The last release for the kernel 0.11 line, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).
+
+### Changes in 0.7.1
+
+Performance: fewer host reads in hooks; `removeStep` removes fewer dependencies per call. Error
+IDs, answers, hooks and the kernel needed (0.13.0-beta.3) are as in 0.7.0.
+
+- `checkPlan`, `checkParties`, `guardPlan` and `settleAccess` read each object about once per call:
+  they remember what they read until they write. Where they need one reference of an object (a
+  step's project, a project's room), they read that end, not the whole object with all its
+  references.
+- `checkPlan` checks a new or changed dependency's successor in its call on steps, where the
+  kernel names that step anyway (`part`), instead of a second time in its call on dependencies;
+  for a dependency type attached to an object that existed already it still checks it there. Two
+  dependencies between the same steps are found from the two lists of IDs, without reading each
+  dependency.
+- A step cloned or a dependency cloned moves into its project room in one order.
+- `removeStep` counts each dependency it deletes as 3 writes of its budget of 50, so a call
+  deletes at most 16 of them; a step with many dependencies takes more calls, each well within the
+  kernel's time limit. The `cursor` works as before.
 
 ### Changes in 0.7.0
 
