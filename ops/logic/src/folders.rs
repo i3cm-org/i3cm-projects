@@ -25,6 +25,8 @@ pub(crate) const BASE_FOLDER: &str = "base:Folder";
 
 /// Most levels the module walks up a chain of folders to find its project folder.
 const MAX_LEVELS: usize = 256;
+/// Most sub-folders the module walks down when a folder is hung into a project.
+const MAX_SUB_FOLDERS: usize = 1000;
 
 /// The live project folder of `project`, if it has one.
 pub(crate) fn project_folder(sys: &dyn Host, project: &str) -> Result<Option<String>, String> {
@@ -101,16 +103,22 @@ pub(crate) fn settle_cloned_folder(sys: &dyn Host, id: &str) -> Result<(), Strin
     Ok(())
 }
 
-fn fixed(id: &str, end: &str) -> String {
+/// `linked`: whether the project folder is linked to a project already (an existing one hung
+/// below another folder), or a new one (as the kernel's route for sub-folders makes it below the
+/// project folder by default).
+fn fixed(id: &str, end: &str, linked: bool) -> String {
     error(
         "projects.folder_fixed",
         "the folder of a project belongs to its project, is created and deleted with it, and hangs below no other folder",
         json!({ "id": id, "end": end }),
-        if end == "parent" {
-            // the kernel's route for sub-folders makes one below the project folder by default
-            "create folders in it as projects:Folder (the route for sub-folders with \"type\": \"projects:Folder\")"
-        } else {
-            "file into the project folder, or create folders in it"
+        match (end, linked) {
+            ("parent", false) => {
+                "create folders in it as projects:Folder (the route for sub-folders with \"type\": \"projects:Folder\")"
+            }
+            ("parent", true) => {
+                "the project folder stays at the top of its project's folders; move a projects:Folder instead"
+            }
+            _ => "file into the project folder, or create folders in it",
         },
     )
 }
@@ -146,10 +154,60 @@ fn manages(
 fn plain(id: &str, target: &str) -> String {
     error(
         "projects.folder_plain",
-        "only folders of projects (projects:Folder) hang below the folder of a project",
+        "only folders of projects (projects:Folder) hang below the module's folders",
         json!({ "id": id, "parent": target }),
         "create it as projects:Folder: the route for sub-folders does so by default below a projects:Folder, and with \"type\": \"projects:Folder\" below the project folder",
     )
+}
+
+/// The rooms a viewed object lies in, of every origin (its own, by a rule, through a whole).
+fn rooms_any(view: &Value) -> Vec<String> {
+    let mut out = rooms_of(view);
+    for p in view["placements"].as_array().into_iter().flatten() {
+        if let Some(r) = p["room"].as_str()
+            && !out.iter().any(|x| x == r)
+        {
+            out.push(r.to_string());
+        }
+    }
+    out
+}
+
+/// Refused (`projects.folder_plain`) if a folder below `id`, at any depth, is not a
+/// `projects:Folder`: a folder hung into a project brings only folders of projects along, also
+/// one that got its type after its sub-folders hung below it. Walks at most [`MAX_SUB_FOLDERS`]
+/// folders (`projects.too_many_folders` beyond).
+fn only_folders_below(sys: &dyn Host, id: &str) -> Result<(), String> {
+    let mut seen: BTreeSet<String> = BTreeSet::from([id.to_string()]);
+    let mut level = vec![id.to_string()];
+    while !level.is_empty() {
+        let mut next = vec![];
+        for x in &level {
+            for c in all_ends(sys, x, "children")? {
+                if seen.contains(&c) {
+                    continue;
+                }
+                let Some(cv) = get_live(sys, &c)? else {
+                    continue;
+                };
+                if !carries(&cv, FOLDER) {
+                    return Err(plain(&c, x));
+                }
+                seen.insert(c.clone());
+                if seen.len() > MAX_SUB_FOLDERS {
+                    return Err(error(
+                        "projects.too_many_folders",
+                        "the folder has more sub-folders than the module checks when it is hung into a project",
+                        json!({ "id": id, "max": MAX_SUB_FOLDERS }),
+                        "hang its sub-folders in one by one, or create the folders in the project",
+                    ));
+                }
+                next.push(c);
+            }
+        }
+        level = next;
+    }
+    Ok(())
 }
 
 fn other_end(params: &Value) -> Result<&str, String> {
@@ -160,19 +218,20 @@ fn other_end(params: &Value) -> Result<&str, String> {
 /// Hook `guardFolder` (phase `before`), in the writer's identity; the module's account passes.
 /// It runs on `base:Folder` only for `link parent` (every folder of the tenant, the module's own
 /// included), and on the module's folder types for their own ends, `parent`, updates and deletes:
-/// - a folder of another type (a plain `base:Folder` included) is not hung below a folder of a
-///   project (`projects.folder_plain`); with a new parent that is none of the module's folders it
-///   passes after one read. The kernel checks the parent itself (writable, not frozen, no cycle),
-///   not this: it keeps every folder of a project a `projects:Folder`, which the profiles' rights
-///   reach at every level, while the kernel carries a right on a folder type through `parent` one
-///   level down only;
+/// - a folder of another type (a plain `base:Folder` included) is not hung below one of the
+///   module's folders, in a project or not yet (`projects.folder_plain`); with a new parent that is
+///   none of the module's folders it passes after one read. The kernel checks the parent itself
+///   (writable, not frozen, no cycle), not this: it keeps every folder of a project a
+///   `projects:Folder`, which the profiles' rights reach at every level, while the kernel carries
+///   a right on a folder type through `parent` one level down only;
 /// - the project folder (`projects:ProjectFolder`) is linked to its project and unlinked from it,
 ///   deleted and hung below another folder by the module only (`projects.folder_fixed`); renamed
 ///   by the project's manager or an administrator of projects;
 /// - a folder (`projects:Folder`) hangs below the project folder of a project or below another
 ///   folder of it (`projects.folder_moves`), and stays with the same project. Only the project's
 ///   manager or an administrator of projects hangs a new folder in (one that lies of its own only
-///   in the project room, `projects.folder_room` otherwise), moves it, renames it, or links or
+///   in rooms its new parent lies in, `projects.folder_room` otherwise, and has only
+///   `projects:Folder`s below it, `projects.folder_plain` otherwise), moves it, renames it, or links or
 ///   unlinks its `defaultArea` (`projects.not_permitted`), an area of the same project
 ///   (`projects.area_foreign`); `parent` is not unlinked on its own (link the new parent instead);
 ///   the type is not detached (`projects.folder_type_fixed`); a plain delete passes.
@@ -191,15 +250,16 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let detach = params["op"]["op"] == "detach";
     if !carries(&v, PROJECT_FOLDER) && !carries(&v, FOLDER) {
         // a folder of another type (the hook on `base:Folder` runs only for `link parent`): kept
-        // out of the projects' folders. The new parent first: one that is none of the module's
-        // folders ends the check after one read
+        // out of the module's folders, also of one that is in no project yet (it could be hung
+        // in later). The new parent decides: one that is none of the module's folders ends the
+        // check after one read
         if (on, end) != ("link", "parent") {
             return Ok(json!({}));
         }
         let target = other_end(params)?;
         let ours = get_live(sys, target)?
             .is_some_and(|t| carries(&t, PROJECT_FOLDER) || carries(&t, FOLDER));
-        if ours && project_of_folder(sys, target)?.is_some() {
+        if ours {
             return Err(plain(id, target));
         }
         return Ok(json!({}));
@@ -210,7 +270,7 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 Some(project) => manages(host, sys, &project, id, "rename").map(|_| json!({})),
                 None => Ok(json!({})),
             },
-            _ => Err(fixed(id, end)),
+            _ => Err(fixed(id, end, one_ref(&v, "project").is_some())),
         };
     }
     let current = project_of_folder(sys, id)?;
@@ -231,19 +291,30 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 // a folder that hangs in a project already: moved within it, by its manager
                 Some(from) if from != to => Err(moves(id, "parent")),
                 Some(from) => manages(host, sys, &from, id, "move").map(|_| json!({})),
-                // a new folder: hung in by the manager, lying of its own in the project room only
+                // a folder hung in (a new one, or one that was in no project): by the manager,
+                // lying of its own only where its new parent lies, with only folders of projects
+                // below it
                 None => {
                     manages(host, sys, &to, id, "create")?;
+                    // the parent's rooms of every origin: below the first level a folder lies in
+                    // its rooms only through its whole, so the kernel's route for sub-folders
+                    // creates the new one in any room the parent lies in (an area's room
+                    // included), and ends that own placement once it is linked
                     let room = get_live(sys, &to)?.and_then(|p| one_ref(&p, "room"));
+                    let mut allowed = get_live(sys, target)?
+                        .map(|t| rooms_any(&t))
+                        .unwrap_or_default();
+                    allowed.extend(room);
                     let own = access::own_rooms(&v);
-                    if own.iter().any(|r| Some(r) != room.as_ref()) {
+                    if own.iter().any(|r| !allowed.contains(r)) {
                         return Err(error(
                             "projects.folder_room",
-                            "a new folder of a project is created in the project room",
-                            json!({ "id": id, "rooms": own, "room": room }),
-                            "create it in the project room; name a default area to have it lie in an area's room as well",
+                            "a new folder of a project lies of its own only in rooms its parent folder lies in",
+                            json!({ "id": id, "rooms": own, "allowed": allowed }),
+                            "create it in the project room, or in another room its parent folder lies in; name a default area to have it lie in an area's room as well",
                         ));
                     }
+                    only_folders_below(sys, id)?;
                     Ok(json!({}))
                 }
             }

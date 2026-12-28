@@ -43,9 +43,10 @@ export const profiles: ProfileDef[] = [
    * (the project room itself they read through `member`), and at an area room where the role has
    * access write. There it also files into the folders that lie in the area (`defaultArea`): the
    * right on the module's folder type covers their `base:Folder` part, at every level, since every
-   * folder of a project carries `projects:Folder` (the kernel carries the right through `parent`
-   * one level down only, and never into another module's folders). Renaming and moving folders,
-   * and their `defaultArea`, the hook guardFolder keeps to the manager and administrators.
+   * folder of a project carries `projects:Folder`, as the hook guardFolder keeps it (the kernel
+   * carries the right through `parent` one level down only, and never into another module's
+   * folders). Renaming and moving folders, and their `defaultArea`, guardFolder keeps to the
+   * manager and administrators.
    */
   { name: "contributor", assign: "data", rights: [
     { sign: "+", art: ["read"], types: ["*"] },
@@ -300,13 +301,13 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder" } ];
  * - guardArea (phase before): an area stays in its project and an entry at its area; an area
  *   is deleted through removeArea; an entry is unlinked from its area before it is deleted.
  * - guardFolder (phase before): a folder stays below the project folder of its project, and only
- *   the project's manager and administrators of projects create it there (in the project room),
- *   rename or move it, or link or unlink its `defaultArea` (an area of the same project); the
- *   type `projects:Folder` is not detached; the project folder is linked to its project, deleted
- *   and hung below another folder by the module's account only. On `base:Folder`, only for
- *   hanging a folder below another (it passes at once when the new parent is none of the module's
- *   folders): a folder of another type, a plain `base:Folder` included, is not hung below a folder
- *   of a project.
+ *   the project's manager and administrators of projects create it there (lying of its own only
+ *   in rooms its parent lies in, with only folders of projects below it), rename or move it, or
+ *   link or unlink its `defaultArea` (an area of the same project); the type `projects:Folder` is
+ *   not detached; the project folder is linked to its project, deleted and hung below another
+ *   folder by the module's account only. On `base:Folder`, only for hanging a folder below another
+ *   (it passes at once when the new parent is none of the module's folders): a folder of another
+ *   type, a plain `base:Folder` included, is not hung below any of the module's folders.
  * - checkParties (phase transaction, on projects, parties, areas and entries): exactly one
  *   manager, the cardinality and minimum of every role (parties named for an area do not count),
  *   and an account or group at every filled party of a role with access, in the project or in an

@@ -185,6 +185,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.area_not_empty"
         | "projects.entry_linked"
         | "projects.too_many_areas"
+        | "projects.too_many_folders"
         | "projects.folder_foreign"
         | "projects.folder_moves"
         | "projects.folder_fixed"
