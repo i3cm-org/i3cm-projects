@@ -4579,7 +4579,8 @@ fn check_plan_rules() {
         .get_mut(STEP)
         .unwrap()
         .insert("status".into(), json!("active"));
-    // a lag of -1 makes it valid again, and a changed lag is checked through the dependency hook
+    // a lag of -1 makes it valid again; a changed lag is checked at the successor, which the
+    // kernel gives `part` when a dependency of it changes
     f.state
         .borrow_mut()
         .objects
@@ -4599,7 +4600,9 @@ fn check_plan_rules() {
         .get_mut(DEPENDENCY)
         .unwrap()
         .insert("lag".into(), json!(2));
-    assert_eq!(rule(&check("d", DEPENDENCY).unwrap_err()), "dependency");
+    check("d", DEPENDENCY).unwrap();
+    let e = self::check(&f, &tx(STEP, "s2", &["part"])).unwrap_err();
+    assert_eq!(rule(&e), "dependency");
     // own rules
     f.state
         .borrow_mut()
