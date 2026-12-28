@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod access;
 mod copy;
 mod folders;
+mod memo;
 mod parties;
 mod remove;
 mod repair;
@@ -49,7 +50,7 @@ pub use parties::{
     KEY_CONTRIBUTOR, KEY_MANAGER, KEY_MEMBER, PARTY, ROLE_KIND, check_parties, guard_party,
     guard_role, hand_over_project, setup_roles,
 };
-pub use remove::{READ_BUDGET, remove_step};
+pub use remove::{DEPENDENCY_COST, READ_BUDGET, remove_step};
 pub use repair::{
     ATTEMPT_MINUTE_SECS, BUDGET, FAILURE_LIMIT, repair_access, repair_queue, retry_repair,
     upgrade_access,
@@ -512,6 +513,20 @@ fn ends_at_most(
     Ok(ids)
 }
 
+/// The one ID at a reference end of an object (`stepProject`, `room`, …), read with `ends` rather
+/// than `get`: the kernel's cost of `get` grows with every reference of the object, a project's
+/// steps and a step's dependencies included. `None` for an object that is not found, for an end the
+/// object's types lack, and for an empty end. Unlike `get_live`, an object the open order deleted
+/// still answers its link (as the kernel lists it); callers use it where that cannot happen or
+/// does not matter.
+fn one_end(host: &dyn Host, id: &str, end: &str) -> Result<Option<String>, String> {
+    match host.ends(id, end, 0, 1) {
+        Ok(ids) => Ok(ids.into_iter().next()),
+        Err(e) if is_not_found(&e) || e.contains("\"reference.unknown_end\"") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The one ID at a reference end of a viewed object (`stepProject`, `room`, …).
 fn one_ref(view: &Value, end: &str) -> Option<String> {
     view["references"][end]
@@ -756,10 +771,13 @@ fn check_dependency(
             "choose two different steps",
         ));
     }
+    // a dependency of the successor that is one of the predecessor as well links the two: both
+    // lists of IDs, and no dependency read (the cost follows the two lists, not their objects)
+    let from_pred: BTreeSet<String> = all_ends(sys, pred_id, "successorLinks")?
+        .into_iter()
+        .collect();
     for dep_id in all_ends(sys, succ_id, "predecessorLinks")? {
-        if Some(dep_id.as_str()) != existing
-            && one_ref(&sys.get(&dep_id)?, "predecessor").as_deref() == Some(pred_id)
-        {
+        if Some(dep_id.as_str()) != existing && from_pred.contains(&dep_id) {
             return Err(error(
                 "projects.dependency_exists",
                 "the two steps are already linked",
@@ -1634,11 +1652,13 @@ fn check_step_rooms(sys: &dyn Host, step_id: &str) -> Result<(), String> {
 }
 
 /// A new dependency lies of its own only in the project room of its successor's project.
+/// The dependency is live at the end of the order, so its successor (its whole) and that step's
+/// project are too: one end each is read, not the step with all its dependencies.
 fn check_dependency_room(sys: &dyn Host, id: &str, dep: &Value, succ: &str) -> Result<(), String> {
-    let Some(project) = get_live(sys, succ)?.and_then(|s| one_ref(&s, "stepProject")) else {
+    let Some(project) = one_end(sys, succ, "stepProject")? else {
         return Ok(());
     };
-    let room = get_live(sys, &project)?.and_then(|p| one_ref(&p, "room"));
+    let room = one_end(sys, &project, "room")?;
     if let Some(room) = room
         && let Some(other) = own_rooms(dep).into_iter().find(|r| *r != room)
     {
@@ -1668,8 +1688,10 @@ fn caller_writes(
 }
 
 /// The project a step belongs to, read as the carrier; `None` if the step or its link is gone.
+/// Only `removeStep` deletes a step, and it links no dependency in that order, so a step this
+/// guard meets is live.
 fn project_of(sys: &dyn Host, step: &str) -> Result<Option<String>, String> {
-    Ok(get_live(sys, step)?.and_then(|s| one_ref(&s, "stepProject")))
+    one_end(sys, step, "stepProject")
 }
 
 /// Hook `guardPlan` (phase `before`), in the identity of the order: who changes the plan. Linking a
@@ -1684,7 +1706,9 @@ fn project_of(sys: &dyn Host, step: &str) -> Result<Option<String>, String> {
 pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let other = param_str(params, "other");
-    let sys = host.system()?;
+    let boxed = host.system()?;
+    let memo = memo::Memo::new(boxed.as_ref());
+    let sys: &dyn Host = &memo;
     match params["type"].as_str() {
         Some(STEP) => {
             if params["end"] != "stepProject" {
@@ -1695,18 +1719,18 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
             };
             caller_writes(
                 host,
-                sys.as_ref(),
+                sys,
                 project,
                 json!({ "step": id, "project": project }),
                 "the caller may not move the step to or from this project",
                 "moving a step to another project needs write on both projects; use moveStep",
             )?;
-            refuse_cancelled_plan(host, sys.as_ref(), project)?;
+            refuse_cancelled_plan(host, sys, project)?;
             // a step that has its rooms already moves: never into or out of an archived project,
             // also not for an administrator of projects (the block stops everyone taking part)
             if host.me() != sys.me()
-                && get_live(sys.as_ref(), id)?.is_some_and(|s| one_ref(&s, "room").is_some())
-                && get_live(sys.as_ref(), project)?.is_some_and(|p| archived(&p))
+                && get_live(sys, id)?.is_some_and(|s| one_ref(&s, "room").is_some())
+                && get_live(sys, project)?.is_some_and(|p| archived(&p))
             {
                 return Err(moving_archived(project));
             }
@@ -1719,7 +1743,7 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
             let successor = if linked_successor {
                 other.map(String::from)
             } else {
-                get_live(sys.as_ref(), id)?.and_then(|d| one_ref(&d, "successor"))
+                get_live(sys, id)?.and_then(|d| one_ref(&d, "successor"))
             };
             let step = match successor {
                 Some(s) => Some(s),
@@ -1729,19 +1753,19 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 None => None,
             };
             let project = match step {
-                Some(s) => project_of(sys.as_ref(), &s)?,
+                Some(s) => project_of(sys, &s)?,
                 None => None,
             };
             if let Some(project) = project {
                 caller_writes(
                     host,
-                    sys.as_ref(),
+                    sys,
                     &project,
                     json!({ "id": project, "art": "write", "dependency": id }),
                     "the caller may not change the project's dependencies",
                     "ask the project's manager to change the dependency",
                 )?;
-                refuse_cancelled_plan(host, sys.as_ref(), &project)?;
+                refuse_cancelled_plan(host, sys, &project)?;
             }
         }
         _ => {}
@@ -1821,9 +1845,17 @@ fn changed(params: &Value) -> Result<Vec<Changed>, String> {
 /// - A step: its schedule rules with every dependency on either side, also when only a part of it
 ///   (a dependency) changed; when created, linked or unlinked, its rooms (`check_step_rooms`).
 /// - A dependency: when created, its room; two different steps, no second dependency between them,
-///   no cycle; then the schedule rules of its successor, once per successor and call.
+///   no cycle. The schedule rules of its successor run in the call on steps: the kernel gives the
+///   successor `part` whenever a dependency of it is created, changed or linked to it, and the
+///   step linked at either end `link`. Only for a dependency type attached to an object that existed
+///   already (where the kernel's `part` is not certain) they run here, once per successor and
+///   call.
+///
+/// The hook reads through a memo (`memo::Memo`): the end state does not change while it runs, and
+/// the project, the steps and the dependencies are read once, not once per entry.
 pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let sys = host;
+    let memo = memo::Memo::new(host);
+    let sys: &dyn Host = &memo;
     let own = sys.me();
     let entries = changed(params)?;
     let live = entries.iter().filter(|c| !c.deleted);
@@ -1895,7 +1927,7 @@ pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     check_dependency_room(sys, &c.id, &dep, &succ)?;
                 }
                 check_dependency(sys, &pred, &succ, Some(&c.id))?;
-                if successors.insert(succ.clone()) {
+                if c.has("attach") && successors.insert(succ.clone()) {
                     check_step(sys, &succ)?;
                 }
             }
