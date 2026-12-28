@@ -74,13 +74,20 @@ new model of structures, rooms, folders and seats and is built against a develop
 kernel that brings folders (`base:Folder`, kernel feature `folders`); room kinds and seats come
 in a later step. Only new data is covered: there is no upgrade from 0.7.0 yet.
 
-**Do not install 0.8.0 on a tenant that has project data from 0.7.0 or earlier.** 0.8.0 replaces
-the folders of 0.6.0 and 0.7.0 by the kernel's folders and access areas, and it cannot take over
-existing projects yet. Its upgrade hook (`upgradeAccess`) therefore refuses an upgrade from a
-version before 0.8.0 while the tenant has any project (`projects.upgrade_unsupported`, 409); the
-kernel takes the upgrade back and the tenant keeps the earlier version and its data. There is no
-way back from 0.8.0 to an earlier version either: install 0.8.0 only on tenants without project
-data, or wait for the release that converts existing projects.
+**Do not install 0.8.0 on an instance whose tenants have project data from 0.7.0 or earlier.**
+0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's folders and access areas, and it
+cannot take over existing projects yet. Its upgrade hook (`upgradeAccess`) therefore fails for an
+upgrade from a version before 0.8.0 while the tenant has any project
+(`projects.upgrade_unsupported`). The kernel does not take the new package back: the module's sync
+of that tenant stays undone, retried at every start, and until it succeeds the module is held
+there. Its operations and schedules answer `module.upgrade_pending` (409), and so do other
+modules' orders that would run its hooks: in that tenant projects cannot be used, and hanging any
+folder below another is refused as well, since the module's hook on `base:Folder` runs for it. The
+data stays as it was and nobody gains rights. The way out: install the earlier package again (the
+kernel installs a package with another version name again; the upgrade hook of 0.8.0 then no
+longer runs, and the held module is released in its next sync), or restore the backup taken
+before the install. Install 0.8.0 only on instances without project data, or wait for the release
+that converts existing projects.
 
 - Every project gets a project folder (`projects:ProjectFolder`, a `base:Folder`) when it is
   created, a part of the project. It is the module's folder type (`folderTypes`). Below it, folders
@@ -93,7 +100,9 @@ data, or wait for the release that converts existing projects.
   route for sub-folders (`POST /v1/folders/{id}/children`) creates plain folders and cannot be used
   for the folders of a project until the kernel creates the parent's folder type there.
 - The profiles name the module's folder types only: a right on them covers their `base:Folder`
-  part (kernel feature `folders`), so no profile reaches the folders of other modules. The manager
+  part (kernel feature `folders`), so no profile names the folders of other modules. Through
+  `parent` the kernel still lets these rights reach the sub-folders of another module's folder
+  lying in the same room, until it checks the type of the whole. The manager
   and administrators create, write and delete folders; a role with write access files into the
   folders that lie in its areas; only the manager and administrators rename, move or set and
   unset a folder's default area.
@@ -105,8 +114,7 @@ data, or wait for the release that converts existing projects.
 - `fileItem` takes an optional `folder`, into which the item is filed (`base:Folder.items`, as
   the caller, who needs write on the folder), and an optional `area` (manager or administrator
   only). The item is placed in the area's room, else in the default area of the folder, else as
-  before in "General" or the step's room. The answer says in `readable` whether the caller still
-  reads the item where it lies now.
+  before in "General" or the step's room.
 - `cloneProject` copies the project folder with its folders, without their items and default
   areas; areas and the parties named for them stay with the source.
 - Not yet: an upload operation for folders (the kernel carries the declaration but has no upload

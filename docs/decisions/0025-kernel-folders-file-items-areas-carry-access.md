@@ -47,12 +47,18 @@ are not there yet.
 - Filing (structure) and access (rooms) are separate: an item can be filed in several folders and
   lie in an area room or not.
 - The kernel applies a right on a folder type to the `base:Folder` part of its objects, so the
-  profiles name only the module's folder types: they reach no folder of another module in the
-  same rooms. A profile naming `base:Folder` would reach every module's folders there.
+  profiles name only the module's folder types; a profile naming `base:Folder` would reach every
+  module's folders in its rooms. One reach remains: through `parent` the kernel lets a right on a
+  folder type reach the `base:Folder` part of the sub-folders of another module's folder that lies
+  in the same room, until it checks the type of the whole.
 - The kernel's generic sub-folder route creates plain `base:Folder` objects. The module guards
-  `parent` and updates on `base:Folder` and refuses a plain folder below a project's folder, and
+  hanging a folder below another on `base:Folder` (only that: a hook there runs for every module's
+  folders) and refuses a plain folder below a project's folder, and
   the type `projects:Folder` is not detached, so no folder of a project escapes its guard. The
   route becomes usable once the kernel creates the parent's folder type there.
-- The upgrade from 0.7.0 or earlier is refused while a tenant has projects, until the conversion
-  is built; installing on such a tenant keeps the earlier version.
+- The upgrade hook fails for an upgrade from 0.7.0 or earlier while a tenant has projects, until
+  the conversion is built. The kernel keeps the new package and holds the module in that tenant
+  (`module.upgrade_pending`): projects are unusable there, and so is hanging any folder below
+  another, while the data stays and nobody gains rights. The operator installs the earlier package
+  again or restores the backup.
 - Room kinds and seats are the next step: they replace the groups and assignments at area rooms.

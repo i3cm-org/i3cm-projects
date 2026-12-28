@@ -60,7 +60,7 @@ hand. The groups are named `projects:<project or step id>:<role>`, for example
 | Profile | Assigned at | To the group | Grants there and below |
 |---|---|---|---|
 | `member` | project room | `members` (the parties in the role `projects:member`) and the group of every other role with access `read` | read everything in the project room and its step rooms |
-| `contributor` | project room | `contributors` (the parties in the role `projects:contributor`) and the group of every other role with access `write` | read everything in the project room and its step rooms; create and write documents, tasks and deadlines; from 0.8.0 file into the project's folders that lie in its rooms (write on `projects:ProjectFolder` and `projects:Folder`; renaming, moving and the default area stay with the manager) |
+| `contributor` | the project's room "General" and area rooms | `contributors` (the parties in the role `projects:contributor`) and the group of every other role with access `write` | read everything in the project room and its step rooms; create and write documents, tasks and deadlines; from 0.8.0 file into the project's folders that lie in its area rooms (write on `projects:Folder`; renaming, moving and the default area stay with the manager) |
 | `manager` | project room | `manager` (the party in the role `projects:manager`) | read everything; write the project; create, write and delete its parties; create and write steps and dependencies; create, rename, move and delete the project's folders (`projects:Folder`; rename the project folder); delete steps, areas and dependencies (steps and areas through `removeStep` and `removeArea`); freeze the project, which counts only as the check of `closeProject`; create and write documents, tasks and deadlines |
 | `lead` | step room | `lead` of the step (the carrier at `stepLead`) | read everything in the step room; write the step; create and write documents, tasks and deadlines |
 | `planReader` | project room | `participants` (the groups `members`, `manager` and every step's `lead`) | read projects, steps and dependencies, nothing else; so a step's lead reads the whole plan but not the rooms of other steps |
@@ -105,13 +105,20 @@ every area.
 
 ### Folders (from 0.8.0)
 
-**Do not install 0.8.0 on a tenant that has project data from 0.7.0 or earlier.** 0.8.0 replaces
-the folders of 0.6.0 and 0.7.0 by the kernel's folders and access areas, and it cannot take over
-existing projects yet. Its upgrade hook (`upgradeAccess`) therefore refuses an upgrade from a
-version before 0.8.0 while the tenant has any project (`projects.upgrade_unsupported`, 409); the
-kernel takes the upgrade back and the tenant keeps the earlier version and its data. There is no
-way back from 0.8.0 to an earlier version either: install 0.8.0 only on tenants without project
-data, or wait for the release that converts existing projects.
+**Do not install 0.8.0 on an instance whose tenants have project data from 0.7.0 or earlier.**
+0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's folders and access areas, and it
+cannot take over existing projects yet. Its upgrade hook (`upgradeAccess`) therefore fails for an
+upgrade from a version before 0.8.0 while the tenant has any project
+(`projects.upgrade_unsupported`). The kernel does not take the new package back: the module's sync
+of that tenant stays undone, retried at every start, and until it succeeds the module is held
+there. Its operations and schedules answer `module.upgrade_pending` (409), and so do other
+modules' orders that would run its hooks: in that tenant projects cannot be used, and hanging any
+folder below another is refused as well, since the module's hook on `base:Folder` runs for it. The
+data stays as it was and nobody gains rights. The way out: install the earlier package again (the
+kernel installs a package with another version name again; the upgrade hook of 0.8.0 then no
+longer runs, and the held module is released in its next sync), or restore the backup taken
+before the install. Install 0.8.0 only on instances without project data, or wait for the release
+that converts existing projects.
 
 Every project gets a project folder when it is created (`projects:ProjectFolder`, a folder of the
 kernel, `base:Folder`); below it the manager and `admin` create folders (`projects:Folder`) as a
@@ -124,8 +131,9 @@ empty.
 
 The profiles name only the module's folder types (`projects:ProjectFolder`, `projects:Folder`),
 never `base:Folder`: the kernel lets a right on a folder type cover the `base:Folder` part of its
-own folders, so the module's profiles reach no folder of another module, also where such folders
-lie in a project's rooms. Create the folders of a project as `projects:Folder` in the project room,
+own folders. One reach remains: through `parent`, the kernel lets the module's folder rights reach
+the sub-folders of another module's folder that lies in a project's rooms, until it checks the type
+of the whole. Create the folders of a project as `projects:Folder` in the project room,
 linked at `parent` in the same order (`POST /v1/orders`); the kernel's route for sub-folders
 (`POST /v1/folders/{id}/children`) creates plain `base:Folder` objects, which the module refuses
 below a project's folder (`projects.folder_plain`) until the kernel creates the parent's folder

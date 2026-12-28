@@ -40,7 +40,7 @@ writes outside an explicit transaction.
 | `projects:Step`, `projects:Party` or `projects:Dependency` created as a clone (`clonedFrom`; other creates pass) | after | `settleAccess` (moves it from `projects` into the copy's project room; a step's rooms and group `lead`; a party's membership, a party named for an area deleted) | built (0.7.0) |
 | `projects:Project` or `projects:Step` deleted | before | `guardDelete` | built |
 | `projects:ProjectFolder` or `projects:Folder` created (a project folder also by the module when a project is created; a clone moved into the copy's project room) | after | `settleAccess` | built (0.8.0-alpha.1) |
-| any `base:Folder` (the module's folder types included) about to be linked or unlinked at `parent` or updated; `projects:ProjectFolder` about to be linked or unlinked at `project` or deleted; `projects:Folder` about to be linked or unlinked at `defaultArea`, deleted or detached | before | `guardFolder` | built (0.8.0-alpha.1) |
+| any `base:Folder` (the module's folder types included) about to be linked at `parent`; `projects:ProjectFolder` about to be linked or unlinked at `project`, unlinked at `parent`, updated or deleted; `projects:Folder` about to be unlinked at `parent`, updated, linked or unlinked at `defaultArea`, deleted or detached | before | `guardFolder` | built (0.8.0-alpha.1) |
 | `projects:Area` about to be linked or unlinked at `areaProject` or deleted; `projects:AreaAccess` about to be linked at `accessArea` or deleted | before | `guardArea` | built |
 | the module is activated in a tenant | lifecycle | `setupRoles` | built |
 | the module is upgraded | lifecycle | `upgradeAccess` (puts the module's roles into the catalog first, then queues every project that is not closed with `NeedsRepair`) | built |
@@ -461,13 +461,14 @@ The project folder (`projects:ProjectFolder`) and its folders (`projects:Folder`
 project room, named after the project, and links it at `project`, as the module's account. A
 folder created as a clone (`clonedFrom`) lies afterwards only in the copy's project room.
 
-**`guardFolder`** (phase `before`; the module's account passes). Its hooks on `base:Folder` run
-for every folder of the tenant; for a folder that is neither the module's nor hangs below a
-project's folder it passes at once.
+**`guardFolder`** (phase `before`; the module's account passes). Only its hook on linking
+`base:Folder.parent` runs for every folder of the tenant, so that no other folder hangs in a
+project; for a new parent that is none of the module's folders it passes after one read. Every
+other hook is on the module's own folder types, so a held module (`module.upgrade_pending`) stops
+no other module's folders beyond hanging one below another.
 
 - on a folder of another type, a plain `base:Folder` included: a link at `parent` to a folder of a
-  project is refused (`projects.folder_plain`, 409), and so is any change of such a folder that
-  hangs in a project already. The kernel's route for sub-folders creates plain folders, so it
+  project is refused (`projects.folder_plain`, 409). The kernel's route for sub-folders creates plain folders, so it
   cannot be used below a project's folder until the kernel creates the parent's folder type there;
 - on a project folder: a link or unlink at `project`, a link at `parent` and a delete are refused
   (`projects.folder_fixed`, 409); an update (its name) needs the project's manager or `write` on

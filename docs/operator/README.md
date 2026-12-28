@@ -59,13 +59,20 @@ instance started for development.
 
 ## Upgrades
 
-**Do not install 0.8.0 on a tenant that has project data from 0.7.0 or earlier.** 0.8.0 replaces
-the folders of 0.6.0 and 0.7.0 by the kernel's folders and access areas, and it cannot take over
-existing projects yet. Its upgrade hook (`upgradeAccess`) therefore refuses an upgrade from a
-version before 0.8.0 while the tenant has any project (`projects.upgrade_unsupported`, 409); the
-kernel takes the upgrade back and the tenant keeps the earlier version and its data. There is no
-way back from 0.8.0 to an earlier version either: install 0.8.0 only on tenants without project
-data, or wait for the release that converts existing projects.
+**Do not install 0.8.0 on an instance whose tenants have project data from 0.7.0 or earlier.**
+0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's folders and access areas, and it
+cannot take over existing projects yet. Its upgrade hook (`upgradeAccess`) therefore fails for an
+upgrade from a version before 0.8.0 while the tenant has any project
+(`projects.upgrade_unsupported`). The kernel does not take the new package back: the module's sync
+of that tenant stays undone, retried at every start, and until it succeeds the module is held
+there. Its operations and schedules answer `module.upgrade_pending` (409), and so do other
+modules' orders that would run its hooks: in that tenant projects cannot be used, and hanging any
+folder below another is refused as well, since the module's hook on `base:Folder` runs for it. The
+data stays as it was and nobody gains rights. The way out: install the earlier package again (the
+kernel installs a package with another version name again; the upgrade hook of 0.8.0 then no
+longer runs, and the held module is released in its next sync), or restore the backup taken
+before the install. Install 0.8.0 only on instances without project data, or wait for the release
+that converts existing projects.
 
 Upgrading the package follows the kernel's procedure for modules. The upgrade from 0.4.0 to 0.5.0
 comes with the kernel's upgrade to the 0.12 line, which runs per tenant the module's `upgrade` hook
