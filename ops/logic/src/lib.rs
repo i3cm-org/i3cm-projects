@@ -1249,7 +1249,7 @@ fn linked_to(host: &dyn Host, id: &str, end: &str, target: &str) -> Result<bool,
 /// Optional `folder`: the project folder of the target's project or a folder in it
 /// (`projects.folder_foreign` otherwise). The caller needs write on the folder
 /// (`projects.not_permitted`); the item is filed into it (`base:Folder.items`) as the caller, also a
-/// frozen one; `filed` tells whether this call filed it. Optional `area`: an area of the target's
+/// frozen one; `filed` (only with `folder`) tells whether this call filed it. Optional `area`: an area of the target's
 /// project (`projects.area_foreign`), for the project's manager or an administrator of projects
 /// (`projects.not_permitted`). The item is placed in the area's room, else in the `defaultArea` of
 /// the folder, else in "General" or the step room. Returns `{linked, placed, room, filed}` or
@@ -1304,9 +1304,10 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
             ))?;
         }
         let filed = file_into(host, folder.as_deref(), item_id)?;
-        return Ok(
-            json!({ "linked": !already, "placed": false, "reason": "frozen", "filed": filed }),
-        );
+        return Ok(with_filed(
+            json!({ "linked": !already, "placed": false, "reason": "frozen" }),
+            filed,
+        ));
     }
     require(
         host,
@@ -1368,20 +1369,25 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
         } else {
             "subtype"
         };
-        return Ok(
-            json!({ "linked": !already, "placed": false, "reason": reason, "filed": filed }),
-        );
+        return Ok(with_filed(
+            json!({ "linked": !already, "placed": false, "reason": reason }),
+            filed,
+        ));
     };
     if !must_place {
-        return Ok(
-            json!({ "linked": !already, "placed": false, "reason": "already", "filed": filed }),
-        );
+        return Ok(with_filed(
+            json!({ "linked": !already, "placed": false, "reason": "already" }),
+            filed,
+        ));
     }
     sys.order(&with_versions(
         json!([{ "op": "place", "id": item_id, "room": room }]),
         expect,
     ))?;
-    Ok(json!({ "linked": !already, "placed": true, "room": room, "filed": filed }))
+    Ok(with_filed(
+        json!({ "linked": !already, "placed": true, "room": room }),
+        filed,
+    ))
 }
 
 /// The folder `fileItem` files into (`folder`) and the area room it places in (`area`, else the
@@ -1469,18 +1475,26 @@ fn file_targets(
 }
 
 /// Files `item` into `folder` as the caller (write on the folder, read on the item), unless it is
-/// filed there already; whether this call filed it.
-fn file_into(host: &dyn Host, folder: Option<&str>, item: &str) -> Result<bool, String> {
+/// filed there already; whether this call filed it, `None` without a folder.
+fn file_into(host: &dyn Host, folder: Option<&str>, item: &str) -> Result<Option<bool>, String> {
     let Some(folder) = folder else {
-        return Ok(false);
+        return Ok(None);
     };
     if linked_to(host, folder, "items", item)? {
-        return Ok(false);
+        return Ok(Some(false));
     }
     host.order(
         &json!([{ "op": "link", "reference": "base:Folder.items", "from": folder, "to": item }]),
     )?;
-    Ok(true)
+    Ok(Some(true))
+}
+
+/// The answer of `fileItem`, with `filed` when a folder was given.
+fn with_filed(mut answer: Value, filed: Option<bool>) -> Value {
+    if let (Some(filed), Some(o)) = (filed, answer.as_object_mut()) {
+        o.insert("filed".into(), json!(filed));
+    }
+    answer
 }
 
 // ---------- hooks ----------

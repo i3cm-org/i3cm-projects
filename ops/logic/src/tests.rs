@@ -617,8 +617,8 @@ fn a_project_requires_only_its_room_so_that_projects_of_earlier_builds_pass_the_
     // change, the upgrade's NeedsRepair included: the module's rooms beyond the project room are
     // optional, and the repair makes them
     assert_eq!(required_project_ends(), vec!["room"]);
-    // every required end is one 0.5.0 had already, or one of a type 0.5.0 did not know (Folder,
-    // FolderAccess), so that no object of 0.5.0 lacks one
+    // every required end is one 0.5.0 had already, or one of a type 0.5.0 did not know (Area,
+    // AreaAccess, the folders), so that no object of 0.5.0 lacks one
     let all: Vec<String> = [
         "Project",
         "Step",
@@ -629,8 +629,10 @@ fn a_project_requires_only_its_room_so_that_projects_of_earlier_builds_pass_the_
         "NeedsRepair",
         "RoleKind",
         "Party",
+        "ProjectFolder",
         "Folder",
-        "FolderAccess",
+        "Area",
+        "AreaAccess",
     ]
     .iter()
     .flat_map(|c| {
@@ -649,10 +651,10 @@ fn a_project_requires_only_its_room_so_that_projects_of_earlier_builds_pass_the_
             "Dependency.predecessor",
             "Party.partyProject",
             "Party.role",
-            "Folder.folderProject",
-            "Folder.room",
-            "FolderAccess.accessFolder",
-            "FolderAccess.accessRole",
+            "Area.areaProject",
+            "Area.room",
+            "AreaAccess.accessArea",
+            "AreaAccess.accessRole",
         ]
     );
 }
@@ -10888,7 +10890,7 @@ fn a_default_area_places_the_folder_in_the_area_and_file_item_follows_it() {
         obj(DOCUMENT, "room-root", json!({ "title": "Note" })),
     );
     let out = op(&f, "fileItem", json!({ "item": "note", "target": p })).unwrap();
-    assert_eq!(out["filed"], json!(false));
+    assert!(out.get("filed").is_none(), "{out}");
 }
 
 #[test]
