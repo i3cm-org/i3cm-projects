@@ -1,16 +1,24 @@
 # Operating the module
 
-> **Status:** 0.6.1 is released for kernel 0.13.0, after 0.6.0 (folders) and 0.5.0, and has passed
-> runtime checks on a kernel 0.13.0 test tenant. 0.7.0 is in development and needs kernel
-> 0.13.0-beta.3, where a delete keeps links and live references protect their target; it has not
-> run on a kernel yet. They need kernel 0.13.0
-> (0.13.0-alpha.1 or later), which brings transaction hooks. Before any use, check that `checkPlan` appears in the kernel log (runtime check C64). Its access hooks, the removal of steps in sections, the repair of drifted access
+> **Status:** 0.7.0 is released for kernel 0.13.0-beta.3 (features `blockers`, `clone` and
+> `weak-references`), after 0.6.1 (kernel 0.13.0, 0.13.0-alpha.1 or later, which brings transaction
+> hooks), 0.6.0 (folders) and 0.5.0. 0.7.0 adds live references that protect their target, weak
+> records of who changed a project's state, and copies of projects (`cloneProject`). It is
+> unit-tested and has passed runtime checks on a kernel 0.13.0-beta.3 test tenant, fresh and
+> upgraded from 0.5.0.
+> Before any use, check that `checkPlan` appears in the kernel log (runtime check C64). Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
-> steps, keeping their groups and assignments. Projects are archived, never deleted. It is
-> unit-tested; a first run on a kernel showed findings, and the fixes have not run on a kernel yet. For production use
+> steps, keeping their groups and assignments. Projects are archived, never deleted. For production use
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
+>
+> **Known limitation:** on kernel 0.13.0-beta.3, operations that write many objects in one request
+> (creating a project with many parties, copying a project with many steps, the first call of
+> `removeStep` for a step with many dependencies) can exceed the kernel's time limit for module
+> code and answer `module.timeout`; nothing is written then. Create a project with fewer parties
+> and add the rest afterwards, copy smaller projects, and remove dependencies before removing a
+> heavily linked step. This is expected to improve with a later kernel.
 
 The module needs nothing of its own to run: no service, no container, no configuration file, no
 database table outside the kernel's. It is a package that the kernel loads. Running the kernel

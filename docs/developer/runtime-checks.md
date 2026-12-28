@@ -756,7 +756,10 @@ further project P2.
   makes a protecting reference to S3 (a direct clone of S3 by `padmin`, as in C127, holding
   `clonedFrom`); the next call → `projects.referenced`, its order goes back (the dependencies it
   would have deleted still exist). A document linked to S3 through `concerns` instead does not
-  stop it: the removal finishes and the link ends.
+  stop it: the removal finishes and the link ends. Known limitation on kernel 0.13.0-beta.3: the
+  first call for a step with 70 dependencies can exceed the kernel's time limit for module code and
+  answer `module.timeout`; nothing is written. Until a later kernel, remove some dependencies first
+  (fewer than 70) and check the rest of C129 with them.
 - C130. R's party names the group `lead` of S4 at `who` → `removeStep` S4 → the first call answers
   `projects.referenced` naming the party (`field` `who`, `target` the group) and `params.ids`
   `[S4]` only; nothing written. With a caller who does not read the group, the call that deletes

@@ -2,19 +2,29 @@
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
-> **Status:** 0.6.1 is released for kernel 0.13.0, after 0.6.0 (folders) and 0.5.0. They need
-> kernel 0.13.0
-> (0.13.0-alpha.1 or later), which brings transaction hooks. Its access hooks, the removal of steps in sections, the repair of drifted access
+> **Status:** 0.7.0 is released for kernel 0.13.0-beta.3 (features `blockers`, `clone` and
+> `weak-references`), after 0.6.1 (kernel 0.13.0, 0.13.0-alpha.1 or later, which brings transaction
+> hooks), 0.6.0 (folders) and 0.5.0. 0.7.0 adds live references that protect their target, weak
+> records of who changed a project's state, and copies of projects (`cloneProject`). It is
+> unit-tested and has passed runtime checks on a kernel 0.13.0-beta.3 test tenant, fresh and
+> upgraded from 0.5.0.
+> Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
 > project's state is types attached to it, its progress is computed from its steps), names who takes part as parties in roles of a
 > catalog (manager, member, contributor and roles of the tenant), and creates,
 > changes, moves and removes steps, keeping their groups and assignments. Projects are archived,
 > never deleted. 0.6.0 adds folders with access rules of their own and a room "General" for the
-> rest of a project's content. It is
-> unit-tested and has passed runtime checks on a kernel 0.13.0 test tenant, fresh and upgraded from 0.5.0. For production use
+> rest of a project's content. For production use
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
+>
+> **Known limitation:** on kernel 0.13.0-beta.3, operations that write many objects in one request
+> (creating a project with many parties, copying a project with many steps, the first call of
+> `removeStep` for a step with many dependencies) can exceed the kernel's time limit for module
+> code and answer `module.timeout`; nothing is written then. Create a project with fewer parties
+> and add the rest afterwards, copy smaller projects, and remove dependencies before removing a
+> heavily linked step. This is expected to improve with a later kernel.
 
 **i3cm brings agentic work to systems of record.** AI agents are fast, flexible and productive. Business software has to be traceable, true to its data and reliable. i3cm joins the two. Every change is a transaction and creates a new version, nothing is overwritten, and every state can be traced and restored. That makes it safe to let agents work directly on the data a business depends on. The same base scales from one person's knowledge store to replacing an ERP.
 
@@ -50,13 +60,13 @@ or a step and are shared for reading with the project's members and manager, and
 step also with its lead; mails and other frozen items
 can be attached as well.
 
-Version 0.6.1 for a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later), released;
-0.7.0 is in development for kernel 0.13.0-beta.3 (live references protect their target, weak records, cloning);
+Version 0.7.0 for kernel 0.13.0-beta.3 (live references protect their target, weak records, cloning), released;
+the previous release 0.6.1 runs on a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later);
 [docs/](docs/README.md) says per feature what is built. The last release for the kernel 0.11 line, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).
 
-### Changes in 0.7.0 (in development)
+### Changes in 0.7.0
 
 Built against kernel 0.13.0-beta.3; the package needs kernel 0.13.0-beta.3 or later, which lists
 the features `blockers`, `clone` and `weak-references`, and the component imports `i3cm:module`
