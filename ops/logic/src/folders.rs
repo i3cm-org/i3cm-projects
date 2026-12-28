@@ -22,16 +22,9 @@ pub const PROJECT_FOLDER: &str = "projects:ProjectFolder";
 pub const FOLDER: &str = "projects:Folder";
 /// The kernel's folder type, which holds `parent` and `items`.
 pub(crate) const BASE_FOLDER: &str = "base:Folder";
-/// The kernel's type that holds the `name` of rooms and folders.
-pub(crate) const STRUCTURE: &str = "base:Structure";
 
 /// Most levels the module walks up a chain of folders to find its project folder.
 const MAX_LEVELS: usize = 256;
-
-/// The name of a folder (kept in the kernel's `base:Structure`).
-pub(crate) fn folder_name(view: &Value) -> Option<&str> {
-    attr_str(view, STRUCTURE, "name").or_else(|| attr_str(view, BASE_FOLDER, "name"))
-}
 
 /// The live project folder of `project`, if it has one.
 pub(crate) fn project_folder(sys: &dyn Host, project: &str) -> Result<Option<String>, String> {
