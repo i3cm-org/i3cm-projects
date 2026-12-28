@@ -41,6 +41,21 @@ thread_local! {
     static GONE: RefCell<BTreeMap<String, (Obj, Vec<String>)>> = const { RefCell::new(BTreeMap::new()) };
 }
 
+/// Weak references (`@weak`, kernel feature `weak-references`): they keep no target from being
+/// deleted, `blockers` does not list them, and the delete ends their links (as the fake ends every
+/// link to a deleted object). The module's records of who attached a state type, and the
+/// references `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 mark so.
+const WEAK_REFS: [&str; 8] = [
+    "projects:OnHold.heldBy",
+    "projects:Cancelled.cancelledBy",
+    "projects:Archived.archivedBy",
+    "dms:Document.concerns",
+    "tasks:Task.concerns",
+    "tasks:Task.assignees",
+    "tasks:Task.escalateTo",
+    "tasks:Task.editor",
+];
+
 /// References the kernel keeps for itself: the room tree and the records of rights, which never
 /// keep their target from being deleted.
 const KERNEL_REFS: [&str; 4] = [
@@ -203,12 +218,14 @@ fn reference(name: &str) -> (&'static str, &'static str, bool) {
         "projects:Folder.room" => ("room", "roomFolder", false),
         "projects:FolderAccess.accessFolder" => ("accessFolder", "accessEntries", true),
         "projects:FolderAccess.accessRole" => ("accessRole", "folderAccessEntries", false),
+        // a reference of another module that protects its target (not `@weak`)
+        "other:Record.about" => ("about", "aboutRecords", false),
         other => panic!("unknown reference {other}"),
     }
 }
 
 /// Every reference the fake knows, by name.
-const REFERENCES: [&str; 37] = [
+const REFERENCES: [&str; 38] = [
     "tasks:Task.series",
     "tasks:Task.current",
     "tasks:Task.escalateTo",
@@ -246,6 +263,7 @@ const REFERENCES: [&str; 37] = [
     "projects:Folder.room",
     "projects:FolderAccess.accessFolder",
     "projects:FolderAccess.accessRole",
+    "other:Record.about",
 ];
 
 /// The end at the target of the reference whose end at the holder `o` is `end`.
@@ -276,7 +294,7 @@ fn live_holders(
             }) else {
                 continue;
             };
-            if KERNEL_REFS.contains(name) {
+            if KERNEL_REFS.contains(name) || WEAK_REFS.contains(name) {
                 continue;
             }
             let t = name.rsplit_once('.').unwrap().0;
@@ -1290,7 +1308,9 @@ impl Fake {
             }
         }
         let mut s = self.state.borrow_mut();
-        if !MADE.with(|m| m.borrow().contains(id)) {
+        // only within an order: a test's setup deletes outside of one, and leaves nothing behind
+        let in_order = LEVEL.with(|l| *l.borrow() > 0);
+        if in_order && !MADE.with(|m| m.borrow().contains(id)) {
             let rooms = if o.is_room() {
                 vec![o.room.clone()]
             } else {
@@ -1301,7 +1321,9 @@ impl Fake {
         s.objects.remove(id);
         s.cascade += 1;
         // the deleted holder no longer keeps anything; its live holders do, at their data ends
-        DELETED.with(|d| d.borrow_mut().insert(id.to_string()));
+        if in_order {
+            DELETED.with(|d| d.borrow_mut().insert(id.to_string()));
+        }
         PENDING.with(|p| p.borrow_mut().retain(|(h, ..)| h != id));
         let blockers = live_holders(&s.objects, &BTreeSet::from([id.to_string()]));
         PENDING.with(|p| p.borrow_mut().extend(blockers));
@@ -3582,7 +3604,7 @@ fn remove_step_deletes_it_with_dependencies_and_rooms_and_keeps_what_lay_only_th
     let out = dispatch(&f.caller(), "removeStep", &json!({ "id": "s2" })).unwrap();
     assert_eq!(
         out,
-        json!({ "done": true, "cursor": null, "deletedRoom": "room-s2", "moved": 3, "removedDependencies": 2 })
+        json!({ "done": true, "cursor": null, "deletedRoom": "room-s2", "moved": 3, "removedDependencies": 2, "unassignedTasks": 0 })
     );
     assert!(!f.exists("s2") && !f.exists("d12") && !f.exists("d23"));
     assert!(!f.exists("room-s2") && !f.exists("att-s2"));
@@ -3680,15 +3702,15 @@ fn removing_a_folder_with_an_open_task_takes_the_task_off_first() {
 }
 
 #[test]
-fn remove_folder_refuses_while_a_live_item_concerns_the_folder() {
+fn remove_folder_refuses_while_a_protecting_reference_points_at_the_folder() {
     let f = Fake::new();
     let (p, _) = built(&f);
     let costs = folder(&f, &p, "Costs", None);
     f.put(
         "bill",
-        obj(DOCUMENT, "room-dms", json!({ "title": "Bill" })),
+        obj("other:Record", "room-dms", json!({ "title": "Bill" })),
     );
-    f.link("dms:Document.concerns", "bill", &costs);
+    f.link("other:Record.about", "bill", &costs);
     let e = op(&f, "removeFolder", json!({ "id": costs })).unwrap_err();
     assert_eq!(
         (error_id(&e), status(&e)),
@@ -3697,9 +3719,28 @@ fn remove_folder_refuses_while_a_live_item_concerns_the_folder() {
     let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
     assert_eq!(
         params["blockers"],
-        json!([{ "object": "bill", "type": "dms:Document", "field": "concerns", "target": costs }])
+        json!([{ "object": "bill", "type": "other:Record", "field": "about", "target": costs }])
     );
-    assert!(hint(&e).contains("concerns"), "{e}");
+    assert!(hint(&e).contains("blockers"), "{e}");
+}
+
+/// Weak references (an item's `concerns`, a task's assignees, from `tasks` 0.8.0-alpha.8 and `dms`
+/// 0.7.0-alpha.22 on) keep nothing from being removed: the links end with what is deleted, and
+/// the tasks assigned to a group that goes are counted.
+#[test]
+fn remove_folder_ends_weak_links_and_counts_the_tasks_that_lose_their_assignee() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder(&f, &p, "Costs", None);
+    f.put(
+        "bill",
+        obj(DOCUMENT, "room-dms", json!({ "title": "Bill" })),
+    );
+    f.link("dms:Document.concerns", "bill", &costs);
+    let out = op(&f, "removeFolder", json!({ "id": costs })).unwrap();
+    assert!(!f.exists(&costs));
+    assert!(f.refs("bill", "concerns").is_empty(), "the link ended");
+    assert_eq!(out["unassignedTasks"], json!(0));
 }
 
 #[test]
@@ -3708,9 +3749,9 @@ fn the_fake_keeps_links_on_delete_and_refuses_the_order_at_its_end() {
     f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
     f.put(
         "offer",
-        obj(DOCUMENT, "room-dms", json!({ "title": "Offer" })),
+        obj("other:Record", "room-dms", json!({ "title": "Offer" })),
     );
-    f.link("dms:Document.concerns", "offer", "s1");
+    f.link("other:Record.about", "offer", "s1");
     let sys = f.caller();
     let sys = sys.system().unwrap();
     // what still points at it, before and after the delete in the same order
@@ -3721,14 +3762,14 @@ fn the_fake_keeps_links_on_delete_and_refuses_the_order_at_its_end() {
         .unwrap_err();
     assert_eq!(error_id(&e), "object.referenced");
     let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
-    assert_eq!(params["blockers"][0]["field"], json!("concerns"));
+    assert_eq!(params["blockers"][0]["field"], json!("about"));
     // deleting the referencing object in the same order passes
     f.project(&[("s2", "2026-12-01", "2026-12-05", "planned")]);
     f.put(
         "memo",
-        obj(DOCUMENT, "room-dms", json!({ "title": "Memo" })),
+        obj("other:Record", "room-dms", json!({ "title": "Memo" })),
     );
-    f.link("dms:Document.concerns", "memo", "s2");
+    f.link("other:Record.about", "memo", "s2");
     sys.order(&json!([{ "op": "delete", "id": "s2" }, { "op": "delete", "id": "memo" }]))
         .unwrap();
     assert!(!f.exists("s2") && !f.exists("memo"));
@@ -5696,12 +5737,18 @@ fn remove_step_refuses_live_references_first_and_frozen_ones_do_not_count() {
     signed.frozen = true;
     f.put("signed", signed);
     f.link("dms:Document.concerns", "signed", "s1");
-    // a live one does, and the kernel would refuse the order at its end
+    // a live document that concerns it does not either: `concerns` is weak
+    f.put(
+        "memo",
+        obj(DOCUMENT, "room-dms", json!({ "title": "Memo" })),
+    );
+    f.link("dms:Document.concerns", "memo", "s1");
+    // a live reference that protects does, and the kernel would refuse the order at its end
     f.put(
         "offer",
-        obj(DOCUMENT, "room-dms", json!({ "title": "Offer" })),
+        obj("other:Record", "room-dms", json!({ "title": "Offer" })),
     );
-    f.link("dms:Document.concerns", "offer", "s1");
+    f.link("other:Record.about", "offer", "s1");
     let e = dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap_err();
     assert_eq!(
         (error_id(&e), status(&e)),
@@ -5711,16 +5758,17 @@ fn remove_step_refuses_live_references_first_and_frozen_ones_do_not_count() {
     let p = &serde_json::from_str::<Value>(&e).unwrap()["params"];
     assert_eq!(
         p["blockers"],
-        json!([{ "object": "offer", "type": "dms:Document", "field": "concerns", "target": "s1" }])
+        json!([{ "object": "offer", "type": "other:Record", "field": "about", "target": "s1" }])
     );
     assert_eq!(
         (p["total"].clone(), p["more_hidden"].clone()),
         (json!(1), json!(false))
     );
     assert!(f.orders().is_empty(), "nothing written");
-    f.unlink("offer", "concerns", "s1");
+    f.unlink("offer", "about", "s1");
     dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap();
     assert!(!f.exists("s1"));
+    assert!(f.refs("memo", "concerns").is_empty(), "the weak link ended");
 }
 
 #[test]
@@ -5728,8 +5776,11 @@ fn remove_step_says_that_hidden_items_point_at_the_step_without_naming_them() {
     let f = Fake::new();
     f.admin();
     f.project(&[("s1", "2026-12-01", "2026-12-05", "planned")]);
-    f.put("t1", obj(TASK, "room-dms", json!({ "title": "Call" })));
-    f.link("tasks:Task.concerns", "t1", "s1");
+    f.put(
+        "t1",
+        obj("other:Record", "room-dms", json!({ "title": "Call" })),
+    );
+    f.link("other:Record.about", "t1", "s1");
     f.state.borrow_mut().hidden.insert("t1".into());
     let e = dispatch(&f.caller(), "removeStep", &json!({ "id": "s1" })).unwrap_err();
     assert_eq!(error_id(&e), "projects.referenced");
@@ -5740,13 +5791,16 @@ fn remove_step_says_that_hidden_items_point_at_the_step_without_naming_them() {
 }
 
 #[test]
-fn remove_step_refuses_a_task_assigned_to_the_group_lead_before_it_writes() {
+fn remove_step_refuses_a_protecting_reference_to_the_group_lead_before_it_writes() {
     let f = Fake::new();
     let (_, s1) = built(&f);
     let lead = f.find(&s1, LEAD).expect("the step's group lead");
-    // a task assigned to the group: the trial delete names step and group together
-    f.put("t1", obj(TASK, "room-dms", json!({ "title": "Review" })));
-    f.link("tasks:Task.assignees", "t1", &lead);
+    // a protecting reference to the group: the trial delete names step and group together
+    f.put(
+        "t1",
+        obj("other:Record", "room-dms", json!({ "title": "Review" })),
+    );
+    f.link("other:Record.about", "t1", &lead);
     f.forget_writes();
     let before = f.orders().len();
     let e = dispatch(&f.caller(), "removeStep", &json!({ "id": s1 })).unwrap_err();
@@ -5754,7 +5808,7 @@ fn remove_step_refuses_a_task_assigned_to_the_group_lead_before_it_writes() {
     let p = &serde_json::from_str::<Value>(&e).unwrap()["params"];
     assert_eq!(
         p["blockers"],
-        json!([{ "object": "t1", "type": "tasks:Task", "field": "assignees", "target": lead }])
+        json!([{ "object": "t1", "type": "other:Record", "field": "about", "target": lead }])
     );
     assert_eq!(
         p["ids"],
@@ -5764,6 +5818,25 @@ fn remove_step_refuses_a_task_assigned_to_the_group_lead_before_it_writes() {
     assert_eq!(f.orders().len(), before, "nothing written");
 }
 
+/// A task assigned to the group `lead` (a weak reference from `tasks` 0.8.0-alpha.8 on) keeps the
+/// step from nothing: the removal goes on, the assignee link ends with the group, and the last
+/// call counts the tasks that lost it.
+#[test]
+fn remove_step_counts_the_tasks_that_lose_the_group_lead_as_assignee() {
+    let f = Fake::new();
+    let (_, s1) = built(&f);
+    let lead = f.find(&s1, LEAD).expect("the step's group lead");
+    for t in ["t1", "t2"] {
+        f.put(t, obj(TASK, "room-dms", json!({ "title": t })));
+        f.link("tasks:Task.assignees", t, &lead);
+    }
+    let out = dispatch(&f.caller(), "removeStep", &json!({ "id": s1 })).unwrap();
+    assert_eq!(out["done"], json!(true), "{out}");
+    assert_eq!(out["unassignedTasks"], json!(2));
+    assert!(!f.exists(&s1) && !f.exists(&lead));
+    assert!(f.refs("t1", "assignees").is_empty() && f.refs("t2", "assignees").is_empty());
+}
+
 #[test]
 fn the_check_after_the_deletes_asks_about_the_whole_order() {
     // the group lead the caller does not read: the first check leaves it out, the check after the
@@ -5771,8 +5844,11 @@ fn the_check_after_the_deletes_asks_about_the_whole_order() {
     let f = Fake::new();
     let (_, s1) = built(&f);
     let lead = f.find(&s1, LEAD).expect("the step's group lead");
-    f.put("t1", obj(TASK, "room-dms", json!({ "title": "Review" })));
-    f.link("tasks:Task.assignees", "t1", &lead);
+    f.put(
+        "t1",
+        obj("other:Record", "room-dms", json!({ "title": "Review" })),
+    );
+    f.link("other:Record.about", "t1", &lead);
     f.state.borrow_mut().hidden.insert(lead.clone());
     let e = dispatch(&f.caller(), "removeStep", &json!({ "id": s1 })).unwrap_err();
     assert_eq!(error_id(&e), "projects.referenced", "{e}");
@@ -8240,8 +8316,11 @@ fn a_resumed_removal_refuses_changed_references_of_the_step() {
 fn a_remove_step_cursor_of_the_check_of_an_earlier_build_checks_again() {
     let f = Fake::new();
     f.project(&[("s0", "2026-12-01", "2026-12-02", "planned")]);
-    f.put("c1", obj(DOCUMENT, "room-dms", json!({ "title": "c1" })));
-    f.concern("c1", "s0");
+    f.put(
+        "c1",
+        obj("other:Record", "room-dms", json!({ "title": "c1" })),
+    );
+    f.link("other:Record.about", "c1", "s0");
     let c = cursor(&f, "s0", "check:s0:1:40");
     let e = dispatch(
         &f.caller(),
@@ -8251,7 +8330,7 @@ fn a_remove_step_cursor_of_the_check_of_an_earlier_build_checks_again() {
     .unwrap_err();
     assert_eq!(error_id(&e), "projects.referenced");
     assert!(f.orders().is_empty());
-    f.unlink("c1", "concerns", "s0");
+    f.unlink("c1", "about", "s0");
     let out = dispatch(
         &f.caller(),
         "removeStep",
@@ -8439,6 +8518,73 @@ fn hold_attaches_on_hold_and_resume_takes_it_off() {
     assert!(f.refs(&p, "heldBy").is_empty());
     let again = op(&f, "resumeProject", json!({ "project": p })).unwrap();
     assert_eq!(again["changed"], json!(false));
+}
+
+/// The records of who attached a state type are `@weak`: deleting the account they name is not
+/// refused, the link ends, the state type stays, and the operations that take it off work with an
+/// empty `by` end.
+#[test]
+fn an_account_named_as_who_held_cancelled_or_archived_is_deleted_and_the_link_ends() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    // swaps the account at the `by` end for `who` and deletes `who` in an order of its own
+    let delete_who = |end: &str, reference: &str, who: &str| {
+        person(&f, who);
+        f.unlink(&p, end, "me");
+        f.link(reference, &p, who);
+        let sys = f.caller();
+        let sys = sys.system().unwrap();
+        let b = sys.blockers(&[who.to_string()]).unwrap();
+        assert_eq!(b["blockers"], json!([]), "{b}");
+        sys.order(&json!([{ "op": "delete", "id": who }])).unwrap();
+        assert!(!f.exists(who));
+        assert!(f.refs(&p, end).is_empty(), "the link at {end} ended");
+    };
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    delete_who("heldBy", "projects:OnHold.heldBy", "ann2");
+    assert!(f.obj(&p).has(ON_HOLD), "the state type stays");
+    let out = op(&f, "resumeProject", json!({ "project": p })).unwrap();
+    assert_eq!(out["changed"], json!(true));
+    assert!(!f.obj(&p).has(ON_HOLD));
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    delete_who("archivedBy", "projects:Archived.archivedBy", "ann3");
+    assert!(f.obj(&p).has(ARCHIVED));
+    let out = op(&f, "reopenProject", json!({ "project": p })).unwrap();
+    assert_eq!(out["changed"], json!(true));
+    assert!(!f.obj(&p).has(ARCHIVED));
+    op(&f, "cancelProject", json!({ "project": p })).unwrap();
+    delete_who("cancelledBy", "projects:Cancelled.cancelledBy", "ann4");
+    assert!(
+        f.obj(&p).has(CANCELLED),
+        "a cancelled project stays cancelled"
+    );
+}
+
+/// Taking a state type off unlinks every link at its `by` end, none an error: an end the kernel
+/// emptied (a weak link ended with its account) is taken off all the same.
+#[test]
+fn detach_ops_unlink_the_by_end_without_naming_a_target() {
+    assert_eq!(
+        super::state::detach_ops(ON_HOLD, "p"),
+        vec![
+            json!({ "op": "unlink", "id": "p", "end": "heldBy" }),
+            json!({ "op": "detach", "id": "p", "type": ON_HOLD }),
+        ]
+    );
+    assert_eq!(
+        super::state::detach_ops(NEEDS_REPAIR, "p"),
+        vec![json!({ "op": "detach", "id": "p", "type": NEEDS_REPAIR })]
+    );
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    op(&f, "holdProject", json!({ "project": p })).unwrap();
+    f.unlink(&p, "heldBy", "me");
+    let clerk = f.caller();
+    let clerk = clerk.clerk().unwrap();
+    clerk
+        .order(&Value::Array(super::state::detach_ops(ON_HOLD, &p)))
+        .unwrap();
+    assert!(!f.obj(&p).has(ON_HOLD));
 }
 
 #[test]

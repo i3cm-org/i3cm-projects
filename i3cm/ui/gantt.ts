@@ -36,7 +36,7 @@ svg.projects-gantt .arrowhead { fill: var(--colorNeutralStroke1, #8a8a8a); }
 `;
 
 /** Errors after which the draft is thrown away and the chart loaded again. */
-const RELOAD = new Set(["version.changed", "rights.denied", "object.not_found"]);
+const RELOAD = new Set(["version.changed", "rights.denied", "grant.reserved", "object.not_found"]);
 /** Errors after which the draft stays and the next save repeats the order with the same idempotency key. */
 const AGAIN = new Set(["lock.held", "order.retry", "tenant.busy"]);
 

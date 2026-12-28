@@ -2419,7 +2419,9 @@ const FOREIGN_TASK_ENDS: [&str; 3] = ["subtasks", "occurrences", "currentOf"];
 /// escalation targets); while other tasks hold links to it (subtasks, occurrences of a series, a
 /// series whose current occurrence it is), it refuses with `projects.task_linked` and names the
 /// ends: those links are data of other tasks, which the module does not change, and the kernel
-/// would not take the type off while they stand.
+/// would not take the type off while they stand. With `tasks` 0.8.0-alpha.8 or later, whose
+/// `concerns`, assignees, editor and escalation targets are `@weak`, unlinking those is redundant
+/// (the kernel ends them with their target); kept for earlier versions.
 pub(crate) fn task_off(sys: &dyn Host, id: &str) -> Result<Vec<Value>, String> {
     let Some(v) = get_live(sys, id)? else {
         return Ok(vec![]);

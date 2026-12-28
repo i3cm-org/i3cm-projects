@@ -404,7 +404,7 @@ fn check_mark(
 const STAGES: usize = 2;
 
 /// What to do about live references to a step.
-const REFERENCED_HINT: &str = "unlink the step at the items' concerns or delete them first (the blockers name them), or set the step to cancelled instead of removing it";
+const REFERENCED_HINT: &str = "release or delete what points at the step first (the blockers name it), or set the step to cancelled instead of removing it";
 
 /// References the removal releases itself: the dependencies of other steps on this one, deleted
 /// in its last phase.
@@ -741,10 +741,13 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 /// (or the step with it) is closed, before anything is written. Works as the carrier, in sections
 /// within the budget; while `done` is `false`, call again with `cursor`. The phases: (1) the check
 /// (first call; a `check:…` cursor of an earlier build starts it again): refuses with
-/// `projects.referenced` while live references from outside point at the step (documents and tasks
-/// at their `concerns`, clones at `clonedFrom`; the dependencies of other steps on it are deleted
-/// by the removal and pass), as the kernel's `blockers` names them to the caller, before anything
-/// is written; frozen items no longer count; (2) moving (`move:…`): what lies only in the step room
+/// `projects.referenced` while live references from outside that protect their target point at
+/// the step (clones at `clonedFrom`, references of other modules not marked `@weak`; the
+/// dependencies of other steps on it are deleted by the removal and pass), as the kernel's
+/// `blockers` names them to the caller, before anything is written; frozen items and weak
+/// references do not count (from `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 on an item's
+/// `concerns` and a task's assignees are weak: the kernel ends those links with the step or the
+/// group); (2) moving (`move:…`): what lies only in the step room
 /// goes into the project room, what lies only in the step's read room into the module room
 /// `projects/attached` (read by the carrier only), and rooms below them are hung there as well;
 /// (3) deleting (`continue`): the step's dependencies, on both sides, and in the last call the
@@ -757,8 +760,10 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 /// first refuses with `projects.out_of_reach` while a room of the step hangs outside `projects`.
 /// Every state between two calls is a valid step with less in its rooms and fewer dependencies.
 /// Each call that deletes asks `blockers` again right after its deletes and refuses with
-/// `projects.referenced` (its order goes back) while a live reference points at what it deletes:
-/// the step, its dependencies, its group `lead` (a task assigned to it) or its rooms.
+/// `projects.referenced` (its order goes back) while a live reference that protects points at
+/// what it deletes: the step, its dependencies, its group `lead` or its rooms. Tasks assigned to
+/// the group `lead` lose that assignee with it (weak); the last call counts them first, as far as
+/// the module's account reads them, and answers the count as `unassignedTasks`.
 ///
 /// `expectVersions` is checked by the first call only (without `cursor`), and each entry goes
 /// with the order of the first call that writes its object there; calls with `cursor` leave it
@@ -768,7 +773,8 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 /// that deletes the step also expects its `_version` as the call read it (the kernel compares only
 /// where an order writes the object); each call sends one order.
 ///
-/// Returns `{done, cursor, deletedRoom, moved, removedDependencies}`, the counts of this call.
+/// Returns `{done, cursor, deletedRoom, moved, removedDependencies}`, the counts of this call, and
+/// in the last call `unassignedTasks`.
 pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the step"))?;
     let step = get_kind(host, id, STEP, "id")?;
@@ -866,7 +872,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // (1) the check, reading only: what else points at the step stays live and would keep the
     // kernel from deleting it (`object.referenced` at the end of the order), so it is refused
     // before anything moves. The kernel deletes the step and its group `lead` on trial for it (a
-    // task assigned to the group keeps it); the dependencies of other steps on this one are
+    // protecting reference to the group keeps it); the dependencies of other steps on this one are
     // passed over, the removal deletes them. The rooms wait for the check after the deletes. A
     // cursor of a later phase is taken as it comes: each call that deletes asks again right after
     // its deletes
@@ -893,7 +899,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             &ask,
             &[id],
             &RELEASED,
-            "live references point at the step: documents, tasks or other objects that concern it",
+            "live references point at the step: objects whose references protect it",
             REFERENCED_HINT,
         )?;
         spend.units += 1;
@@ -1053,10 +1059,13 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             Fate::Later => {}
         }
     }
+    let mut unassigned = 0;
     if last {
         let mut tail = vec![];
-        // the group first: while it exists, the hook guardDelete refuses deleting the step
+        // the group first: while it exists, the hook guardDelete refuses deleting the step. Tasks
+        // assigned to it lose that assignee with it (a weak reference): counted for the answer
         if let Some(lead) = find_group(&sys, id, LEAD)? {
+            unassigned += all_ends(&sys, &lead, "assignedTasks")?.len();
             for m in lead_memberships(&sys, &lead)? {
                 tail.push(json!({ "op": "delete", "id": m }));
                 gone.insert(m);
@@ -1090,11 +1099,11 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             &[],
             &[id],
             &[],
-            "live references point at what the removal deletes: documents, tasks or other objects that concern the step, or name its group",
+            "live references point at what the removal deletes: objects whose references protect the step, its dependencies, its group or its rooms",
             REFERENCED_HINT,
         )?;
     }
-    Ok(answer(
+    let mut out = answer(
         (!last).then_some(Phase::Delete),
         moved,
         removed,
@@ -1103,5 +1112,9 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         } else {
             None
         },
-    ))
+    );
+    if last {
+        out["unassignedTasks"] = json!(unassigned);
+    }
+    Ok(out)
 }

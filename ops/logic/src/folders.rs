@@ -536,9 +536,11 @@ fn structure(types: &[String]) -> bool {
 /// groups and assignments in its room end, then the folder (with its entries) and its room are
 /// deleted, all in one order (memberships end with their groups, assignments with the room). Not
 /// in an archived project. Refused with `projects.referenced` (the order goes back) while a live
-/// reference from outside points at what it deletes (a document or task concerning the folder, a
-/// task assigned to one of its groups), as `blockers` names it to the caller right after the
-/// deletes. Returns `{folder, project, moved}`.
+/// reference from outside that protects its target points at what it deletes, as `blockers`
+/// names it to the caller right after the deletes; weak references (from `tasks` 0.8.0-alpha.8
+/// and `dms` 0.7.0-alpha.22 on an item's `concerns` and a task's assignees) end with it instead.
+/// Tasks assigned to one of the folder's groups lose that assignee: counted first, as far as the
+/// module's account reads them. Returns `{folder, project, moved, unassignedTasks}`.
 pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id =
         param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the folder"))?;
@@ -634,9 +636,12 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
     }
     // the groups of the folder's parties, their memberships with them; the assignments at the
-    // room end with the room
+    // room end with the room. Tasks assigned to a group lose that assignee with it (a weak
+    // reference): counted for the answer
+    let mut unassigned = 0;
     for (oid, types) in &inside {
         if types.iter().any(|t| t == GROUP) {
+            unassigned += all_ends(sys, oid, "assignedTasks")?.len();
             ops.push(json!({ "op": "delete", "id": oid }));
         }
     }
@@ -648,7 +653,7 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let moved = ops.iter().filter(|o| o["op"] == "move").count();
     sys.order(&with_versions(Value::Array(ops), expect))?;
     // the kernel keeps the links of what is deleted and refuses the order at its end while a live
-    // reference points at it: asked right after the deletes about the whole order (the folder's
+    // reference that protects (not `@weak`) points at it: asked right after the deletes about the whole order (the folder's
     // entries and the memberships that went along included), by the caller's rights, so that the
     // answer says what is in the way
     refuse_referenced(
@@ -656,8 +661,8 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
         &[],
         &[id],
         &[],
-        "live references point at the folder, its parties, groups or room: documents, tasks or other objects that concern them or name a group",
-        "unlink the folder at the items' concerns, or change what names its groups, first (the blockers name them)",
+        "live references point at the folder, its parties, groups or room: objects whose references protect them",
+        "release or delete what points at the folder or its groups first (the blockers name it)",
     )?;
-    Ok(json!({ "folder": id, "project": project, "moved": moved }))
+    Ok(json!({ "folder": id, "project": project, "moved": moved, "unassignedTasks": unassigned }))
 }
