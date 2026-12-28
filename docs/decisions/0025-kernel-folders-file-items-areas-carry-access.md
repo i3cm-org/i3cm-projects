@@ -72,8 +72,10 @@ are not there yet.
   area's roles reach it and its sub-folders there. The manager alone hangs folders in, so this is
   the manager's choice, but it outlives the parent's default area. The module does not end that
   placement at the hang-in (a further hook writing placements was not worth it for this case);
-  `removeArea` ends it instead of counting the folder as content, so the folder never moves to
-  "General", where every contributor would write it, and never blocks removing the area.
+  `removeArea` ends it instead of counting the folder as content, so a folder hung in below a
+  folder of the project never moves to "General", where every contributor would write it, and
+  never blocks removing the area. A folder whose parent lies outside the project still counts as
+  content.
 - A folder hung into a project brings at most 200 sub-folders along: the hook reads each one and
   its ends within the time the kernel gives a hook.
 - The upgrade hook fails for an upgrade from 0.7.0 or earlier while a tenant has projects, until

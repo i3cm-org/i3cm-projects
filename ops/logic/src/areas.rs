@@ -533,7 +533,7 @@ fn whole_elsewhere(view: &Value, room: Option<&str>) -> bool {
 /// the link and stay in the project room. A folder placed there of its own that hangs in the
 /// project below another folder (it lies elsewhere through its whole) is no content either: its
 /// own placement in the area's room ends, it stays where its parent lies. A folder placed there
-/// of its own that is a part of nothing is content.
+/// of its own that is a part of nothing, or whose parent lies outside the project, is content.
 /// The parties named for the area are emptied and deleted, the groups and assignments in its room
 /// end, then the area (with its entries) and its room are deleted, all in one order (memberships
 /// end with their groups, assignments with the room). Not in an archived project. Refused with
@@ -605,10 +605,12 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     // a folder that lies there only through its default area (the rule) or as a part of such a
     // folder is no content: it leaves with the link. A folder that lies there of its own as well
-    // but hangs in the project as a part of another folder (it lies elsewhere through its whole)
-    // is no content either: its own placement there ends in the same order, so that it lies only
-    // where its parent lies and moves nowhere (not to General, where more roles would write it).
-    // A folder placed there of its own that is a part of nothing elsewhere is content
+    // but hangs in this project as a part of another folder (it lies elsewhere through its whole,
+    // and the chain of its parents ends in the project's folder) is no content either: its own
+    // placement there ends in the same order, so that it lies only where its parent lies and such
+    // a folder of the project moves nowhere (not to General, where more roles would write it).
+    // A folder placed there of its own that is a part of nothing elsewhere, or whose parents lie
+    // outside the project, is content
     let mut content: Vec<&String> = vec![];
     let mut released: Vec<&String> = vec![];
     for (oid, types) in &inside {
@@ -625,7 +627,9 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
             {
                 continue;
             }
-            if whole_elsewhere(&v, room.as_deref()) {
+            if whole_elsewhere(&v, room.as_deref())
+                && folders::project_of_folder(sys, oid)?.as_deref() == Some(project.as_str())
+            {
                 released.push(oid);
                 continue;
             }

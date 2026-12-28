@@ -11493,6 +11493,7 @@ fn remove_area_ends_the_own_placement_of_a_folder_hung_in_below_a_folder_there()
                 .order(&json!([{ "op": "delete", "id": "loose" }]))
                 .unwrap();
         }
+        let before = f.orders().len();
         let out = op(
             &f,
             "removeArea",
@@ -11500,6 +11501,15 @@ fn remove_area_ends_the_own_placement_of_a_folder_hung_in_below_a_folder_there()
         )
         .unwrap();
         assert!(!f.exists(&costs) && !f.exists(&r));
+        // the order removes the hung-in folder's own placement in the area room
+        let removes_old = f.orders()[before..].iter().any(|(_, o)| {
+            let list = if o.is_object() { &o["ops"] } else { o };
+            list.as_array()
+                .into_iter()
+                .flatten()
+                .any(|x| x["op"] == "remove" && x["id"] == old.as_str() && x["room"] == r.as_str())
+        });
+        assert!(removes_old, "{:?}", &f.orders()[before..]);
         // the hung-in folder is no content: its own placement ended, it moved nowhere
         assert_eq!(out["moved"], json!(if move_content { 1 } else { 0 }));
         assert!(f.obj(&old).placements().is_empty());
@@ -11514,6 +11524,37 @@ fn remove_area_ends_the_own_placement_of_a_folder_hung_in_below_a_folder_there()
             assert_eq!(f.obj("loose").placements(), vec![general.clone()]);
         }
     }
+}
+
+#[test]
+fn remove_area_counts_a_folder_whose_parent_lies_outside_the_project() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = area(&f, &p, "Costs");
+    let r = f.refs(&costs, "room")[0].clone();
+    // a plain folder of another module, its parent outside the project: it lies elsewhere
+    // through its whole, yet is content of the area
+    f.put("room-dms", room_obj("room-root"));
+    let mut outer = obj("base:Folder", "room-dms", json!({ "name": "Outer" }));
+    folder_shape(&mut outer);
+    f.put("outer", outer);
+    let mut inner = obj("base:Folder", &r, json!({ "name": "Inner" }));
+    folder_shape(&mut inner);
+    f.put("inner", inner);
+    f.link("base:Folder.parent", "inner", "outer");
+    assert!(
+        folders::project_of_folder(&f.caller(), "inner")
+            .unwrap()
+            .is_none()
+    );
+    let e = op(&f, "removeArea", json!({ "id": costs })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.area_not_empty");
+    assert_eq!(
+        serde_json::from_str::<Value>(&e).unwrap()["params"]["content"],
+        json!(1)
+    );
+    assert!(f.exists(&costs) && f.exists(&r));
+    assert!(f.obj("inner").placements().contains(&r));
 }
 
 /// A `projects:Folder` `root` in `room`, in no project, with `subs` `projects:Folder`s below it,

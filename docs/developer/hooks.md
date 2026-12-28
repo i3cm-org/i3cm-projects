@@ -492,10 +492,10 @@ no other module's folders beyond hanging one below another.
   own after the parent's default area is unlinked or after a move within the project, and that
   area's roles reach it and its sub-folders there; the module does not end that placement at the
   hang-in. `removeArea` does: such a folder is no content of the area (see
-  [operations.md](operations.md)). A folder hung
-  in has only `projects:Folder`s below it (`projects.folder_plain`) and at most 200 sub-folders at
-  all levels (`projects.too_many_folders`, 409), also one that got its type after its sub-folders; a link at
-  `defaultArea` names an area of the same project (`projects.area_foreign`), and a link or unlink
+  [operations.md](operations.md)), unless its parent lies outside the project. A folder hung in
+  has only `projects:Folder`s below it (`projects.folder_plain`) and at most 200 sub-folders at
+  all levels (`projects.too_many_folders`, 409), also one that got its type after its
+  sub-folders; a link at `defaultArea` names an area of the same project (`projects.area_foreign`), and a link or unlink
   at `defaultArea` needs the manager or an administrator as well; detaching the type
   `projects:Folder` is refused (`projects.folder_type_fixed`, 409), a delete passes.
 
