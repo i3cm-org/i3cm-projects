@@ -12746,8 +12746,11 @@ fn a_task_at_a_party_or_a_dependency_counts_as_well() {
 // reference target, `ends` with every ID. These tests pin how that grows with the size of the
 // plan, so that a hook does not read the same objects again for every dependency.
 
-/// Reads and touches since `mark` (`Fake::cost`).
-fn cost_since(f: &Fake, mark: (usize, usize)) -> (usize, usize) {
+/// Reads and what they touched (`Fake::cost`).
+type Cost = (usize, usize);
+
+/// Reads and touches since `mark`.
+fn cost_since(f: &Fake, mark: Cost) -> Cost {
     let (r, t) = f.cost();
     (r - mark.0, t - mark.1)
 }
@@ -12786,7 +12789,7 @@ fn fan_in(f: &Fake, n: usize) -> (String, String, Vec<String>) {
 /// (`guardPlan` on both ends), and of the transaction hooks the kernel runs at the end of that
 /// order (`checkPlan` on the dependency and on both steps, `checkParties` on the project, which
 /// gets `part`).
-fn add_dependency_cost(f: &Fake, p: &str, s: &str, i: usize) -> ((usize, usize), (usize, usize)) {
+fn add_dependency_cost(f: &Fake, p: &str, s: &str, i: usize) -> (Cost, Cost) {
     let v = step_before(f, p, 1000 + i);
     let mark = f.cost();
     let d = op(
@@ -12834,7 +12837,7 @@ fn adding_a_dependency_reads_little_more_for_each_dependency_the_successor_has()
     // per dependency the successor has: the operation reads no more objects, and touches the
     // successor's lists only; the transaction hooks read each dependency and predecessor about
     // once (0.7.0: 1 read and 12 touched in the operation, 5 reads and 31 touched in the hooks)
-    let per = |k: fn(&((usize, usize), (usize, usize))) -> usize| (k(&at[&40]) - k(&at[&20])) / 20;
+    let per = |k: fn(&(Cost, Cost)) -> usize| (k(&at[&40]) - k(&at[&20])) / 20;
     assert_eq!(per(|c| c.0.0), 0, "operation reads");
     assert!(per(|c| c.0.1) <= 6, "operation touched {}", per(|c| c.0.1));
     assert!(per(|c| c.1.0) <= 2, "hook reads {}", per(|c| c.1.0));
@@ -12846,7 +12849,7 @@ fn adding_a_dependency_reads_little_more_for_each_dependency_the_successor_has()
 #[test]
 fn cloning_a_step_with_twenty_dependencies_reads_each_object_about_once() {
     let f = Fake::new();
-    let (p, s, preds) = fan_in(&f, 20);
+    let (_, s, preds) = fan_in(&f, 20);
     let (mark, orders) = (f.cost(), f.orders().len());
     let caller = f.caller();
     let sys = caller.system().unwrap();
