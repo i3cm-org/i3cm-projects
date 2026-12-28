@@ -95,10 +95,12 @@ that converts existing projects.
   the project lies and have no room of their own. A folder stays in its project; the manager or
   an administrator of projects moves it within the project, renames it and removes it
   (`removeFolder`, which deletes it with its sub-folders as the caller; filed items stay). The
-  manager creates folders in the project room; the type `projects:Folder` is not taken off a
-  folder. A plain `base:Folder` does not hang in a project (`projects.folder_plain`). The kernel's
-  route for sub-folders (`POST /v1/folders/{id}/children`) creates a `projects:Folder` below a
-  `projects:Folder` by default; below the project folder the caller names
+  manager creates folders where their parent lies (the project room, or an area's room the parent
+  lies in through its default area); the type `projects:Folder` is not taken off a folder. A plain
+  `base:Folder` does not hang below the module's folders (`projects.folder_plain`), and a folder
+  hung into a project brings only `projects:Folder`s along. The kernel's route for sub-folders
+  (`POST /v1/folders/{id}/children`) creates a `projects:Folder` below a `projects:Folder` by
+  default, at any depth, and the module accepts it; below the project folder the caller names
   `"type": "projects:Folder"`.
 - The profiles name the module's folder types only: a right on them covers their `base:Folder`
   part (kernel feature `folders`), so no profile names the folders of other modules. Through

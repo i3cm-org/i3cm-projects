@@ -493,27 +493,29 @@ These need a kernel with transaction hooks.
 - C91. A new P gets a room "General" below its project room; `fileItem` on P places the document
   there. `contributor` (C84) holds `member` at the project room and `contributor` at "General":
   `mem` creates a document in "General" → works, in the project room → refused.
-- C92. `owner` creates a folder "Costs" in P's project room and links `folderProject` in one order →
-  a room "Costs" below `projects/folders`, the folder placed there; `owner` and `mem` read it, the
-  manager group holds `manager` there. `admin` reads the folder but not a document in its room.
-- C93. `owner` adds an entry for `projects:member` with access `none` on "Costs" → `mem` reads the
-  folder (as a part of P) but not the document in its room, and still reads "General". A tenant
-  role without access with an entry `read`, filled with `outsider` → `outsider` reads the document
-  in "Costs", not P (the kernel confirms that a part with a room of its own is readable through
-  that room alone; a block on its type still holds).
-- C94. A party in a read role for "Costs" only, naming `outsider` → `outsider` reads "Costs" and
-  its subfolders, not P and not "General". The same party in `projects:manager` →
-  `projects.folder_manager`.
-- C95. Archive P → nobody writes in "Costs", the folder party included; reopen → they write again.
-- C96. `removeFolder` on "Costs" with a document in it → `projects.folder_not_empty`; with
-  `moveContent: true` → the document lies in "General", the folder, its groups and its room are
+- C92. (From 0.8.0 folders carry no rooms; areas carry the access the folders of 0.5 to 0.7
+  had. Checks C92 to C96 and C98 follow that model; the folders themselves at
+  [Folders at depth](#folders-at-depth-080).) `owner` creates an area "Costs" in P (create in the
+  project room, link `areaProject`, one order) → a room "Costs" below `projects/folders`, the
+  area placed there; `owner` and `mem` read the area, the manager group holds `manager` there.
+- C93. `owner` adds an entry for `projects:member` with access `none` on "Costs" → `mem` does not
+  read a document in "Costs" and still reads "General". A tenant role without access with an
+  entry `read`, filled with `outsider` by a party named for "Costs" → `outsider` reads the
+  document in "Costs", not P.
+- C94. A party in a read role named for "Costs" only, naming `outsider` → `outsider` reads
+  "Costs", not P and not "General". The same party in `projects:manager` →
+  `projects.area_manager`.
+- C95. Archive P → nobody writes in "Costs", the area's party included; reopen → they write again.
+- C96. `removeArea` on "Costs" with a document in it → `projects.area_not_empty`; with
+  `moveContent: true` → the document lies in "General", the area, its groups and its room are
   gone in one order (the kernel ends assignments, groups and memberships with the room; they do
-  not count for `room.not_empty`).
+  not count for `room.not_empty`); a folder that named "Costs" as its default area stays, without
+  the link.
 - C97. Upgrade a tenant with a document lying of its own in a project room → it lies in "General"
   afterwards; `moved` counts it.
-- C98. A project with many folders (100 and more, each with entries and folder parties) in the
-  upgrade and in `repairAccess` → each section stays within the kernel's time limit for hooks;
-  report the duration of the longest section and the number of writes the folder rooms added.
+- C98. A project with many areas (100 and more, each with entries and parties named for it) in
+  `repairAccess` → each section stays within the kernel's time limit for hooks; report the
+  duration of the longest section and the number of writes the area rooms added.
 
 ### Rights from profiles and rooms (0.6.0)
 
@@ -846,6 +848,34 @@ further project P2.
 - C138. A task attached to a folder F2 has an occurrence of a series by `tadmin` (`series`) →
   `removeFolder` F2 → `projects.task_linked` (`ends` `["occurrences"]`); nothing written. The same
   for a dependency of S7 whose task has an occurrence (`removeStep` S7).
+
+### Folders at depth (0.8.0)
+
+Setup: the 0.8.0 package on a kernel with the feature `folders` and the route for sub-folders
+(`POST /v1/folders/{id}/children`), the kernel the CI pins or later. In P: an area "Costs" with a
+party in `projects:contributor` named for it, naming `mem` (so `mem` holds `contributor` in the
+area room and `member` in the project room); a folder F1 below P's project folder, made by `owner`
+with the route and `"type": "projects:Folder"`, with `defaultArea` "Costs"; a folder G1 below the
+project folder without a default area. The kernel lets a right on `projects:Folder` reach the
+`base:Folder` part one level through `parent` only; the module keeps every folder of a project a
+`projects:Folder`, so these checks confirm the rights at every level.
+
+- C147. `owner` (the manager) makes F2 below F1 and F3 below F2 with the route, without `type` →
+  each is a `projects:Folder` and passes `guardFolder`. Record which room the route created each
+  in (from level 2 down the parent lies in no room of its own; the route may take the area room)
+  and that afterwards neither lies in a room of its own (`placements` only `whole` and `rule`).
+  Go on to F5 below F4, and G2 to G4 below G1 the same way.
+- C148. `mem` reads F1 to F5 and G1 to G4 (`member` in the project room, and in "Costs" for the
+  F chain). `mem` files a document it reads into F3, then F5, by plain order (link
+  `base:Folder.items`) → works (`contributor` in the area room covers the folders' `base:Folder`
+  part at level 3 and deeper); into G3 → `rights.denied` (the project room gives `mem` read only).
+  `owner` files into G3 and G4 → works. `outsider` reads none of them.
+- C149. With the route, `"type": "base:Folder"` below F3 → `projects.folder_plain`. A
+  `projects:Folder` X created in the project room and linked nowhere, then a plain folder linked
+  below X → `projects.folder_plain`. A plain folder B with a plain sub-folder C, then
+  `projects:Folder` attached to B, then B linked below G1 → `projects.folder_plain` naming C;
+  without C → works. A `projects:Folder` created in another area's room and linked below F3 →
+  `projects.folder_room`.
 
 ### Repair queue (0.6.0)
 

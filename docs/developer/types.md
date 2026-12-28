@@ -211,11 +211,16 @@ covers the `base:Folder` part of its objects (kernel feature `folders`), and one
 `base:Folder` part of the sub-folders of folders that carry it, never of another module's folders.
 Deeper levels need a right on `base:Folder` or on the folder type there; since every folder of a
 project carries `projects:Folder` itself, the profiles reach the whole tree without one. A folder
-of the project is created as `projects:Folder` in the project room (the kernel's route
-`POST /v1/folders/{id}/children` does so by default below a `projects:Folder`, and with
-`"type": "projects:Folder"` below the project folder); a plain `base:Folder` or another module's
-folder is not hung below it (`projects.folder_plain`), and the type `projects:Folder` is not
-detached (`projects.folder_type_fixed`).
+of the project is created as `projects:Folder`, lying of its own only in rooms its parent lies in
+(`projects.folder_room`): the project room, or an area's room its parent lies in. The kernel's
+route `POST /v1/folders/{id}/children` does so by default below a `projects:Folder`, at any depth
+(below the first level the parent lies in no room of its own, and the route takes one of the
+rooms the parent lies in; the kernel ends the new folder's own placement once it is linked), and
+with `"type": "projects:Folder"` below the project folder. A plain `base:Folder` or another
+module's folder is not hung below the module's folders (`projects.folder_plain`), a folder hung
+into a project has only `projects:Folder`s below it (`projects.folder_plain`; at most 1000 are
+checked, `projects.too_many_folders`), and the type `projects:Folder` is not detached
+(`projects.folder_type_fixed`).
 
 ## Areas
 

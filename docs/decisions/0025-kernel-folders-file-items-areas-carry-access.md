@@ -53,14 +53,19 @@ are not there yet.
   the sub-folders of another module's folder in the same room. Deeper levels need a right on
   `base:Folder` or on the folder type there.
 - The module guards hanging a folder below another on `base:Folder` (only that: a hook there runs
-  for every module's folders) and refuses a plain folder or another module's folder below a
-  project's folder, and the type `projects:Folder` is not detached. So every folder of a project,
+  for every module's folders) and refuses a plain folder or another module's folder below any of
+  the module's folders, and a folder hung into a project with such a folder anywhere below it; the
+  type `projects:Folder` is not detached. So every folder of a project,
   at any depth, carries `projects:Folder` itself: no folder of a project escapes the guard, and the
   profiles' rights on `projects:Folder` reach every level without a right on `base:Folder`. The
   kernel's check of the parent (writable, not frozen, no cycle) does not replace these rules.
 - The kernel's sub-folder route creates the parent's folder type by default, or the type the
-  caller names: below a `projects:Folder` it makes a `projects:Folder`; below the project folder
-  the caller names `projects:Folder`, since the default there would be a second project folder.
+  caller names: below a `projects:Folder` it makes a `projects:Folder`, at any depth; below the
+  project folder the caller names `projects:Folder`, since the default there would be a second
+  project folder. Below the first level a folder lies in its rooms only through its whole, so the
+  route creates the new folder in one of the rooms the parent lies in, an area's room included;
+  the module accepts any room the parent lies in, since the kernel ends the new folder's own
+  placement there once it is linked, and refuses others.
 - The upgrade hook fails for an upgrade from 0.7.0 or earlier while a tenant has projects, until
   the conversion is built. The kernel keeps the new package and holds the module in that tenant
   (`module.upgrade_pending`): projects are unusable there, and so is hanging any folder below

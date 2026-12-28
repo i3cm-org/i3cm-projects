@@ -467,21 +467,28 @@ project; for a new parent that is none of the module's folders it passes after o
 other hook is on the module's own folder types, so a held module (`module.upgrade_pending`) stops
 no other module's folders beyond hanging one below another.
 
-- on a folder of another type, a plain `base:Folder` included: a link at `parent` to a folder of a
-  project is refused (`projects.folder_plain`, 409). The kernel checks only that the parent is
-  writable, not frozen and no cycle arises; this rule keeps every folder of a project a
-  `projects:Folder`, which is what lets the profiles' rights on that type reach every level (the
-  kernel carries a right on a folder type one level down only). The kernel's route for sub-folders
-  creates a `projects:Folder` below a `projects:Folder` by default; below the project folder its
-  default would be a project folder, so the caller names `"type": "projects:Folder"`;
+- on a folder of another type, a plain `base:Folder` included: a link at `parent` to one of the
+  module's folders, in a project or not yet, is refused (`projects.folder_plain`, 409). The
+  kernel checks that the parent is writable, not frozen and no cycle arises, besides its own rules
+  for folders (one whole only, no coincident structure), not this; this rule keeps every folder of a project a `projects:Folder`, which is
+  what lets the profiles' rights on that type reach every level (the kernel carries a right on a
+  folder type one level down only). The kernel's route for sub-folders creates a
+  `projects:Folder` below a `projects:Folder` by default, at any depth, and it passes; below the
+  project folder its default would be a project folder, so the caller names
+  `"type": "projects:Folder"`;
 - on a project folder: a link or unlink at `project`, a link at `parent` and a delete are refused
   (`projects.folder_fixed`, 409); an update (its name) needs the project's manager or `write` on
   projects of an administrator (`projects.not_permitted`);
 - on a folder: a link at `parent` to a folder outside the project folder of its project, and every
   unlink at `parent`, are refused (`projects.folder_moves`, 409); hanging a new folder in, a move
   within the project and an update need the project's manager or an administrator of projects
-  (`projects.not_permitted`), and a new folder lies of its own in the project room only
-  (`projects.folder_room`, 409; a default area places it in an area's room as well); a link at
+  (`projects.not_permitted`); a folder hung in lies of its own only in rooms its new parent lies
+  in, of any origin (`projects.folder_room`, 409): the project room, or an area's room the parent
+  lies in through a default area. Below the first level a folder lies in its rooms only through
+  its whole, so the kernel's route for sub-folders creates the new one in one of the parent's
+  rooms, which may be an area's room, and ends that own placement once it is linked. A folder hung
+  in has only `projects:Folder`s below it (`projects.folder_plain`; the module checks at most 1000,
+  `projects.too_many_folders`, 409), also one that got its type after its sub-folders; a link at
   `defaultArea` names an area of the same project (`projects.area_foreign`), and a link or unlink
   at `defaultArea` needs the manager or an administrator as well; detaching the type
   `projects:Folder` is refused (`projects.folder_type_fixed`, 409), a delete passes.

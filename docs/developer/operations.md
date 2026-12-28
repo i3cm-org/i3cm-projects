@@ -869,8 +869,9 @@ Every error carries a `hint` in English with the next step.
 | `projects.area_room_missing` | 409 | `fileItem`: the area to place the item in has no room yet; an administrator of projects runs `repairAccess` for the project |
 | `projects.folder_foreign` | 409 | `fileItem`: the folder is not the project folder or a folder of the target's project |
 | `projects.folder_moves` | 409 | a folder unlinked from its parent, or hung below a folder outside the project folder of its project |
-| `projects.folder_plain` | 409 | a folder that is not a `projects:Folder` (a plain `base:Folder`, as the kernel's route for sub-folders creates it with `"type": "base:Folder"`, or another module's folder) hung below a folder of a project |
-| `projects.folder_room` | 409 | a new folder hung below a project's folder lies of its own in another room than the project room |
+| `projects.folder_plain` | 409 | a folder that is not a `projects:Folder` hung below one of the module's folders: a plain `base:Folder` (the kernel's route for sub-folders makes one with `"type": "base:Folder"`) or another module's folder; or a folder hung into a project with such a folder below it (`params.id` names that one) |
+| `projects.folder_room` | 409 | a folder hung into a project lies of its own in a room its new parent does not lie in (`params.allowed` lists the rooms it may lie in) |
+| `projects.too_many_folders` | 409 | a folder hung into a project has more than 1000 sub-folders, more than the module checks |
 | `projects.folder_type_fixed` | 409 | the type `projects:Folder` detached from a folder |
 | `projects.upgrade_unsupported` | 409 | the upgrade hook, for an upgrade from a version before 0.8.0 to 0.8.0 or later while the tenant has projects: the conversion of existing projects is not built yet. The kernel keeps the new package and holds the module in that tenant (`module.upgrade_pending`) until the hook succeeds; the data stays, nobody gains rights. Install the earlier package again or restore the backup |
 | `projects.folder_fixed` | 409 | a project folder unlinked from or linked to a project, hung below another folder, or deleted, by anyone but the module's account |
@@ -895,6 +896,7 @@ for gets `projects.not_permitted`, as a person does.
 - A schedule check reads at most 500 dependencies on each side of a step; the cycle check visits
   at most 1000 steps. Beyond that the order is refused.
 - `createProject` names at most 10 members.
+- Hanging a folder into a project checks at most 1000 folders below it.
 - `checkParties` counts at most 100 roles with a minimum.
 - Lists in the parameters of an error name at most 50 entries, with the `total`.
 - Operations and hooks run under the kernel's limits for module code (10 s per order and per
