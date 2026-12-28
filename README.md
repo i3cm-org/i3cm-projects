@@ -67,7 +67,7 @@ step also with its lead; mails and other frozen items
 can be attached as well.
 
 Version 0.7.1 for kernel 0.13.0-beta.3 (cheaper hooks and `removeStep`); the release before, 0.7.0
-(live references protect their target, weak records, cloning), runs on the same kernel; the release before, 0.6.1, runs on a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later);
+(live references protect their target, weak records, cloning), runs on the same kernel; 0.6.1 before it runs on a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later);
 [docs/](docs/README.md) says per feature what is built. The last release for the kernel 0.11 line, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).
