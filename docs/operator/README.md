@@ -30,7 +30,7 @@ itself is described in the kernel's
 
 | Requirement | Value |
 |---|---|
-| Kernel | 0.13.0 (0.13.0-alpha.1 or later) for 0.5.0 to 0.6.1; 0.13.0-beta.3 or later, with the features `blockers`, `clone` and `weak-references`, for 0.7.0; the 0.11 line for 0.4.0 |
+| Kernel | 0.13.0 (0.13.0-alpha.1 or later) for 0.5.0 to 0.6.1; 0.13.0-beta.3 or later, with the features `blockers`, `clone` and `weak-references`, for 0.7.0; additionally the feature `folders` for 0.8.0 (in development); the 0.11 line for 0.4.0 |
 | Required modules | `base`, `tasks`, `dms` (the kernel brings all three) |
 | Languages | German and English texts (`de`, `en`) |
 | Configuration | none |
@@ -58,6 +58,14 @@ locally ([developer/building.md](../developer/building.md#packing)), is installe
 instance started for development.
 
 ## Upgrades
+
+**Do not install 0.8.0 on a tenant that has project data from 0.7.0 or earlier.** 0.8.0 replaces
+the folders of 0.6.0 and 0.7.0 by the kernel's folders and access areas, and it cannot take over
+existing projects yet. Its upgrade hook (`upgradeAccess`) therefore refuses an upgrade from a
+version before 0.8.0 while the tenant has any project (`projects.upgrade_unsupported`, 409); the
+kernel takes the upgrade back and the tenant keeps the earlier version and its data. There is no
+way back from 0.8.0 to an earlier version either: install 0.8.0 only on tenants without project
+data, or wait for the release that converts existing projects.
 
 Upgrading the package follows the kernel's procedure for modules. The upgrade from 0.4.0 to 0.5.0
 comes with the kernel's upgrade to the 0.12 line, which runs per tenant the module's `upgrade` hook

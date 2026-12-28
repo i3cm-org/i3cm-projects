@@ -40,7 +40,7 @@ writes outside an explicit transaction.
 | `projects:Step`, `projects:Party` or `projects:Dependency` created as a clone (`clonedFrom`; other creates pass) | after | `settleAccess` (moves it from `projects` into the copy's project room; a step's rooms and group `lead`; a party's membership, a party named for an area deleted) | built (0.7.0) |
 | `projects:Project` or `projects:Step` deleted | before | `guardDelete` | built |
 | `projects:ProjectFolder` or `projects:Folder` created (a project folder also by the module when a project is created; a clone moved into the copy's project room) | after | `settleAccess` | built (0.8.0-alpha.1) |
-| `projects:ProjectFolder` about to be linked or unlinked at `project`, linked at `parent`, updated or deleted; `projects:Folder` about to be linked or unlinked at `parent`, linked at `defaultArea` or updated | before | `guardFolder` | built (0.8.0-alpha.1) |
+| any `base:Folder` (the module's folder types included) about to be linked or unlinked at `parent` or updated; `projects:ProjectFolder` about to be linked or unlinked at `project` or deleted; `projects:Folder` about to be linked or unlinked at `defaultArea`, deleted or detached | before | `guardFolder` | built (0.8.0-alpha.1) |
 | `projects:Area` about to be linked or unlinked at `areaProject` or deleted; `projects:AreaAccess` about to be linked at `accessArea` or deleted | before | `guardArea` | built |
 | the module is activated in a tenant | lifecycle | `setupRoles` | built |
 | the module is upgraded | lifecycle | `upgradeAccess` (puts the module's roles into the catalog first, then queues every project that is not closed with `NeedsRepair`) | built |
@@ -461,16 +461,25 @@ The project folder (`projects:ProjectFolder`) and its folders (`projects:Folder`
 project room, named after the project, and links it at `project`, as the module's account. A
 folder created as a clone (`clonedFrom`) lies afterwards only in the copy's project room.
 
-**`guardFolder`** (phase `before`; the module's account passes):
+**`guardFolder`** (phase `before`; the module's account passes). Its hooks on `base:Folder` run
+for every folder of the tenant; for a folder that is neither the module's nor hangs below a
+project's folder it passes at once.
 
+- on a folder of another type, a plain `base:Folder` included: a link at `parent` to a folder of a
+  project is refused (`projects.folder_plain`, 409), and so is any change of such a folder that
+  hangs in a project already. The kernel's route for sub-folders creates plain folders, so it
+  cannot be used below a project's folder until the kernel creates the parent's folder type there;
 - on a project folder: a link or unlink at `project`, a link at `parent` and a delete are refused
   (`projects.folder_fixed`, 409); an update (its name) needs the project's manager or `write` on
   projects of an administrator (`projects.not_permitted`);
 - on a folder: a link at `parent` to a folder outside the project folder of its project, and every
-  unlink at `parent`, are refused (`projects.folder_moves`, 409); a move within the project and an
-  update need the project's manager or an administrator of projects; a link at `defaultArea` names
-  an area of the same project (`projects.area_foreign`) and needs the manager or an administrator
-  as well.
+  unlink at `parent`, are refused (`projects.folder_moves`, 409); hanging a new folder in, a move
+  within the project and an update need the project's manager or an administrator of projects
+  (`projects.not_permitted`), and a new folder lies of its own in the project room only
+  (`projects.folder_room`, 409; a default area places it in an area's room as well); a link at
+  `defaultArea` names an area of the same project (`projects.area_foreign`), and a link or unlink
+  at `defaultArea` needs the manager or an administrator as well; detaching the type
+  `projects:Folder` is refused (`projects.folder_type_fixed`, 409), a delete passes.
 
 A folder is deleted directly or with `removeFolder`; its sub-folders go with it as parts, the
 items it files stay. The placement rule `folderInArea` puts a folder with a default area in that

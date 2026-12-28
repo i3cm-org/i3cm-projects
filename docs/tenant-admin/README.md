@@ -60,8 +60,8 @@ hand. The groups are named `projects:<project or step id>:<role>`, for example
 | Profile | Assigned at | To the group | Grants there and below |
 |---|---|---|---|
 | `member` | project room | `members` (the parties in the role `projects:member`) and the group of every other role with access `read` | read everything in the project room and its step rooms |
-| `contributor` | project room | `contributors` (the parties in the role `projects:contributor`) and the group of every other role with access `write` | read everything in the project room and its step rooms; create and write documents, tasks and deadlines |
-| `manager` | project room | `manager` (the party in the role `projects:manager`) | read everything; write the project; create, write and delete its parties; create and write steps and dependencies; delete steps, folders, areas and dependencies (steps and areas through `removeStep` and `removeArea`); freeze the project, which counts only as the check of `closeProject`; create and write documents, tasks and deadlines |
+| `contributor` | project room | `contributors` (the parties in the role `projects:contributor`) and the group of every other role with access `write` | read everything in the project room and its step rooms; create and write documents, tasks and deadlines; from 0.8.0 file into the project's folders that lie in its rooms (write on `projects:ProjectFolder` and `projects:Folder`; renaming, moving and the default area stay with the manager) |
+| `manager` | project room | `manager` (the party in the role `projects:manager`) | read everything; write the project; create, write and delete its parties; create and write steps and dependencies; create, rename, move and delete the project's folders (`projects:Folder`; rename the project folder); delete steps, areas and dependencies (steps and areas through `removeStep` and `removeArea`); freeze the project, which counts only as the check of `closeProject`; create and write documents, tasks and deadlines |
 | `lead` | step room | `lead` of the step (the carrier at `stepLead`) | read everything in the step room; write the step; create and write documents, tasks and deadlines |
 | `planReader` | project room | `participants` (the groups `members`, `manager` and every step's `lead`) | read projects, steps and dependencies, nothing else; so a step's lead reads the whole plan but not the rooms of other steps |
 | `attachedReader` | project's read room; step's read room | `members` and `manager` at the project's read room; the step's `lead` at the step's read room | read documents, renditions, images, tasks and deadlines attached to the project or step |
@@ -105,6 +105,14 @@ every area.
 
 ### Folders (from 0.8.0)
 
+**Do not install 0.8.0 on a tenant that has project data from 0.7.0 or earlier.** 0.8.0 replaces
+the folders of 0.6.0 and 0.7.0 by the kernel's folders and access areas, and it cannot take over
+existing projects yet. Its upgrade hook (`upgradeAccess`) therefore refuses an upgrade from a
+version before 0.8.0 while the tenant has any project (`projects.upgrade_unsupported`, 409); the
+kernel takes the upgrade back and the tenant keeps the earlier version and its data. There is no
+way back from 0.8.0 to an earlier version either: install 0.8.0 only on tenants without project
+data, or wait for the release that converts existing projects.
+
 Every project gets a project folder when it is created (`projects:ProjectFolder`, a folder of the
 kernel, `base:Folder`); below it the manager and `admin` create folders (`projects:Folder`) as a
 free tree, move them within the project, rename and delete them (directly or with `removeFolder`;
@@ -113,6 +121,15 @@ sub-folders go with a folder, filed items stay). Folders file items without owni
 folder can name an area as its default area; it then lies in that area's room as well, and items
 filed into it with `fileItem` are placed there. In a copy of a project the folders come along
 empty.
+
+The profiles name only the module's folder types (`projects:ProjectFolder`, `projects:Folder`),
+never `base:Folder`: the kernel lets a right on a folder type cover the `base:Folder` part of its
+own folders, so the module's profiles reach no folder of another module, also where such folders
+lie in a project's rooms. Create the folders of a project as `projects:Folder` in the project room,
+linked at `parent` in the same order (`POST /v1/orders`); the kernel's route for sub-folders
+(`POST /v1/folders/{id}/children`) creates plain `base:Folder` objects, which the module refuses
+below a project's folder (`projects.folder_plain`) until the kernel creates the parent's folder
+type there.
 
 Writing the project is not enough to change who takes part, because such a link grants rights.
 Members and the manager are named by a member of the project's group `manager` or by a holder of

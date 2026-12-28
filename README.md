@@ -74,12 +74,29 @@ new model of structures, rooms, folders and seats and is built against a develop
 kernel that brings folders (`base:Folder`, kernel feature `folders`); room kinds and seats come
 in a later step. Only new data is covered: there is no upgrade from 0.7.0 yet.
 
+**Do not install 0.8.0 on a tenant that has project data from 0.7.0 or earlier.** 0.8.0 replaces
+the folders of 0.6.0 and 0.7.0 by the kernel's folders and access areas, and it cannot take over
+existing projects yet. Its upgrade hook (`upgradeAccess`) therefore refuses an upgrade from a
+version before 0.8.0 while the tenant has any project (`projects.upgrade_unsupported`, 409); the
+kernel takes the upgrade back and the tenant keeps the earlier version and its data. There is no
+way back from 0.8.0 to an earlier version either: install 0.8.0 only on tenants without project
+data, or wait for the release that converts existing projects.
+
 - Every project gets a project folder (`projects:ProjectFolder`, a `base:Folder`) when it is
   created, a part of the project. It is the module's folder type (`folderTypes`). Below it, folders
   (`projects:Folder`) form a free tree through the kernel's `base:Folder.parent`; they lie where
   the project lies and have no room of their own. A folder stays in its project; the manager or
   an administrator of projects moves it within the project, renames it and removes it
-  (`removeFolder`, which deletes it with its sub-folders as the caller; filed items stay).
+  (`removeFolder`, which deletes it with its sub-folders as the caller; filed items stay). The
+  manager creates folders in the project room; the type `projects:Folder` is not taken off a
+  folder. A plain `base:Folder` does not hang in a project (`projects.folder_plain`): the kernel's
+  route for sub-folders (`POST /v1/folders/{id}/children`) creates plain folders and cannot be used
+  for the folders of a project until the kernel creates the parent's folder type there.
+- The profiles name the module's folder types only: a right on them covers their `base:Folder`
+  part (kernel feature `folders`), so no profile reaches the folders of other modules. The manager
+  and administrators create, write and delete folders; a role with write access files into the
+  folders that lie in its areas; only the manager and administrators rename, move or set and
+  unset a folder's default area.
 - The access areas of 0.6.0 are now `projects:Area` and `projects:AreaAccess` (a party names an
   area at `area`): each area has a room of its own below `projects/folders` with access rules per
   role, plus rights only. Areas do not nest and inherit nothing. `removeArea` removes one (content
@@ -88,7 +105,8 @@ in a later step. Only new data is covered: there is no upgrade from 0.7.0 yet.
 - `fileItem` takes an optional `folder`, into which the item is filed (`base:Folder.items`, as
   the caller, who needs write on the folder), and an optional `area` (manager or administrator
   only). The item is placed in the area's room, else in the default area of the folder, else as
-  before in "General" or the step's room.
+  before in "General" or the step's room. The answer says in `readable` whether the caller still
+  reads the item where it lies now.
 - `cloneProject` copies the project folder with its folders, without their items and default
   areas; areas and the parties named for them stay with the source.
 - Not yet: an upload operation for folders (the kernel carries the declaration but has no upload

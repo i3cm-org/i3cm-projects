@@ -205,7 +205,11 @@ Inherited from `base:Folder`: `name`, `parent`, `items` (`@weak`, `@noClone`, an
 `_folders`) and `compartment`. A folder stays below the project folder of its project
 (`projects.folder_moves`); the manager and administrators of projects create, move within the
 project, rename and delete folders (`removeFolder` or a plain delete: its sub-folders go with it
-as parts, the filed items stay). Who may write a folder files items into it.
+as parts, the filed items stay). Who may write a folder files items into it. The profiles name
+`projects:ProjectFolder` and `projects:Folder`, never `base:Folder`: a right on a folder type
+covers the `base:Folder` part of its objects (kernel feature `folders`), so they reach no folder of
+another module. A folder of the project is created as `projects:Folder` in the project room; a
+plain `base:Folder` is not hung below it (`projects.folder_plain`).
 
 ## Areas
 

@@ -46,8 +46,13 @@ are not there yet.
 
 - Filing (structure) and access (rooms) are separate: an item can be filed in several folders and
   lie in an area room or not.
-- Until the kernel applies a right on a folder type to its `base:Folder` part, the profiles name
-  `base:Folder` beside the module's own types.
-- The kernel's generic sub-folder route creates plain `base:Folder` objects, which the module's
-  guard does not see; the module's folders are created as `projects:Folder`.
+- The kernel applies a right on a folder type to the `base:Folder` part of its objects, so the
+  profiles name only the module's folder types: they reach no folder of another module in the
+  same rooms. A profile naming `base:Folder` would reach every module's folders there.
+- The kernel's generic sub-folder route creates plain `base:Folder` objects. The module guards
+  `parent` and updates on `base:Folder` and refuses a plain folder below a project's folder, and
+  the type `projects:Folder` is not detached, so no folder of a project escapes its guard. The
+  route becomes usable once the kernel creates the parent's folder type there.
+- The upgrade from 0.7.0 or earlier is refused while a tenant has projects, until the conversion
+  is built; installing on such a tenant keeps the earlier version.
 - Room kinds and seats are the next step: they replace the groups and assignments at area rooms.
