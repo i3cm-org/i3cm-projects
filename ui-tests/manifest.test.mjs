@@ -223,7 +223,7 @@ test("areas: settleAccess follows areas and entries, guardArea keeps them in pla
 });
 
 test("folders: the project folder is the module's folder type, made with the project; guardFolder keeps folders in their project", () => {
-  assert.deepEqual(folderTypes, [{ type: "ProjectFolder" }]);
+  assert.deepEqual(folderTypes, [{ type: "ProjectFolder", children: "projects:Folder" }]);
   const after = (t) => hooks.some((h) => h.op === "settleAccess" && h.type === t && h.on === "create" && h.phase === "after");
   for (const t of ["projects:ProjectFolder", "projects:Folder"]) assert.ok(after(t), `settleAccess on creating ${t}`);
   const guarded = (t) => new Set(hooks.filter((h) => h.op === "guardFolder" && h.type === t && h.phase === "before").map((h) => `${h.on} ${h.end ?? ""}`.trim()));
