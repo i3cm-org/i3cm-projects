@@ -482,9 +482,8 @@ no other module's folders beyond hanging one below another.
   for folders (one whole only, no coincident structure), not this; this rule keeps every folder of a project a `projects:Folder`, which is
   what lets the profiles' rights on that type reach every level (the kernel carries a right on a
   folder type one level down only). The kernel's route for sub-folders creates a
-  `projects:Folder` below a `projects:Folder` by default, at any depth, and it passes; below the
-  project folder its default would be a project folder, so the caller names
-  `"type": "projects:Folder"`;
+  `projects:Folder` below the project folder and below a `projects:Folder` by default, at any
+  depth, and it passes;
 - on a project folder: a link or unlink at `project`, a link at `parent` and a delete are refused
   (`projects.folder_fixed`, 409); an update (its name) needs the project's manager or `write` on
   projects of an administrator (`projects.not_permitted`);
@@ -492,16 +491,10 @@ no other module's folders beyond hanging one below another.
   unlink at `parent`, are refused (`projects.folder_moves`, 409); hanging a new folder in, a move
   within the project and an update need the project's manager or an administrator of projects
   (`projects.not_permitted`); a folder hung in lies of its own only in rooms its new parent lies
-  in, of any origin (`projects.folder_room`, 409): the project room, or an area's room the parent
-  lies in through a default area. Below the first level a folder lies in its rooms only through
-  its whole, so the kernel's route for sub-folders creates the new one in one of the parent's
-  rooms, which may be an area's room, and ends that own placement once it is linked. The kernel
-  does so only for a folder created in the order that links it: an existing folder hung in later
-  keeps its own placements, an area's room its parent lies in included. It then lies there of its
-  own after the parent's default area is unlinked or after a move within the project, and that
-  area's roles reach it and its sub-folders there; the module does not end that placement at the
-  hang-in. `removeArea` does: such a folder is no content of the area (see
-  [operations.md](operations.md)), unless its parent lies outside the project. A folder hung in
+  in, of any origin (`projects.folder_room`, 409). The kernel ends those own placements when
+  `parent` is linked, since the folder lies there through its parent then (placements in other
+  rooms stay, which is why they are refused); its route for sub-folders creates the new folder
+  where the parent lies of its own, else through its whole, so in the project room. A folder hung in
   has only `projects:Folder`s below it (`projects.folder_plain`) and at most 200 sub-folders at
   all levels (`projects.too_many_folders`, 409), also one that got its type after its
   sub-folders; a link at `defaultArea` names an area of the same project (`projects.area_foreign`), and a link or unlink

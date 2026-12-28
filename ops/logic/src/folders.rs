@@ -105,8 +105,7 @@ pub(crate) fn settle_cloned_folder(sys: &dyn Host, id: &str) -> Result<(), Strin
 }
 
 /// `linked`: whether the project folder is linked to a project already (an existing one hung
-/// below another folder), or a new one (as the kernel's route for sub-folders makes it below the
-/// project folder by default).
+/// below another folder), or a new one (created as a sub-folder with that type named).
 fn fixed(id: &str, end: &str, linked: bool) -> String {
     error(
         "projects.folder_fixed",
@@ -114,7 +113,7 @@ fn fixed(id: &str, end: &str, linked: bool) -> String {
         json!({ "id": id, "end": end }),
         match (end, linked) {
             ("parent", false) => {
-                "create folders in it as projects:Folder (the route for sub-folders with \"type\": \"projects:Folder\")"
+                "create folders in it as projects:Folder (the route for sub-folders does so by default)"
             }
             ("parent", true) => {
                 "the project folder stays at the top of its project's folders; move a projects:Folder instead"
@@ -157,7 +156,7 @@ fn plain(id: &str, target: &str) -> String {
         "projects.folder_plain",
         "only folders of projects (projects:Folder) hang below the module's folders",
         json!({ "id": id, "parent": target }),
-        "create it as projects:Folder: the route for sub-folders does so by default below a projects:Folder, and with \"type\": \"projects:Folder\" below the project folder",
+        "create it as projects:Folder: the route for sub-folders does so by default below the module's folders",
     )
 }
 
@@ -299,15 +298,14 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 // below it
                 None => {
                     manages(host, sys, &to, id, "create")?;
-                    // the parent's rooms of every origin: below the first level a folder lies in
-                    // its rooms only through its whole, so the kernel's route for sub-folders
-                    // creates the new one in any room the parent lies in (an area's room
-                    // included), and ends that own placement once it is linked
-                    let room = get_live(sys, &to)?.and_then(|p| one_ref(&p, "room"));
-                    let mut allowed = get_live(sys, target)?
+                    // the rooms the parent lies in, of every origin: the kernel ends the new
+                    // folder's own placements there once `parent` is linked (it lies there through
+                    // its parent then); one elsewhere would stay. The kernel's route for
+                    // sub-folders creates it where the parent lies of its own, else through its
+                    // whole (the project room)
+                    let allowed = get_live(sys, target)?
                         .map(|t| rooms_any(&t))
                         .unwrap_or_default();
-                    allowed.extend(room);
                     let own = access::own_rooms(&v);
                     if own.iter().any(|r| !allowed.contains(r)) {
                         return Err(error(

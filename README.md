@@ -104,9 +104,9 @@ that converts existing projects.
   lies in through its default area); the type `projects:Folder` is not taken off a folder. A plain
   `base:Folder` does not hang below the module's folders (`projects.folder_plain`), and a folder
   hung into a project brings only `projects:Folder`s along. The kernel's route for sub-folders
-  (`POST /v1/folders/{id}/children`) creates a `projects:Folder` below a `projects:Folder` by
-  default, at any depth, and the module accepts it; below the project folder the caller names
-  `"type": "projects:Folder"`.
+  (`POST /v1/folders/{id}/children`) creates a `projects:Folder` below the project folder and
+  below every `projects:Folder` by default (the project folder's type names it as `children`), at
+  any depth, and the module accepts it.
 - The profiles name the module's folder types only: a right on them covers their `base:Folder`
   part (kernel feature `folders`), so no profile names the folders of other modules. Through
   `parent` the kernel lets them reach one level down, and only below folders of the module's own

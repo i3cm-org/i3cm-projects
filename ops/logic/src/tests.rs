@@ -1790,13 +1790,10 @@ impl Handle<'_> {
                 }
                 self.fake
                     .link(op["reference"].as_str().unwrap(), &from, &to);
-                // as the kernel: a sub-folder created in this order and linked to its parent lies
-                // where the parent lies, through it; its own placements in those rooms end
-                // (one in another room stays)
-                if op["reference"] == "base:Folder.parent"
-                    && created.values().any(|v| v.as_str() == Some(from.as_str()))
-                    && !self.fake.obj(&from).is_room()
-                {
+                // as the kernel: a folder linked to its parent lies where the parent lies,
+                // through it; its own placements in those rooms end (one in another room stays),
+                // whether it was created in this order or before
+                if op["reference"] == "base:Folder.parent" && !self.fake.obj(&from).is_room() {
                     let mut st = self.fake.state.borrow_mut();
                     let through = st.whole_rooms(&from, WHOLE_DEPTH);
                     let o = st.objects.get_mut(&from).unwrap();
@@ -11224,8 +11221,9 @@ fn a_new_folder_is_hung_in_by_the_manager_and_lies_in_the_project_room() {
 }
 
 /// The type the kernel's route for sub-folders (`POST /v1/folders/{id}/children`) gives a new
-/// sub-folder of `parent` when the caller names none: the most specific of the parent's own folder
-/// types (given, not implied), else `base:Folder`.
+/// sub-folder of `parent` when the caller names none: the type the parent's folder type names in
+/// `children` (the project folder: `projects:Folder`), else the most specific of the parent's own
+/// folder types (given, not implied), else `base:Folder`.
 fn route_default_type(f: &Fake, parent: &str) -> String {
     let own: Vec<String> = f
         .obj(parent)
@@ -11236,6 +11234,9 @@ fn route_default_type(f: &Fake, parent: &str) -> String {
         })
         .map(|(t, _)| t.clone())
         .collect();
+    if own.iter().any(|t| t == PROJECT_FOLDER) {
+        return FOLDER.to_string();
+    }
     own.iter()
         .find(|t| *t != folders::BASE_FOLDER)
         .or(own.first())
@@ -11245,29 +11246,39 @@ fn route_default_type(f: &Fake, parent: &str) -> String {
 
 /// As the kernel's route for sub-folders makes one: a folder of type `ty` (`None`: the route's
 /// default, [`route_default_type`]) lying of its own in a room of the parent, linked at `parent`
-/// in the same order. The room: the parent's first room of its own; a parent with none (below the
-/// first level a folder lies in its rooms only through its whole) leaves it to the route's
-/// fallback, which takes one of the rooms the parent lies in, any origin: `pick` (asserted to be
-/// one of them), else the first. Once linked, the kernel (and the fake) end the new folder's own
-/// placement in the rooms it lies in through the parent.
+/// in the same order. The room: where the parent lies of its own first, then where it lies
+/// through its whole, placements by rules last. Once linked, the kernel (and the fake) end the new
+/// folder's own placement in the rooms it lies in through the parent.
 fn route_sub_folder(
     f: &Fake,
     parent: &str,
     name: &str,
     ty: Option<&str>,
-    pick: Option<&str>,
 ) -> Result<String, String> {
     let room = match f.obj(parent).placements().first() {
         Some(r) => r.clone(),
         None => {
-            let rooms = f.placed(parent);
-            match pick {
-                Some(r) => {
-                    assert!(rooms.iter().any(|x| x == r), "{parent} lies not in {r}");
-                    r.to_string()
+            // the first whole up the chain that lies somewhere of its own
+            let st = f.state.borrow();
+            let wholes = st.wholes();
+            let mut at = parent.to_string();
+            let mut found = None;
+            for _ in 0..WHOLE_DEPTH {
+                let Some(w) = wholes.get(&at).and_then(|w| w.first()).cloned() else {
+                    break;
+                };
+                if let Some(r) = st
+                    .objects
+                    .get(&w)
+                    .and_then(|o| o.placements().first().cloned())
+                {
+                    found = Some(r);
+                    break;
                 }
-                None => rooms[0].clone(),
+                at = w;
             }
+            drop(st);
+            found.unwrap_or_else(|| f.placed(parent)[0].clone())
         }
     };
     let ty = ty
@@ -11284,7 +11295,7 @@ fn route_sub_folder(
 
 /// The route with the type named (`"type"` in its body).
 fn sub_folder(f: &Fake, parent: &str, name: &str, ty: &str) -> Result<String, String> {
-    route_sub_folder(f, parent, name, Some(ty), None)
+    route_sub_folder(f, parent, name, Some(ty))
 }
 
 #[test]
@@ -11293,21 +11304,20 @@ fn the_sub_folder_route_makes_folders_of_the_project_at_every_level() {
     let (p, _) = built(&f);
     let top = f.refs(&p, "projectFolder")[0].clone();
     let room = f.refs(&p, "room")[0].clone();
-    // below the project folder the route's default type is the project folder's own. In the
-    // kernel the manager is refused before any hook (`rights.denied`: no profile creates
-    // projects:ProjectFolder); the fake does not model that right, so this is what an account
-    // with wider rights meets: the hook's refusal, with a hint to name projects:Folder
-    assert_eq!(route_default_type(&f, &top), PROJECT_FOLDER);
-    let e = route_sub_folder(&f, &top, "Second", None, None).unwrap_err();
+    // below the project folder the route's default type is projects:Folder (`children` of the
+    // project folder's type): a folder of the project, in the project room where the project
+    // folder lies through its project; once linked it lies there through its whole only
+    assert_eq!(route_default_type(&f, &top), FOLDER);
+    let costs = route_sub_folder(&f, &top, "Costs", None).unwrap();
+    assert!(f.obj(&costs).has(FOLDER));
+    assert!(f.obj(&costs).placements().is_empty());
+    assert!(f.placed(&costs).contains(&room));
+    // naming the project folder's type is refused, with a hint to name projects:Folder
+    let e = sub_folder(&f, &top, "Second", PROJECT_FOLDER).unwrap_err();
     assert_eq!(error_id(&e), "projects.folder_fixed");
     let hint = serde_json::from_str::<Value>(&e).unwrap()["hint"].clone();
     assert!(hint.as_str().unwrap().contains("projects:Folder"), "{hint}");
-    assert_eq!(f.refs(&top, "children").len(), 0);
-    // named: a folder of the project, in the project room where its parent lies of its own; once
-    // linked it lies there through its whole only
-    let costs = sub_folder(&f, &top, "Costs", FOLDER).unwrap();
-    assert!(f.obj(&costs).placements().is_empty());
-    assert!(f.placed(&costs).contains(&room));
+    assert_eq!(f.refs(&top, "children").len(), 1);
     // a default area places it, and every level below it, in the area room as well
     let costs_area = area(&f, &p, "Costs");
     let area_room = f.refs(&costs_area, "room")[0].clone();
@@ -11317,15 +11327,14 @@ fn the_sub_folder_route_makes_folders_of_the_project_at_every_level() {
     assert!(f.placed(&costs).contains(&area_room));
     // below it the route's default is projects:Folder, level after level, deeper than the four
     // levels rights once reached through wholes. No parent from here down lies in a room of its
-    // own, so the route's fallback picks one of its rooms: the area room or the project room.
-    // Either passes the room check, since the new folder lies there through its parent anyway
+    // own, so the route creates the new folder where the parent lies through its whole: the
+    // project room, where the project lies of its own
     let mut chain = vec![costs.clone()];
     for i in 0..6 {
         let parent = chain.last().unwrap().clone();
         assert!(f.obj(&parent).placements().is_empty(), "{parent}");
         assert_eq!(route_default_type(&f, &parent), FOLDER);
-        let pick = if i % 2 == 0 { &area_room } else { &room };
-        let x = route_sub_folder(&f, &parent, &format!("L{i}"), None, Some(pick)).unwrap();
+        let x = route_sub_folder(&f, &parent, &format!("L{i}"), None).unwrap();
         chain.push(x);
     }
     let deepest = chain.last().unwrap().clone();
@@ -11344,8 +11353,18 @@ fn the_sub_folder_route_makes_folders_of_the_project_at_every_level() {
         assert!(f.placed(x).contains(&room), "{x}");
         assert!(f.placed(x).contains(&area_room), "{x}");
     }
-    // a further sub-folder of the folder that names the area, made in the area room: the same
-    let late = route_sub_folder(&f, &costs, "Late", None, Some(&area_room)).unwrap();
+    // a further sub-folder of the folder that names the area, made in the area room by a plain
+    // order: it lies there through its parent, so its own placement ends as well
+    let late = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "late", "room": area_room, "types": { FOLDER: { "name": "Late" } } },
+            { "op": "link", "reference": "base:Folder.parent", "from": "late", "to": costs },
+        ]))
+        .unwrap()["late"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert!(f.obj(&late).placements().is_empty());
     assert!(f.placed(&late).contains(&room) && f.placed(&late).contains(&area_room));
     // a room the parent does not lie in stays refused: another area's room
@@ -11368,7 +11387,7 @@ fn the_sub_folder_route_makes_folders_of_the_project_at_every_level() {
     // `create` on projects:Folder is refused before the hook (`rights.denied`); the hook's answer
     // is for one who may create folders there but does not manage the project
     f.state.borrow_mut().caller_as = Some("ann".into());
-    let e = route_sub_folder(&f, &deepest, "Mine", None, Some(&room)).unwrap_err();
+    let e = route_sub_folder(&f, &deepest, "Mine", None).unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
 }
 
@@ -11522,7 +11541,7 @@ fn remove_area_releases_the_folders_that_name_it() {
 }
 
 #[test]
-fn remove_area_ends_the_own_placement_of_a_folder_hung_in_below_a_folder_there() {
+fn a_folder_hung_in_below_a_folder_in_an_area_room_keeps_no_own_placement_there() {
     for move_content in [false, true] {
         let f = Fake::new();
         let (p, _) = built(&f);
@@ -11535,8 +11554,8 @@ fn remove_area_ends_the_own_placement_of_a_folder_hung_in_below_a_folder_there()
             .order(&json!([{ "op": "link", "reference": "projects:Folder.defaultArea", "from": offers, "to": costs }]))
             .unwrap();
         // an existing folder, made in the area room in an order of its own and hung in below the
-        // folder that names the area later: the kernel ends own placements only of a folder
-        // created in the order that links it, so this one keeps its own placement there
+        // folder that names the area later: the kernel ends its own placement there as well,
+        // since it lies there through its parent now
         let out = f
             .caller()
             .order(&json!([
@@ -11547,8 +11566,8 @@ fn remove_area_ends_the_own_placement_of_a_folder_hung_in_below_a_folder_there()
         f.caller()
             .order(&json!([{ "op": "link", "reference": "base:Folder.parent", "from": old, "to": offers }]))
             .unwrap();
-        assert_eq!(f.obj(&old).placements(), vec![r.clone()]);
-        let deep = route_sub_folder(&f, &old, "Deep", None, None).unwrap();
+        assert!(f.obj(&old).placements().is_empty());
+        let deep = route_sub_folder(&f, &old, "Deep", None).unwrap();
         // a folder of its own in the area room, a part of nothing, stays content
         let mut loose = obj("base:Folder", &r, json!({ "name": "Loose" }));
         folder_shape(&mut loose);
@@ -11565,7 +11584,6 @@ fn remove_area_ends_the_own_placement_of_a_folder_hung_in_below_a_folder_there()
                 .order(&json!([{ "op": "delete", "id": "loose" }]))
                 .unwrap();
         }
-        let before = f.orders().len();
         let out = op(
             &f,
             "removeArea",
@@ -11573,18 +11591,7 @@ fn remove_area_ends_the_own_placement_of_a_folder_hung_in_below_a_folder_there()
         )
         .unwrap();
         assert!(!f.exists(&costs) && !f.exists(&r));
-        // the order removes the hung-in folder's own placement in the area room
-        let removes_old = f.orders()[before..].iter().any(|(_, o)| {
-            let list = if o.is_object() { &o["ops"] } else { o };
-            list.as_array()
-                .into_iter()
-                .flatten()
-                .any(|x| x["op"] == "remove" && x["id"] == old.as_str() && x["room"] == r.as_str())
-        });
-        assert!(removes_old, "{:?}", &f.orders()[before..]);
-        // the hung-in folder is no content: its own placement ended, it moved nowhere
         assert_eq!(out["moved"], json!(if move_content { 1 } else { 0 }));
-        assert!(f.obj(&old).placements().is_empty());
         for x in [&offers, &old, &deep] {
             assert!(f.exists(x), "{x}");
             let placed = f.placed(x);

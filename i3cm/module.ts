@@ -188,10 +188,12 @@ export const placements = [
 
 /**
  * The folder type of the module: the project folder, a subtype of the kernel's `base:Folder`. It
- * has no compartments and takes any type. Uploading into it (`upload`) comes with a kernel that
- * calls an upload operation of the module.
+ * has no compartments and takes any type. Its sub-folders are folders of projects (`children`):
+ * the kernel's route for sub-folders creates a `projects:Folder` below it, and below every
+ * `projects:Folder` (a folder's own type), without a type named. Uploading into it (`upload`)
+ * comes with a kernel that calls an upload operation of the module.
  */
-export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder" } ];
+export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children: "projects:Folder" } ];
 
 /**
  * Code in ops/. Rights come from the profiles and rooms: whoever holds the right writes directly,

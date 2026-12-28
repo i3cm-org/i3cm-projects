@@ -213,10 +213,11 @@ Deeper levels need a right on `base:Folder` or on the folder type there; since e
 project carries `projects:Folder` itself, the profiles reach the whole tree without one. A folder
 of the project is created as `projects:Folder`, lying of its own only in rooms its parent lies in
 (`projects.folder_room`): the project room, or an area's room its parent lies in. The kernel's
-route `POST /v1/folders/{id}/children` does so by default below a `projects:Folder`, at any depth
-(below the first level the parent lies in no room of its own, and the route takes one of the
-rooms the parent lies in; the kernel ends the new folder's own placement once it is linked), and
-with `"type": "projects:Folder"` below the project folder. A plain `base:Folder` or another
+route `POST /v1/folders/{id}/children` does so by default below the project folder (its folder
+type names `children: "projects:Folder"`) and below every `projects:Folder`, at any depth: the
+route creates the new folder where its parent lies of its own, else where the parent lies through
+its whole (the project room), and the kernel ends that own placement once `parent` is linked,
+since the folder lies there through its parent then. A plain `base:Folder` or another
 module's folder is not hung below the module's folders (`projects.folder_plain`), a folder hung
 into a project has only `projects:Folder`s below it (`projects.folder_plain`) and at most 200
 sub-folders at all levels (`projects.too_many_folders`), and the type `projects:Folder` is not

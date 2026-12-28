@@ -141,11 +141,10 @@ of another module's folder that lies in a project's rooms. Every folder of a pro
 carries `projects:Folder` itself (a plain folder is refused below any of the module's folders, a
 folder hung into a project brings only `projects:Folder`s along, and the type is not taken off),
 so the profiles reach the whole tree. Create a folder of a project with the kernel's route for
-sub-folders (`POST /v1/folders/{id}/children`): below a `projects:Folder` it makes a
-`projects:Folder` by default, at any depth, and the module accepts it in whichever room of the
-parent the route creates it (the project room, or an area's room the parent lies in); below the
-project folder name the type (`{"name": "…", "type": "projects:Folder"}`), since the default
-there would be a second project folder, which none of the module's profiles creates. A plain order
+sub-folders (`POST /v1/folders/{id}/children`): below the project folder and below a
+`projects:Folder` it makes a `projects:Folder` by default, at any depth (the project folder's type
+names it as `children`), where the parent lies of its own or through its project, so in the
+project room; hanging it in ends that own placement. A plain order
 works as well: create the `projects:Folder` in the project room and link it at `parent` in the
 same order (`POST /v1/orders`). A plain `base:Folder` or another module's folder is refused below
 the module's folders (`projects.folder_plain`).
