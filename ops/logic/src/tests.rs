@@ -11109,22 +11109,23 @@ fn a_new_folder_is_hung_in_by_the_manager_and_lies_in_the_project_room() {
     let (p, _) = built(&f);
     let top = f.refs(&p, "projectFolder")[0].clone();
     let general = f.refs(&p, "generalRoom")[0].clone();
-    let new_folder = |room: &str| {
+    // a local name of its own per order: the fake keeps them across the orders of one test
+    let new_folder = |room: &str, x: &str| {
         json!([
-            { "op": "create", "ref": "x", "room": room, "types": { FOLDER: { "name": "New" } } },
-            { "op": "link", "reference": "base:Folder.parent", "from": "x", "to": top },
+            { "op": "create", "ref": x, "room": room, "types": { FOLDER: { "name": "New" } } },
+            { "op": "link", "reference": "base:Folder.parent", "from": x, "to": top },
         ])
     };
     // created elsewhere than in the project room
-    let e = f.caller().order(&new_folder(&general)).unwrap_err();
+    let e = f.caller().order(&new_folder(&general, "x1")).unwrap_err();
     assert_eq!(error_id(&e), "projects.folder_room");
     // by someone who does not manage the project
     let room = f.refs(&p, "room")[0].clone();
     f.state.borrow_mut().caller_as = Some("ann".into());
-    let e = f.caller().order(&new_folder(&room)).unwrap_err();
+    let e = f.caller().order(&new_folder(&room, "x2")).unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
     f.state.borrow_mut().caller_as = None;
-    f.caller().order(&new_folder(&room)).unwrap();
+    f.caller().order(&new_folder(&room, "x3")).unwrap();
     assert_eq!(f.refs(&top, "children").len(), 1);
 }
 
