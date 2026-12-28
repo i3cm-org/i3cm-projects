@@ -4892,6 +4892,9 @@ fn the_schedule_of_a_new_dependency_is_checked_at_its_steps() {
     dep["changed"][0]["attached"] = json!([DEPENDENCY]);
     let e = check(&f, &dep).unwrap_err();
     assert_eq!(rule(&e), "dependency");
+    // another type attached to a dependency: its successor's call checks the schedule, not this one
+    dep["changed"][0]["attached"] = json!(["other:Facet"]);
+    check(&f, &dep).unwrap();
 }
 
 #[test]
@@ -12836,14 +12839,21 @@ fn adding_a_dependency_reads_little_more_for_each_dependency_the_successor_has()
     eprintln!("guardPlan at a successor with 81 dependencies: {guard_cost:?}");
     // per dependency the successor has: the operation reads no more objects, and touches the
     // successor's lists only; the transaction hooks read each dependency and predecessor about
-    // once (0.7.0: 1 read and 12 touched in the operation, 5 reads and 31 touched in the hooks)
+    // once (0.7.0: 1 read and 12 touched in the operation, 5 reads and 31 touched in the hooks;
+    // 0.7.1: 0 and 5, 2 and 13; at 40 dependencies the hooks 110 reads and 598 touched, the guard
+    // 3 reads and 51 touched). The bounds leave about a fifth above the values measured.
     let per = |k: fn(&(Cost, Cost)) -> usize| (k(&at[&40]) - k(&at[&20])) / 20;
     assert_eq!(per(|c| c.0.0), 0, "operation reads");
     assert!(per(|c| c.0.1) <= 6, "operation touched {}", per(|c| c.0.1));
     assert!(per(|c| c.1.0) <= 2, "hook reads {}", per(|c| c.1.0));
     assert!(per(|c| c.1.1) <= 15, "hooks touched {}", per(|c| c.1.1));
+    let hooks_at_40 = at[&40].1;
+    assert!(
+        hooks_at_40.0 <= 135 && hooks_at_40.1 <= 720,
+        "hooks at 40 dependencies {hooks_at_40:?}"
+    );
     // the guard reads one end of the successor, not its view with every dependency
-    assert!(guard_cost.0 <= 4 && guard_cost.1 < 81, "{guard_cost:?}");
+    assert!(guard_cost.0 <= 4 && guard_cost.1 <= 65, "{guard_cost:?}");
 }
 
 #[test]
@@ -12875,18 +12885,18 @@ fn cloning_a_step_with_twenty_dependencies_reads_each_object_about_once() {
         "clone of a step with 20 dependencies: settleAccess {settle:?} in {settle_orders} orders, checkPlan on the dependencies {on_dependencies:?}, on the steps {on_steps:?} (reads, touched)"
     );
     // 0.7.0: settleAccess touched 1122 in 50 orders (two per dependency), checkPlan 2947 on the
-    // dependencies (each read once per dependency) and 2406 on the steps
+    // dependencies (each read once per dependency) and 2406 on the steps. 0.7.1: settleAccess 73
+    // reads and 214 touched in 29 orders, checkPlan 64 and 166 on the dependencies, 147 and 546 on
+    // the steps. The bounds leave about a fifth above these.
     assert!(settle_orders <= 30, "{settle_orders} orders");
-    assert!(settle.1 <= 400, "settleAccess touched {}", settle.1);
+    assert!(settle.0 <= 90 && settle.1 <= 260, "settleAccess {settle:?}");
     assert!(
-        on_dependencies.1 <= 300,
-        "checkPlan on dependencies touched {}",
-        on_dependencies.1
+        on_dependencies.0 <= 80 && on_dependencies.1 <= 200,
+        "checkPlan on dependencies {on_dependencies:?}"
     );
     assert!(
-        on_steps.1 <= 800,
-        "checkPlan on steps touched {}",
-        on_steps.1
+        on_steps.0 <= 180 && on_steps.1 <= 660,
+        "checkPlan on steps {on_steps:?}"
     );
 }
 

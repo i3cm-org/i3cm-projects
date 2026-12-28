@@ -1687,9 +1687,11 @@ fn caller_writes(
     Err(error("projects.not_permitted", description, params, hint))
 }
 
-/// The project a step belongs to, read as the carrier; `None` if the step or its link is gone.
-/// Only `removeStep` deletes a step, and it links no dependency in that order, so a step this
-/// guard meets is live.
+/// The project a step belongs to, read as the carrier through the end `stepProject`; `None` if
+/// the step has no project. Unlike a read of the step's view, the end answers the project for a
+/// step deleted in the order as well, so the guard is stricter there than with the view: the
+/// caller still needs write on that project (`caller_writes` checks it; a project that is gone
+/// passes). Only `removeStep` deletes a step, and it links no dependency in that order.
 fn project_of(sys: &dyn Host, step: &str) -> Result<Option<String>, String> {
     one_end(sys, step, "stepProject")
 }
@@ -1927,7 +1929,11 @@ pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     check_dependency_room(sys, &c.id, &dep, &succ)?;
                 }
                 check_dependency(sys, &pred, &succ, Some(&c.id))?;
-                if c.has("attach") && successors.insert(succ.clone()) {
+                // the dependency type attached to an object that existed already
+                if c.has("attach")
+                    && c.attached.iter().any(|a| a == DEPENDENCY)
+                    && successors.insert(succ.clone())
+                {
                     check_step(sys, &succ)?;
                 }
             }
