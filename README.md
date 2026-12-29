@@ -74,7 +74,7 @@ German and English (`de`, `en`).
 
 ### Changes in 0.8.0 (in development)
 
-Version 0.8.0-alpha.2 on a development branch, not released. It follows the kernel's
+Version 0.8.0-alpha.3 on a development branch, not released. It follows the kernel's
 new model of structures, rooms, folders and seats and is built against a development commit of the
 kernel that brings folders (`base:Folder`, kernel feature `folders`), room kinds and seats
 (`room-kinds`, `seats`). Only new data is covered: there is no upgrade from 0.7.0 or
@@ -141,6 +141,17 @@ that converts existing projects.
 - `repairAccess` and the queue seat as the parties say and report `withoutSeats` (a project
   room without its kind); the counts of duplicate and decoy groups are gone, and so is the
   conversion of the ends `projectManager` and `projectMembers` of earlier builds.
+- 0.8.0-alpha.3: taking someone out of a role with access (unlinking `who`, or the role of a
+  filled party) needs the right to appoint, checked on the seats before the change, so a holder of
+  the manager profile without the seat no longer empties the seat `manager` and takes the project
+  over in the same order. `setStepLead`, `addDependency`, `moveStep` and `removeStep` answer
+  `projects.not_permitted` to a caller who reads the step but not its project. A writer in an area
+  sits among its readers as well, so an entry from read to write seats each person once.
+  Reopening deletes the group `archived` in one operation; archiving refuses with
+  `projects.too_large` a project whose block would not fit into one order. Hooks read a project,
+  role or account through a query without its references where they need no reference, which
+  makes `createProject`, `cloneProject` and the hooks on parties cheaper for people and roles
+  with many references.
 - Not yet: an upload operation for folders (the kernel carries the declaration but has no upload
   route yet); a conversion of projects of earlier builds to seats.
 

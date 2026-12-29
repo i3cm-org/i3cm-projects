@@ -66,7 +66,7 @@ an assignment.
 
 | Profile | Seat | Holders | Grants there and below |
 |---|---|---|---|
-| `member` | project room `members`; area room `readers` | every filled party of a role with access, other than the manager's; in an area, the parties whose role reads there | read everything in the project room and its step rooms |
+| `member` | project room `members`; area room `readers` | every filled party of a role with access, other than the manager's; in an area, the parties whose role reads or writes there | read everything in the project room and its step rooms |
 | `contributor` | "General" `writers`; area room `writers` | the parties of a role with access `write` (`projects:contributor` and the tenant's own such roles) | read everything in the project room and its step rooms; create and write documents, tasks and deadlines; from 0.8.0 file into the project's folders that lie in its area rooms (write on `projects:Folder`; renaming, moving and the default area stay with the manager) |
 | `manager` | project room `manager`; area room `manager` | the party in the role `projects:manager` | read everything; write the project; create, write and delete its parties; create and write steps and dependencies; create, rename, move and delete the project's folders (`projects:Folder`; rename the project folder); delete steps, areas and dependencies (steps and areas through `removeStep` and `removeArea`); freeze the project, which counts only as the check of `closeProject`; create and write documents, tasks and deadlines |
 | `lead` | step room `lead` | the step's lead (set with `setStepLead`) | read everything in the step room; write the step; create and write documents, tasks and deadlines |
@@ -286,7 +286,11 @@ Archiving looks through at most 5000 objects of any kind in the project's rooms 
 "General", read room, area rooms, step rooms and their read rooms), and the project room and the
 read room may have at most 500 child rooms. Beyond either, `archiveProject` is refused with
 `projects.too_large` rather than leave anyone out of the block: move content out of the project's
-rooms, or split the project, then archive again. Archiving, a change of a project's areas and
+rooms, or split the project, then archive again. The same answer comes for a project with so many
+people taking part and rooms that setting the block would take longer than one call may run (about
+80 people and 40 rooms fit; 60 people and 50 steps led by others do not): remove the steps or
+parties it no longer needs, or split it. Reopening always works for a project that could be
+archived: it ends the block in one step. Archiving, a change of a project's areas and
 `repairAccess` write the seats of all the project's rooms at once; the time they take grows with
 the number of steps, areas and people taking part.
 

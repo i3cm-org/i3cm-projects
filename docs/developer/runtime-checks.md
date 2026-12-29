@@ -193,10 +193,15 @@ Each case is: action → expected. "Plain order" means not through an operation.
 - C16. `owner` hands `projectManager` to `second` (unlink `owner` and link `second` in one order)
   → `second` writes P, `owner` does not and cannot take it back.
 - C17. `tadmin` assigns the profile `manager` to `outsider` at P's project room, without
-  a seat `manager` (up to 0.8.0-alpha.1: without membership in the group `manager`). `outsider` in plain orders links himself at
-  `projectMembers`, takes `projectManager` (unlink and link in one order), unlinks `mem`, takes
-  `stepLead` of S1 → each time `projects.not_permitted` with `params.art: "appoint"`; no
-  membership starts or ends. `mem` may set a step's lead only where they write the step. `padmin`
+  a seat `manager` (up to 0.8.0-alpha.1: without membership in the group `manager`). From
+  0.8.0-alpha.2 `projectManager` and `projectMembers` are derived from the seats (a link there
+  answers `attribute.derived`); the way in is the parties. `outsider` in plain orders: creates a
+  party of the member role naming himself; links himself at `who` of the manager party; unlinks
+  `who` `owner` of the manager party and links himself in the same order; unlinks `who` of
+  `mem`'s party alone; unlinks the role of `mem`'s party and links the contributor role; sets the
+  lead of S1 with `setStepLead` → each time `projects.not_permitted` with `params.art: "appoint"`
+  (from 0.8.0-alpha.3 also for the unlinks, which 0.8.0-alpha.2 let through); no seat changes,
+  `owner` stays on `manager`, `mem` on `members`. `mem` may set a step's lead only where they write the step. `padmin`
   may do all of it; an account with `projects:admin` only as a masked copy, or at a room beside
   P, may not. Project R whose seat `manager` is empty: `outsider` with write on R makes himself
   manager; with write on a step of R but not on R itself, `outsider` names no lead of that step.
@@ -888,9 +893,12 @@ project folder without a default area. The kernel lets a right on `projects:Fold
   `base:Folder.items`) → works (`contributor` in the area room covers the folders' `base:Folder`
   part at level 3 and deeper); into G3 → `rights.denied` (the project room gives `mem` read only).
   `owner` files into G3 and G4 → works. `outsider` reads none of them.
-- C149. As `tadmin` (the tenant administrator: making a plain `base:Folder` needs `create` on
-  `base:Folder` in the project room, which no profile of the module grants, so `owner` would get
-  `rights.denied` before any hook runs): with the route, `"type": "base:Folder"` below F3 →
+- C149. `tadmin` builds the folders (the tenant administrator: making a plain `base:Folder` needs
+  `create` on `base:Folder` in the project room, which no profile of the module grants, so `owner`
+  would get `rights.denied` before any hook runs); hanging them below the project's folders is
+  done by `padmin` (or `owner`): `guardFolder` keeps hanging and renaming folders to the project's
+  manager and administrators of projects, so `tadmin` gets `projects.not_permitted` there. With the
+  route, `"type": "base:Folder"` below F3 →
   `projects.folder_plain`. A `projects:Folder` X created in the project room and linked nowhere,
   then a plain folder linked below X → `projects.folder_plain`. A plain folder B with a plain
   sub-folder C, both created in the project room, then `projects:Folder` attached to B, then B
@@ -898,18 +906,21 @@ project folder without a default area. The kernel lets a right on `projects:Fold
   in, so the room check passes and the check of the folders below comes first); without C →
   works. As `owner`, a `projects:Folder` created in another area's room and linked below F3 →
   `projects.folder_room`.
-- C150. As `tadmin`: a tree of plain folders in the project room, T with exactly 200 folders below
-  it over four or five levels (a `projects:Folder` is not linked below one that is in no project:
-  `projects.folder_moves`), then `projects:Folder` attached to all of them, then T linked below
-  G1 → works; time that order (the hook reads every folder below T and its ends) and record it
+- C150. `tadmin` builds a tree of plain folders in the project room, T with exactly 200 folders
+  below it over four or five levels (a `projects:Folder` is not linked below one that is in no
+  project: `projects.folder_moves`), then attaches `projects:Folder` to all of them; `padmin`
+  links T below G1 → works (as `tadmin` → `projects.not_permitted`, see C149); time that order (the hook reads every folder below T and its ends) and record it
   next to the kernel's time limit for hooks. With a 201st folder below T →
   `projects.too_many_folders`.
 - C151. An area "Offers" and a folder F6 below the project folder with `defaultArea` "Offers". A
   `projects:Folder` H created by `owner` in the room of "Offers" in an order of its own, then
-  linked below F6 in a later order → works; H keeps its own placement in the room of "Offers"
-  (the kernel ends it only for a folder created in the order that links it). `removeArea`
-  "Offers" without `moveContent` → works (H is no content); afterwards H lies in the project room
-  through F6 only, in no room of its own, not in "General".
+  linked below F6 in a later order → `rights.denied` with `art: "place"` and `type:
+  "projects:Folder"`, for `owner` and `padmin` alike (`tadmin`: `projects.not_permitted` from
+  `guardFolder`). A limit of the kernel, not of the module: hanging an existing folder below one
+  that lies in rooms it does not lie in is placing it there, and `place` on `projects:Folder` only
+  the module's account holds; a folder comes into a project in the order that creates it (the
+  route does that). `removeArea` "Offers" without `moveContent` → `projects.area_not_empty` (H,
+  made there of its own, is content); with `moveContent` → works, H lies in "General".
 
 ### Repair queue (0.6.0)
 
@@ -1036,8 +1047,13 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
 The timed checks record the kernel's time for the call (from its log), the number of orders and,
 where the module answers one, `done`. Each is run twice: once cold, once again unchanged.
 
-- C152. Who names a lead (`setStepLead`, and `stepLead` of `addStep`): (a) `mem` as a member whose
-  role writes the plan names `lead2` for S1 → works. (b) A member whose role only reads the plan
+- C152. Who names a lead (`setStepLead`, and `stepLead` of `addStep`): (a) No role writes the
+  plan: `contributor` writes in "General" only, steps are written by the manager, the step's lead
+  and `projects:admin`. A member who leads S2 (and so writes it) names `lead2` for S2 → works; the
+  same member for S1, which it does not write → `projects.not_permitted` (`art:
+  "write@projects:Step"`). A caller who writes S1 through a direct `lead` at its step room but does
+  not read P → `projects.not_permitted` (0.8.0-alpha.2 answered `module.error`, "step has no
+  project"), with the seat `manager` of P filled and empty. (b) A member whose role only reads the plan
   (a party of a role with access `read`) → `projects.not_permitted`, also through the kernel's
   seat route (`seat` with `room` the step room, `seat` `lead`). (c) Project R whose seat `manager`
   is empty: `outsider` with read on R's plan only → `projects.not_permitted`; with write on the
@@ -1048,18 +1064,30 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   with a lead → `archiveProject`; record the time. Expected: the group `archived` holds every seat
   holder, `archived` is assigned at the project room and every area room; nobody taking part
   writes. Then `reopenProject`, timed → the group is gone. Record the size at which the call
-  meets the kernel's time limit, if it does.
+  meets the kernel's time limit, if it does. From 0.8.0-alpha.3: a project whose block would take
+  longer than one order (members still to make × 250 + rooms looked through × 90 above 26 000) →
+  `archiveProject` answers `projects.too_large` with `params.cost` and `params.max` at once,
+  nothing archived; expected for (a) and (b), accepted for 60 × 20 (each step led by an account of
+  its own), 30 × 25 and 10 × 50. For every size that was accepted, `reopenProject` works, by the
+  manager and by `padmin`, and costs less than the archive (one delete of the group; record the
+  statements).
 - C154. The limits of the block: a project room with more than 5000 objects in the project's
   rooms, or with more than 500 child rooms → `archiveProject` answers `projects.too_large` and
   nothing is archived.
-- C155. Areas at size, timed: a project with N parties (N = 20, 60) creates an area and an entry
-  that gives the member role access → the seats of the area room follow in the same call; record
-  the time for each N, and for `removeArea`.
+- C155. Areas at size, timed: a project with N parties (N = 20, 40, 60) creates an area and an
+  entry that gives the member role access write → the seats of the area room follow in the same
+  call; record the time for each N, and for `removeArea`. From 0.8.0-alpha.3 a writer in an area
+  sits on `readers` and `writers`: the entry seats each member once on `writers` and unseats
+  nobody from `readers`. Record the area and the entry as orders of their own as well (the
+  diagnosis of 0.8.0-alpha.2: N = 40 met the limit with the entry).
 - C156. Repair of a drifted project, timed: the project of C153 (b); `tadmin` unseats 30 holders
-  across the project room, "General", the read room and 20 step rooms and seats 5 accounts the
-  parties do not name → `repairAccess` for the project until `done: true`; record the time of
-  each call and the number of calls. Expected: the seats as the parties say; a second run
-  changes nothing.
+  across the project room, "General", the read room and 20 step rooms → `repairAccess` for the
+  project until `done: true`; record the time of each call and the number of calls. `tadmin`
+  cannot seat accounts the parties do not name: every seat is filled by the module's operations
+  (`seat.operation_only`). Expected: the holders the parties name sit again; a lead unseated from
+  a step room's `lead` stays unseated, since the lead lives only in that seat (an emptied lead is a
+  changed lead, no deviation), and the step's read room and `participants` follow it; a second
+  run changes nothing.
 - C157. Direct seat profiles after archiving: `tadmin` assigns `projects:member` to `outsider`
   directly at the project room of an archived project → `outsider` is not blocked until
   `repairAccess` runs for the project; afterwards `outsider` is a member of the group `archived`.

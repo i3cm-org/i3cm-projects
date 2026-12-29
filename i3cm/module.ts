@@ -27,7 +27,7 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * on, for a module naming such a `minKernel`), and moving an object needs the right on one type
  * it was created with (0.13.0-beta.3). Transaction hooks come with every such kernel.
  */
-export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.8.0-alpha.2",
+export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.8.0-alpha.3",
   minKernel: "0.13.0-beta.3", kernelFeatures: ["folders", "room-kinds", "seats", "blockers", "clone", "weak-references"] };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
 
@@ -198,8 +198,9 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] }
  * - stepAttached (a step's read room): `readers` the step's lead (the project's readers reach it
  *   from the room above);
  * - area (an area room, serving the area at `room`): `manager` the project's manager, `readers`
- *   and `writers` by the access of the roles in the area (its entries, else the role's own), for
- *   the project's parties and the parties named for the area.
+ *   whoever has access read or write in the area and `writers` those with access write (by the
+ *   access of the roles in the area: its entries, else the role's own), for the project's parties
+ *   and the parties named for the area.
  * Seats are summed: whoever is in two roles holds both seats. Parties named for an area sit in that
  * area only. No seat is `single`: a group may hold the manager's seat; checkParties keeps one
  * manager party. The references `projectManager`, `projectMembers` and `stepLead` derive from the

@@ -100,7 +100,7 @@ an assignment of each of its profiles there.
 | `projects:step` | a step room | `lead` | `lead` | the step's lead |
 | `projects:attached` | the project's read room | `readers` | `attachedReader` | the manager, the members |
 | `projects:stepAttached` | a step's read room | `readers` | `attachedReader` | the step's lead |
-| `projects:area` | an area room | `manager`, `readers`, `writers` | `manager`; `member`; `contributor` | the manager; parties whose role reads in the area; parties whose role writes there |
+| `projects:area` | an area room | `manager`, `readers`, `writers` | `manager`; `member`; `contributor` | the manager; parties whose role reads or writes in the area; parties whose role writes there |
 
 The kernel lets any holder leave a seat; the next change of the project's parties, or
 `repairAccess`, seats it again where the parties still name it. A tenant administrator who may
@@ -248,14 +248,13 @@ sub-folders at all levels (`projects.too_many_folders`), and the type `projects:
 detached (`projects.folder_type_fixed`).
 
 The kernel ends a folder's own placements in the rooms its parent lies in only when the folder is
-created in the same order that links it. An existing folder hung in later keeps its own
-placements, also one in an area's room its parent lies in through a default area; it then lies
-there of its own even after the default area is unlinked or the folder moves within the project,
-and the roles of that area reach it and its sub-folders there. `removeArea` ends such an own
-placement instead of counting the folder as content: a folder that lies elsewhere in the project
-through its parent stays only where its parent lies. A folder whose parent lies outside the
-project still counts as content. To keep a folder out of an area's room, hang
-it in from the project room, or create it in the order that links it.
+created in the same order that links it. Hanging an existing folder below a folder of a project
+whose rooms it does not lie in yet is placing it there: the kernel asks for the right `place` on
+`projects:Folder`, which only the module's account holds (`rights.denied` with `art: "place"`,
+also for the manager and administrators of projects). So a folder comes into a project in the
+order that creates it, as the route `POST /v1/folders/{id}/children` does; a folder made of its
+own in an area's room and never hung in is content of that area, and `removeArea` asks for
+`moveContent` for it.
 
 ## Areas
 
