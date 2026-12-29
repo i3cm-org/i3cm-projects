@@ -350,7 +350,9 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   removes an area; its content is refused, or with moveContent moved to the project's
  *   room "General" in the same order, where more roles read it; its parties, seats and room go
  *   with it, and folders naming it as `defaultArea` lose it (refused while a protecting reference
- *   points at them; tasks that lose a group as assignee are counted, `unassignedTasks`).
+ *   points at them; tasks that lose a group as assignee are counted, `unassignedTasks`). An area
+ *   whose room seats too many people for one order is removed in parts: each call marks it
+ *   `removing` and unseats at most 60 holders (`done: false`), until the call that fits deletes it.
  * - setupRoles (lifecycle activate; upgradeAccess does it too): puts the module's roles
  *   projects:manager, projects:member and projects:contributor into the catalog, by key, once.
  * - projectState (data source): progress() and state() of a project, computed from its steps and
@@ -396,8 +398,8 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   room). A new project gets its project folder; a cloned folder moves into the copy's project
  *   room.
  * - guardArea (phase before): an area stays in its project and an entry at its area; an entry
- *   names one role at a time; an area is deleted through removeArea; an entry is unlinked from
- *   its area before it is deleted.
+ *   names one role at a time; an area is deleted through removeArea, and only the module marks it
+ *   `removing`; an entry is unlinked from its area before it is deleted.
  * - checkFolders (phase transaction, on the module's folder types for `part`, on projects:Folder
  *   also for `unlink`): every sub-folder of a folder of projects is a projects:Folder, also one
  *   created with `sameWholeAs`, which hangs below its parent without a link event; a folder whose
@@ -576,6 +578,8 @@ export const hooks: HookDef[] = [
   { type: "projects:Area", on: "link", end: "areaProject", phase: "before", op: "guardArea" },
   { type: "projects:Area", on: "unlink", end: "areaProject", phase: "before", op: "guardArea" },
   { type: "projects:Area", on: "delete", phase: "before", op: "guardArea" },
+  { type: "projects:Area", on: "create", phase: "before", op: "guardArea" },
+  { type: "projects:Area", on: "update", phase: "before", op: "guardArea" },
   { type: "projects:AreaAccess", on: "link", end: "accessArea", phase: "before", op: "guardArea" },
   { type: "projects:AreaAccess", on: "link", end: "accessRole", phase: "before", op: "guardArea" },
   { type: "projects:AreaAccess", on: "delete", phase: "before", op: "guardArea" },

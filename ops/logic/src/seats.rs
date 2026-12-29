@@ -127,8 +127,15 @@ fn diff(
     }
 }
 
-/// The seats of one area room: `(room, manager, readers, writers)`.
-type AreaSeats = (String, BTreeSet<String>, BTreeSet<String>, BTreeSet<String>);
+/// The seats of one area room: `(room, manager, readers, writers, removing)`; `removing` while
+/// `removeArea` takes the room's seats off in parts (`Area.removing`).
+type AreaSeats = (
+    String,
+    BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+    bool,
+);
 
 /// Who should sit where in a project, from its parties.
 #[derive(Default)]
@@ -136,7 +143,7 @@ struct Wanted {
     manager: BTreeSet<String>,
     members: BTreeSet<String>,
     writers: BTreeSet<String>,
-    /// Per area with a room: `(room, manager, readers, writers)`.
+    /// Per area with a room: `(room, manager, readers, writers, removing)`.
     areas: Vec<AreaSeats>,
 }
 
@@ -258,8 +265,13 @@ fn wanted(sys: &dyn Host, project: &str, only: Option<&str>) -> Result<Wanted, S
                 put(w, &role);
             }
         }
-        out.areas
-            .push((room.clone(), out.manager.clone(), readers, writers));
+        out.areas.push((
+            room.clone(),
+            out.manager.clone(),
+            readers,
+            writers,
+            f.removing,
+        ));
     }
     Ok(out)
 }
@@ -290,33 +302,52 @@ pub(crate) fn leads_step_in(sys: &dyn Host, holder: &str, project: &str) -> Resu
 /// manager party of the project names anyone: an empty seat then lets anyone appoint
 /// (`access::check_appoint`), and a full settle follows changes that need no right to appoint.
 /// Whoever still holds the seat keeps it; `repairAccess` clears it (`settle_project_repair`).
+///
+/// The change is refused with `projects.too_large` before any seat is written where it unseats
+/// too many people for one call (`check_area_cost`, counting the people it unseats): a change at
+/// one party unseats one account or group, from at most the project room's three seats, "General",
+/// the read room and two seats of each area room.
 pub(crate) fn settle_project(
     sys: &dyn Host,
     project: &str,
     only: Option<&str>,
 ) -> Result<(), String> {
-    settle_rooms(sys, project, only, false, true)
+    settle_rooms(sys, project, only, Mode::Project)
 }
 
 /// As `settle_project` for every account, for `repairAccess` (an administrator's explicit
-/// repair): it also empties the seat `manager` of a project whose manager party names nobody.
+/// repair): it also empties the seat `manager` of a project whose manager party names nobody, and
+/// it is not bounded: it heals what drifted, outside the budget of its call.
 pub(crate) fn settle_project_repair(sys: &dyn Host, project: &str) -> Result<(), String> {
-    settle_rooms(sys, project, None, false, false)
+    settle_rooms(sys, project, None, Mode::Repair)
 }
 
 /// As `settle_project`, for a change of an area or of an area's entry: it changes the seats of the
-/// area rooms only, so the project room, "General" and the read room are not read again.
+/// area rooms only, so the project room, "General" and the read room are not read again. Bounded
+/// by `check_area_cost` on every seat it changes.
 pub(crate) fn settle_areas(sys: &dyn Host, project: &str) -> Result<(), String> {
-    settle_rooms(sys, project, None, true, true)
+    settle_rooms(sys, project, None, Mode::Areas)
+}
+
+/// What `settle_rooms` brings in step, and how it is bounded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// every room of the project; bounded on the people it unseats
+    Project,
+    /// the area rooms only; bounded on every seat it changes
+    Areas,
+    /// every room, the seat `manager` emptied where no manager party names anyone; not bounded
+    Repair,
 }
 
 fn settle_rooms(
     sys: &dyn Host,
     project: &str,
     only: Option<&str>,
-    areas_only: bool,
-    keep_manager: bool,
+    mode: Mode,
 ) -> Result<(), String> {
+    let areas_only = mode == Mode::Areas;
+    let keep_manager = mode != Mode::Repair;
     let Some(p) = project_view(sys, project)? else {
         return Ok(());
     };
@@ -389,8 +420,18 @@ fn settle_rooms(
             );
         }
     }
-    for (r, manager, readers, writers) in &w.areas {
+    for (r, manager, readers, writers, removing) in &w.areas {
         let cur = seats_at(sys, r)?;
+        // an area `removeArea` takes apart seats nobody new: whoever still sits keeps the seat
+        // while the data justifies it, and the parts take off the rest
+        let still = |seat: &str, want: &BTreeSet<String>| -> BTreeSet<String> {
+            if !*removing {
+                return want.clone();
+            }
+            let had = cur.get(seat).unwrap_or(&none);
+            want.iter().filter(|h| had.contains(h)).cloned().collect()
+        };
+        let (readers, writers) = (&still(SEAT_READERS, readers), &still(SEAT_WRITERS, writers));
         diff(
             &mut ops,
             r,
@@ -416,8 +457,16 @@ fn settle_rooms(
             only,
         );
     }
-    if areas_only && !ops.is_empty() {
-        check_area_cost(project, ops.len(), archived(&p).then_some(w.areas.len()))?;
+    let unseated = ops.iter().filter(|o| o["op"] == "unseat").count();
+    match mode {
+        Mode::Areas if !ops.is_empty() => check_area_cost(
+            project,
+            ops.len() - unseated,
+            unseated,
+            archived(&p).then_some(w.areas.len()),
+        )?,
+        Mode::Project if unseated > 0 => check_area_cost(project, 0, unseated, None)?,
+        _ => {}
     }
     if !ops.is_empty() {
         sys.order(&Value::Array(ops))?;
@@ -428,62 +477,85 @@ fn settle_rooms(
     Ok(())
 }
 
-/// What the kernel takes, in statements, for one change of an area or of an area's entry, fitted
-/// to the measurements on the kernel of the seats (`pg_stat_statements`):
+/// What the kernel takes for one change of an area or of an area's entry, in statements weighed by
+/// their time, fitted to the measurements on the kernel of the seats (`pg_stat_statements`):
 ///
-/// | change | seat changes | measured | estimate |
-/// |---|---|---|---|
-/// | area, no party | 1 | 755 | 835 |
-/// | area, 40 parties | 41 | 4 132 | 4 235 |
-/// | entry member write, 40 parties | 40 | 4 321 | 4 150 |
-/// | area and entry in one order, 60 parties (two changes) | 61 + 60 | 10 888 | 11 785 |
-/// | area, 131 parties | 132 | 11 610 | 11 970 |
-/// | area of an archived project, 55 parties, 1st and 7th area | 56 | 7 263, 9 174 | 7 530, 9 450 |
-/// | area of an archived project, 66 parties, 1st and 12th area | 66 | 8 495, 12 443 | 8 380, 11 900 |
+/// | change | seated | unseated | measured | estimate |
+/// |---|---|---|---|---|
+/// | area, no party | 1 | 0 | 755 | 835 |
+/// | area, 40 parties | 41 | 0 | 4 132 | 4 235 |
+/// | entry member write, 40 parties | 40 | 0 | 4 321 | 4 150 |
+/// | area and entry in one order, 60 parties (two changes) | 61 + 60 | 0 | 10 888 | 11 785 |
+/// | area, 131 parties | 132 | 0 | 11 610 | 11 970 |
+/// | area of an archived project, 55 parties, 1st and 7th area | 56 | 0 | 7 263, 9 174 | 7 530, 9 450 |
+/// | area of an archived project, 66 parties, 1st and 12th area | 66 | 0 | 8 495, 12 443 | 8 380, 11 900 |
+/// | entry member write removed, 20 / 60 / 99 parties | 0 | 20 / 60 / 99 | 1.81 / 4.92 / 7.94 s | 3 950 / 10 350 / 16 590 |
 ///
 /// - the rest of the order (the hooks, reading the parties, the areas and the seats): 750;
-/// - one person seated or unseated at an area room (the kernel's membership in the seat group, with
-///   its checks): 85. The module puts all of them into one order already; their cost is the
-///   kernel's;
+/// - one person seated at a room (the kernel's membership in the seat group, with its checks): 85.
+///   The module puts all of them into one order already; their cost is the kernel's;
+/// - one person unseated: 160. Unseating took about 95 statements, but about 78 ms each against
+///   26 ms for seating (79 statements): most of its time lies outside PostgreSQL, so the weight
+///   follows the time, not the statements. An entry for 131 people removed at once took 11 499
+///   statements and ran into the kernel's limit of 10 seconds (99 people: 7.94 s, 60: 4.92 s, 20:
+///   1.81 s, at little load);
 /// - in an archived project, the block follows (the group's assignment at a new area room, and
 ///   looking through the project's rooms again): 1 700, and 320 for every area room (measured
 ///   201 to 215 per further area room: kept on purpose, it errs on the safe side).
 const AREA_COST_BASE: usize = 750;
 const AREA_COST_SEAT: usize = 85;
+const AREA_COST_UNSEAT: usize = 160;
 const AREA_COST_ARCHIVED: usize = 1_700;
 const AREA_COST_ARCHIVED_AREA: usize = 320;
-/// Most statements the estimate of one change of an area may reach: 12 000, as for the block
-/// (`BLOCK_BUDGET`). The module no longer reads persons by type for the area's seats (`peek`
-/// reads the object alone), and the kernel image of 0.13.0-beta.5 took about 0.30 ms per
-/// statement for an area: 107 parties (108 seat changes, 9 614 statements) in 2.9 s, areas of an
-/// archived project of 66 people in 2.4 to 2.9 s, the estimate 3 % (an area alone) to 19 % (an
-/// area of an archived project) above the measurement. The budget allows 132 people seated or
-/// unseated at once (131 parties and the manager; about 3.6 s measured by that rate), and in an
-/// archived project of 66 people 12 area rooms, of 55 people 14.
-const AREA_BUDGET: usize = 12_000;
+/// Most the estimate of one change may reach: 12 000, as for the block (`BLOCK_BUDGET`). The
+/// module no longer reads persons by type for the area's seats (`peek` reads the object alone),
+/// and the kernel image of 0.13.0-beta.5 took about 0.30 ms per statement for seating: 107
+/// parties (108 seat changes, 9 614 statements) in 2.9 s, areas of an archived project of 66
+/// people in 2.4 to 2.9 s, the estimate 3 % (an area alone) to 19 % (an area of an archived
+/// project) above the measurement. The budget allows 132 people seated at once (131 parties and
+/// the manager; about 3.6 s by that rate), 70 unseated at once (11 950; about 5.7 s at 78 ms
+/// each), and in an archived project of 66 people 12 area rooms, of 55 people 14.
+pub(crate) const AREA_BUDGET: usize = 12_000;
 
-/// Refuses a change of an area or of an area's entry with `projects.too_large`, before any seat
-/// is written, where its estimate passes the budget of one change (`AREA_BUDGET`): it would run
-/// near or past the kernel's limit for one call. `areas` is the number of area rooms of an
-/// archived project, none for one that is not archived. The order is refused as a whole; one that
-/// creates an area and its entries together makes two such changes, each checked on its own.
-pub(crate) fn check_area_cost(
-    project: &str,
-    seat_changes: usize,
-    areas: Option<usize>,
-) -> Result<(), String> {
-    let mut cost = AREA_COST_BASE + seat_changes * AREA_COST_SEAT;
+/// The estimate of one change that seats `seated` and unseats `unseated` people, with the block
+/// of an archived project of `areas` area rooms.
+fn area_cost(seated: usize, unseated: usize, areas: Option<usize>) -> usize {
+    let mut cost = AREA_COST_BASE + seated * AREA_COST_SEAT + unseated * AREA_COST_UNSEAT;
     if let Some(n) = areas {
         cost += AREA_COST_ARCHIVED + n * AREA_COST_ARCHIVED_AREA;
     }
+    cost
+}
+
+/// Refuses a change of the seats with `projects.too_large`, before any seat is written, where its
+/// estimate passes the budget of one change (`AREA_BUDGET`): it would run near or past the
+/// kernel's limit for one call. `areas` is the number of area rooms of an archived project, none
+/// for one that is not archived. The order is refused as a whole; one that creates an area and its
+/// entries together makes two such changes, each checked on its own. A change of an area or an
+/// entry counts every seat it changes; any other change (a party, a lead, a hand-over) counts the
+/// people it unseats only, as seating in the project's rooms is cheap and a new project seats all
+/// its people at once.
+pub(crate) fn check_area_cost(
+    project: &str,
+    seated: usize,
+    unseated: usize,
+    areas: Option<usize>,
+) -> Result<(), String> {
+    let cost = area_cost(seated, unseated, areas);
     if cost <= AREA_BUDGET {
         return Ok(());
     }
     Err(error(
         "projects.too_large",
-        "the change of the area seats or unseats too many people to do it in one order",
-        json!({ "project": project, "seats": seat_changes, "cost": cost, "max": AREA_BUDGET }),
-        "give the access through fewer roles or fewer people at once, or split the project; in an archived project, reopen it first",
+        "the change seats or unseats too many people to do it in one order",
+        json!({
+            "project": project,
+            "seats": seated + unseated,
+            "unseats": unseated,
+            "cost": cost,
+            "max": AREA_BUDGET,
+        }),
+        "give or take the access through fewer roles or fewer people at once (at most about 70 people lose a seat in one order): change the parties of the role in smaller orders, or split the project; to remove an area, call removeArea, which takes its seats off in parts; in an archived project, reopen it first",
     ))
 }
 
@@ -491,36 +563,47 @@ pub(crate) fn check_area_cost(
 /// its room, which ends every seat of the room, fitted to the measurements on the kernel image of
 /// 0.13.0-beta.5 (`pg_stat_statements`; parties counting the manager's):
 ///
-/// | area | parties | seats | measured | estimate |
-/// |---|---|---|---|---|
-/// | entry member write, 20 parties | 21 | 41 | 2 327 | 2 440 |
-/// | entry member write, 60 parties | 61 | 121 | 4 964 | 5 240 |
-/// | no entry, 107 parties | 108 | 108 | 4 988 | 5 320 |
-/// | no entry, 131 parties | 132 | 132 | 5 927 | 6 280 |
-/// | entry member write, 100 parties | 101 | 201 | 7 612 | 8 040 |
-/// | entry member write, 131 parties | 132 | 263 | 9 698 | 10 210 |
+/// | area | parties | seats | items | named | measured | estimate |
+/// |---|---|---|---|---|---|---|
+/// | no entry, 10 members | 11 | 11 | 0 | 0 | 1 180 | 1 324 (+12 %) |
+/// | no entry, 20 members | 21 | 21 | 0 | 0 | 1 563 | 1 664 (+6 %) |
+/// | no entry, 60 members | 61 | 61 | 0 | 0 | 2 762 | 3 024 (+9 %) |
+/// | no entry, 99 members | 100 | 100 | 0 | 0 | 3 938 | 4 350 (+10 %) |
+/// | no entry, 131 members | 132 | 132 | 0 | 0 | 4 889, 4 936 | 5 438 (+10 to 11 %) |
+/// | entry member write, 99 members | 100 | 199 | 0 | 0 | 6 853 | 7 518 (+10 %) |
+/// | 50 documents moved, 10 members | 11 | 11 | 50 | 0 | 5 495 | 5 824 (+6 %) |
+/// | 10 parties named for the area, 10 members | 21 | 21 | 0 | 10 | 5 323 | 5 664 (+6 %) |
 ///
-/// - the rest of the order (the hooks, the checks, reading the room's content): 1 000;
-/// - each party of the project, read for the right to appoint and for the parties named for the
-///   area: 10 (fitted 8.8 when they were read twice; now they are read once);
-/// - each seat of the room the kernel ends (a membership of a seat's group): 30 (fitted 28.8);
+/// - the rest of the order (the hooks, the checks, reading the room's content): 950;
+/// - each party of the project, read once for the right to appoint and for the parties named for
+///   the area: 2 (barely measurable apart from the seats);
+/// - each seat of the room the kernel ends (a membership of a seat's group): 32 (fitted 29.5);
 /// - each item that moves to "General" or leaves the area, and each folder that loses the area as
-///   its default: 60 (not measured; a folder moved with `moveFolder` took about 40);
-/// - each party named for the area, emptied and deleted besides its seat: 150 (not measured).
+///   its default: 90 (measured 86 per document moved);
+/// - each party named for the area, emptied and deleted besides its seat: 400 (measured about 380
+///   besides its party and its seat).
 ///
-/// The estimate lies 5 to 7 % above every measurement. The deletes took more time per statement
-/// than seating (about 0.75 ms against 0.33 ms: 9 698 statements in 7.24 s at little load), so
-/// the budget is lower than for an area change.
-const REMOVE_AREA_COST_BASE: usize = 1_000;
-const REMOVE_AREA_COST_PARTY: usize = 10;
-const REMOVE_AREA_COST_SEAT: usize = 30;
-const REMOVE_AREA_COST_ITEM: usize = 60;
-const REMOVE_AREA_COST_NAMED: usize = 150;
-/// Most statements the estimate of `removeArea` may reach: 8 000, about 6 s at the 0.75 ms per
-/// statement measured, which leaves the kernel's limit of 10 seconds for one call some room under
-/// load. It allows an area without entries for up to 174 parties (175 seats with the manager:
-/// 8 000), and an area whose entry gives all of them write for up to 99 (7 970; 100: 8 040).
+/// The estimate lies 6 to 12 % above every measurement. Ending a seat with its room took about
+/// 23 to 30 ms, a third of what unseating one takes (`AREA_COST_UNSEAT`), so removing an area
+/// is the cheap way to end its seats, and its parts unseat no more than the delete needs.
+const REMOVE_AREA_COST_BASE: usize = 950;
+const REMOVE_AREA_COST_PARTY: usize = 2;
+const REMOVE_AREA_COST_SEAT: usize = 32;
+const REMOVE_AREA_COST_ITEM: usize = 90;
+const REMOVE_AREA_COST_NAMED: usize = 400;
+/// Most statements the estimate of `removeArea` may reach: 8 000. The removals took 0.46 to
+/// 0.87 ms per statement at little load (the most where seats end: 132 seats, 4 889 statements in
+/// 4.24 s), so the most an accepted removal takes, about 7 300 statements, runs about 4 to 6 s,
+/// which leaves the kernel's limit of 10 seconds for one call some room under load. In one order
+/// it removes an area without entries for up to 207 parties (the manager's included; 7 988), an
+/// area whose entry gives all of them write for up to 107 (7 980; 108: 8 046), and in a project of
+/// 11 parties an area with 74 items to move (7 984) or with 15 parties named for it (7 834).
 pub(crate) const REMOVE_AREA_BUDGET: usize = 8_000;
+/// Most holders one call of `removeArea` unseats while it takes a large area's seats off in parts:
+/// 60, about 4.7 s at 78 ms each besides the reads of the call (a refusal of `removeArea` at 132
+/// parties read 1 162 statements in 0.46 to 0.65 s), so a part stays at about 5.3 s at little
+/// load; by the weights of an area change, 750 + 60 x 160 = 10 350 within `AREA_BUDGET`.
+pub(crate) const REMOVE_AREA_PART: usize = 60;
 
 /// The work of `removeArea` besides its base (`check_remove_area_cost`).
 #[derive(Clone, Copy, Default)]
@@ -535,28 +618,48 @@ pub(crate) struct RemoveAreaCost {
     pub named: usize,
 }
 
+impl RemoveAreaCost {
+    /// The estimate of removing the area in one order.
+    pub(crate) fn cost(&self) -> usize {
+        REMOVE_AREA_COST_BASE
+            + self.parties * REMOVE_AREA_COST_PARTY
+            + self.seats * REMOVE_AREA_COST_SEAT
+            + self.items * REMOVE_AREA_COST_ITEM
+            + self.named * REMOVE_AREA_COST_NAMED
+    }
+
+    /// How many seats must end before the removal fits into one order: 0 where it fits, `None`
+    /// where it would not fit even with no seat but `kept` (the seats no part takes off: the
+    /// manager's), as content and named parties are too many.
+    pub(crate) fn seats_over(&self, kept: usize) -> Option<usize> {
+        let cost = self.cost();
+        if cost <= REMOVE_AREA_BUDGET {
+            return Some(0);
+        }
+        let floor = cost - (self.seats - kept.min(self.seats)) * REMOVE_AREA_COST_SEAT;
+        if floor > REMOVE_AREA_BUDGET {
+            return None;
+        }
+        Some((cost - REMOVE_AREA_BUDGET).div_ceil(REMOVE_AREA_COST_SEAT))
+    }
+}
+
 /// Refuses `removeArea` with `projects.too_large`, before anything is written, where its estimate
-/// passes `REMOVE_AREA_BUDGET`: the order would fail on the kernel's limit for one call, and the
-/// area could not be removed at all. The way down is in steps that are each bounded: the area's
-/// entries removed (or narrowed) one at a time, each an area change within the budget of
-/// `check_area_cost`, which unseats the people of one role; content moved out and parties named
-/// for the area unnamed one at a time where they are many. Then `removeArea` again.
+/// passes `REMOVE_AREA_BUDGET` for a reason no part takes away: content to move and parties
+/// named for the area that are too many even with the room's seats gone. Seats alone are no
+/// reason: `removeArea` takes them off in parts (`REMOVE_AREA_PART` per call) until the rest fits.
 pub(crate) fn check_remove_area_cost(
     area: &str,
     project: &str,
     work: &RemoveAreaCost,
+    kept: usize,
 ) -> Result<(), String> {
-    let cost = REMOVE_AREA_COST_BASE
-        + work.parties * REMOVE_AREA_COST_PARTY
-        + work.seats * REMOVE_AREA_COST_SEAT
-        + work.items * REMOVE_AREA_COST_ITEM
-        + work.named * REMOVE_AREA_COST_NAMED;
-    if cost <= REMOVE_AREA_BUDGET {
+    if work.seats_over(kept).is_some() {
         return Ok(());
     }
     Err(error(
         "projects.too_large",
-        "the area seats too many people, or holds too much, to remove it in one order",
+        "the area holds too much content, or too many parties are named for it, to remove it in one order",
         json!({
             "id": area,
             "project": project,
@@ -564,10 +667,10 @@ pub(crate) fn check_remove_area_cost(
             "seats": work.seats,
             "items": work.items,
             "named": work.named,
-            "cost": cost,
+            "cost": work.cost(),
             "max": REMOVE_AREA_BUDGET,
         }),
-        "remove the area's entries first, one at a time in separate orders (each unseats the people of one role); move its content out and unname its parties first where they are many; then call removeArea again",
+        "move its content out in smaller orders (fileItem, or move it yourself) and unname its parties a few at a time first; then call removeArea again: it takes the area's seats off in parts where they are many",
     ))
 }
 

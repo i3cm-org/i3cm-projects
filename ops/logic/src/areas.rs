@@ -24,6 +24,7 @@ use super::access::{ACCESS_SUPERTYPES, GROUP, new_room};
 use super::folders;
 use super::parties::{self, KEY_MANAGER, Role, read_role};
 use super::*;
+use std::collections::BTreeMap;
 
 pub const AREA: &str = "projects:Area";
 pub const AREA_ACCESS: &str = "projects:AreaAccess";
@@ -39,6 +40,13 @@ pub(crate) struct AreaRow {
     pub room: Option<String>,
     /// `(role, access)` of its entries.
     pub entries: Vec<(String, String)>,
+    /// whether `removeArea` takes its room's seats off in parts (`Area.removing`)
+    pub removing: bool,
+}
+
+/// Whether `removeArea` has begun to take the area's seats off in parts.
+pub(crate) fn removing(view: &Value) -> bool {
+    attr(view, AREA, "removing").and_then(Value::as_bool) == Some(true)
 }
 
 /// The live areas of a project, with their entries.
@@ -71,6 +79,7 @@ pub(crate) fn areas(sys: &dyn Host, project: &str) -> Result<Vec<AreaRow>, Strin
             id,
             room: one_ref(&v, "room"),
             entries,
+            removing: removing(&v),
         });
     }
     Ok(out)
@@ -246,12 +255,15 @@ pub(crate) fn settle_area_change(
     } else if named {
         access::check_appoint(host, sys, &project, None, end)?;
     }
-    // an entry without a role (linked to its area before its role, as one order creating both
-    // does) seats nobody: the link of its role settles. Unlinking the role settles, as it ends
-    // what the entry gave
+    // an entry without a role seats nobody: one linked to its area before its role (as one order
+    // creating both does) is settled by the link of its role. Unlinking the role settles nothing
+    // either: an entry needs a role, so the order links another one (which settles the area rooms
+    // once, for the old role and the new), or unlinks the entry from its area (which settles), or
+    // the kernel refuses it at its end (`accessRole` min 1) before any seat was written
     if t == AREA_ACCESS
-        && end != "accessRole"
-        && get_live(sys, id)?.is_some_and(|v| refs_of(&v, "accessRole").is_empty())
+        && let Some(v) = get_live(sys, id)?
+        && refs_of(&v, "accessRole").is_empty()
+        && (end == "accessRole" || !refs_of(&v, "accessArea").is_empty())
     {
         return Ok(());
     }
@@ -265,7 +277,8 @@ pub(crate) fn settle_area_change(
 }
 
 /// Hook `guardArea` (phase `before`): an area stays in its project and an entry at its area
-/// (`projects.area_moves`); an area is deleted only through `removeArea`, also one without
+/// (`projects.area_moves`); only the module's account sets or clears `removing` of an area, at its
+/// create or an update (`projects.use_operation`); an area is deleted only through `removeArea`, also one without
 /// its room (`projects.use_operation`; the manager and administrators of projects hold `delete` on
 /// areas only for the operation's check); an entry is unlinked from its area before it is deleted, so that
 /// the change reaches the rooms (`projects.entry_linked`). The module's account passes the last two.
@@ -273,10 +286,27 @@ pub(crate) fn settle_area_change(
 /// `settleAccess` checks the right to appoint. These rules hold alike for an area or entry deleted
 /// along with a whole of another module (`deletedWith`), whose delete hooks the kernel runs.
 pub fn guard_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let on = params["on"].as_str().unwrap_or("");
+    // the mark of an area `removeArea` takes apart is the module's: it stops the hooks from
+    // seating anyone in the area's room, so nobody else sets or clears it
+    if on == "create" || on == "update" {
+        let sys = host.system()?;
+        let marks = params["op"]["types"][AREA]
+            .as_object()
+            .is_some_and(|m| m.contains_key("removing"));
+        if marks && host.me() != sys.me() {
+            return Err(error(
+                "projects.use_operation",
+                "an area is marked for removal by the module's operation only",
+                json!({ "id": params["id"], "operation": "projects:removeArea" }),
+                "leave removing out; call removeArea, which marks the area while it takes its seats off in parts",
+            ));
+        }
+        return Ok(json!({}));
+    }
     let id = hook_id(params)?;
     let sys = host.system()?;
     let carrier = host.me() == sys.me();
-    let on = params["on"].as_str().unwrap_or("");
     let end = params["end"].as_str().unwrap_or("");
     // the new object of a create with `sameWholeAs` (the kernel runs the link hooks of its links
     // before the object is made, naming it in `new`): judged as an object without links, from the
@@ -427,11 +457,15 @@ fn takes_people_out(
 /// account reads them (as in removeStep: capped, `null` when the read fails). A group in the
 /// area's room other than a seat of the room is refused as
 /// `projects.area_not_empty` with `params.groups`, also with `moveContent`: the kernel keeps a
-/// group in its room. The whole order must fit into one call: where its estimate
-/// (`seats::check_remove_area_cost`: the project's parties, the seats of the room, the content and
-/// folders and the parties named for the area) passes the budget, it is refused with
-/// `projects.too_large` before anything is written; the area's entries, removed one at a time in
-/// orders of their own, bring its seats down first. Returns `{area, project, moved, unassignedTasks}`.
+/// group in its room. The whole order must fit into one call (`seats::RemoveAreaCost`: the
+/// project's parties, the seats of the room, the content and folders and the parties named for
+/// the area). Where only the seats are too many, the call takes some of them off instead, a part:
+/// it marks the area `removing` (from then on the hooks seat nobody new in its room) and unseats
+/// as many holders as must go before the rest fits, at most `seats::REMOVE_AREA_PART`, writers
+/// first, in one order, and answers `{area, project, done: false, unseated, seats}`; the caller
+/// calls again. Where the content and the named parties alone are too many, it is refused with
+/// `projects.too_large` before anything is written. Returns
+/// `{area, project, done: true, moved, unassignedTasks}` once the area is gone.
 pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the area"))?;
     get_kind(host, id, AREA, "id")?;
@@ -580,21 +614,51 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
             gone_parties += 1;
         }
     }
-    // the whole order within one call: the kernel ends every seat of the room with it
-    let held = match &room {
-        Some(r) => seats::seats_at(sys, r)?.values().map(Vec::len).sum(),
-        None => 0,
+    // the whole order within one call: the kernel ends every seat of the room with it. Where
+    // the seats are too many for that, this call takes some of them off instead (a part), and the
+    // next call goes on
+    let seated = match &room {
+        Some(r) => seats::seats_at(sys, r)?,
+        None => BTreeMap::new(),
     };
-    seats::check_remove_area_cost(
-        id,
-        &project,
-        &seats::RemoveAreaCost {
-            parties: own.len() + named.len(),
-            seats: held,
-            items,
-            named: gone_parties,
-        },
-    )?;
+    let held: usize = seated.values().map(Vec::len).sum();
+    let kept = seated.get(seats::SEAT_MANAGER).map_or(0, Vec::len);
+    let work = seats::RemoveAreaCost {
+        parties: own.len() + named.len(),
+        seats: held,
+        items,
+        named: gone_parties,
+    };
+    seats::check_remove_area_cost(id, &project, &work, kept)?;
+    let over = work.seats_over(kept).unwrap_or(0);
+    if over > 0
+        && let Some(r) = &room
+    {
+        let take = over.min(seats::REMOVE_AREA_PART);
+        let mut part: Vec<Value> = vec![];
+        // the mark first: from here on the hooks seat nobody new in the area's room
+        if !get_live(sys, id)?.is_some_and(|v| removing(&v)) {
+            part.push(json!({ "op": "update", "id": id, "types": { AREA: { "removing": true } } }));
+        }
+        // writers before readers: whoever writes there loses that first
+        let mut unseated = 0;
+        for seat in [seats::SEAT_WRITERS, seats::SEAT_READERS] {
+            for h in seated.get(seat).into_iter().flatten() {
+                if unseated < take {
+                    part.push(json!({ "op": "unseat", "room": r, "seat": seat, "holder": h }));
+                    unseated += 1;
+                }
+            }
+        }
+        sys.order(&with_versions(Value::Array(part), expect))?;
+        return Ok(json!({
+            "area": id,
+            "project": project,
+            "done": false,
+            "unseated": unseated,
+            "seats": held - unseated,
+        }));
+    }
     // the seats of the room end with it, as the kernel ends them. Tasks assigned to a seat group
     // lose that assignee with it (a weak reference): counted for the answer
     let mut unassigned = Unassigned::default();
@@ -620,7 +684,7 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "live references point at the area, its parties, seats or room: objects whose references protect them",
         "release or delete what points at the area or its groups first (the blockers name it)",
     )?;
-    let mut out = json!({ "area": id, "project": project, "moved": moved });
+    let mut out = json!({ "area": id, "project": project, "moved": moved, "done": true });
     unassigned.answer(&mut out);
     Ok(out)
 }

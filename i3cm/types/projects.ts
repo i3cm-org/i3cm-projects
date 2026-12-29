@@ -297,6 +297,11 @@ export class Area {
   @indexed name!: string;
   /** The area room below `projects/folders`; set by the module only. */
   room!: Ref<Room, "roomArea", "0..1">;
+  /**
+   * Set by `removeArea` only, while it takes the seats of a large area's room off in parts: from
+   * then on the hooks seat nobody new there, and the call that fits deletes the area.
+   */
+  removing?: boolean;
 }
 
 /**
