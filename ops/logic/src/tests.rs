@@ -463,6 +463,10 @@ struct State {
     rooms_cap: Option<usize>,
     /// Most objects one page of `room_children` holds, whatever the limit asked (the kernel: 500).
     objects_cap: Option<usize>,
+    /// `query` pages as the kernel does: a page of `limit` IDs first, then the views the handle
+    /// reads of them, and `next` the last ID of a full page of IDs, so a page may carry fewer
+    /// views than IDs, even none, and still go on.
+    id_pages: bool,
     /// Whether the caller holds `freeze` on every type (as `base:admin` does); the module's
     /// profiles give it to the manager and administrators of projects on projects only.
     may_freeze: bool,
@@ -3758,6 +3762,7 @@ impl Host for Handle<'_> {
             ) => {
                 let s = self.fake.state.borrow();
                 let after = filter["after"].as_str().unwrap_or("");
+                let limit = filter["limit"].as_u64().unwrap_or(100).clamp(1, 500) as usize;
                 let set = |a: &Map<String, Value>, k: &str| a.get(k).is_some_and(|v| !v.is_null());
                 let items: Vec<Value> = s
                     .objects
@@ -3776,9 +3781,15 @@ impl Host for Handle<'_> {
                         })
                     })
                     .map(|(id, _)| json!({ "id": id }))
-                    .take(filter["limit"].as_u64().unwrap_or(100) as usize)
+                    .take(limit)
                     .collect();
-                return Ok(json!({ "items": items, "next": null }));
+                // as the kernel: a full page names the last ID as `next`
+                let next = if items.len() == limit {
+                    items[limit - 1]["id"].clone()
+                } else {
+                    Value::Null
+                };
+                return Ok(json!({ "items": items, "next": next }));
             }
             Some(other) => panic!("the stand-in knows no filter {other}"),
         };
@@ -3844,7 +3855,32 @@ impl Host for Handle<'_> {
                 .filter(|(id, _)| in_room(id))
                 .map(|(id, _)| id.clone())
                 .collect();
+            let id_pages = s.id_pages;
             drop(s);
+            if id_pages {
+                let ids: Vec<String> = ids.into_iter().take(limit).collect();
+                let mut page: Vec<Value> = vec![];
+                for id in &ids {
+                    let mut v = match self.view(id) {
+                        Ok((v, _)) => v,
+                        Err(e) if is_not_found(&e) => continue,
+                        Err(_) => json!({ "id": id }),
+                    };
+                    if let Some(o) = v.as_object_mut()
+                        && !with_references
+                    {
+                        o.remove("references");
+                        o.remove("referencesTruncated");
+                    }
+                    page.push(v);
+                }
+                let next = if ids.len() == limit {
+                    json!(ids[limit - 1])
+                } else {
+                    Value::Null
+                };
+                return Ok(json!({ "items": page, "next": next }));
+            }
             let mut page: Vec<Value> = vec![];
             let mut more = false;
             for id in &ids {
@@ -9917,6 +9953,119 @@ fn archive_refuses_a_block_too_large_for_one_order() {
     assert_eq!(error_id(&e), "projects.too_large");
     assert!(!blocked(&f, &p));
     assert!(f.find(&p, "archived").is_none());
+}
+
+/// A direct assignment of `profile` to `holder` at `room`, as an administrator makes it.
+fn direct(f: &Fake, id: &str, room: &str, profile: &str, holder: &str) {
+    f.put(
+        id,
+        obj("base:Assignment", room, json!({ "profile": profile })),
+    );
+    f.link("base:Assignment.holder", id, holder);
+}
+
+#[test]
+fn archive_blocks_a_direct_holder_at_a_room_made_by_hand_in_the_project_room() {
+    // a room an administrator made in the project room is no step's: it is found as a room lying
+    // directly in the project room, and so is one made in the project's read room
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let read = f.refs(&p, "attachedRoom")[0].clone();
+    f.room("room-hand", &room);
+    f.room("room-hand-read", &read);
+    person(&f, "erin");
+    person(&f, "finn");
+    direct(&f, "asg-erin", "room-hand", "projects:lead", "erin");
+    direct(
+        &f,
+        "asg-finn",
+        "room-hand-read",
+        "projects:contributor",
+        "finn",
+    );
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    let g = f.find(&p, "archived").expect("group archived");
+    let m = f.members(&g);
+    assert!(m.contains(&"erin".to_string()), "{m:?}");
+    assert!(m.contains(&"finn".to_string()), "{m:?}");
+    // assigned there after archiving: the check for that holder alone sees the same rooms
+    person(&f, "gil");
+    direct(&f, "asg-gil", "room-hand", "projects:lead", "gil");
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    seats::settle_archive(sys.as_ref(), &p, Some("gil")).unwrap();
+    assert!(f.members(&g).contains(&"gil".to_string()));
+    // a room further down is not looked at
+    f.room("room-hand-below", "room-hand");
+    person(&f, "hal");
+    direct(&f, "asg-hal", "room-hand-below", "projects:lead", "hal");
+    seats::settle_archive(sys.as_ref(), &p, Some("hal")).unwrap();
+    assert!(!f.members(&g).contains(&"hal".to_string()));
+}
+
+#[test]
+fn archive_blocks_a_direct_holder_at_a_step_room_whose_step_is_gone() {
+    // a step room left in the project room without its step: no step lists it, the room is still
+    // found in the project room
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    f.room("room-orphan", &room);
+    f.set("room-orphan", "base:Room", "kind", json!("projects:step"));
+    assert!(!f.refs(&s, "room").contains(&"room-orphan".to_string()));
+    person(&f, "ida");
+    direct(&f, "asg-ida", "room-orphan", "projects:lead", "ida");
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    let g = f.find(&p, "archived").expect("group archived");
+    assert!(f.members(&g).contains(&"ida".to_string()));
+    // and for that holder alone
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    let g = f.find(&p, "archived").expect("group archived");
+    f.room("room-orphan", &room);
+    f.set("room-orphan", "base:Room", "kind", json!("projects:step"));
+    person(&f, "ida");
+    direct(&f, "asg-ida", "room-orphan", "projects:lead", "ida");
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    seats::settle_archive(sys.as_ref(), &p, Some("ida")).unwrap();
+    assert!(f.members(&g).contains(&"ida".to_string()));
+}
+
+#[test]
+fn archive_reads_on_past_a_page_of_ids_without_views() {
+    // the kernel pages by IDs and leaves out the views the module's account does not read: a
+    // full page may come without any view and still carry `next`
+    let f = Fake::new();
+    f.state.borrow_mut().id_pages = true;
+    let (p, s) = built(&f);
+    let step_room = f.refs(&s, "room")[0].clone();
+    person(&f, "zed");
+    for i in 0..600 {
+        let a = format!("asg-hidden-{i:04}");
+        direct(&f, &a, &step_room, "other:viewer", "zed");
+        f.state.borrow_mut().park.insert(a);
+    }
+    person(&f, "dan");
+    direct(&f, "asg-zz-dan", &step_room, "projects:lead", "dan");
+    // and rooms: 600 the module's account does not read before a room made by hand
+    let room = f.refs(&p, "room")[0].clone();
+    for i in 0..600 {
+        let r = format!("room-a-hidden-{i:04}");
+        f.room(&r, &room);
+        f.state.borrow_mut().park.insert(r);
+    }
+    f.room("room-z-hand", &room);
+    person(&f, "erin");
+    direct(&f, "asg-zz-erin", "room-z-hand", "projects:lead", "erin");
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    let g = f.find(&p, "archived").expect("group archived");
+    let m = f.members(&g);
+    assert!(m.contains(&"dan".to_string()), "{m:?}");
+    assert!(m.contains(&"erin".to_string()), "{m:?}");
 }
 
 #[test]

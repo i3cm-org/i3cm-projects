@@ -475,11 +475,20 @@ project needs a group of the module's own: `projects:<project id>:archived` in t
 holds `archived` at the project room and at every area room of the project, one order per
 assignment, and its members are every holder of a seat of the project's rooms (project room,
 "General", read room, step rooms, step read rooms, area rooms) and whoever holds a seat profile
-directly at one of these rooms. The step rooms and step read rooms are read from the project's
-steps (each step's `room` and `attachedRoom`), not from the child rooms the kernel lists, so no cap
-on child rooms applies. The direct holders are found with the kernel's query by room (feature
+directly at one of these rooms or at any other room lying directly in the project room or the read
+room. The step rooms and step read rooms are read from the project's steps (each step's `room` and
+`attachedRoom`); the rooms lying directly in the project room and in the read room are read with
+the same query by room (`query("base:Room", {"room": r})`, in pages of 500 until the kernel gives
+no `next`; a room lies in its parent), so a room a tenant administrator made there by hand, or a
+step room whose step is gone, is looked at as well, each once. The check for one holder alone (a
+seat that changes) takes the same rooms: a room is the project's where it is one of its own rooms
+by its ends or its parent is the project room or the read room. Rooms further down (a room made
+below a step room or below a room made by hand) are not looked at. Neither are the rooms above the
+project room: a seat profile assigned directly at `projects/archive`, at `projects` or at the
+tenant's root room reaches the archived project with its rights, and the block does not cover its
+holder. The direct holders are found with the kernel's query by room (feature
 `query-room`): `query("base:Assignment", {"room": r, "references": true})` per room, in pages of
-500, gives the assignments at that room with their holders, read from the room's placements without
+500 until the kernel gives no `next` (a page may carry fewer views than IDs, even none), gives the assignments at that room with their holders, read from the room's placements without
 the rest of what lies there; what else lies in the rooms does not matter, and there is no bound on
 it. The archive is refused with `projects.too_large` (409), before the group exists, where the
 block would take longer than one call may run. The module estimates the work in statements of the
@@ -490,7 +499,8 @@ lies 2 to 3 % above each archive measured: 60 × 20 8 427 statements, 30 × 25 6
 and read each assignment there on its own: 500 for the rest of the archiving order, counted where
 the group is made; 80 for each member still to make (a membership with its two links); 150 for each
 assignment of the block still to make; 35 for each room looked at (its seats, the step's room end
-and the query of its assignments); 5 for each assignment found there (one to three of the seat
+and the query of its assignments; a room lying directly in the project room or the read room that
+is no step's counts the same); 5 for each assignment found there (one to three of the seat
 groups per room, besides the direct ones). The weights of a room and of an assignment found are
 estimates for the query by room, still to be measured: a room now costs less than the 35 measured
 with the listing, so the estimate stays above what the new scan reads. It allows 12 000, checked on
@@ -502,7 +512,10 @@ included) on the seats of a project with few steps fit, 60 people with 35 steps,
 with 60 (estimated: 60 × 35 11 260, 10 × 60 11 260); 60 people with 40 steps, 10 with 65 and 141
 people do not. Only work that is done counts toward this budget: a block set already that adds
 nobody and misses no assignment passes whatever its size, so `repairAccess` on an archived project
-that writes nothing is never refused. A member added to the block of an archived
+that writes nothing is never refused. A refusal names `holders` (the members still to make),
+`rooms` (the rooms looked at), `found` (the assignments found at them so far), `cost` and `max`,
+and its hint: remove steps or parties the project no longer needs, end direct assignments at the
+project's rooms, or split the project. A member added to the block of an archived
 project (by `settleAccess` for a seat that changes, or by `repairAccess`), or an assignment added
 (an area added to an archived project), is checked as well, and also the whole group as it would
 then be, as reopening takes it apart: 950, plus 30 for each membership and 150 for each assignment

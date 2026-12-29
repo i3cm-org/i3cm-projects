@@ -24,7 +24,9 @@
 //! `projects:<project>:archived`) holds the profile `projects:archived` (a block on writing,
 //! creating and deleting) at the project room and every area room. Its members are the holders of
 //! every seat of the project's rooms and whoever holds one of the seat profiles directly at one of
-//! them (an administrator may assign a seat profile directly: that gives its rights, not a seat).
+//! them (an administrator may assign a seat profile directly: that gives its rights, not a seat);
+//! the rooms lying directly in the project room or its read room count among them, whoever made
+//! them, rooms further down and the rooms above the project room do not.
 //! The kernel writes the assignments of seat groups only, so the block needs a group of the
 //! module's own. Taking `Archived` off ends the group with its memberships and assignments. A
 //! closed project keeps it as it is.
@@ -590,8 +592,10 @@ fn block_rooms(
     Ok((out, area_rooms))
 }
 
-/// Whether `room` is one of the rooms of `project`: its project room, "General" or read room, a
-/// room or read room of one of its steps, or the room of one of its areas.
+/// Whether `room` is one of the rooms the block looks at for `project` (the rooms of
+/// `scanned_rooms`): its project room, "General" or read room, a room or read room of one of its
+/// steps, the room of one of its areas, or any room that lies directly in its project room or its
+/// read room (a room made by hand there, a step's room whose step is gone).
 fn room_of_project(sys: &dyn Host, room: &str, project: &str) -> Result<bool, String> {
     let Some(v) = get_live(sys, room)? else {
         return Ok(false);
@@ -606,8 +610,18 @@ fn room_of_project(sys: &dyn Host, room: &str, project: &str) -> Result<bool, St
         ("attachedOfStep", "stepProject"),
         ("roomArea", "areaProject"),
     ] {
-        if let Some(x) = one_ref(&v, end) {
-            return Ok(one_end(sys, &x, up)?.as_deref() == Some(project));
+        if let Some(x) = one_ref(&v, end)
+            && one_end(sys, &x, up)?.as_deref() == Some(project)
+        {
+            return Ok(true);
+        }
+    }
+    let Some(parent) = one_ref(&v, "parent") else {
+        return Ok(false);
+    };
+    for end in ["room", "attachedRoom"] {
+        if one_end(sys, project, end)?.as_deref() == Some(parent.as_str()) {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -643,22 +657,64 @@ fn blocked(sys: &dyn Host, holder: &str, project: &str, rooms: &[String]) -> Res
     holds_directly(sys, holder, project)
 }
 
-/// The rooms the search for holders looks at: the block's rooms and the room and read room of
-/// every step of the project, read from the steps (`steps`, then each step's `room` and
-/// `attachedRoom`), not from the child rooms of the project's rooms, so no cap of the kernel's
-/// lists of child rooms applies.
-fn scanned_rooms(sys: &dyn Host, project: &str, block: &[String]) -> Result<Vec<String>, String> {
+/// The rooms the search for holders looks at: the block's rooms, the room and read room of every
+/// step of the project, read from the steps (`steps`, then each step's `room` and
+/// `attachedRoom`), and every room that lies directly in the project room or the project's read
+/// room (`child_rooms`: a room an administrator made there by hand, a step's room whose step is
+/// gone), each once. Rooms further down (a room made below a step room) are not looked at.
+fn scanned_rooms(
+    sys: &dyn Host,
+    p: &Value,
+    project: &str,
+    block: &[String],
+) -> Result<Vec<String>, String> {
     let mut out = block.to_vec();
+    let mut seen: BTreeSet<String> = block.iter().cloned().collect();
     for step in all_ends(sys, project, "steps")? {
         for end in ["room", "attachedRoom"] {
             if let Some(r) = one_end(sys, &step, end)?
-                && !out.contains(&r)
+                && seen.insert(r.clone())
             {
                 out.push(r);
             }
         }
     }
+    for end in ["room", "attachedRoom"] {
+        if let Some(parent) = one_ref(p, end) {
+            for r in child_rooms(sys, &parent)? {
+                if seen.insert(r.clone()) {
+                    out.push(r);
+                }
+            }
+        }
+    }
     Ok(out)
+}
+
+/// The rooms that lie directly in `room` (a room lies in its parent), read with the kernel's query
+/// by room (`query-room`), page by page until the kernel gives no `next` (a page may carry fewer
+/// views than IDs, even none); rooms the module's account cannot read are left out.
+fn child_rooms(sys: &dyn Host, room: &str) -> Result<Vec<String>, String> {
+    let mut out = vec![];
+    let mut after = String::new();
+    loop {
+        let mut filter = json!({ "room": room, "limit": PAGE });
+        if !after.is_empty() {
+            filter["after"] = json!(after);
+        }
+        let found = sys.query("base:Room", &filter)?;
+        out.extend(
+            found["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i["id"].as_str().map(String::from)),
+        );
+        match found["next"].as_str() {
+            Some(n) if !n.is_empty() => after = n.to_string(),
+            _ => return Ok(out),
+        }
+    }
 }
 
 /// The assignments at `room` (kernel feature `query-room`), page by page after `after`: `(page,
@@ -674,9 +730,10 @@ fn assignments_at(sys: &dyn Host, room: &str, after: &str) -> Result<(Vec<Value>
     Ok((items, next))
 }
 
-/// Everyone who belongs in the group `archived` of the project: the holders of every seat of its
-/// block rooms and step rooms, and the holders of a seat profile assigned directly at one of those
-/// rooms (seat groups, the group itself and holders the module's account cannot read aside). The
+/// Everyone who belongs in the group `archived` of the project: the holders of every seat of the
+/// rooms it looks at (`scanned_rooms`: the block rooms, the step rooms and the rooms lying directly
+/// in the project room or its read room), and the holders of a seat profile assigned directly at
+/// one of those rooms (seat groups, the group itself and holders the module's account cannot read aside). The
 /// direct holders are found with the kernel's query by room: the assignments at each room, with
 /// their holders, read from the room's placements without the rest of what lies there, so the
 /// number of objects in the project's rooms does not matter. Refused where the block would take
@@ -684,6 +741,7 @@ fn assignments_at(sys: &dyn Host, room: &str, after: &str) -> Result<(Vec<Value>
 /// read, after each page of them, and again on everyone found.
 fn all_blocked(
     sys: &dyn Host,
+    p: &Value,
     project: &str,
     rooms: &[String],
     group: Option<&str>,
@@ -691,7 +749,7 @@ fn all_blocked(
     mut cost: BlockCost,
 ) -> Result<BTreeSet<String>, String> {
     let mut out = BTreeSet::new();
-    let scan = scanned_rooms(sys, project, rooms)?;
+    let scan = scanned_rooms(sys, p, project, rooms)?;
     for r in &scan {
         for hs in seats_at(sys, r)?.into_values() {
             out.extend(hs);
@@ -733,7 +791,8 @@ fn all_blocked(
                 }
             }
             check_block_cost(project, &out, current, &cost)?;
-            if next.is_empty() || items.is_empty() {
+            // only `next` ends the pages: a full page of IDs may carry fewer views, even none
+            if next.is_empty() {
                 break;
             }
             after = next;
@@ -776,7 +835,9 @@ fn all_blocked(
 /// - one new member of the group (a membership and its two links): 80;
 /// - one assignment of the block at a room (alone in its order): 150;
 /// - one room looked at (its seats, its step's room end and the query of its assignments): 35,
-///   an estimate;
+///   an estimate; a room lying directly in the project room or its read room that is no step's
+///   (made there by hand, or left by a step that is gone) counts the same, and the pages of the
+///   query for those rooms are part of it;
 /// - one assignment found at those rooms (its row and holder in the query's page, a direct
 ///   holder's type): 5, an estimate (a room holds one to three assignments of its seat groups
 ///   besides the direct ones).
@@ -863,8 +924,8 @@ pub(crate) fn check_block_cost(
     Err(error(
         "projects.too_large",
         "the project has too many people and rooms to set the block of an archived project in one order",
-        json!({ "project": project, "holders": new, "rooms": work.rooms, "assignments": work.found, "cost": cost, "max": BLOCK_BUDGET }),
-        "remove steps or parties the project no longer needs, or split it, then archive it again",
+        json!({ "project": project, "holders": new, "rooms": work.rooms, "found": work.found, "cost": cost, "max": BLOCK_BUDGET }),
+        "remove steps or parties the project no longer needs, end direct assignments at the project's rooms, or split the project, then archive it again",
     ))
 }
 
@@ -930,7 +991,7 @@ pub(crate) fn settle_archive(
             check_block_cost(project, &want, &current, &cost)?;
             want
         }
-        None => all_blocked(sys, project, &rooms, group.as_deref(), &current, cost)?,
+        None => all_blocked(sys, &p, project, &rooms, group.as_deref(), &current, cost)?,
     };
     let (g, fresh) = match group {
         Some(g) => (g, false),

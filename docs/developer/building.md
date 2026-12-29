@@ -11,10 +11,10 @@ and `ui/`.
   Cargo fetches.
 - Node 22.18 or later for the kernel's tools and the UI tests.
 - Checkouts of the base and of the required modules `tasks` and `dms`.
-- To run the module: kernel 0.13.0-beta.3 or later with the features `blockers`, `clone` and
-  `weak-references` (`minKernel` and `kernelFeatures` in the manifest; CI checks out the kernel
-  at the tag v0.13.0-beta.3, `kernel-ref` in `.github/workflows/ci.yml`, for its tools typecat
-  and `pack.mjs`) ([operator/README.md](../operator/README.md#requirements)).
+- To run the module: kernel 0.13.0-beta.5 or later with the features `folders`, `room-kinds`,
+  `seats`, `blockers`, `clone`, `weak-references`, `link-replace`, `get-with` and `query-room`
+  (`minKernel` and `kernelFeatures` in the manifest; CI checks out the kernel at the commit
+  `KERNEL_REF` in `.github/workflows/ci.yml`, for its tools typecat and `pack.mjs`) ([operator/README.md](../operator/README.md#requirements)).
   Earlier kernels kept the local names of an order (`ref` of `create`) for the whole order instead
   of one `order` call, which the module still works around (see
   [Local names](#local-names-in-orders)), and did not let a unique name (such as a group name) be

@@ -78,7 +78,8 @@ Version 0.8.0-alpha.3 on a development branch, not released. It follows the kern
 new model of structures, rooms, folders and seats and is built against a development commit of the
 kernel that brings folders (`base:Folder`, kernel feature `folders`), room kinds and seats
 (`room-kinds`, `seats`), `link` with `replace` (`link-replace`), reads with a choice of
-reference ends (`get-with`) and `query` by room (`query-room`). Only new data is covered:
+reference ends (`get-with`) and `query` by room (`query-room`); the package needs kernel
+0.13.0-beta.5 or later (`minKernel`), the first to list `query-room`. Only new data is covered:
 there is no upgrade from 0.7.0 or 0.8.0-alpha.1 yet.
 
 **Do not install 0.8.0 on an instance whose tenants have project data from 0.7.0 or earlier, or
@@ -152,8 +153,12 @@ that converts existing projects.
   sits among its readers as well, so an entry from read to write seats each person once.
   Reopening deletes the group `archived` in one operation; archiving refuses with
   `projects.too_large` a project whose block would not fit into one order. Archiving finds the
-  direct holders of seat profiles with the kernel's `query` by room (`query-room`), so neither the
-  objects in the project's rooms nor their child rooms are bounded any more. Hooks read a project,
+  direct holders of seat profiles with the kernel's `query` by room (`query-room`) at the project's
+  rooms, its step rooms (read from the steps) and every room lying directly in the project room or
+  its read room (made there by hand, or a step room whose step is gone), so the objects in those
+  rooms are not bounded any more. Rooms further down and the rooms above the project room (seat
+  profiles assigned directly at `projects/archive`, `projects` or the root) are not covered by the
+  block. Hooks read a project,
   role or account through a query without its references where they need no reference, which
   makes `createProject`, `cloneProject` and the hooks on parties cheaper for people and roles
   with many references.

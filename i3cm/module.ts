@@ -17,7 +17,7 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * (`Folder`): they order documents, mails and tasks without giving rights.
  */
 /*
- * The kernel: from 0.13.0-beta.3 on, with the features `folders` (`base:Folder`, folder types),
+ * The kernel: from 0.13.0-beta.5 on (the first to list `query-room`), with the features `folders` (`base:Folder`, folder types),
  * `room-kinds` and `seats` (rooms with a kind and its seats, `@seat`, `seat-holders` in module
  * code),
  * `blockers` (a delete keeps links, live
@@ -37,7 +37,7 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * assignments at each room of the project), without listing what else lies there.
  */
 export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.8.0-alpha.3",
-  minKernel: "0.13.0-beta.3", kernelFeatures: ["folders", "room-kinds", "seats", "blockers", "clone", "weak-references", "link-replace", "get-with", "query-room"] };
+  minKernel: "0.13.0-beta.5", kernelFeatures: ["folders", "room-kinds", "seats", "blockers", "clone", "weak-references", "link-replace", "get-with", "query-room"] };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
 
 /*

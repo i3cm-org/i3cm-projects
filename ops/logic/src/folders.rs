@@ -335,7 +335,9 @@ fn rooms_any(view: &Value) -> Vec<String> {
 /// Refused (`projects.folder_plain`) if a folder below `id`, at any depth, is not a
 /// `projects:Folder`: a folder hung into a project brings only folders of projects along, also
 /// one that got its type after its sub-folders hung below it. A folder with more than
-/// [`MAX_SUB_FOLDERS`] sub-folders is refused (`projects.too_many_folders`). A folder below it
+/// [`MAX_SUB_FOLDERS`] sub-folders is refused (`projects.too_many_folders`), counted as
+/// `more_below` counts (a sub-folder that cannot be read or was deleted in the open order
+/// included). A folder below it
 /// that names a default area names one of `project` (`projects.area_foreign`): a folder moved out
 /// of one project and into another (`unlink parent`, then `link parent`) brings no area of the
 /// first along.
@@ -347,8 +349,15 @@ fn only_folders_below(sys: &dyn Host, id: &str, project: &str) -> Result<(), Str
         let mut next = vec![];
         for x in &level {
             for c in all_ends(sys, x, "children")? {
-                if seen.contains(&c) {
+                if !seen.insert(c.clone()) {
                     continue;
+                }
+                // counted as `more_below` counts: a sub-folder the module's account does not
+                // read, or one deleted in the open order, counts against the bound as well, and
+                // nothing below it is looked at
+                subs += 1;
+                if subs > MAX_SUB_FOLDERS {
+                    return Err(too_many_folders(id));
                 }
                 let Some(cv) = live_with(sys, &c, &["defaultArea"])? else {
                     continue;
@@ -357,11 +366,6 @@ fn only_folders_below(sys: &dyn Host, id: &str, project: &str) -> Result<(), Str
                     return Err(plain(&c, x));
                 }
                 area_fits(sys, &c, &cv, project)?;
-                seen.insert(c.clone());
-                subs += 1;
-                if subs > MAX_SUB_FOLDERS {
-                    return Err(too_many_folders(id));
-                }
                 next.push(c);
             }
         }
@@ -741,7 +745,9 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// (`projects.folder_room`), has only `projects:Folder`s below it (`projects.folder_plain`), and
 /// neither it nor a folder below it names a default area of the old project
 /// (`projects.area_foreign`). Returns `{folder, parent, project, moved}`; `moved` is false where
-/// the folder hangs below `parent` already.
+/// the folder hangs below `parent` already. The state of both projects is checked first: a closed
+/// project answers `projects.closed` (an archived one `projects.not_permitted`) even where the folder
+/// hangs below `parent` already and nothing would change.
 pub fn move_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "folder")
         .ok_or_else(|| bad_params("folder", "give the ID of the folder to move"))?;

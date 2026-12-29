@@ -35,7 +35,7 @@ itself is described in the kernel's
 
 | Requirement | Value |
 |---|---|
-| Kernel | 0.13.0 (0.13.0-alpha.1 or later) for 0.5.0 to 0.6.1; 0.13.0-beta.3 or later, with the features `blockers`, `clone` and `weak-references`, for 0.7.0 and 0.7.1; additionally the feature `folders` for 0.8.0 (in development); the 0.11 line for 0.4.0 |
+| Kernel | 0.13.0 (0.13.0-alpha.1 or later) for 0.5.0 to 0.6.1; 0.13.0-beta.3 or later, with the features `blockers`, `clone` and `weak-references`, for 0.7.0 and 0.7.1; for 0.8.0 (in development) 0.13.0-beta.5 or later, additionally with the features `folders`, `room-kinds`, `seats`, `link-replace`, `get-with` and `query-room`; the 0.11 line for 0.4.0 |
 | Required modules | `base`, `tasks`, `dms` (the kernel brings all three) |
 | Languages | German and English texts (`de`, `en`) |
 | Configuration | none |

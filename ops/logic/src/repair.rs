@@ -1546,15 +1546,25 @@ fn tenant_counts(sys: &dyn Host, cursor: Option<&str>) -> Result<Option<Value>, 
     Ok(Some(Value::Object(out)))
 }
 
-/// The project after `after` by ID, or the first.
+/// The project after `after` by ID, or the first. A page of one ID may come without its view (a
+/// project the module's account does not read): then the next page, after the kernel's `next`;
+/// only a page without `next` ends the search.
 fn next_project(sys: &dyn Host, after: Option<&str>) -> Result<Option<String>, String> {
-    let mut filter = json!({ "limit": 1 });
-    if let Some(a) = after.filter(|a| !a.is_empty()) {
-        filter["after"] = json!(a);
+    let mut after = after.unwrap_or("").to_string();
+    loop {
+        let mut filter = json!({ "limit": 1 });
+        if !after.is_empty() {
+            filter["after"] = json!(after);
+        }
+        let found = sys.query(PROJECT, &filter)?;
+        if let Some(id) = found["items"][0]["id"].as_str() {
+            return Ok(Some(id.to_string()));
+        }
+        match found["next"].as_str() {
+            Some(n) if !n.is_empty() => after = n.to_string(),
+            _ => return Ok(None),
+        }
     }
-    Ok(sys.query(PROJECT, &filter)?["items"][0]["id"]
-        .as_str()
-        .map(String::from))
 }
 
 /// A project the upgrade leaves out because the module's account may not attach or write
@@ -2210,7 +2220,7 @@ struct Look {
 }
 
 /// The first project of a named filter, by ID, that the module's account writes `NeedsRepair`
-/// of (`may`, `write` and `delete`), read page by page after the last ID; those passed over go
+/// of (`may`, `write` and `delete`), read page by page after the kernel's `next`; those passed over go
 /// into `look`, up to `QUEUE_LOOK_MAX` in one run.
 fn first_reachable(
     sys: &dyn Host,
@@ -2229,7 +2239,6 @@ fn first_reachable(
             let Some(id) = item["id"].as_str() else {
                 continue;
             };
-            after = id.to_string();
             if sys.may(id, &format!("write@{NEEDS_REPAIR}"))?
                 && sys.may(id, &format!("delete@{NEEDS_REPAIR}"))?
             {
@@ -2247,8 +2256,10 @@ fn first_reachable(
                 return Ok(None);
             }
         }
-        if items.len() < QUEUE_PAGE as usize {
-            return Ok(None);
+        // only `next` ends the pages: a full page of IDs may carry fewer views, even none
+        match found["next"].as_str() {
+            Some(n) if !n.is_empty() => after = n.to_string(),
+            _ => return Ok(None),
         }
     }
 }

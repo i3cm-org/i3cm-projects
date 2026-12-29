@@ -290,9 +290,16 @@ kernel: run `repairAccess` for the project, which closes that gap. A direct hold
 account cannot read (an agent a person invited) is left out of the block.
 
 Archiving finds the direct holders of seat profiles by asking the kernel for the assignments at
-each of the project's rooms (project room, "General", read room, area rooms, step rooms and their
-read rooms); what else lies in those rooms does not matter, and the step rooms are read from the
-steps, so there is no bound on the objects in the rooms or on child rooms. `archiveProject` is
+each of the project's rooms: the project room, "General", the read room, the area rooms, the step
+rooms and their read rooms (read from the steps), and every other room lying directly in the
+project room or in the read room, such as a room you made there by hand or a step room whose step
+is gone. What else lies in those rooms does not matter, so there is no bound on the objects in the
+rooms. Rooms further down are not looked at: a seat profile assigned directly in a room you made
+below a step room, or below a room you made in the project room, does not block its holder.
+Neither do the rooms above: a seat profile assigned directly at `projects/archive`, at `projects`
+or at the tenant's root room reaches the archived projects below it with its rights, and the block
+does not cover its holder. Assign seat profiles at the project's own rooms, or end such
+assignments when a project is archived. `archiveProject` is
 refused with `projects.too_large`, before anything is written, where setting the block would take
 longer than one call may run. The module estimates the work in the kernel's statements and allows
 12 000 (a block that passes takes at most about 11 000 to 11 500, 5 to 7 seconds measured on a
@@ -302,7 +309,8 @@ loaded test server, under the kernel's limit of 10 seconds):
 - 80 for each account or group that joins the block (everyone on a seat of the project's rooms,
   step leads included, and every direct holder of a seat profile there), and 150 for the block's
   assignment at the project room and at each area room;
-- 35 for each room looked at (3 for the project, 1 per area, 2 per step);
+- 35 for each room looked at (3 for the project, 1 per area, 2 per step, 1 per other room lying
+  directly in the project room or the read room);
 - 5 for each assignment found at those rooms (those of the seats, one to three per room, and the
   direct ones).
 
@@ -311,7 +319,9 @@ every step led by a person of its own: about 140 people (the manager included) i
 few steps, 60 people with 35 steps, 30 people with 50 steps or 10 people with 60 steps fit; 60
 people with 40 steps, 10 people with 65 steps and 141 people do not. Measured, archiving 55 people
 took about 5 000 statements and 4 seconds on a loaded test server. Remove the steps or parties the
-project no longer needs, or split it. The same bound holds while the project is archived: adding
+project no longer needs, end direct assignments at the project's rooms (each direct holder joins
+the block), or split the project. The error names the people who would join (`holders`), the
+rooms looked at (`rooms`) and the assignments found there so far (`found`). The same bound holds while the project is archived: adding
 someone to the block (a lead or party named by an administrator, a direct assignment found by
 `repairAccess`, an area added by an administrator) is refused where the block would then be too
 large to take apart again in one call (950 plus 30 per member and 150 per area room of the block:

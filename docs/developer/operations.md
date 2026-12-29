@@ -350,8 +350,12 @@ sub-folders (`projects.folder_cycle`, 409) and brings at most 200 sub-folders at
 project it is judged as a folder hung in: it lies of its own only in rooms its new parent lies in
 (`projects.folder_room`), only `projects:Folder`s hang below it (`projects.folder_plain`), and
 neither it nor a folder below it names a default area of the old project
-(`projects.area_foreign`: unlink it first); the sub-folders are counted once, in that walk. A
-folder that hangs below `parent` already answers `moved: false` and writes nothing.
+(`projects.area_foreign`: unlink it first); the sub-folders are counted once, in that walk, and a
+sub-folder the module's account does not read, or one deleted in the same order, counts against
+the 200 as well (as within the project), without anything below it being looked at. A folder that
+hangs below `parent` already answers `moved: false` and writes nothing; the state of both projects
+is checked before that, so in a closed project the call answers `projects.closed` (in an archived
+one `projects.not_permitted`) even where nothing would change.
 `expectVersions` may name the folder and the new parent. A folder in no project (made of its own
 in a room, never hung in) is not hung in by the operation: create folders where they belong.
 
@@ -927,7 +931,7 @@ Every error carries a `hint` in English with the next step.
 | `projects.referenced` | 409 | `removeStep`, `removeArea`: live references from outside that protect their target point at what the operation deletes (a clone's `clonedFrom`, references of other modules not marked `@weak`, such as a document's `concerns` with `dms` before 0.7.0-alpha.22); `params.ids` (the step or area only), `params.blockers` (at most 100, each `{object, type, field, target}`, as the kernel's `object.referenced` names them, by the caller's rights), `params.total`, `params.more_hidden`, `params.hidden_settings` and `params.total_capped` (when present). Release the references first; nothing is written |
 | `projects.task_linked` | 409 | `removeStep`, `removeArea`, replacing the default party: a task attached to what the module would delete has subtasks, occurrences of a series or a series whose current occurrence it is; `params.id` (the object carrying the task), `params.ends` (`subtasks`, `occurrences`, `currentOf`). Those links are data of other tasks: take them off in `tasks` first; nothing is written |
 | `projects.has_frozen_items` | 409 | up to 0.6.x, `removeStep`: frozen items were attached through `concerns`; from 0.7.0 no longer given (frozen references do not count) |
-| `projects.too_large` | 409 | setting the block of an archived project (the group `archived`) would take longer than one order may run (`params.holders`, `params.rooms`, `params.assignments` the assignments found at the rooms, `params.cost`, `params.max`). Remove steps or parties the project no longer needs, or split it, then archive again. Also a change of an area or an entry that would seat or unseat too many people in one order (`params.seats`, `params.cost`, `params.max`) |
+| `projects.too_large` | 409 | setting the block of an archived project (the group `archived`) would take longer than one order may run (`params.holders`, `params.rooms`, `params.found` the assignments found at the rooms so far, `params.cost`, `params.max`). Remove steps or parties the project no longer needs, end direct assignments at the project's rooms, or split the project, then archive again. Also a change of an area or an entry that would seat or unseat too many people in one order (`params.seats`, `params.cost`, `params.max`) |
 | `projects.room_without_kind` | 409 | `repairAccess`: a room of the project (project room, read room, "General") has no kind or another one, so it has no seats (a room of a build before 0.8.0-alpha.2). It appears as `errorId` in `failedItems`, the project is left out before anything is written and the run goes on |
 | `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are archived, not deleted |
 | `projects.state_conflict` | 409 | a step linked to or from a cancelled project or a dependency changed in one (`guardPlan`; the plan of a project on hold stays open), `OnHold` for a cancelled or archived project, `Cancelled` for an archived one or (attached directly) one on hold, `closeProject` for a project that is not archived; `params.state` names the state present, `params.wanted` the change |
@@ -1027,8 +1031,9 @@ for gets `projects.not_permitted`, as a person does.
 - The manager rule and `reopenProject` look through at most 500 groups of the
   caller.
 - Archiving a project reads the assignments at each of its rooms with the kernel's query by room
-  (`query-room`) and its step rooms from its steps; what else lies in the rooms, and how many child
-  rooms they have, is not bounded. It refuses a project whose block would take longer than one
+  (`query-room`), its step rooms from its steps, and the rooms lying directly in its project room
+  and its read room with the same query (rooms made there by hand, a step room whose step is gone,
+  each counted as a room looked at); what else lies in the rooms is not bounded. It refuses a project whose block would take longer than one
   call may run (`projects.too_large` with `params.cost` and `params.max`: 500 for the archiving
   order, 80 per member of the group `archived` and 150 per assignment of the block still to make,
   35 per room looked at, 5 per assignment found there, the last two estimates still to be

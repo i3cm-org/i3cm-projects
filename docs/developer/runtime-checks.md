@@ -1101,8 +1101,9 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   120 × 0, 139 × 0, 60 × 35 and 10 × 60; refused for 60 × 40, 60 × 50, 60 × 100, 10 × 65 and
   140 × 0 (10 of the 60 in a contributor role). Record `params.cost` (or the estimate, for an
   accepted size, with 35 per room and 5 per assignment found at the rooms) beside the statements
-  measured, and the statements of the query by room alone (`query` of `base:Assignment` with
-  `room`) per room: the weights of a room and of an assignment found are estimates for the query
+  measured, and the statements of the queries by room alone per room (`query` of
+  `base:Assignment` with `room` at every room looked at, and `query` of `base:Room` with `room` at
+  the project room and the read room): the weights of a room and of an assignment found are estimates for the query
   by room, which replaced listing every object in the rooms (an earlier build: estimate without
   the objects 2 to 3 % above). The estimate should lie at or a little above the statements
   measured, and no accepted archive should go past about 11 500 statements, or 6 seconds on an
@@ -1113,9 +1114,13 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   documents in its project room and in a step room, and `tadmin` assigning `projects:lead`
   directly to an account at that step room → `archiveProject` works, the direct holder is a
   member of the group `archived`; record the time and the statements against the same project
-  without the documents (expected nearly the same). A project with 150 accounts holding
+  without the documents (expected nearly the same). `tadmin` creates a room by hand directly in
+  the project room of another project and assigns `projects:lead` directly to an account there →
+  `archiveProject` makes that account a member of the group `archived`: the archive blocks it. A
+  room made below that room is not looked at (one level only). A project with 150 accounts holding
   `projects:member` directly at its project room → `archiveProject` answers `projects.too_large`
-  (`params.assignments`, `params.cost`, `params.max` 12 000) and nothing is archived.
+  (`params.found`, `params.cost`, `params.max` 12 000; the hint names ending direct assignments at
+  the project's rooms) and nothing is archived.
 - C155. Areas at size, timed: a project with N parties (N = 20, 40, 60) creates an area and an
   entry that gives the member role access write → the seats of the area room follow in the same
   call; record the time for each N, and for `removeArea`. From 0.8.0-alpha.3 a writer in an area
