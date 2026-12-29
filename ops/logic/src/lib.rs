@@ -1446,10 +1446,11 @@ pub fn move_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // first a placement of its own in the new project room, so that linking the step to its new
     // whole needs no `place` of the caller and the step never lies in no room
     clerk.order(&json!([{ "op": "place", "id": step_id, "room": new_room }]))?;
+    // one link with `replace: true`: the kernel ends the link to the old project in the same step
+    // (its unlink hooks run first, as for an explicit unlink)
     host.order(&with_versions(
         json!([
-            { "op": "unlink", "id": step_id, "end": "stepProject", "target": old_id },
-            { "op": "link", "reference": "projects:Step.stepProject", "from": step_id, "to": new_id },
+            { "op": "link", "reference": "projects:Step.stepProject", "from": step_id, "to": new_id, "replace": true },
         ]),
         expect,
     ))?;
@@ -1790,6 +1791,33 @@ fn with_filed(mut answer: Value, filed: Option<bool>) -> Value {
 fn hook_id(params: &Value) -> Result<&str, String> {
     param_str(params, "id")
         .ok_or_else(|| bad_params("id", "hooks are called by the kernel with the object's ID"))
+}
+
+/// In a `before` link hook for a link the kernel makes for a new object (a create with
+/// `sameWholeAs`, an object of a clone), the end that does not exist yet: `"id"` (the object at the
+/// hook's end) or `"other"`. `None` for explicit links and in the other phases.
+pub(crate) fn new_end(params: &Value) -> Option<&str> {
+    params["new"].as_str()
+}
+
+/// Whether the hook runs for a `link` with `replace: true`: its unlink events end the links at a
+/// full end, its link event makes the new one in the same step. A `before` hook of the link still
+/// sees the links it ends (nothing has changed yet); their unlink hooks run first, as for an
+/// explicit unlink. In the `after` phase the new link is in place for the unlink events as well.
+pub(crate) fn replacing(params: &Value) -> bool {
+    params["op"]["op"] == "link" && params["op"]["replace"] == true
+}
+
+/// A link hook for an object the module's account does not read (gone, or never readable) that
+/// is not the new object of a create or clone (`new_end`): refused rather than judged as an object
+/// without links.
+pub(crate) fn unseen_link(id: &str, end: &str) -> String {
+    error(
+        "projects.not_permitted",
+        "the module does not read the object at this end",
+        json!({ "id": id, "art": "link", "end": end }),
+        "link objects that exist; a create or a copy links its new object itself",
+    )
 }
 
 /// The object's view, or `None` if it is gone: not found, or deleted by the open order.
@@ -2181,7 +2209,11 @@ fn project_of(sys: &dyn Host, step: &str) -> Result<Option<String>, String> {
 /// A step that has its rooms never moves into or out of an archived project, for anyone but the
 /// module's account: an administrator of projects, whom the block does not stop, included.
 /// A transaction hook reads as the module's account and cannot ask the writer's rights, so these
-/// rules run here, before each write.
+/// rules run here, before each write. A link with `replace: true` takes the place of the unlink and
+/// the link: its unlink hooks ask for the old project or step as an unlink does, and the one-target
+/// rule lets it through. The links of a new step or dependency of a create with `sameWholeAs` or a
+/// copy (the hook parameter `new`) are judged from the other end; a link to a project or step the
+/// module's account does not read is refused (`projects.not_permitted`, `params.art: "link"`).
 pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let other = param_str(params, "other");
@@ -2196,6 +2228,14 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
             let Some(project) = other else {
                 return Ok(json!({}));
             };
+            // a link to a project the module's account does not read: refused, unless it is the
+            // project a copy makes in the same step (`new`), whose create the kernel checks
+            if params["on"] == "link" && get_live(sys, project)?.is_none() {
+                if new_end(params) == Some("other") {
+                    return Ok(json!({}));
+                }
+                return Err(unseen_link(project, "stepProject"));
+            }
             caller_writes(
                 host,
                 sys,
@@ -2219,6 +2259,12 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
             // successor is linked, the predecessor linked now stands in (checkPlan wants both in
             // the same project)
             let linked_successor = params["on"] == "link" && params["end"] == "successor";
+            // a link to a step the module's account does not read: refused (below, with the read
+            // of its project), unless it is a step a copy makes in the same step (`new`), checked
+            // with its own project
+            let strict = (params["on"] == "link" && new_end(params) != Some("other"))
+                .then_some(other)
+                .flatten();
             let successor = if linked_successor {
                 other.map(String::from)
             } else {
@@ -2232,6 +2278,16 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 None => None,
             };
             let project = match step {
+                Some(s) if strict == Some(s.as_str()) => match sys.ends(&s, "stepProject", 0, 2) {
+                    Ok(ids) if ids.len() > 1 && ids[0] != ids[1] => {
+                        return Err(ambiguous(&s, "stepProject", &ids));
+                    }
+                    Ok(ids) => ids.into_iter().next(),
+                    Err(e) if is_not_found(&e) => {
+                        return Err(unseen_link(&s, params["end"].as_str().unwrap_or("")));
+                    }
+                    Err(e) => return Err(e),
+                },
                 Some(s) => project_of(sys, &s)?,
                 None => None,
             };
@@ -2256,7 +2312,7 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
         params["on"].as_str(),
         params["end"].as_str(),
     ) {
-        ends::check(host, sys, t, on, end, id)?;
+        ends::check(host, sys, t, on, end, id, replacing(params))?;
     }
     Ok(json!({}))
 }

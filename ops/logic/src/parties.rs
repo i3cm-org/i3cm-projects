@@ -305,6 +305,9 @@ pub(crate) struct Change<'a> {
     pub on: &'a str,
     pub end: &'a str,
     pub other: &'a str,
+    /// An unlink that a `link` with `replace: true` made: its `after` hook runs once the new link
+    /// is in place, so before it the end held `other` alone.
+    pub replace: bool,
 }
 
 /// Who manages the project for the check of who may appoint, from its parties in the manager role
@@ -347,7 +350,9 @@ pub(crate) fn manager_authority(
                 _ => None,
             };
             if let Some(l) = list {
-                if c.on == "link" {
+                if c.on == "unlink" && c.replace {
+                    *l = vec![c.other.to_string()];
+                } else if c.on == "link" {
                     if let Some(i) = l.iter().position(|x| x == c.other) {
                         l.remove(i);
                     }
@@ -471,8 +476,8 @@ pub(crate) fn settle_cloned_party(
         super::access::lie_only_in(sys, id, &room)?;
     }
     match (who, project) {
-        (Some(w), _) => settle_party(host, sys, id, "link", "who", &w),
-        (None, Some(p)) => settle_party(host, sys, id, "link", "partyProject", &p),
+        (Some(w), _) => settle_party(host, sys, id, "link", "who", &w, false),
+        (None, Some(p)) => settle_party(host, sys, id, "link", "partyProject", &p, false),
         _ => Ok(()),
     }
 }
@@ -486,9 +491,12 @@ pub(crate) fn settle_cloned_party(
 /// (`check_appoint`) whenever a role the party had before or has after the change gives access
 /// (in the project or in an area), checked on the seats as they were before this change. Access is
 /// read from every role the party names, never from the first one only. A party names one `who`:
-/// linking another one replaces it, the module's account unlinking the earlier one once the check
-/// passed (so a manager hands over in its own order, `handOverProject`). A manager party that is
-/// not the default replaces the default party.
+/// a change is an unlink and a link, or a link with `replace: true` (`handOverProject`), whose
+/// ended link (`replace`: an unlink event of such a link, which runs after the new link is in
+/// place) is judged on the party as it was before the link. Where a kernel still lets a second
+/// `who` be linked beside the first, that link replaces it, the module's account unlinking the
+/// earlier one once the check passed. A manager party that is not the default replaces the
+/// default party.
 pub(crate) fn settle_party(
     host: &dyn Host,
     sys: &dyn Host,
@@ -496,6 +504,7 @@ pub(crate) fn settle_party(
     on: &str,
     end: &str,
     other: &str,
+    replace: bool,
 ) -> Result<(), String> {
     let mut view = get_live(sys, id)?;
     let role_ids = view.as_ref().map(roles_of).unwrap_or_default();
@@ -518,6 +527,7 @@ pub(crate) fn settle_party(
         on,
         end,
         other,
+        replace: on == "unlink" && replace,
     };
     let mut roles: Vec<Role> = vec![];
     for r in &role_ids {
@@ -986,9 +996,13 @@ pub fn guard_role(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// and every unlink but the module's are refused, `projects.end_set`; a party that names someone
 /// in a role with access answers `projects.party_filled`, as before); `role` and `area` name one
 /// target (`projects.one_role`, `projects.end_taken`): unlink the old one first, in the same
-/// order. Linking a party to its first project needs write on that project
-/// (`write@projects:Project`) or the right to appoint there (`check_appoint`): a party created in
-/// one's own room is not attached to a project one only reads.
+/// order, or link the new one with `replace: true` (the change is an appointment where it touches
+/// access, checked by `settleAccess` for the ended link and the new one). Linking a party to its
+/// first project needs write on that project (`write@projects:Project`) or the right to appoint
+/// there (`check_appoint`): a party created in one's own room is not attached to a project one
+/// only reads. The new party of a create with `sameWholeAs` or of a clone (the hook parameter
+/// `new`) is judged without links; a link at another party the module's account does not read is
+/// refused (`projects.not_permitted`, `params.art: "link"`).
 ///
 /// On an update it guards the default mark: `byDefault` set on a party (a manager party marked so
 /// is replaced, and so emptied, by the next manager party added to the project) needs the module's
@@ -1000,13 +1014,15 @@ pub fn guard_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys = sys.as_ref();
     let on = params["on"].as_str().unwrap_or("");
     let end = params["end"].as_str().unwrap_or("");
-    // an object a create links before it exists (kernels from 0.13.0-beta.5 run the link hooks of
-    // a create with `sameWholeAs` and of a clone before the object is made), or one the module's
-    // account does not read: judged as a party without links, from the other end (`may_join`
-    // for its project); anything else on a gone object passes
+    let replace = replacing(params);
+    // the new party of a create with `sameWholeAs` or of a clone (the kernel runs the link hooks
+    // of those links before the object is made, naming it in `new`): judged as a party without
+    // links, from the other end (`may_join` for its project). A link at any other party the
+    // module's account does not read is refused; anything else on a gone object passes
     let v = match get_live(sys, id)? {
         Some(v) => v,
-        None if on == "link" => json!({}),
+        None if on == "link" && new_end(params) == Some("id") => json!({}),
+        None if on == "link" => return Err(unseen_link(id, end)),
         None => return Ok(json!({})),
     };
     if on == "update" {
@@ -1028,7 +1044,9 @@ pub fn guard_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
             )),
         };
     }
-    if (on, end) == ("link", "role") {
+    // a link with `replace` ends the current role in the same step (its unlink settles as an
+    // explicit one)
+    if (on, end) == ("link", "role") && !replace {
         let roles = roles_of(&v);
         if !roles.is_empty() {
             return Err(error(
@@ -1055,8 +1073,10 @@ pub fn guard_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
             }
         }
     }
-    super::ends::check(host, sys, PARTY, on, end, id)?;
-    if (on, end) == ("link", "partyProject") {
+    super::ends::check(host, sys, PARTY, on, end, id, replace)?;
+    // a project that a copy makes in the same step as the party (`new` names it) is the caller's
+    // own copy, whose create the kernel checks
+    if (on, end) == ("link", "partyProject") && new_end(params) != Some("other") {
         let project = param_str(params, "other")
             .ok_or_else(|| bad_params("other", "hooks on links are called with the other end"))?;
         may_join(host, sys, project)?;
@@ -1120,7 +1140,7 @@ pub(crate) fn settle_new_party(host: &dyn Host, sys: &dyn Host, id: &str) -> Res
         return Ok(());
     };
     may_join(host, sys, &project)?;
-    settle_party(host, sys, id, "link", "partyProject", &project)
+    settle_party(host, sys, id, "link", "partyProject", &project, false)
 }
 
 /// Part of hook `guardDelete`: a party that still names someone in a role with access
@@ -1160,8 +1180,8 @@ pub(crate) fn guard_party_delete(sys: &dyn Host, id: &str) -> Result<(), String>
 /// `handOverProject`: `project`, `to` (an account or group the caller reads), optional
 /// `expectVersions` (the project only). The project's manager or an administrator of projects
 /// hands the project over, in one order and in its own identity, as it may directly: the manager
-/// party names `to` instead (its `who` unlinked and linked again, so the party and its history
-/// stay), or gets created where the project has none. The default mark of the party ends. The hooks
+/// party names `to` instead (a link of `who` with `replace: true`, which ends the earlier one in
+/// the same step, so the party and its history stay), or gets created where the project has none. The default mark of the party ends. The hooks
 /// check it as any such write (who may name the manager, `settleAccess`; exactly one manager,
 /// `checkParties`) and hand the seat `manager` on. The module's carrier `projects:clerk` only reads (the catalog of roles and
 /// the parties, which the caller may not read in full). On an archived project the block stops the
@@ -1203,10 +1223,11 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
     let role = known_role(sys, KEY_MANAGER)?;
     let mut ops = vec![];
     // The kernel fixes the caller's rights when the call starts: it writes as the manager it was
-    // until the call ends, also after its own `who` goes. A replacement is an unlink and then a
-    // link in the same order (the kernel checks the maximum of an end at each link): the unlink
-    // is checked as an appointment with the manager party as it was, and the link that follows
-    // names the next manager in the same order, before the end state's manager rule.
+    // until the call ends, also after its own `who` goes. The next manager replaces the earlier
+    // one with a link with `replace: true` (the kernel checks the maximum of an end at each link):
+    // the earlier `who` ends in the same step, its unlink checked as an appointment with the
+    // manager party as it was, then the link names the next manager, before the end state's
+    // manager rule.
     let party = match parties(sys, project)?
         .into_iter()
         .find(|(_, r, _)| r.as_deref() == Some(role.as_str()))
@@ -1216,10 +1237,7 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
                 json!({ "op": "update", "id": id, "types": { PARTY: { "byDefault": null } } }),
             );
             if who.as_deref() != Some(to) {
-                for w in all_ends(sys, &id, "who")? {
-                    ops.push(json!({ "op": "unlink", "id": id, "end": "who", "target": w }));
-                }
-                ops.push(json!({ "op": "link", "reference": "projects:Party.who", "from": id, "to": to }));
+                ops.push(json!({ "op": "link", "reference": "projects:Party.who", "from": id, "to": to, "replace": true }));
             }
             id
         }

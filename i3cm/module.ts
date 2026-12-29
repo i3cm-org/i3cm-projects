@@ -26,9 +26,14 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * `@weak`). Module code reads an object its order deleted as `"deleted": true` (from 0.13.0-beta.2
  * on, for a module naming such a `minKernel`), and moving an object needs the right on one type
  * it was created with (0.13.0-beta.3). Transaction hooks come with every such kernel.
+ * `link-replace`: handOverProject and moveStep relink with `link` and `replace: true`, which a
+ * kernel that checks the maximum of an end at the link needs to move a part in one step. Such a
+ * kernel also runs link hooks for the links of `sameWholeAs` and clones (the parameter `new`
+ * names the object not made yet) and delete hooks for parts deleted with a whole of another module
+ * (`deletedWith`); the hooks below handle both, and older kernels pass them by.
  */
 export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.8.0-alpha.3",
-  minKernel: "0.13.0-beta.3", kernelFeatures: ["folders", "room-kinds", "seats", "blockers", "clone", "weak-references"] };
+  minKernel: "0.13.0-beta.3", kernelFeatures: ["folders", "room-kinds", "seats", "blockers", "clone", "weak-references", "link-replace"] };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
 
 /*
@@ -362,7 +367,8 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   A party has one role: linking a second one before the first is unlinked is refused.
  * - guardParty (phase before): a party's project is set once (no second project, no unlink but
  *   the module's); its first project needs write on that project or the right to grant there; a
- *   party names one role and one area at a time (unlink the old one first); a party that names
+ *   party names one role and one area at a time (unlink the old one first, or link with
+ *   `replace: true`); a party that names
  *   someone in a role with access (in the project or in one of its areas) does not leave its
  *   project; only the module or whoever may grant at the project marks a party byDefault, at its
  *   create as at an update.
@@ -385,14 +391,16 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   types (with the state types on a project, the supertypes on a folder) and of other modules'
  *   types only a task with its deadline, marker and escalation record; such an object never
  *   becomes a part of another object (a task's `parent`, a folder's `of`), and a plain folder is
- *   not linked `of` an object of the module. Parts deleted with their whole run no delete hooks
- *   of their own, so this keeps every part of the module inside the module's own wholes.
+ *   not linked `of` an object of the module. Parts deleted with a whole of another module run
+ *   the module's delete guards only on kernels after 0.13.0-beta.4.1 (`deletedWith`), so this
+ *   keeps every part of the module inside the module's own wholes on every kernel.
  * - guardFolder (phase before): a folder stays below the project folder of its project, and only
  *   the project's manager and administrators of projects create it there (lying of its own only
  *   in rooms its parent lies in, with only folders of projects below it), rename or move it, or
  *   link or unlink its `defaultArea` (an area of the same project; a folder moved to another
- *   project brings no area of the first along); a move links the new parent, then unlinks the old
- *   one, in one order, by who manages the project; the type `projects:Folder` is
+ *   project brings no area of the first along); a move is a link of the new parent with
+ *   `replace: true`, by who manages the project (into another project: who manages both); the
+ *   type `projects:Folder` is
  *   not detached; the project folder is created or attached, linked to its project, deleted and
  *   hung below another folder by the module's account only (a clone of its project takes it along;
  *   settleAccess refuses a cloned project folder that is not the folder of the copied project). On `base:Folder`, only for hanging a folder below another
@@ -576,7 +584,8 @@ export const hooks: HookDef[] = [
   // an object of the module carries one of its main types, besides only the types the module
   // allows (a task); a part end of another module is never linked at it, so no module object
   // becomes a part of another module's object and is deleted with it past the delete guards
-  // (parts deleted with their whole run no delete hooks of their own)
+  // (parts deleted with their whole ran no delete hooks of their own before kernels after
+  // 0.13.0-beta.4.1; on those the delete guards run for them as well)
   { type: "projects:Project", on: "attach", phase: "before", op: "guardTypes" },
   { type: "projects:Step", on: "attach", phase: "before", op: "guardTypes" },
   { type: "projects:Dependency", on: "attach", phase: "before", op: "guardTypes" },

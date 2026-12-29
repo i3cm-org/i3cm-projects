@@ -215,7 +215,7 @@ pub fn check_folders(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 "projects.folder_moves",
                 "a folder stays below the folder of its project",
                 json!({ "id": id, "end": "parent" }),
-                "link the new parent in the same order, after unlinking the old one",
+                "move a folder with a link of its new parent with replace: true",
             ));
         }
         for child in all_ends(host, id, "children")? {
@@ -436,7 +436,7 @@ fn other_end(params: &Value) -> Result<&str, String> {
 ///   deleted and hung below another folder by the module only (`projects.folder_fixed`); renamed
 ///   by the project's manager or an administrator of projects;
 /// - a folder (`projects:Folder`) hangs below the project folder of a project or below another
-///   folder of it (`projects.folder_moves`), and stays with the same project. Only the project's
+///   folder of it (`projects.folder_moves`). Only the project's
 ///   manager or an administrator of projects hangs a new folder in (one that lies of its own only
 ///   in rooms its new parent lies in, `projects.folder_room` otherwise, and has only
 ///   `projects:Folder`s below it, `projects.folder_plain` otherwise), moves it (with at most
@@ -444,10 +444,13 @@ fn other_end(params: &Value) -> Result<&str, String> {
 ///   unlinks its `defaultArea` (`projects.not_permitted`), an area of the same project
 ///   (`projects.area_foreign`), one at a time (`projects.end_taken` while one is linked, for
 ///   everyone); `of` is linked and unlinked by the module's account only (`projects.end_fixed`);
-///   a move links the new parent, then unlinks the old one (`unlink parent` by who manages the
-///   folder's project), in one order (`checkFolders` refuses a folder left without a parent); a
-///   folder unlinked first and hung into another project, by who manages both, brings no default
-///   area of the first (`projects.area_foreign`);
+///   a move is a link of the new parent with `replace: true` (the kernel refuses a second parent
+///   with `cardinality.violated`, and unlinking the only parent of a folder that lies nowhere else
+///   with `object.last_room`): its unlink of the old parent is asked of who manages the folder's
+///   project, its link of who manages the new parent's project, so a move into another project
+///   needs both and is judged as hanging a folder in (rooms, folders below, default areas: one of
+///   the first project is `projects.area_foreign`); `checkFolders` refuses a folder left without
+///   a parent at the end of an order;
 ///   the type is not detached (`projects.folder_type_fixed`); a plain delete passes.
 pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if params["on"] == "create" {
@@ -461,21 +464,39 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // the policy of a folder's end first, the module's account included: `of` is the module's,
     // a second default area is refused whatever else the folder names (a project folder's ends
     // are all the module's: `projects.folder_fixed` below)
+    let replace = replacing(params);
     if (on == "link" || on == "unlink") && params["type"] == FOLDER {
-        super::ends::check(host, sys, FOLDER, on, end, id)?;
+        super::ends::check(host, sys, FOLDER, on, end, id, replace)?;
     }
     if host.me() == sys.me() {
         return Ok(json!({}));
     }
     let Some(v) = get_live(sys, id)? else {
-        // an object a create links before it exists (kernels from 0.13.0-beta.5 run the link
-        // hooks of a create with `sameWholeAs` and of a clone before the object is made): hung
-        // below one of the module's folders only by who manages that folder's project; its type
-        // and what hangs below it are checked on the end state (`checkFolders`, `settleAccess`)
+        if on != "link" {
+            return Ok(json!({}));
+        }
+        // the new folder of a create with `sameWholeAs` or of a clone (the kernel runs the link
+        // hooks of its links before the folder is made, naming it in `new`): judged by the types
+        // of the operation. Hung below one of the module's folders only as a projects:Folder, and
+        // only by who manages that folder's project; what hangs below it, and its rooms, are
+        // checked again after the create (`checkFolders`, `settleAccess`). A link at any other
+        // folder the module's account does not read is refused
+        if new_end(params) != Some("id") {
+            return Err(super::unseen_link(id, end));
+        }
         if (on, end) == ("link", "parent") {
             let target = other_end(params)?;
-            if let Some(to) = project_of_folder(sys, target)? {
+            let types = super::ends::op_types(params);
+            let ours = |t: &str| types.iter().any(|x| x == t);
+            let target_ours = get_live(sys, target)?
+                .is_some_and(|t| carries(&t, PROJECT_FOLDER) || carries(&t, FOLDER));
+            if ours(FOLDER) {
+                let Some(to) = project_of_folder(sys, target)? else {
+                    return Err(moves(id, "parent"));
+                };
                 manages(host, sys, &to, id, "create")?;
+            } else if target_ours {
+                return Err(plain(id, target));
             }
         }
         return Ok(json!({}));
@@ -515,7 +536,9 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "delete the folder instead (removeFolder), or move it within the project",
         )),
         // a folder of a project goes by its manager or an administrator of projects (removeFolder
-        // deletes as the caller), not by a profile given directly at the project room
+        // deletes as the caller), not by a profile given directly at the project room. The same
+        // for a sub-folder deleted along with its parent: the kernel's `parent` is foreign to the
+        // module, so its delete hooks run for every folder below (`deletedWith` the folder deleted)
         ("delete", _) => match current {
             Some(project) if host.me() != sys.me() => {
                 manages(host, sys, &project, id, "delete").map(|_| json!({}))
@@ -528,18 +551,22 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 return Err(moves(id, "parent"));
             };
             match current {
-                // a folder that hangs in a project already: moved within it, by its manager
-                Some(from) if from != to => Err(moves(id, "parent")),
-                Some(from) => {
+                // a folder that hangs in a project already: moved within it, by its manager. A
+                // plain link beside its parent is refused by the kernel (`cardinality.violated`);
+                // into another project only with `replace` (below)
+                Some(from) if from != to && !replace => Err(moves(id, "parent")),
+                Some(from) if from == to => {
                     manages(host, sys, &from, id, "move")?;
                     // a move takes the sub-folders along as hanging in does: the same bound
                     count_below(sys, id)?;
                     Ok(json!({}))
                 }
-                // a folder hung in (a new one, or one that was in no project): by the manager,
+                // a folder hung in (a new one, or one that was in no project), or moved into
+                // another project with `replace` (the unlink of its old parent, guarded below,
+                // runs first and asks who manages the old project): by the new project's manager,
                 // lying of its own only where its new parent lies, with only folders of projects
-                // below it
-                None => {
+                // below it and no default area of another project
+                _ => {
                     manages(host, sys, &to, id, "create")?;
                     // the rooms the parent lies in, of every origin: the kernel ends the new
                     // folder's own placements there once `parent` is linked (it lies there through
@@ -553,9 +580,10 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 }
             }
         }
-        // moved within its project: the new parent is linked before this unlink, in the same order
-        // (the kernel refuses unlinking the only parent of a folder that lies nowhere else); by who
-        // manages the project, and it ends the order below a folder of projects (`checkFolders`)
+        // moved: the unlink of a link with `replace` (the new parent is linked in the same step),
+        // or an explicit unlink (the kernel refuses unlinking the only parent of a folder that lies
+        // nowhere else); by who manages the project, and it ends the order below a folder of
+        // projects (`checkFolders`)
         ("unlink", "parent") => match current {
             Some(from) => manages(host, sys, &from, id, "move").map(|_| json!({})),
             None => Err(moves(id, "parent")),

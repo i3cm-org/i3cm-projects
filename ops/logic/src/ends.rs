@@ -1,24 +1,27 @@
 //! What may happen at each reference end of the module's types (the "reference policies").
 //!
-//! The kernel checks the cardinality of a reference only at the end of an order, and a link at an
-//! end of one target adds a second row rather than replacing the first. Hooks run after each
-//! operation, so within one order an end of one target can name two targets, or none, for a
-//! while. Every end the module reads access from therefore has a policy, and its guard refuses a
-//! second target whatever else the object says:
+//! The kernel checks the maximum of an end at each link (`cardinality.violated`), so an end of one
+//! target never names two after a link; a change is an unlink and then a link in one order, or a
+//! `link` with `replace: true`, which ends the current target in the same step and runs its unlink
+//! hooks first. Hooks run after each operation, so within one order such an end can name none for
+//! a while, and kernels before that check let a link add a second target. Every end the module
+//! reads access from therefore has a policy, and its guard refuses a second target whatever else
+//! the object says:
 //!
 //! - `Module`: linked and unlinked by the module's account only (rooms, the project folder).
 //! - `Once`: linked once; a second link is refused for everyone, the module's account included,
-//!   and only the module's account unlinks it. The object goes with a delete.
+//!   also with `replace`, and only the module's account unlinks it. The object goes with a delete.
 //! - `OnceDetach`: as `Once`, but unlinked as the step before a delete (an area entry); the unlink
 //!   and any later link are appointments, checked in `settleAccess`.
-//! - `Replace`: one target; a link while one is linked is refused for everyone, so a change is an
-//!   unlink and a link, each checked by the guard or `settleAccess` named in the table.
-//! - `Handover`: `Party.who`. A link while someone is named is checked as an appointment and then
-//!   the module's account unlinks the earlier `who`, before anything reads the party again.
-//! - `Within`: a folder's parent: every target lies in the same project; who manages the project
-//!   moves the folder, linking the new parent and unlinking the old one in one order (the folder
-//!   ends the order below a folder of projects); a second parent in the same project changes no
-//!   access.
+//! - `Replace`: one target; a plain link while one is linked is refused for everyone, so a change
+//!   is an unlink and a link, or a link with `replace`, each part checked by the guard or
+//!   `settleAccess` named in the table.
+//! - `Handover`: `Party.who`. A change is an unlink and a link, or a link with `replace`, each an
+//!   appointment. Where a kernel still lets a second `who` be linked beside the first, that link
+//!   is checked as an appointment and then the module's account unlinks the earlier `who`.
+//! - `Within`: a folder's parent: who manages the project moves the folder within it, and who
+//!   manages both projects moves it into another, with a link with `replace` (the folder ends the
+//!   order below a folder of projects).
 //! - `Free`: changes no access, with the reason in the table (`docs/developer/hooks.md`).
 //! - `Derived`: written by the kernel from a seat; nobody links it.
 
@@ -189,7 +192,10 @@ fn taken(t: &str, id: &str, end: &str, current: &[String]) -> String {
 
 /// The rule of the policy of end `end` of type `t` for a link or unlink (`on`) of object `id`, in
 /// the writer's identity (`host`), read as the module's account (`sys`). Ends without a policy
-/// that guards in phase `before` pass; so does everything but a link or unlink.
+/// that guards in phase `before` pass; so does everything but a link or unlink. `replace`: the
+/// link is a `link` with `replace: true` (`replacing`), which ends the current target in the same
+/// step; its unlink hooks guard that as an explicit unlink, so a `replace` end takes it. An end
+/// set once (`once`) is not replaced either.
 pub(crate) fn check(
     host: &dyn Host,
     sys: &dyn Host,
@@ -197,6 +203,7 @@ pub(crate) fn check(
     on: &str,
     end: &str,
     id: &str,
+    replace: bool,
 ) -> Result<(), String> {
     let Some(p) = policy(t, end) else {
         return Ok(());
@@ -219,6 +226,7 @@ pub(crate) fn check(
             }
         }
         (Policy::Once, "unlink") if !module => Err(set_once(t, id, end)),
+        (Policy::Replace, "link") if replace => Ok(()),
         (Policy::Replace, "link") => {
             let now = current()?;
             if now.is_empty() {
@@ -242,7 +250,7 @@ pub fn guard_ends(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let t = params["type"].as_str().unwrap_or("");
     let on = params["on"].as_str().unwrap_or("");
     let end = params["end"].as_str().unwrap_or("");
-    check(host, sys.as_ref(), t, on, end, id)?;
+    check(host, sys.as_ref(), t, on, end, id, replacing(params))?;
     Ok(json!({}))
 }
 
@@ -345,8 +353,7 @@ pub(crate) fn misfit(types: &[String]) -> Option<String> {
 }
 
 /// The types of `id` as the writer and the module's account see them (each may be kept from a
-/// type the other reads), implied supertypes included; empty for an object neither reads (one an
-/// open create has not made yet, from kernel 0.13.0-beta.5 on in a link hook of that create).
+/// type the other reads), implied supertypes included; empty for an object neither reads.
 fn types_seen(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = vec![];
     for h in [host, sys] {
@@ -374,6 +381,15 @@ fn types_seen(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<Vec<String>, 
     Ok(out)
 }
 
+/// The types the operation of a hook creates the new object with (a create, or an object of a
+/// clone, which hooks see as a create): the names under `types`.
+pub(crate) fn op_types(params: &Value) -> Vec<String> {
+    params["op"]["types"]
+        .as_object()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
 /// Hook `guardTypes` (phase `before`), for everyone, the module's account included:
 /// - on `attach` (on every type of the module; the kernel runs it for every type the object
 ///   carries and the type attached): the object's types after the attach fit (`misfit`,
@@ -382,14 +398,15 @@ fn types_seen(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<Vec<String>, 
 /// - on `create` (of every type of the module; an attach comes as `create` as well and is judged
 ///   by the hook on `attach`): the types created fit; a module object created into the whole of
 ///   another object (`sameWholeAs`) carries no foreign type, whose part end that create could
-///   link without a link event (`projects.foreign_part`);
+///   link (kept beside the link hook below, which kernels after 0.13.0-beta.4.1 run for that link);
 /// - on `link` of a foreign part end (`tasks:Task.parent`, `base:Folder.of`): refused while the
 ///   object at that end carries a main type of the module (the ends of a folder of projects are
 ///   `guardFolder`'s, which this leaves to it); and
 ///   `base:Folder.of` is not linked to an object of the module (`projects.end_fixed`) but by the
 ///   module's account: the folder would lie in the module object's rooms as its part.
-///   An object an open create has not made yet (from kernel 0.13.0-beta.5 on, in a link hook of
-///   that create) is judged by its create hook.
+///   The new object of a create or clone (the hook parameter `new`) is judged by the types of the
+///   operation; any other object that neither the writer nor the module's account reads is
+///   refused (`projects.not_permitted`, `params.art: "link"`).
 pub fn guard_types(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys = host.system()?;
     let sys = sys.as_ref();
@@ -442,7 +459,18 @@ pub fn guard_types(host: &dyn Host, params: &Value) -> Result<Value, String> {
             let id = hook_id(params)?;
             let end = params["end"].as_str().unwrap_or("");
             let t = params["type"].as_str().unwrap_or("");
-            let types = types_seen(host, sys, id)?;
+            // the new object of a create or clone does not exist yet: its types are the
+            // operation's; any other object neither the writer nor the module's account reads is
+            // refused rather than judged as one without types
+            let types = if new_end(params) == Some("id") {
+                op_types(params)
+            } else {
+                let seen = types_seen(host, sys, id)?;
+                if seen.is_empty() {
+                    return Err(unseen_link(id, end));
+                }
+                seen
+            };
             // the ends of `base:Folder` at a folder of projects are `guardFolder`'s (`within`,
             // `module`)
             let own_folder = t == folders::BASE_FOLDER
@@ -457,11 +485,14 @@ pub fn guard_types(host: &dyn Host, params: &Value) -> Result<Value, String> {
             }
             if (t, end) == (folders::BASE_FOLDER, "of") && host.me() != sys.me() {
                 let other = param_str(params, "other").unwrap_or("");
-                if !other.is_empty()
-                    && types_seen(host, sys, other)?
-                        .iter()
-                        .any(|x| x.starts_with("projects:"))
-                {
+                let other_types = if new_end(params) == Some("other") {
+                    op_types(params)
+                } else if other.is_empty() {
+                    vec![]
+                } else {
+                    types_seen(host, sys, other)?
+                };
+                if other_types.iter().any(|x| x.starts_with("projects:")) {
                     return Err(fixed(folders::BASE_FOLDER, id, end));
                 }
             }

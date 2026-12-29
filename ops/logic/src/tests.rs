@@ -233,6 +233,32 @@ fn reference(name: &str) -> (&'static str, &'static str, bool) {
     }
 }
 
+/// The references whose end at the holder takes one target (`Ref<T, "…">` without a list): the
+/// kernel refuses a second link there at once (`cardinality.violated`), unless the link replaces.
+const SINGLE_REFS: [&str; 21] = [
+    "projects:Project.room",
+    "projects:Project.attachedRoom",
+    "projects:Project.generalRoom",
+    "projects:Step.stepProject",
+    "projects:Step.room",
+    "projects:Step.attachedRoom",
+    "projects:Dependency.successor",
+    "projects:Dependency.predecessor",
+    "projects:Party.partyProject",
+    "projects:Party.role",
+    "projects:Party.who",
+    "projects:Party.area",
+    "projects:ProjectFolder.project",
+    "projects:Folder.defaultArea",
+    "projects:Area.areaProject",
+    "projects:Area.room",
+    "projects:AreaAccess.accessArea",
+    "projects:AreaAccess.accessRole",
+    "base:Folder.parent",
+    "base:Folder.of",
+    "tasks:Task.parent",
+];
+
 /// Every reference the fake knows, by name.
 const REFERENCES: [&str; 42] = [
     "tasks:Task.series",
@@ -447,6 +473,12 @@ struct State {
     /// Objects the caller does not read: `get` and `blockers` answer `object.not_found` for them,
     /// and `blockers` counts them as holders in `more_hidden` only.
     hidden: BTreeSet<String>,
+    /// As kernels up to 0.13.0-beta.4.1: the maximum of an end is not checked at the link, the
+    /// links of `sameWholeAs` run no link hooks, and parts deleted with their whole run no delete
+    /// hooks. Off by default: the fake answers as the kernel the module is pinned to.
+    old_kernel: bool,
+    /// Every hook the fake ran, as (operation, parameters), for tests that look at the events.
+    hook_log: Vec<(String, Value)>,
 }
 
 /// How many levels of wholes the fake follows for the rooms of an object: as the kernel, a whole
@@ -2064,8 +2096,40 @@ impl Handle<'_> {
                         json!({ "id": from, "art": "write", "type": folders::BASE_FOLDER }),
                     ));
                 }
-                self.fake
-                    .link(op["reference"].as_str().unwrap(), &from, &to);
+                // as the kernel: the maximum of the holder's end is checked at the link; with
+                // `replace` the links there end in the same step, each as an unlink would end it
+                let r = op["reference"].as_str().unwrap();
+                let (fe, _, _) = reference(r);
+                let single = SINGLE_REFS.contains(&r);
+                let replace = op["replace"] == true;
+                let current = if single {
+                    self.fake.refs(&from, fe)
+                } else {
+                    vec![]
+                };
+                if single && !replace && !current.is_empty() && !self.fake.state.borrow().old_kernel
+                {
+                    return Err(kernel_error(
+                        "integrity.violated",
+                        json!({ "violations": [{ "error_id": "cardinality.violated",
+                            "object": from, "end": fe, "count": current.len() + 1, "max": 1 }] }),
+                    ));
+                }
+                let ended: Vec<String> = if replace { current } else { vec![] };
+                for old in &ended {
+                    self.fake.refuse_frozen_link(&from, fe, old)?;
+                }
+                self.fake.link(r, &from, &to);
+                for old in &ended {
+                    if fe == "defaultArea" {
+                        let rooms = self.fake.refs(old, "room");
+                        let mut st = self.fake.state.borrow_mut();
+                        if let Some(o) = st.objects.get_mut(&from) {
+                            o.rule.retain(|x| !rooms.contains(x));
+                        }
+                    }
+                    self.fake.unlink(&from, fe, old);
+                }
                 // as the kernel: a folder linked to its parent lies where the parent lies,
                 // through it; its own placements in those rooms end (one in another room stays),
                 // whether it was created in this order or before
@@ -2086,6 +2150,12 @@ impl Handle<'_> {
                     if !o.rule.contains(&room) {
                         o.rule.push(room);
                     }
+                }
+                // as after an unlink: the rooms follow the new whole first, then a part left in
+                // no room refuses the order
+                if replace && !self.fake.obj(&from).is_room() && self.fake.placed(&from).is_empty()
+                {
+                    return Err(kernel_error("object.last_room", json!({ "id": from })));
                 }
             }
             "unlink" => {
@@ -2778,10 +2848,152 @@ impl Handle<'_> {
 
     /// Runs a hook in the identity of the order, as the kernel does.
     fn run_hook(&self, op: &str, params: Value) -> Result<(), String> {
+        self.fake
+            .state
+            .borrow_mut()
+            .hook_log
+            .push((op.to_string(), params.clone()));
         self.fake.state.borrow_mut().depth += 1;
         let out = dispatch(self, op, &params).map(|_| ());
         self.fake.state.borrow_mut().depth -= 1;
         out
+    }
+}
+
+impl Handle<'_> {
+    /// The unlinks a `link` with `replace` makes: every link at the holder's end of a reference of
+    /// one target (`SINGLE_REFS`), as unlink operations by end and target.
+    fn replaced_by(&self, op: &Value, created: &Map<String, Value>) -> Vec<Value> {
+        let r = op["reference"].as_str().unwrap_or("");
+        if !SINGLE_REFS.contains(&r) {
+            return vec![];
+        }
+        let from = op["from"].as_str().unwrap_or("");
+        let from = created
+            .get(from)
+            .and_then(Value::as_str)
+            .unwrap_or(from)
+            .to_string();
+        if !self.fake.exists(&from) {
+            return vec![];
+        }
+        let (fe, _, _) = reference(r);
+        self.fake
+            .refs(&from, fe)
+            .into_iter()
+            .map(|t| json!({ "op": "unlink", "id": from, "end": fe, "target": t }))
+            .collect()
+    }
+
+    /// As the kernel: the `before` link hooks of the links a create with `sameWholeAs` makes to
+    /// the wholes of the model object, before the object exists (`new: "id"`, `op` the create).
+    fn whole_link_hooks(&self, op: &Value, created: &Map<String, Value>) -> Result<(), String> {
+        let resolve = |x: &str| {
+            created
+                .get(x)
+                .and_then(Value::as_str)
+                .unwrap_or(x)
+                .to_string()
+        };
+        let model = self.fake.obj(&resolve(op["sameWholeAs"].as_str().unwrap()));
+        let id = op["ref"].as_str().unwrap().to_string();
+        let mut types: Vec<String> = op["types"]
+            .as_object()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        let folder = types
+            .iter()
+            .any(|t| t == folders::FOLDER || t == folders::PROJECT_FOLDER);
+        if folder {
+            types.push(folders::BASE_FOLDER.to_string());
+        }
+        for name in REFERENCES {
+            let (fe, _, part) = reference(name);
+            let holder = name.rsplit_once('.').unwrap().0;
+            if !part || !types.iter().any(|t| t == holder) || !model.has(holder) {
+                continue;
+            }
+            for w in model.refs.get(fe).cloned().unwrap_or_default() {
+                let link = json!({ "op": "link", "reference": name, "from": id, "to": w });
+                let mut hooks: Vec<(&'static str, Value)> = vec![];
+                match name {
+                    "base:Folder.parent" => hooks.push((
+                        "guardFolder",
+                        json!({ "phase": "before", "on": "link", "type": folders::BASE_FOLDER, "id": id, "end": "parent", "other": w }),
+                    )),
+                    "tasks:Task.parent" | "base:Folder.of" => {
+                        let (t, end) = name.split_once('.').unwrap();
+                        hooks.push((
+                            "guardTypes",
+                            json!({ "phase": "before", "on": "link", "type": t, "id": id, "end": end, "other": w }),
+                        ));
+                        if name == "base:Folder.of" && folder {
+                            hooks.push((
+                                "guardFolder",
+                                json!({ "phase": "before", "on": "link", "type": folders::FOLDER, "id": id, "end": "of", "other": w }),
+                            ));
+                        }
+                    }
+                    _ => hooks.extend(self.before_hook(&link, created)),
+                }
+                for (h, mut p) in hooks {
+                    p["new"] = json!("id");
+                    p["op"] = op.clone();
+                    self.run_hook(h, p)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// As the kernel: a delete runs the `delete` hooks (phase `before`) of every part it takes
+    /// along that carries a type of the module, unless the part hangs at its whole of this delete
+    /// over the module's own part references only (`deletedWith` the object deleted, `op` the
+    /// delete).
+    fn part_delete_hooks(&self, op: &Value) -> Result<(), String> {
+        let top = op["id"].as_str().unwrap_or("").to_string();
+        if !self.fake.exists(&top) {
+            return Ok(());
+        }
+        let mut seen: BTreeSet<String> = BTreeSet::from([top.clone()]);
+        let mut level = vec![top.clone()];
+        let mut found: Vec<String> = vec![];
+        while !level.is_empty() {
+            let mut next = vec![];
+            for w in &level {
+                let o = self.fake.obj(w);
+                for te in &o.parts {
+                    for p in o.refs.get(te).cloned().unwrap_or_default() {
+                        let Some(po) = self.fake.state.borrow().objects.get(&p).cloned() else {
+                            continue;
+                        };
+                        // the reference the part hangs over, and whether it is the module's own
+                        let own = REFERENCES.iter().any(|name| {
+                            let (_, t_end, part) = reference(name);
+                            let holder = name.rsplit_once('.').unwrap().0;
+                            part && t_end == te && po.has(holder) && name.starts_with("projects:")
+                        });
+                        let ours = po.types.iter().any(|(t, _)| t.starts_with("projects:"));
+                        if ours && !own && !found.contains(&p) {
+                            found.push(p.clone());
+                        }
+                        if seen.insert(p.clone()) {
+                            next.push(p);
+                        }
+                    }
+                }
+            }
+            level = next;
+        }
+        for p in found {
+            let del = json!({ "op": "delete", "id": p });
+            if let Some((hook, mut params)) = self.before_hook(&del, &Map::new()) {
+                params["deletedWith"] = json!(top);
+                params["op"] = op.clone();
+                self.run_hook(hook, params)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3360,14 +3572,48 @@ impl Host for Handle<'_> {
                     self.clone_op(op, &mut created)?;
                     continue;
                 }
-                if let Some((hook, p)) = self.before_hook(op, &created) {
+                let new_kernel = !self.fake.state.borrow().old_kernel;
+                // a link with `replace`: the unlink hooks of the links it ends first, then those
+                // of the link, all with `op` the link (as the kernel lays them out)
+                let ended = if op["op"] == "link" && op["replace"] == true {
+                    self.replaced_by(op, &created)
+                } else {
+                    vec![]
+                };
+                for u in &ended {
+                    if let Some((hook, mut p)) = self.before_hook(u, &created) {
+                        p["op"] = op.clone();
+                        self.run_hook(hook, p)?;
+                    }
+                }
+                if new_kernel && op["op"] == "create" && op["sameWholeAs"].is_string() {
+                    self.whole_link_hooks(op, &created)?;
+                }
+                if let Some((hook, mut p)) = self.before_hook(op, &created) {
+                    if op["replace"] == true {
+                        p["op"] = op.clone();
+                    }
                     self.run_hook(hook, p)?;
+                }
+                // a delete: the delete hooks of the parts it takes along over a reference foreign
+                // to the module, after the object's own
+                if new_kernel && op["op"] == "delete" {
+                    self.part_delete_hooks(op)?;
                 }
                 if let Some(p) = self.types_hook(op, &created) {
                     self.run_hook("guardTypes", p)?;
                 }
                 self.apply(op, &mut created)?;
-                if let Some(p) = self.after_hook(op, &created) {
+                for u in &ended {
+                    if let Some(mut p) = self.after_hook(u, &created) {
+                        p["op"] = op.clone();
+                        self.run_hook("settleAccess", p)?;
+                    }
+                }
+                if let Some(mut p) = self.after_hook(op, &created) {
+                    if op["replace"] == true {
+                        p["op"] = op.clone();
+                    }
                     self.run_hook("settleAccess", p)?;
                 }
             }
@@ -4043,7 +4289,7 @@ fn move_step_moves_the_step_and_its_rooms_to_the_other_project() {
         f.own_writes(),
         vec![
             ("clerk", vec!["place".to_string()]),
-            ("caller", vec!["unlink".to_string(), "link".to_string()]),
+            ("caller", vec!["link".to_string()]),
         ]
     );
     let writes = f.state.borrow().writes.clone();
@@ -6528,7 +6774,7 @@ fn a_manager_who_left_the_seat_still_manages_and_nobody_else_claims_the_project(
     let e = f
         .caller()
         .order(
-            &json!([{ "op": "link", "reference": "projects:Party.who", "from": x, "to": "ann" }]),
+            &json!([{ "op": "link", "reference": "projects:Party.who", "from": x, "to": "ann", "replace": true }]),
         )
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
@@ -10250,6 +10496,8 @@ fn granting_a_role_with_access_needs_rights_grant() {
         )
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
+    // the fake keeps a refused order's earlier writes; undo the link it made
+    f.unlink(&x, "who", "lee");
     // the manager may, and so may an administrator of projects
     f.state.borrow_mut().caller_as = None;
     f.caller()
@@ -10422,8 +10670,8 @@ fn the_manager_hands_the_project_over_with_hand_over_project() {
     let out = op(&f, "handOverProject", json!({ "project": p, "to": "lee" })).unwrap();
     assert_eq!(out["party"], json!(x));
     assert_eq!(f.refs(&x, "who"), vec!["lee"]);
-    // one order, the earlier `who` unlinked before the next one is linked: the kernel checks the
-    // maximum of an end at each link
+    // one order, the next `who` linked with `replace`: the kernel checks the maximum of an end at
+    // each link and ends the earlier one in the same step
     let order = f
         .orders()
         .into_iter()
@@ -10437,13 +10685,12 @@ fn the_manager_hands_the_project_over_with_hand_over_project() {
         })
         .unwrap();
     let ops = order.as_array().unwrap();
-    let unlink = ops
-        .iter()
-        .position(|o| o["op"] == "unlink" && o["id"] == json!(x) && o["end"] == "who");
-    let link = ops
-        .iter()
-        .position(|o| o["op"] == "link" && o["from"] == json!(x) && o["to"] == "lee");
-    assert!(unlink.is_some() && unlink < link, "{order}");
+    assert!(
+        ops.iter()
+            .any(|o| o["op"] == "link" && o["to"] == "lee" && o["replace"] == true),
+        "{order}"
+    );
+    assert!(!ops.iter().any(|o| o["op"] == "unlink"), "{order}");
     assert_eq!(f.attr(&x, PARTY, "byDefault"), Value::Null);
     assert_eq!(f.members(&f.find(&p, "manager").unwrap()), vec!["lee"]);
     check_parties_of(&f, &p).unwrap();
@@ -10481,6 +10728,84 @@ fn a_link_that_replaces_the_role_moves_the_membership() {
     let mut m = f.members(&f.find(&p, "members").unwrap());
     m.sort();
     assert_eq!(m, vec!["ann", "lee"]);
+}
+
+/// With `replace`, a role changes in one link: the guard lets the second role through (the kernel
+/// ends the first), the seats follow, and a plain second link is refused at the link.
+#[test]
+fn a_role_changes_with_a_link_that_replaces_the_old_one() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let contributor = role_of(&f, KEY_CONTRIBUTOR);
+    let member = role_of(&f, KEY_MEMBER);
+    f.caller()
+        .order(&party(&f, &p, &contributor, Some("lee")))
+        .unwrap();
+    let general = f.refs(&p, "generalRoom")[0].clone();
+    let x = party_id(&f, &p, KEY_CONTRIBUTOR, "lee");
+    let e = f
+        .caller()
+        .order(
+            &json!([{ "op": "link", "reference": "projects:Party.role", "from": x, "to": member }]),
+        )
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.one_role", "{e}");
+    assert_eq!(f.refs(&x, "role"), vec![contributor.clone()]);
+    // someone without a party may not change it either way
+    person(&f, "bob");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "link", "reference": "projects:Party.role", "from": x, "to": member, "replace": true }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert!(e.contains("\"art\":\"appoint\""), "{e}");
+    f.state.borrow_mut().caller_as = None;
+    // the fake keeps a refused order's writes (the check of who may appoint runs after the
+    // link); undo them
+    relink(&f, &x, "projects:Party.role", &contributor);
+    f.caller()
+        .order(&json!([{ "op": "link", "reference": "projects:Party.role", "from": x, "to": member, "replace": true }]))
+        .unwrap();
+    assert_eq!(f.refs(&x, "role"), vec![member.clone()]);
+    assert!(f.seat_holders_of(&general, "writers").is_empty());
+    let mut m = f.members(&f.find(&p, "members").unwrap());
+    m.sort();
+    assert_eq!(m, vec!["ann", "lee"]);
+}
+
+/// A manager party filled by `replace` (as `handOverProject` writes it): the unlink the link
+/// makes is judged with the new who in place, so the manager hands over; a party's project is not
+/// moved so while the party is filled.
+#[test]
+fn a_who_replaced_hands_over_and_a_project_replaced_is_refused() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let (q, _) = built(&f);
+    let mgr = manager_party(&f, &p);
+    let room = f.refs(&p, "room")[0].clone();
+    let e = f
+        .caller()
+        .order(
+            &json!([{ "op": "link", "reference": "projects:Party.who", "from": mgr, "to": "lee" }]),
+        )
+        .unwrap_err();
+    assert!(e.contains("cardinality.violated"), "{e}");
+    f.caller()
+        .order(&json!([{ "op": "link", "reference": "projects:Party.who", "from": mgr, "to": "lee", "replace": true }]))
+        .unwrap();
+    assert_eq!(f.refs(&mgr, "who"), vec!["lee"]);
+    assert_eq!(f.seat_holders_of(&room, "manager"), vec!["lee"]);
+    let x = party_id(&f, &p, KEY_MEMBER, "ann");
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "link", "reference": "projects:Party.partyProject", "from": x, "to": q, "replace": true }]))
+        .unwrap_err();
+    assert!(
+        ["projects.party_filled", "projects.end_set"].contains(&error_id(&e).as_str()),
+        "{e}"
+    );
+    assert_eq!(f.refs(&x, "partyProject"), vec![p.clone()]);
 }
 
 #[test]
@@ -12239,10 +12564,9 @@ fn a_folder_moved_within_its_project_takes_at_most_the_bound_of_sub_folders_alon
         )
         .unwrap();
     let g = folder_in(&f, &p, "G", None);
-    let mv = |from: &str, to: &str| {
+    let mv = |_from: &str, to: &str| {
         json!([
-            { "op": "link", "reference": "base:Folder.parent", "from": "big", "to": to },
-            { "op": "unlink", "id": "big", "end": "parent", "target": from },
+            { "op": "link", "reference": "base:Folder.parent", "from": "big", "to": to, "replace": true },
         ])
     };
     // exactly the bound: moves
@@ -12489,7 +12813,7 @@ fn comfort_operations_do_no_more_than_the_caller_may() {
                     .unwrap()
                     .0;
                 f.caller().order(&json!([
-                    { "op": "link", "reference": "projects:Party.who", "from": x, "to": "bot" },
+                    { "op": "link", "reference": "projects:Party.who", "from": x, "to": "bot", "replace": true },
                 ]))
             }),
         ),
@@ -12651,7 +12975,9 @@ fn moving_a_step_into_or_out_of_an_archived_project_is_refused_also_directly() {
 
 #[test]
 fn linking_another_who_replaces_the_earlier_one_after_the_check() {
+    // a kernel that does not check the maximum of an end at the link
     let f = Fake::new();
+    f.state.borrow_mut().old_kernel = true;
     let (p, _) = built(&f);
     let x = party_id(&f, &p, KEY_MEMBER, "ann");
     f.put("kim", obj("base:PersonAccount", "room-root", json!({})));
@@ -14647,7 +14973,7 @@ fn a_writer_without_the_seat_manager_neither_unlinks_who_nor_takes_the_project_o
         // naming oneself alone, as before
         (
             "link who",
-            |_, _, mgr, _| json!([{ "op": "link", "reference": "projects:Party.who", "from": mgr, "to": "bob" }]),
+            |_, _, mgr, _| json!([{ "op": "link", "reference": "projects:Party.who", "from": mgr, "to": "bob", "replace": true }]),
         ),
         // the role of a filled party, unlinked and another one linked
         ("relink role", |f, member, _, _| {
@@ -15796,12 +16122,23 @@ fn a_plain_folder_created_into_a_folder_of_a_project_is_refused() {
     let offers = folder_in(&f, &p, "Offers", None);
     let room = f.refs(&p, "room")[0].clone();
     let top = f.refs(&p, "projectFolder")[0].clone();
-    f.caller()
+    // the kernel runs the link hook of the new folder's link to its parent (`new`): refused there
+    let e = f
+        .caller()
         .order(&json!([
             { "op": "create", "ref": "plain", "room": room, "sameWholeAs": offers, "types": { "base:Folder": { "name": "Plain" } } },
         ]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_plain", "{e}");
+    // a kernel that runs no link hook for it: the transaction hook of the whole the new folder is
+    // a part of refuses it at the end of the order
+    f.state.borrow_mut().old_kernel = true;
+    f.caller()
+        .order(&json!([
+            { "op": "create", "ref": "plain2", "room": room, "sameWholeAs": offers, "types": { "base:Folder": { "name": "Plain" } } },
+        ]))
         .unwrap();
-    // the kernel runs the transaction hook of the whole the new folder is a part of
+    f.state.borrow_mut().old_kernel = false;
     let caller = f.caller();
     let sys = caller.system().unwrap();
     let e = dispatch(
@@ -15872,7 +16209,7 @@ fn nobody_but_the_module_links_or_unlinks_the_rooms_of_a_project_a_step_or_an_ar
     let e = f
         .caller()
         .order(
-            &json!([{ "op": "link", "reference": "projects:Party.who", "from": mgr, "to": "bob" }]),
+            &json!([{ "op": "link", "reference": "projects:Party.who", "from": mgr, "to": "bob", "replace": true }]),
         )
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
@@ -16122,6 +16459,69 @@ fn a_manager_party_never_becomes_a_part_of_a_task_and_so_never_goes_with_one() {
         ]))
         .unwrap();
     assert!(f.exists(&mgr));
+}
+
+/// Kernels after 0.13.0-beta.4.1 run the delete hooks of parts deleted with a whole of another
+/// module (`deletedWith`): a manager party made a part of a task past every hook (a database
+/// fixture) is not deleted with the task, and a step is not either; a folder's sub-folders, parts
+/// over the kernel's `parent`, run `guardFolder` each when their folder is deleted.
+#[test]
+fn parts_deleted_with_a_whole_of_another_module_pass_the_same_guards() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let mgr = manager_party(&f, &p);
+    f.put("w", obj(TASK, &room, json!({ "title": "w" })));
+    f.link("tasks:Task.parent", &mgr, "w");
+    let mark = f.state.borrow().hook_log.len();
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "delete", "id": "w" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.party_filled", "{e}");
+    assert!(f.exists(&mgr) && f.exists("w"));
+    let ran: Vec<(String, Value)> = f.state.borrow().hook_log[mark..].to_vec();
+    assert!(
+        ran.iter().any(|(h, x)| h == "guardDelete"
+            && x["id"] == json!(mgr)
+            && x["deletedWith"] == "w"
+            && x["op"]["id"] == "w"),
+        "{ran:?}"
+    );
+    // a step as the part of a task
+    f.unlink(&mgr, "parent", "w");
+    f.link("tasks:Task.parent", &s, "w");
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "delete", "id": "w" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.use_operation", "{e}");
+    assert!(f.exists(&s));
+    // the module's own parts of the module's wholes run no hook of their own: a folder's
+    // sub-folders hang over the kernel's `parent`, foreign to the module, and do
+    let costs = folder_in(&f, &p, "Costs", None);
+    let offers = folder_in(&f, &p, "Offers", Some(&costs));
+    let mark = f.state.borrow().hook_log.len();
+    op(&f, "removeFolder", json!({ "id": costs })).unwrap();
+    assert!(!f.exists(&offers));
+    let ran: Vec<(String, Value)> = f.state.borrow().hook_log[mark..].to_vec();
+    assert!(
+        ran.iter().any(|(h, x)| h == "guardFolder"
+            && x["id"] == json!(offers)
+            && x["deletedWith"] == json!(costs)),
+        "{ran:?}"
+    );
+    // an outsider deleting a folder of the project: refused, the folder's own hook first
+    let costs = folder_in(&f, &p, "Costs2", None);
+    folder_in(&f, &p, "Offers2", Some(&costs));
+    person(&f, "bob");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "delete", "id": costs }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert!(f.exists(&costs));
 }
 
 /// Types of other modules beside the module's own: a document (whose `container` is a part end)
@@ -16430,27 +16830,49 @@ fn a_party_created_marked_default_needs_the_right_to_appoint() {
 /// (`checkFolders`). Moved into another project that way (by who manages both) it brings no area
 /// of the first along.
 #[test]
-fn a_folder_moves_within_its_project_by_linking_then_unlinking_its_parent() {
+fn a_folder_moves_with_a_link_of_its_new_parent_that_replaces_the_old_one() {
     let f = Fake::new();
     let (p, _) = built(&f);
     let costs = folder_in(&f, &p, "Costs", None);
     let offers = folder_in(&f, &p, "Offers", Some(&costs));
     let top = f.refs(&p, "projectFolder")[0].clone();
-    // a member may not
+    // a member may not, neither by unlinking nor by replacing
     f.state.borrow_mut().caller_as = Some("ann".into());
     let e = f
         .caller()
         .order(&json!([{ "op": "unlink", "id": offers, "end": "parent", "target": costs }]))
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "link", "reference": "base:Folder.parent", "from": offers, "to": top, "replace": true }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
     f.state.borrow_mut().caller_as = None;
-    f.caller()
+    // a plain link of the new parent beside the old one: the kernel refuses it at the link
+    let e = f
+        .caller()
         .order(&json!([
             { "op": "link", "reference": "base:Folder.parent", "from": offers, "to": top },
             { "op": "unlink", "id": offers, "end": "parent", "target": costs },
         ]))
+        .unwrap_err();
+    assert!(e.contains("cardinality.violated"), "{e}");
+    assert_eq!(f.refs(&offers, "parent"), vec![costs.clone()]);
+    // the manager moves it in one step; the unlink the link makes runs the folder's guard first
+    let mark = f.state.borrow().hook_log.len();
+    f.caller()
+        .order(&json!([{ "op": "link", "reference": "base:Folder.parent", "from": offers, "to": top, "replace": true }]))
         .unwrap();
     assert_eq!(f.refs(&offers, "parent"), vec![top.clone()]);
+    let ran: Vec<(String, Value)> = f.state.borrow().hook_log[mark..].to_vec();
+    let unlink = ran
+        .iter()
+        .position(|(h, p)| h == "guardFolder" && p["on"] == "unlink" && p["op"]["replace"] == true);
+    let link = ran
+        .iter()
+        .position(|(h, p)| h == "guardFolder" && p["on"] == "link" && p["op"]["replace"] == true);
+    assert!(unlink.is_some() && unlink < link, "{ran:?}");
     let caller = f.caller();
     let sys = caller.system().unwrap();
     dispatch(
@@ -16475,8 +16897,45 @@ fn a_folder_moves_within_its_project_by_linking_then_unlinking_its_parent() {
     )
     .unwrap_err();
     assert_eq!(error_id(&e), "projects.folder_moves", "{e}");
-    // a folder in an area of P (it lies in the area room as well) unlinked and hung into Q:
-    // refused, its default area is one of P
+}
+
+/// With `replace`, a folder moves into another project in one step: by who manages both (the
+/// unlink of the old parent asks for the first, the link of the new one for the second), and
+/// judged as hanging a folder in there, so no default area of the first project comes along.
+#[test]
+fn a_folder_moves_into_another_project_only_for_who_manages_both() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let (q, _) = built(&f);
+    let costs = folder_in(&f, &p, "Costs", None);
+    let offers = folder_in(&f, &p, "Offers", Some(&costs));
+    let top_q = f.refs(&q, "projectFolder")[0].clone();
+    let room_p = f.refs(&p, "room")[0].clone();
+    let room_q = f.refs(&q, "room")[0].clone();
+    // a plain link into the other project, beside the old parent: a folder stays in its project
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "link", "reference": "base:Folder.parent", "from": costs, "to": top_q }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_moves", "{e}");
+    // the manager of both moves it with its sub-folder
+    f.caller()
+        .order(&json!([{ "op": "link", "reference": "base:Folder.parent", "from": costs, "to": top_q, "replace": true }]))
+        .unwrap();
+    assert_eq!(f.refs(&costs, "parent"), vec![top_q.clone()]);
+    assert!(f.placed(&costs).contains(&room_q));
+    assert!(!f.placed(&costs).contains(&room_p));
+    assert!(f.placed(&offers).contains(&room_q));
+    // into a project the caller only reads: refused at the link
+    let b = foreign_project(&f);
+    let top_b = f.refs(&b, "projectFolder")[0].clone();
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "link", "reference": "base:Folder.parent", "from": costs, "to": top_b, "replace": true }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert_eq!(f.refs(&costs, "parent"), vec![top_q.clone()]);
+    // a folder with a default area of its project: refused in the other one
     let f = Fake::new();
     let (p, _) = built(&f);
     let (q, _) = built(&f);
@@ -16489,20 +16948,16 @@ fn a_folder_moves_within_its_project_by_linking_then_unlinking_its_parent() {
     let foreign = f.refs(&q, "projectFolder")[0].clone();
     let e = f
         .caller()
-        .order(&json!([
-            { "op": "unlink", "id": costs, "end": "parent", "target": top },
-            { "op": "link", "reference": "base:Folder.parent", "from": costs, "to": foreign },
-        ]))
+        .order(&json!([{ "op": "link", "reference": "base:Folder.parent", "from": costs, "to": foreign, "replace": true }]))
         .unwrap_err();
-    assert!(
-        ["projects.area_foreign", "object.last_room"].contains(&error_id(&e).as_str()),
-        "{e}"
-    );
+    assert_eq!(error_id(&e), "projects.area_foreign", "{e}");
+    assert_eq!(f.refs(&costs, "parent"), vec![top]);
 }
 
-/// From kernel 0.13.0-beta.5 a create with `sameWholeAs` and a clone run the link hooks of the
-/// links they make, in phase `before` before the object exists: the guards judge such an object as
-/// new, from the other end, rather than letting it pass.
+/// Kernels after 0.13.0-beta.4.1 run the link hooks of the links a create with `sameWholeAs` and
+/// a clone make, in phase `before` before the object exists, naming it in `new`: the guards judge
+/// such an object as new, from the other end. Without `new`, a link at an object the module's
+/// account does not read is refused rather than judged as one without links.
 #[test]
 fn link_guards_judge_an_object_not_made_yet_from_the_other_end() {
     let f = Fake::new();
@@ -16513,7 +16968,7 @@ fn link_guards_judge_an_object_not_made_yet_from_the_other_end() {
         &f.caller(),
         "guardParty",
         &json!({ "phase": "before", "on": "link", "type": PARTY, "end": "partyProject",
-            "id": "not-yet", "other": b }),
+            "id": "not-yet", "other": b, "new": "id" }),
     )
     .unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
@@ -16521,7 +16976,7 @@ fn link_guards_judge_an_object_not_made_yet_from_the_other_end() {
         &f.caller(),
         "guardParty",
         &json!({ "phase": "before", "on": "link", "type": PARTY, "end": "partyProject",
-            "id": "not-yet", "other": p }),
+            "id": "not-yet", "other": p, "new": "id" }),
     )
     .unwrap();
     // an area or entry not made yet links its whole once
@@ -16532,26 +16987,142 @@ fn link_guards_judge_an_object_not_made_yet_from_the_other_end() {
         dispatch(
             &f.caller(),
             "guardArea",
-            &json!({ "phase": "before", "on": "link", "type": t, "end": end, "id": "not-yet", "other": other }),
+            &json!({ "phase": "before", "on": "link", "type": t, "end": end, "id": "not-yet", "other": other, "new": "id" }),
         )
         .unwrap();
+        // the same without `new`: an object the module's account does not read
+        let e = dispatch(
+            &f.caller(),
+            "guardArea",
+            &json!({ "phase": "before", "on": "link", "type": t, "end": end, "id": "not-yet", "other": other }),
+        )
+        .unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+        assert!(e.contains("\"art\":\"link\""), "{e}");
     }
     // a folder not made yet hangs below a folder of a project only by who manages it
     let top = f.refs(&b, "projectFolder")[0].clone();
     let e = dispatch(
         &f.caller(),
         "guardFolder",
-        &json!({ "phase": "before", "on": "link", "type": "base:Folder", "end": "parent", "id": "not-yet", "other": top }),
+        &json!({ "phase": "before", "on": "link", "type": "base:Folder", "end": "parent", "id": "not-yet", "other": top,
+            "new": "id", "op": { "op": "create", "types": { FOLDER: {} } } }),
     )
     .unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
-    // a part end of another module at an object not made yet: judged by its create hook
+    // ... and only as a folder of projects
+    let own = f.refs(&p, "projectFolder")[0].clone();
+    let e = dispatch(
+        &f.caller(),
+        "guardFolder",
+        &json!({ "phase": "before", "on": "link", "type": "base:Folder", "end": "parent", "id": "not-yet", "other": own,
+            "new": "id", "op": { "op": "create", "types": { "base:Folder": {} } } }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_plain", "{e}");
+    // a part end of another module at an object not made yet: judged by the types of the create
     dispatch(
         &f.caller(),
         "guardTypes",
-        &json!({ "phase": "before", "on": "link", "type": TASK, "end": "parent", "id": "not-yet", "other": "w" }),
+        &json!({ "phase": "before", "on": "link", "type": TASK, "end": "parent", "id": "not-yet", "other": "w",
+            "new": "id", "op": { "op": "create", "types": { TASK: {} } } }),
     )
     .unwrap();
+    let e = dispatch(
+        &f.caller(),
+        "guardTypes",
+        &json!({ "phase": "before", "on": "link", "type": TASK, "end": "parent", "id": "not-yet", "other": "w",
+            "new": "id", "op": { "op": "create", "types": { TASK: {}, PARTY: {} } } }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.foreign_part", "{e}");
+    // without `new`: an object neither the writer nor the module's account reads is refused
+    for (hook, t, end) in [
+        ("guardTypes", TASK, "parent"),
+        ("guardParty", PARTY, "role"),
+        ("guardFolder", "base:Folder", "parent"),
+    ] {
+        let e = dispatch(
+            &f.caller(),
+            hook,
+            &json!({ "phase": "before", "on": "link", "type": t, "end": end, "id": "not-yet", "other": p }),
+        )
+        .unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{hook}: {e}");
+    }
+    // a step linked to a project nobody reads; one a copy makes in the same step passes
+    f.put("fresh", obj(STEP, "room-root", json!({ "name": "fresh" })));
+    let e = guard(&f, STEP, "link", "fresh", "stepProject", "no-such-project").unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    dispatch(
+        &f.caller(),
+        "guardPlan",
+        &json!({ "phase": "before", "on": "link", "type": STEP, "end": "stepProject", "id": "fresh",
+            "other": "no-such-project", "new": "other" }),
+    )
+    .unwrap();
+}
+
+/// A create with `sameWholeAs` runs the link hooks of its links before the object exists (the
+/// stand-in as the kernel): a party created into a project the caller may not join is refused at
+/// that link, with `new` naming the party; one created into its own project is settled once.
+#[test]
+fn a_party_created_into_a_whole_runs_the_link_guard_with_new() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let b = foreign_project(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let model_b = f.refs(&b, "parties")[0].clone();
+    let model_p = f.refs(&p, "parties")[0].clone();
+    let mark = f.state.borrow().hook_log.len();
+    let e = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "x", "room": room, "sameWholeAs": model_b, "types": { PARTY: {} } },
+        ]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    let ran: Vec<(String, Value)> = f.state.borrow().hook_log[mark..].to_vec();
+    assert!(
+        ran.iter().any(|(h, p)| h == "guardParty"
+            && p["new"] == "id"
+            && p["end"] == "partyProject"
+            && p["op"]["op"] == "create"),
+        "{ran:?}"
+    );
+    assert!(
+        !f.refs(&b, "parties")
+            .iter()
+            .any(|x| f.refs(x, "role").is_empty())
+    );
+    let before = f.refs(&p, "parties").len();
+    f.caller()
+        .order(&json!([
+            { "op": "create", "ref": "y", "room": room, "sameWholeAs": model_p, "types": { PARTY: {} } },
+        ]))
+        .unwrap();
+    assert_eq!(f.refs(&p, "parties").len(), before + 1);
+}
+
+/// `settleAccess` leaves the links the kernel makes for a new object to the object's create hook:
+/// a link event whose `op` is a create settles nothing.
+#[test]
+fn settle_access_leaves_the_links_of_a_create_to_its_create_hook() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    f.forget_writes();
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    let before = f.reads();
+    dispatch(
+        sys.as_ref(),
+        "settleAccess",
+        &json!({ "phase": "after", "on": "link", "type": STEP, "id": s, "end": "stepProject",
+            "other": p, "op": { "op": "create", "types": { STEP: {} } } }),
+    )
+    .unwrap();
+    assert_eq!(f.reads(), before);
+    assert!(f.own_writes().is_empty());
 }
 
 /// `guardTypes` is wired as `ends.rs` says: on `attach` and `create` of every main type of the

@@ -92,30 +92,38 @@ There is no placement rule for attached items: the kernel has none over the poly
 
 ## Reference policies
 
-The kernel checks the cardinality of a reference only at the end of an order, and a link at an
-end of one target adds a second target rather than replacing the first; hooks run after each
-operation, so within one order such an end can name two targets, or none, for a while. Every
-reference end of the module's types therefore has one policy, and the guard named refuses a second
-target whatever else the object names:
+The kernel checks the maximum of an end at each link (`integrity.violated` with
+`cardinality.violated`), so an end of one target never names two after a link. A change is an
+unlink and then a link in one order, or one `link` with `"replace": true`, which ends the links at
+a full end in the same step: the kernel runs the `unlink` hooks of each link it ends first (with
+`op` the link), then the `link` hooks of the new one. A `before` hook of that link still sees the
+links it ends; in phase `after` the new link is in place for the unlink events as well, and
+`settleAccess` judges such an unlink on the party as it was before the link. Within one order such
+an end can name none for a while. Every reference end of the module's types has one policy, and the
+guard named refuses a second target whatever else the object names (also on a kernel that does not
+check the maximum at the link):
 
 - **module**: linked and unlinked by the module's account only (`projects.end_fixed`, 409; for the
   project folder `projects.folder_fixed`).
-- **once**: linked once; a second link is refused for everyone, the module's account included, and
-  only the module's account unlinks it (`projects.end_set`, 409). The object goes with a delete.
+- **once**: linked once; a second link is refused for everyone, the module's account included, also
+  with `replace`, and only the module's account unlinks it (`projects.end_set`, 409). The object
+  goes with a delete.
 - **once (detach to delete)**: as `once`, but unlinked as the step before deleting the object;
   that unlink, and any later link, changes access and is checked as an appointment.
-- **replace**: one target; a link while one is linked is refused for everyone
+- **replace**: one target; a plain link while one is linked is refused for everyone
   (`projects.end_taken`, 409; a party's role `projects.one_role`). A change is an unlink and a
-  link, each checked as the guard says.
-- **handover**: a party's `who`. A change is an unlink and then a link in the same order, each
-  checked as an appointment (the kernel checks the maximum of an end at each link from 0.13.0-beta.5
-  on, `cardinality.violated`). For kernels before that, a link while someone is named is checked as
-  an appointment as well, then the module's account unlinks the earlier `who` before anything
-  reads the party again.
-- **within**: a folder's `parent`: every target lies below the project folder of the same
-  project. Who manages the project moves the folder: links the new parent and unlinks the old one
-  in one order; a folder unlinked from its parent ends the order below one
-  (`projects.folder_moves`, `checkFolders`).
+  link, or a link with `replace`, each part checked as the guard says.
+- **handover**: a party's `who`. A change is an unlink and then a link in the same order, or a link
+  with `replace` (`handOverProject`), each part checked as an appointment. Where a kernel still lets
+  a second `who` be linked beside the first, that link is checked as an appointment as well, then
+  the module's account unlinks the earlier `who` before anything reads the party again.
+- **within**: a folder's `parent`: every target lies below the project folder of a project. A
+  folder moves with a link of its new parent with `replace` (a second parent is refused by the
+  kernel, and unlinking the only parent of a folder that lies nowhere else with
+  `object.last_room`): the ended link asks who manages the old project, the new one who manages
+  the new project, so a move into another project needs both and is judged as hanging a folder in.
+  A folder unlinked from its parent ends the order below one (`projects.folder_moves`,
+  `checkFolders`).
 - **free**: changes no access (the reason is in the table).
 - **derived**: written by the kernel from a seat; nobody links it (`attribute.derived`).
 
@@ -124,15 +132,22 @@ an end that names two is refused (`projects.ambiguous`, 409) rather than read by
 target, and a party counts for a project's seats and for the right to appoint only where it names
 that project and no other.
 
-Some ends are linked without a link event, so no link hook runs for them (kernels up to
-0.13.0-beta.4): a create with `sameWholeAs` links the new object's whole inside the create, and a
-copy (`clone`) carries the links of its source over. The column "Create" names the ends that can
-come so; the create hooks (`settleAccess` after the create) and, for a folder hung below one of the
-module's folders, the transaction hook `checkFolders` on that folder run the same rules as the
-link: the right to add a party (`may_join` below), write on
-the plan, hanging a folder in, one target. A part copied along with its whole lands in the copy of
-the whole, which is checked as a whole; a part copied alone lands in its source's whole and is
-checked as a link there.
+Some ends are linked by the kernel for a new object: a create with `sameWholeAs` links the new
+object's whole inside the create, and a copy (`clone`) carries the links of its source over. The
+column "Create" names the ends that can come so. Kernels after 0.13.0-beta.4.1 run the link hooks
+for these links like for an explicit link; in phase `before` the new object does not exist yet, and
+the hook parameter `new` (`"id"` or `"other"`) names it. The guards judge such an object as one
+without links and with the types of the operation, from the other end; a link at any other object
+the module's account does not read is refused (`projects.not_permitted`, `params.art: "link"`)
+rather than judged as one without links. A guard refusing such a link refuses the create or clone;
+where the caller cannot read the whole, the kernel answers with the generic 409
+`create.link_refused` or `clone.link_refused`. The create hooks (`settleAccess` after the create)
+and, for a folder hung below one of the module's folders, the transaction hook `checkFolders` on
+that folder run the same rules again, on every kernel: the right to add a party (`may_join`
+below), write on the plan, hanging a folder in, one target; `settleAccess` settles these links
+there once (its link hooks leave links whose `op` is a create to it). A part copied along with its
+whole lands in the copy of the whole, which is checked as a whole; a part copied alone lands in its
+source's whole and is checked as a link there.
 
 | End | Policy | Guard | Create | Why |
 |---|---|---|---|---|
@@ -142,7 +157,7 @@ checked as a link there.
 | `projects:Project.projectManager` | derived | | | from the seat `manager` |
 | `projects:Project.projectMembers` | derived | | | from the seat `members` |
 | `projects:Project.attachments` | free | `settleAttachments` | | many targets; the hook asks the caller's read on each item and places only it in the read room |
-| `projects:Step.stepProject` | replace | `guardPlan` | `sameWholeAs`, clone | moved with `moveStep` (unlink, then link), write on both projects; with a lead, the right to appoint a lead in the new one |
+| `projects:Step.stepProject` | replace | `guardPlan` | `sameWholeAs`, clone | moved with `moveStep` (a link with `replace`), write on both projects; with a lead, the right to appoint a lead in the new one |
 | `projects:Step.stepLead` | derived | | | from the seat `lead` |
 | `projects:Step.room` | module | `guardEnds` | | the step room, seated by the module |
 | `projects:Step.attachedRoom` | module | `guardEnds` | | the step's read room |
@@ -154,13 +169,13 @@ checked as a link there.
 | `projects:Archived.archivedBy` | free | | | as `heldBy` |
 | `projects:Party.partyProject` | once | `guardParty` | `sameWholeAs`, clone | the first project needs write on it or the right to appoint there |
 | `projects:Party.role` | replace | `guardParty` | clone | a change on a filled party is an appointment (`settleAccess`) |
-| `projects:Party.who` | handover | `settleAccess` | clone | naming and taking out are appointments; a handover unlinks the earlier `who`, then links the next one; a second `who` linked beside the first (kernels before 0.13.0-beta.5) counts as the newest, and `settleAccess` unlinks the earlier one in the same order |
+| `projects:Party.who` | handover | `settleAccess` | clone | naming and taking out are appointments; a handover links the next one with `replace` (or unlinks the earlier `who`, then links the next one); a second `who` linked beside the first (a kernel that does not check the maximum at the link) counts as the newest, and `settleAccess` unlinks the earlier one in the same order |
 | `projects:Party.area` | replace | `guardParty` | clone (a copy named for an area is deleted) | naming someone for an area is an appointment |
 | `projects:ProjectFolder.project` | module | `guardFolder` | `sameWholeAs` | the module creates the project folder (its create is guarded as well) |
 | `projects:ProjectFolder.parent` | module | `guardFolder` | | the project folder hangs below no folder |
 | `projects:ProjectFolder.of` | module | `guardFolder` | | the project folder belongs to its project over `project` |
 | `projects:ProjectFolder.items` | free | | | filing gives no rights; the kernel asks write on the folder and read on the item |
-| `projects:Folder.parent` | within | `guardFolder` | `sameWholeAs`, clone | the manager hangs folders in and moves them within the project (link the new parent, then unlink the old one, in one order; `checkFolders` refuses a folder left without one); a second parent in the same project changes no access |
+| `projects:Folder.parent` | within | `guardFolder` | `sameWholeAs`, clone | the manager hangs folders in and moves them (a link of the new parent with `replace`; into another project by who manages both); `checkFolders` refuses a folder left without a parent |
 | `projects:Folder.of` | module | `guardFolder` | `sameWholeAs` | a folder of a project hangs below its project folder only |
 | `projects:Folder.items` | free | | | as at the project folder |
 | `projects:Folder.defaultArea` | replace | `guardFolder` | | places the folder in an area's room; the manager links it, one area of the same project |
@@ -171,11 +186,22 @@ checked as a link there.
 
 ### Parts and wholes
 
-The kernel deletes the parts of an object (`@partOf`) with it and runs no delete hook of their
-own, and it does not ask a second whole of a part. A guard on deleting a party, a step or an area
-(`guardDelete`, `guardArea`) therefore holds only while each of the module's objects is a part of
-the module's own wholes, whose deletion the module controls. Every part end of the module's
-types, against the guard of its whole:
+The kernel deletes the parts of an object (`@partOf`) with it. Kernels after 0.13.0-beta.4.1 run
+the `delete` hooks of such a part for every module whose type it carries (`id` the part,
+`deletedWith` the object deleted, `op` that delete), unless the part hangs at its whole of this
+delete over part references of that module only: a cascade within the module's own wholes runs
+no hooks for the parts, by design. The kernel's references (`base:Folder.parent`,
+`base:Folder.of`) and other modules' references count as foreign. So a sub-folder deleted with its
+folder runs `guardFolder` (who manages the project, as for the folder itself), and a party, step,
+dependency, area, entry or folder deleted with a whole of another module passes the same guards
+as a direct delete (`guardDelete`, `guardArea`, `guardFolder`; a refusal refuses the whole delete,
+and the kernel answers 409 `delete.part_refused` where the caller cannot read the part). Kernels
+up to 0.13.0-beta.4.1 run no delete hook of a part and do not ask a second whole of a part; for
+them the guards hold only while each of the module's objects is a part of the module's own
+wholes, which `guardTypes` keeps on every kernel (below). Kernel objects (rooms, groups,
+memberships, assignments, compartments, save conflicts, objects the module sync manages) are never
+parts over a module's reference (409 `partOf.kernel_object`). Every part end of the module's types,
+against the guard of its whole:
 
 | Part end | Whole | How the whole is deleted | Parts that go with it |
 |---|---|---|---|
@@ -185,7 +211,7 @@ types, against the guard of its whole:
 | `projects:ProjectFolder.project` | project | never | none |
 | `projects:Dependency.successor` | step | only by `removeStep` (`guardDelete`), which checks the step | its dependencies, by design (a dependency itself is deleted directly only by the manager of its successor's project or an administrator of projects, `guardDelete`) |
 | `projects:AreaAccess.accessArea` | area | only by `removeArea` (`guardArea`), which unlinks the entries first and seats again | none left |
-| `projects:Folder.parent` (`base:Folder.parent`, `within`) | the project folder or a folder of the same project | the project folder never; a folder by its project's manager (`removeFolder`, a plain delete) | its sub-folders, by design |
+| `projects:Folder.parent` (`base:Folder.parent`, `within`) | the project folder or a folder of the same project | the project folder never; a folder by its project's manager (`removeFolder`, a plain delete) | its sub-folders, by design; each runs `guardFolder` (the kernel's reference is foreign) |
 | `projects:Folder.of`, `projects:ProjectFolder.of`, `projects:ProjectFolder.parent` | | never linked (`module`) | |
 
 A project has no part end of its own, so every chain of wholes ends at a project, which is never
@@ -211,13 +237,13 @@ deleted. What keeps the chain inside the module is `guardTypes` (phase `before`,
 
   A module object created with `sameWholeAs` while it carries a task is refused as well
   (`projects.foreign_part`, 409): such a create links the part end inside the create, without a
-  link event up to kernel 0.13.0-beta.4. The link of a part end of an object that a create has
-  not made yet (kernels from 0.13.0-beta.5 run the link hooks of a create before the object
-  exists) is judged by that create's hook.
+  link event up to kernel 0.13.0-beta.4.1. Later kernels run the link hook for it, with `new`
+  naming the object the create makes; `guardTypes` then judges that object by the types of the
+  operation and refuses at the link.
 
 A project whose manager party names nobody lets anyone appoint only while the project room's seat
 `manager` is empty as well ([below](#who-may-appoint)): a manager party gone without its seat
-being emptied, as a part deleted with a whole would be, opens nothing.
+being emptied, as a part deleted with a whole on an older kernel would be, opens nothing.
 
 ## Schedule rules
 
@@ -499,9 +525,9 @@ Parties named for an area (`area`) are not counted here: they sit in their area 
    of a party in a role with access, and linking or unlinking the role of a filled party where a
    role it has before or after the change gives access (0.8.0-alpha.3). A party has one role:
    linking a role while another one is still linked is refused (`projects.one_role`, 409); unlink
-   the old role first, in the same order, then link the new one. The kernel checks a reference's
-   cardinality only at the end of an order and does not replace the target of a single end, so
-   without this a party would hold two roles between the two operations. Access is always read
+   the old role first, in the same order, then link the new one, or link it with `replace`. A
+   kernel that checks a reference's cardinality only at the end of an order would otherwise let a
+   party hold two roles between the two operations. Access is always read
    from every role a party names, never from the first one only. The check reads the manager parties as they were
    before this change, and runs before any seat moves: unlinking the manager's `who` is checked
    with the manager party still naming the manager, so an order cannot empty it and then claim
@@ -510,9 +536,11 @@ Parties named for an area (`area`) are not counted here: they sit in their area 
    leaves its project on the way. An unfilled party, or one in a role without access in the
    project and in its areas, needs no such right. A
    party names one `who`: a change unlinks the earlier `who` and then links the next one, in one
-   order. Where the kernel lets a second `who` be linked beside the first (before 0.13.0-beta.5),
-   that link replaces the earlier one: the check runs first, in the caller's identity; then the
-   module's account unlinks the earlier `who` (0.6.0).
+   order, or links the next one with `replace`. For the unlink a `replace` makes, the hook runs
+   once the new link is in place; the check reads the party as it was before the link (naming the
+   earlier `who` alone), so it asks exactly what an explicit unlink asks. Where a kernel lets a
+   second `who` be linked beside the first, that link replaces the earlier one: the check runs
+   first, in the caller's identity; then the module's account unlinks the earlier `who` (0.6.0).
 2. A manager party that is not a default party replaces the project's default manager party: the
    hook unlinks its `who` and deletes it. That empties the seat `manager`, so where a default party
    is found the caller's right to appoint is checked first, whether or not the new party names
@@ -570,14 +598,16 @@ so neither the project's other parties nor the role's parties in other projects 
 deleted party can break only the manager or a minimum rule, which this covers.
 
 The manager hands the project over with `handOverProject`
-([operations.md](operations.md#overview)), or by the same plain order: unlink the earlier `who`
-of the manager party, then link the next manager there. The unlink is checked against the
-manager party as it was, so the caller still manages the project for it; the link that follows
-in the same order finds the manager party naming nobody and passes, and the end state must name
-a manager again (`checkParties`). Who may appoint is read from the manager parties, not from the
+([operations.md](operations.md#overview)), which links the next manager at `who` of the manager
+party with `replace: true`, or by a plain order: that link with `replace`, or the unlink of the
+earlier `who` and then the link of the next manager. The unlink (explicit, or the one `replace`
+makes) is checked against the manager party as it was, so the caller still manages the project
+for it; the link finds the manager party naming nobody and passes, and the end state must name a
+manager again (`checkParties`). Who may appoint is read from the manager parties, not from the
 seat, so the seat the unlink ends takes no right away within the order (0.8.0-alpha.3; before,
-unlinking oneself first did not work, and the next manager was linked first: kernels before
-0.13.0-beta.5 still accept that, and the module's account then unlinks the earlier `who`). An
+unlinking oneself first did not work, and the next manager was linked first: a kernel that checks
+the maximum of an end at the link refuses that with `cardinality.violated`; older ones accept it,
+and the module's account then unlinks the earlier `who`). An
 administrator may also change the manager by any plain
 order (unlink `who` of the old party, delete it, add a new one, or relink `who`). The state between,
 without a manager, does not count. On an archived project the block stops the manager; an
@@ -705,21 +735,20 @@ no other module's folders beyond hanging one below another.
   `project`, a link at `parent` and a delete are refused (`projects.folder_fixed`, 409); an update (its name) needs the project's manager or `write` on
   projects of an administrator (`projects.not_permitted`);
 - on a folder: a link at `parent` to a folder outside the project folder of its project is
-  refused (`projects.folder_moves`, 409). A move links the new parent and then unlinks the old
-  one, in one order, by the project's manager or an administrator of projects (0.8.0-alpha.3;
-  before, every unlink at `parent` was refused, so a folder could not be moved at all). The kernel
-  counts the second parent at the end of the order up to 0.13.0-beta.4; it refuses unlinking the
-  only parent of a folder that lies nowhere else (`object.last_room`). From kernel 0.13.0-beta.5,
-  which refuses a second parent at its link (`cardinality.violated`), such a folder cannot be
-  moved within one order until the kernel replaces a part's whole in one step. A folder that lies
-  in a room of its own as well (its default area's) may be unlinked first; it is then hung in
-  anew, so a move into another project needs whoever manages both (as `moveStep` for a step), and
-  the folder and its sub-folders name no default area of the first (`projects.area_foreign`); a
-  folder left without a parent at the end of the order is refused (`projects.folder_moves`,
-  `checkFolders`). In practice a move into another project cannot be done yet: a folder lies in a
-  room of its own only through a default area of its first project, which the new project refuses,
-  and without one it lies only through its parent; it becomes possible once the kernel replaces a
-  part's whole in one step (`link` with replace, planned for 0.13.0-beta.5). Hanging a
+  refused (`projects.folder_moves`, 409). A folder moves with one link of its new parent with
+  `"replace": true`: the kernel ends the link to the old parent in the same step and lets the
+  folder's rooms follow the new parent before it checks that the folder lies in a room
+  (`object.last_room`). A plain link beside the old parent is refused by the kernel
+  (`cardinality.violated`), and unlinking the only parent of a folder that lies nowhere else first
+  as well (`object.last_room`). The unlink the `replace` makes runs `guardFolder` as an explicit
+  unlink: who manages the folder's project. Within the project, the link needs the same; into
+  another project it needs who manages that one and is judged as hanging the folder in (below:
+  its own rooms, the folders below it, and no default area of the first project in it,
+  `projects.area_foreign`), so a move into another project needs whoever manages both (as
+  `moveStep` for a step). A folder left without a parent at the end of an order is refused
+  (`projects.folder_moves`, `checkFolders`). On a kernel without `replace`, a folder that lies in
+  a room of its own as well may be unlinked first and then hung in anew, under the same rules
+  (0.8.0-alpha.3; before, every unlink at `parent` was refused). Hanging a
   new folder in, a move and an update need the project's manager or an administrator of projects
   (`projects.not_permitted`); a folder hung in lies of its own only in rooms its new parent lies
   in, of any origin (`projects.folder_room`, 409). The kernel ends those own placements when
@@ -767,7 +796,7 @@ project room is empty as well, anyone who may write the project may appoint. Thi
 that creates a project, where the manager rule then checks the creator at the end of the order,
 and a handover, which unlinks the earlier `who` first and so empties the seat. While no manager
 party names anyone but someone still holds the seat `manager` (a manager party gone without its
-hooks, as a part deleted with a whole), only that holder (also through groups), an administrator
+hooks, as a part deleted with a whole on a kernel that runs no delete hooks for parts), only that holder (also through groups), an administrator
 of projects and the module's account appoint (0.8.0-alpha.3). For a step's lead, the module asks for write on the project
 explicitly in that case, besides the write on the step. Neither an empty seat `manager` nor a
 missing project room opens a project (0.8.0-alpha.3): the rooms are the module's
@@ -839,8 +868,11 @@ holds also when the right to delete comes through a type the project carries (th
 `delete` on `OnHold` and `Archived`, administrators of projects on `NeedsRepair`): a plain delete of
 the object deletes it whole, and `guardState` lets such a delete pass to `guardDelete`: the kernel
 runs the `delete` hooks of every type an object carries, and of their supertypes, whichever type
-gave the right (a detach runs only the hooks of the detached type; parts deleted along with a
-whole run none of their own). It refuses
+gave the right (a detach runs only the hooks of the detached type). A part deleted along with a
+whole of another module, or below a folder over the kernel's `parent`, runs these hooks as well,
+with `deletedWith` naming the object deleted, and they judge it as a direct delete; a cascade over
+the module's own part references (a step's dependencies with `removeStep`) runs none, by design
+([parts and wholes](#parts-and-wholes)). It refuses
 every plain delete of a step by anyone but the module's account with `projects.use_operation`
 (409), naming `removeStep` (the manager and administrators hold `delete` on steps only for the
 operation's check). Deleting the step room ends its seat. It refuses deleting a filled

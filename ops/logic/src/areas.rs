@@ -243,6 +243,9 @@ pub(crate) fn settle_area_change(
             on: if linked { "link" } else { "unlink" },
             end: "area",
             other: o,
+            // a party named for an area is never read as a manager: whether its area was
+            // replaced changes nothing there
+            replace: false,
         };
         access::check_appoint_at(host, sys, &project, None, end, Some(change))?;
     } else if named {
@@ -271,17 +274,23 @@ pub(crate) fn settle_area_change(
 /// its room (`projects.use_operation`; the manager and administrators of projects hold `delete` on
 /// areas only for the operation's check); an entry is unlinked from its area before it is deleted, so that
 /// the change reaches the rooms (`projects.entry_linked`). The module's account passes the last two.
+/// An entry's role is changed by an unlink and a link, or a link with `replace: true`; either way
+/// `settleAccess` checks the right to appoint. These rules hold alike for an area or entry deleted
+/// along with a whole of another module (`deletedWith`), whose delete hooks the kernel runs.
 pub fn guard_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
     let carrier = host.me() == sys.me();
     let on = params["on"].as_str().unwrap_or("");
-    // an object a create links before it exists (kernels from 0.13.0-beta.5 run the link hooks of
-    // a create with `sameWholeAs` and of a clone before the object is made): judged as a new
-    // object without links, from the other end; anything else on a gone object passes
+    let end = params["end"].as_str().unwrap_or("");
+    // the new object of a create with `sameWholeAs` (the kernel runs the link hooks of its links
+    // before the object is made, naming it in `new`): judged as an object without links, from the
+    // other end (the create hook `settleAccess` asks the right to appoint). A link at any other
+    // object the module's account does not read is refused; anything else on a gone object passes
     let v = match get_live(sys.as_ref(), id)? {
         Some(v) => v,
-        None if on == "link" => json!({}),
+        None if on == "link" && new_end(params) == Some("id") => json!({}),
+        None if on == "link" => return Err(unseen_link(id, end)),
         None => return Ok(json!({})),
     };
     let t = params["type"].as_str().unwrap_or("");
@@ -293,7 +302,6 @@ pub fn guard_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "create a new area or entry where you need it, and remove this one",
         )
     };
-    let end = params["end"].as_str().unwrap_or("");
     let linked = |e: &str| !refs_of(&v, e).is_empty();
     match (t, on, end) {
         (AREA, "link", "areaProject") if linked("areaProject") => {
@@ -307,7 +315,7 @@ pub fn guard_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     // the policy of the end (a second role of an entry), whatever else the object names
     if on == "link" || on == "unlink" {
-        super::ends::check(host, sys.as_ref(), t, on, end, id)?;
+        super::ends::check(host, sys.as_ref(), t, on, end, id, replacing(params))?;
     }
     match (t, on) {
         (AREA, "delete") if !carrier => Err(error(

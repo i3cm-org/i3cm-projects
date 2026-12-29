@@ -35,7 +35,7 @@ check those writes exactly as they check a plain order. The module's two account
 | `createProject` | the caller: the project; `projects:system`: the parties it names | the kernel (`create` in `projects`: `planner` or `admin`); `settleAccess` (who may name), `checkPlan` (manager rule), `checkParties` |
 | `addStep` | the caller | `guardPlan` (write on the project), `checkPlan` |
 | `addDependency` | the caller | `guardPlan` (write on the successor's project), `checkPlan` |
-| `moveStep` | the clerk places the step in the new project room; the caller relinks it | the operation (write on both projects, none archived, no dependency), then `guardPlan` and `checkPlan` on the caller's relink |
+| `moveStep` | the clerk places the step in the new project room; the caller relinks it (a link with `replace`) | the operation (write on both projects, none archived, no dependency), then `guardPlan` and `checkPlan` on the caller's relink |
 | `fileItem` | the caller links `concerns` (or `attachments`) and files the item into a folder (`items`); the clerk places the item | the operation (write on the target and on the item's document or task part); `settleAttachments` for a frozen item |
 | `holdProject`, `archiveProject` | the caller | `guardState` |
 | `cancelProject` | the caller attaches `Cancelled`; on a project on hold the clerk first ends the hold (unlinks `heldBy`, takes `OnHold` off) | `guardState`; for the hold the operation first, as at `resumeProject` |
@@ -262,7 +262,7 @@ meanwhile by asking `blockers` again right after the deletes. `repairAccess` tak
 | `archiveProject` | `project`; optional `reason` | as `holdProject` | attaches `Archived`; `settleAccess` sets the block and hangs the project room below `projects/archive` | `project`, `states`, `changed` |
 | `reopenProject` | `project` | as `holdProject` (`delete` on `Archived`), checked by the operation | takes an archived project out of the archive, see [below](#reopenproject) | `project`, `states`, `changed`, `reopened` |
 | `closeProject` | `project`; optional `expectVersions` (the project) | `freeze` on the project (the manager, `projects:admin`), checked by the operation; the project archived | freezes the project for good with its parts, see [below](#closeproject) | `project`, `states`, `changed`, `closed` |
-| `handOverProject` | `project`, `to` (an account or group the caller reads); optional `expectVersions` (the project) | write on the project; `settleAccess` checks who may name the manager (whoever the manager party names, also through groups, or `projects:admin`). An archived project only an administrator of projects hands over: the block stops its manager | the manager party names `to` instead (in the caller's own order: the earlier `who` is unlinked, then `to` linked; created where the project has none); the party's default mark ends. Refused with `projects.party_needs_account` for anything but an account or group | `project`, `manager`, `party` |
+| `handOverProject` | `project`, `to` (an account or group the caller reads); optional `expectVersions` (the project) | write on the project; `settleAccess` checks who may name the manager (whoever the manager party names, also through groups, or `projects:admin`). An archived project only an administrator of projects hands over: the block stops its manager | the manager party names `to` instead (in the caller's own order: `to` linked at `who` with `replace: true`, which ends the earlier `who` in the same step; created where the project has none); the party's default mark ends. Refused with `projects.party_needs_account` for anything but an account or group | `project`, `manager`, `party` |
 | `removeArea` | `id`; optional `moveContent` (boolean), `expectVersions` (the area) | `delete` on the area (the manager, `projects:admin`); where the area is someone's only access (a filled party named for it, or a filled party of a role without access in the project that an entry opens the area to) also the right to appoint at the project (the seat `manager` or `projects:admin`; `projects.not_permitted` with `params.art: "appoint"`): removing the area takes those people out; not while the project is archived | refuses an area with content in its room (folders that name it as their default area are no content: their link ends with the area; a folder that lies there of its own is content) (`projects.area_not_empty`); with `moveContent` what lies only in the area moves to the project's room "General" in the same order, where more roles may see it, and what lies elsewhere too only leaves the area. **Mind entries with access `none`:** a role that such an entry closed the area to reads "General" through its access in the project, so it sees everything `moveContent` moves there, content the area kept from it until then; move such content elsewhere first (or file it into another area), then remove the area. Then, in one order, the area's parties are emptied and deleted, the area (with its entries) and its room deleted, which ends the room's seats; refused with `projects.referenced` (the order goes back) while a live reference from outside that protects its target points at what it deletes, as the kernel's `blockers` names it right after the deletes (from `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 on an item's `concerns` and a task's assignees are weak and do not count; with `dms` 0.5.4, as the kernel's image bundles it, a document's `concerns` still does); tasks assigned to a seat's group of the area lose that assignee and are counted. A group other than a seat's lying in the area's room is refused, also with `moveContent` (the kernel keeps a group in its room) | `area`, `project`, `moved`, `unassignedTasks`, `unassignedTasksCapped` when capped |
 | `removeFolder` | `id` (a `projects:Folder`) | `delete` on the folder (the manager, `projects:admin`) | deletes the folder in the caller's identity; its sub-folders go with it as parts, the items it files stay where they lie. A project folder is not removed (`projects.wrong_type`; `guardFolder` refuses its delete) | `folder`, `project` |
 | `projectState` | `project` | read on the project | data source: computes `progress()` and `state()`, see [below](#projectstate) | `project`, `progress`, `state`, `states`, `needsRepair` |
@@ -295,8 +295,9 @@ Moves a step to another project. Neither project may be archived (`projects.not_
 the step must have no dependency (`projects.schedule_violated` with `rule: "project"`); remove its
 dependencies first. In one order, the clerk places the step in the new project room (a step is a
 part of its project, and linking a part to a whole it does not lie with yet needs `place` there,
-which no profile hands out), and the caller unlinks `stepProject` from the old project and links
-it to the new one in its own identity, which `guardPlan` checks. The hook `settleAccess` then ends
+which no profile hands out), and the caller links `stepProject` to the new project with
+`"replace": true` in its own identity: the kernel ends the link to the old project in the same
+step, running its unlink hooks first. `guardPlan` checks both, as an unlink and a link. The hook `settleAccess` then ends
 the step's own placement in the old project room (otherwise the old project's manager would still
 write it), hangs the step room and the read room below the new project's rooms, with everything
 that lies in them, and moves the step's lead from the old project's seat `participants` to the
@@ -313,10 +314,12 @@ even where the new project lets a lead hand over. `moveStep` checks this before 
 anything, and `settleAccess` checks it again after a direct relink of `stepProject`. A step
 without a lead moves with write on both projects.
 
-Relinking `stepProject` directly, without `moveStep`, needs write on both projects (`guardPlan`)
-and is refused for a step that has its rooms while either project is archived (`guardPlan`, also
-for an administrator of projects); the kernel refuses it without `place` in the new project room,
-which only the clerk holds.
+Relinking `stepProject` directly, without `moveStep` (a link with `replace`, or an unlink and
+then a link; a plain link beside the old project is refused by the kernel with
+`cardinality.violated`), needs write on both projects (`guardPlan`) and is refused for a step
+that has its rooms while either project is archived (`guardPlan`, also for an administrator of
+projects); the kernel refuses it without `place` in the new project room, which only the clerk
+holds.
 
 ## Sections and the write budget
 
@@ -894,11 +897,11 @@ Every error carries a `hint` in English with the next step.
 | `projects.manager_count` | 409 | a project does not have exactly one manager, filled, on the end state of the order; `params.managers`, `params.parties` |
 | `projects.role_cardinality` | 409 | more than one party of a role with cardinality `one` in a project |
 | `projects.role_minimum` | 409 | fewer filled parties of a role than its `minimum`; `params.filled`, `params.minimum` |
-| `projects.one_role` | 409 | a role linked to a party that has a role already: a party has one role; unlink the old role first, in the same order, then link the new one; `params.id`, `params.roles` |
+| `projects.one_role` | 409 | a role linked to a party that has a role already: a party has one role; unlink the old role first, in the same order, then link the new one, or link it with `replace: true`; `params.id`, `params.roles` |
 | `projects.party_filled` | 409 | a delete of a party that still names someone in a role with access, or such a party unlinked from its project or linked to another one: unlink `who` first, in the same order |
 | `projects.end_fixed` | 409 | a link or unlink at an end the module keeps (the rooms of a project, a step or an area; `of` of a folder of projects; `of` of any folder to an object of the module) by anyone but the module's account; `params.type`, `params.id`, `params.end` ([reference policies](hooks.md#reference-policies)) |
 | `projects.end_set` | 409 | a second link at an end that is set once (a party's `partyProject`), also by the module's account, or its unlink by anyone but the module's account: a party stays in its project until it is deleted |
-| `projects.end_taken` | 409 | a link at an end of one target that names one already (a party's `area`, an entry's `accessRole`, a step's `stepProject`, a dependency's `successor` or `predecessor`, a folder's `defaultArea`), for everyone: unlink the current target first, in the same order; `params.current` |
+| `projects.end_taken` | 409 | a link at an end of one target that names one already (a party's `area`, an entry's `accessRole`, a step's `stepProject`, a dependency's `successor` or `predecessor`, a folder's `defaultArea`), for everyone: unlink the current target first, in the same order, or link with `replace: true`; `params.current`. A kernel that checks the maximum at the link answers such a link with `cardinality.violated` before the module's guard, unless the guard refuses first |
 | `projects.ambiguous` | 409 | an end of one target names more than one where the module reads it (within an order, past the guards); `params.end`, `params.targets` |
 | `projects.role_in_use` | 409 | the access of a role changed, or the role deleted, while a party has the role |
 | `projects.module_role` | 409 | the key, access, cardinality or minimum of one of the module's roles changed, or such a role deleted, by anyone but the module's account |
@@ -910,7 +913,7 @@ Every error carries a `hint` in English with the next step.
 | `projects.area_foreign` | 409 | a party named for an area of another project; a folder's `defaultArea`, or `fileItem`'s `area`, naming an area of another project; a folder, or a folder below it, moved into another project with a default area of the first |
 | `projects.area_room_missing` | 409 | `fileItem`: the area to place the item in has no room yet; an administrator of projects runs `repairAccess` for the project |
 | `projects.folder_foreign` | 409 | `fileItem`: the folder is not the project folder or a folder of the target's project |
-| `projects.folder_moves` | 409 | a folder hung below a folder outside the project folder of its project, or left without a parent at the end of an order that unlinked it (a move links the new parent, then unlinks the old one, in one order) |
+| `projects.folder_moves` | 409 | a folder hung below a folder outside the project folder of its project, moved into another project by a plain link, or left without a parent at the end of an order that unlinked it (a move is a link of the new parent with `replace: true`) |
 | `projects.foreign_type` | 409 | an object of the module would carry a type it may not carry beside its own: a type of another module other than a task (`tasks:Task`, `tasks:Deadline`, `tasks:Open`, `tasks:Escalation`), a second of the module's main types, a state type on anything but a project, `base:Folder` on anything but a folder; at an attach or a create, for everyone; `params.id`, `params.type`, `params.types` ([parts and wholes](hooks.md#parts-and-wholes)) |
 | `projects.foreign_part` | 409 | an object of the module would become a part of another object through a part end of another type (a task's `parent`, a folder's `of`), at the link, at attaching a type of the module to an object linked so, or at a create with `sameWholeAs` of an object carrying a task; `params.id`, `params.end` |
 | `projects.folder_plain` | 409 | a folder that is not a `projects:Folder` hung below one of the module's folders: a plain `base:Folder` (the kernel's route for sub-folders makes one with `"type": "base:Folder"`) or another module's folder; or a folder hung into a project with such a folder below it (`params.id` names that one); also a plain folder created with `sameWholeAs` one of the module's folders, refused by `checkFolders` at the end of the order |
@@ -930,7 +933,28 @@ Every error carries a `hint` in English with the next step.
 | `projects.too_many_groups` | 422 | the caller belongs to more than 500 groups, more than the module looks through for the manager rule or a change of a project's state |
 
 `projects.not_permitted` answers with 404, like the kernel does for objects the caller may not
-read, so the answer does not reveal whether the object exists.
+read, so the answer does not reveal whether the object exists. A link hook answers it also for a
+link at an object the module's account does not read, other than the new object of a create or
+clone (`params.art: "link"`).
+
+Answers of the kernel that the module's rules lead to (kernels after 0.13.0-beta.4.1):
+
+| `error_id` | Status | When |
+|---|---|---|
+| `integrity.violated` with `cardinality.violated` | 409 | a plain link at an end of one target that names one already (a step's project, a party's `who`, a folder's `parent`, …), at that link: unlink first, or link with `replace: true` |
+| `object.last_room` | 409 | an unlink that leaves a part in no room, such as a folder's only parent unlinked before the new one is linked: move it with a link with `replace: true` |
+| `link.replace_refused` | 409 | a link with `replace` would end a link the caller may not end, at an object it cannot read, or a hook refused over such an object; nothing of that object is named |
+| `unlink.refused` | 409 | the same for an unlink by end |
+| `link.replace_changed` | 409 | the links a link with `replace` ends changed while the hooks ran: send the order again |
+| `create.link_refused`, `clone.link_refused` | 409 | a link hook of the module refused the link of a create with `sameWholeAs` or of a copy to a whole the caller cannot read (the module's reason is not named) |
+| `delete.part_refused` | 409 | a delete hook of the module refused a part the delete takes along that the caller cannot read |
+| `delete.parts_changed` | 409 | the parts of a deleted object changed while the hooks ran: send the order again |
+| `partOf.kernel_object` | 409 | a room, group, membership, assignment or another kernel object linked as a part over one of the module's part references |
+
+`link.replace_changed`, `delete.parts_changed` and `order.retry` ask the client to send the same
+order again (with the same `Idempotency-Key`). The module's user interface writes only the dates of
+steps and asks again on `lock.held`, `order.retry` and `tenant.busy`; it makes no links or
+deletes.
 
 No operation of the module is `humanOnly`: an agent or drone without the right an operation asks
 for gets `projects.not_permitted`, as a person does.

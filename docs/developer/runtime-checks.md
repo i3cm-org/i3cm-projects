@@ -607,9 +607,10 @@ count as refused.
   `second` there, in one plain order → `second` manages P, `owner` no longer: the kernel fixes
   `owner`'s rights when the call starts, so `owner` keeps write on the party until the order ends
   (C87), and the module reads who may appoint from the manager party as it was before the unlink
-  (from 0.8.0-alpha.3). `handOverProject` writes the same order. Linking `second` first, beside
-  `owner` → from kernel 0.13.0-beta.5 `cardinality.violated` at the link; on earlier kernels it
-  works, and `settleAccess` unlinks `owner`. `owner` handing over
+  (from 0.8.0-alpha.3). The same with one link of `second` at `who` with `"replace": true` →
+  works, the same seats; `handOverProject` writes that link. Linking `second` first, beside
+  `owner`, without `replace` → `cardinality.violated` at the link (kernels after 0.13.0-beta.4.1);
+  on earlier kernels it works, and `settleAccess` unlinks `owner`. `owner` handing over
   an archived P → `projects.not_permitted` from the operation (no write, the block); by plain order
   `rights.denied`; `padmin` → works.
 
@@ -731,7 +732,9 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
 - C125. The only manager party leaves P. `owner` unlinks it from P (`partyProject`) while it names
   `owner` → `projects.party_filled`. Unlinking `who` first and then `partyProject`, in one order →
   `projects.end_set` from 0.8.0-alpha.3 (a party's project is set once; before:
-  `projects.manager_count`); nothing written.
+  `projects.manager_count`); nothing written. Linking the manager party's `partyProject` to Q with
+  `"replace": true` → `projects.party_filled` (the unlink the link makes is guarded first, as an
+  explicit one); for an unfilled party → `projects.end_set`; nothing written.
 - C126. The only filled party of a role with minimum 1 (`tadmin` adds such a role to the catalog,
   `owner` fills one party of it in P): `owner` unlinks its `who` → `projects.role_minimum`; naming
   the successor in the same order → works. A party does not move to another project: placing it
@@ -916,10 +919,13 @@ project folder without a default area. The kernel lets a right on `projects:Fold
   kernel's route for sub-folders (`projects:Folder`, orders of 20), exactly 200 folders below T
   over four levels. (A tree of plain folders typed afterwards cannot be built any more: attaching
   `projects:Folder` to a folder below another answers `projects.foreign_part`.) `padmin` moves T
-  from G1 to G2 (link `parent` G2, unlink `parent` G1, one order) → works; time that order (the
+  from G1 to G2 (one link of `parent` to G2 with `"replace": true`) → works; time that order (the
   hook counts the folders below T, the kernel moves the placements of each) and record it next to
   the kernel's time limit. With a 201st folder below T, the same move →
-  `projects.too_many_folders` (`params.max: 200`), T stays below G1. Creating 200 folders below a
+  `projects.too_many_folders` (`params.max: 200`), T stays below G1. Then `padmin` deletes T with
+  its 200 folders (`removeFolder`) → works: the kernel runs `guardFolder` for every sub-folder
+  (`deletedWith` T, the kernel's `parent` is foreign to the module); time it and record it next to
+  the kernel's time limit. Creating 200 folders below a
   folder of the project in one order runs past the kernel's limit (documented: create at most
   about 100 in one order); record the statements of one order of 100.
 - C151. An area "Offers" and a folder F6 below the project folder with `defaultArea` "Offers". A
@@ -1160,8 +1166,10 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `projects:member`, `projects:contributor` and a tenant role with access `none` that an entry
   opens an area to. The same orders with the old role unlinked first → `projects.not_permitted`
   (`params.art: "appoint"`, `params.end: "role"`). The manager changes the role of a filled
-  party (unlink, then link) → works, the seats follow. Record whether the kernel's own answer to a
-  second role at the end of an order (`cardinality.violated`) is ever reached (it should not be).
+  party (unlink, then link) → works, the seats follow; the same with one link of the new role with
+  `"replace": true` → works. `outsider` changes the role of the real manager party with `replace`
+  → `projects.not_permitted` (`params.art: "appoint"`), nothing changed. Record whether the kernel's own answer to a second role (`cardinality.violated`) is
+  ever reached (it should not be: `guardParty` answers before the kernel links).
   From 0.8.0-alpha.3 on, the same for every end of one target in the table of
   [reference policies](hooks.md#reference-policies): as `owner` (manager of P) and, where the
   kernel lets the module's account write directly, as `system`, link a second target while one is
@@ -1170,7 +1178,10 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   entry's `accessRole`, a step's `stepProject`, a dependency's `successor` and `predecessor`, a
   folder's `defaultArea` (`projects.end_taken`), an area's `areaProject` and an entry's
   `accessArea` (`projects.area_moves`); unlinking `partyProject` of an unfilled party →
-  `projects.end_set`. No seat changes in any of these orders.
+  `projects.end_set`. A party's `who`, which no `before` guard holds, answers the kernel's
+  `cardinality.violated`. With `"replace": true` the ends of policy `replace` take the link and
+  each part is checked as an unlink and a link; `partyProject`, `areaProject` and `accessArea`
+  stay refused. No seat changes in any of the refused orders.
 - C164. `setStepLead` without reading (0.8.0-alpha.3): a caller who cannot read the project names
   a lead it cannot read → `projects.bad_params` (`param: "lead"`), the same answer before and
   after the project is closed. A caller who cannot read a step calls `setStepLead` with the step
@@ -1217,8 +1228,9 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   project room and links `partyProject` to P (which it reads as a member, as in C170's setup, but
   does not write) → `projects.not_permitted` or the kernel's `rights.denied` (`params.art:
   "write"`); record which. `owner` and `padmin` add parties to P as before.
-- C170. Parts created into their whole or copied alone, without link events (0.8.0-alpha.3;
-  the kernel links `sameWholeAs` and a copy's links inside the create): `owner`
+- C170. Parts created into their whole or copied alone (0.8.0-alpha.3; the kernel links
+  `sameWholeAs` and a copy's links inside the create, and from kernels after 0.13.0-beta.4.1 runs
+  their link hooks, `new` naming the object not made yet): `owner`
   (reading Q only) creates a party in P's room with `sameWholeAs` a party of Q → refused, nothing
   created; with `sameWholeAs` a party of P → works, the party in
   P. `mem` copies an unfilled party of P alone (`clone`) → refused by the kernel
@@ -1228,10 +1240,12 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   (`checkFolders`, the module's check). `mem` creates a `projects:Folder` so, or a step with
   `sameWholeAs` a step of P → `rights.denied` (the kernel, before any hook); `owner` creates a
   step of P so → the step gets its rooms as one linked to P. The refusal of the first case
-  (`owner`, a party of Q) is the kernel's (`rights.denied` with `params.art: "write"` on Q), before
-  the module's check. Record whether any `link` hook ran for these creates (it should not, up to kernel
-  0.13.0-beta.4; once the kernel sends link events for them, the link guards answer first and the
-  answers stay the same).
+  (`owner`, a party of Q): on a kernel that runs the link hooks, `guardParty` at the link
+  (`projects.not_permitted`, `params.end: "partyProject"`: the hooks run before the link's own
+  rights); before, the kernel's `rights.denied` with `params.art: "write"` on Q. `tadmin`'s plain
+  folder answers `projects.folder_plain` from `guardFolder` at the link, before `checkFolders`.
+  Record which answer comes, and that the step and the party created into P are settled once (one
+  step room, one seat each).
 - C171. A party with two projects past the hooks (0.8.0-alpha.3): only where the
   kernel allows a test fixture to write past the module's hooks (a database fixture); otherwise
   skip. A party of P that also names Q → `repairAccess` for Q seats nobody for it, and
@@ -1243,8 +1257,11 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   nothing written. The same with a `dms:Document` attached to the party (→ `projects.foreign_type`
   at the attach; it would bring `dms:Document.container`), with `projects:AreaAccess` attached to
   the party (→ `projects.foreign_type`), and with a party created with `sameWholeAs` a subtask and
-  the types `projects:Party` and `tasks:Task` (→ `projects.foreign_part`). Then, only where a
-  database fixture can delete the manager party past the hooks: `outsider` creates a manager party
+  the types `projects:Party` and `tasks:Task` (→ `projects.foreign_part`, from `guardTypes` at the
+  link the create makes on a kernel that runs it, else at the create). Then, only where a
+  database fixture can delete the manager party past the hooks (on a kernel that runs delete hooks
+  for parts, a task W made the manager party's whole by such a fixture and deleted by `outsider` →
+  `projects.party_filled`, `deletedWith` W, nothing deleted; see C181): `outsider` creates a manager party
   of P naming itself → `projects.not_permitted` (`params.art: "appoint"`), the seat `manager`
   still holds `owner`. Before `owner` names a new one: `owner` names `outsider` in a party of a
   tenant role without access (`tenant:visitor`, access `none`) and unlinks its `who`, so the party
@@ -1269,15 +1286,13 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `projects:AreaAccess` to the manager party of P → `projects.foreign_type` at that order. `owner` runs
   `removeArea` for an area with entries in an explicit transaction → works; the entries go with
   the area after being unlinked, every seat of P's rooms as before.
-- C175. A folder moved within its project (0.8.0-alpha.3): `owner` links `parent` of a folder F2
-  of P to another folder of P and unlinks the old parent, in one order → works, F2 below the new
-  parent, its items and sub-folders along. The unlink alone → `object.last_room` (the kernel), or
-  for a folder with a default area `projects.folder_moves` at the end of the order; nothing
-  written. `mem` unlinks `parent` of F2 → `projects.not_permitted`. A folder with a default area
-  of P, unlinked first and linked below the project folder of Q (by someone managing both) →
-  `projects.area_foreign`. Record whether the kernel answers the link of the new parent before the
-  unlink with `cardinality.violated` (from 0.13.0-beta.5 it should; then a folder lying only
-  through its parent cannot be moved in one order).
+- C175. A folder moved within its project (0.8.0-alpha.3; `replace` from kernels after
+  0.13.0-beta.4.1): `owner` links `parent` of a folder F2 of P to another folder of P with
+  `"replace": true` → works, F2 below the new parent, its items and sub-folders along. The plain
+  link of the new parent before the unlink → `cardinality.violated` at the link (the kernel). The
+  unlink alone → `object.last_room` (the kernel), or for a folder with a default area
+  `projects.folder_moves` at the end of the order; nothing written. `mem` unlinks `parent` of F2,
+  or links it with `replace` → `projects.not_permitted`. Moves into another project: C180.
 - C176. A manager who left the seat, then an outsider (0.8.0-alpha.3): `owner` takes itself off
   the seat `manager` of P (one order). In the next order `outsider` creates a manager party of P
   naming itself, and in another links `who` of the manager party to itself → both
@@ -1307,6 +1322,39 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   Q2, moves a step of Q2 with a lead to P → works, the lead sits on P's `participants`.
   Besides: `outsider` deletes a dependency of P, and a folder of P, by plain order (or
   `removeFolder`) → `projects.not_permitted`; `owner` does → works.
+- C179. Handing over with `replace` (kernels after 0.13.0-beta.4.1): `owner` runs
+  `handOverProject` to `second` → works; the order holds one link of `who` with `"replace": true`
+  (record it in the kernel's log), `owner` leaves the seat `manager`, `second` sits on it, the
+  manager party keeps its ID. `outsider` (holding the profile `manager` at P's project room as in
+  C172, no party, no seat) sends the same link with `replace` naming itself → `projects.not_permitted`
+  (`params.art: "appoint"`), nothing changed. The plain link of `second` beside `owner` →
+  `cardinality.violated`. `owner` relinks
+  `stepProject` of a step without lead to Q (which it manages) with `replace`, after the clerk's
+  placement as `moveStep` makes it → works, as `moveStep`; `moveStep` itself writes that link.
+- C180. A folder moved into another project (kernels after 0.13.0-beta.4.1): `owner` manages P and
+  Q. A folder F7 of P without default area, with two sub-folders, lying only through its parent:
+  `owner` links `parent` of F7 to Q's project folder with `"replace": true` → works; F7 and its
+  sub-folders lie in Q's project room and no longer in P's, their filings stay. The same by
+  `second` (manages Q, only reads P) → `projects.not_permitted` (the unlink of P's parent); by
+  someone who manages P only → `projects.not_permitted` (the link into Q). The plain link of Q's
+  project folder beside the old parent → `projects.folder_moves` (`guardFolder`, before the
+  kernel's `cardinality.violated`). A folder of P with a
+  default area of P, or with a sub-folder that names one → `projects.area_foreign`. A folder of P
+  that lies of its own in P's project room as well → `projects.folder_room`. Nothing written in
+  the refused orders.
+- C181. Parts deleted with a whole of another module (kernels after 0.13.0-beta.4.1): every path
+  the module knows to make one of its objects a part of another module's object is refused
+  (C172, C177), so this needs a database fixture that links a manager party of P (naming `owner`)
+  as a subtask of a task W (`tasks:Task.parent`) past the hooks; skip it where none exists. Then
+  `outsider`, who may delete W, deletes W → `projects.party_filled` from `guardDelete` (the hook
+  runs with `deletedWith` W), nothing deleted; where `outsider` cannot read the party, the kernel
+  answers the generic `delete.part_refused`. The same with a step of P as the subtask →
+  `projects.use_operation`. `owner` deletes a folder of P with sub-folders → works, and the
+  kernel's log shows `guardFolder` once per sub-folder; `outsider` → `projects.not_permitted`
+  (the folder's own hook first). A group made a part of P over a reference of the module: as
+  `tadmin`, attach `projects:Party` to a group → `projects.foreign_type` (`guardTypes`), so the
+  link at `partyProject` that the kernel would refuse with `partOf.kernel_object` is not reached;
+  record which answer comes.
 
 ### Package and user interface
 
@@ -1332,10 +1380,11 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
 The testers can confirm these on the way.
 
 - A link on an end with at most one target does not replace the old target. The old one must be
-  unlinked in the same order, or the order fails with `cardinality.violated`. No unlink hook runs
-  for a replacement, because there is none. This holds for `projectManager`, `stepLead` and
-  `stepProject` (C16 to C19, C28). The cardinality is counted only at the end of the order, so the
-  new target may be linked before the old one is unlinked.
+  unlinked first in the same order, or the link made with `"replace": true` (kernels after
+  0.13.0-beta.4.1, feature `link-replace`), which ends it in the same step and runs its unlink
+  hooks first; otherwise the order fails with `cardinality.violated`, at the link on those kernels
+  and at the end of the order before. This holds for `projectManager`, `stepLead` and
+  `stepProject` (C16 to C19, C28).
 - Up to kernel 0.13.0-alpha.4, deleting an object ends its references silently. Only the delete
   hooks run, no unlink hooks (C37, C38, C41). From 0.13.0-beta.1 on a delete keeps the links, and
   a live reference refuses the order (C127 to C134).

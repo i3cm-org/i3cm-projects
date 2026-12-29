@@ -77,8 +77,8 @@ German and English (`de`, `en`).
 Version 0.8.0-alpha.3 on a development branch, not released. It follows the kernel's
 new model of structures, rooms, folders and seats and is built against a development commit of the
 kernel that brings folders (`base:Folder`, kernel feature `folders`), room kinds and seats
-(`room-kinds`, `seats`). Only new data is covered: there is no upgrade from 0.7.0 or
-0.8.0-alpha.1 yet.
+(`room-kinds`, `seats`) and `link` with `replace` (`link-replace`). Only new data is covered:
+there is no upgrade from 0.7.0 or 0.8.0-alpha.1 yet.
 
 **Do not install 0.8.0 on an instance whose tenants have project data from 0.7.0 or earlier, or
 from 0.8.0-alpha.1.** 0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's folders and
@@ -159,8 +159,15 @@ that converts existing projects.
   of their own, so a manager party, a step or an area deleted that way would go past the module's
   guards. A project whose manager party names nobody lets anyone appoint only while its seat
   `manager` is empty as well. An area coming to its project, and a party created marked
-  `byDefault`, need the right to appoint. A folder moves within its project: link the new parent,
-  then unlink the old one, in one order.
+  `byDefault`, need the right to appoint.
+- After 0.8.0-alpha.3, for a kernel that checks the maximum of an end at the link, runs link hooks
+  for the links of `sameWholeAs` and copies and delete hooks for parts deleted with a whole of
+  another module: `handOverProject` and `moveStep` relink with `link` and `replace: true`; a
+  folder moves with a link of its new parent with `replace: true`, into another project by whoever
+  manages both. The guards take a link with `replace` as its unlink and link, judge the new object
+  of a create or copy (hook parameter `new`) from the other end, refuse a link at an object the
+  module's account does not read, and judge a part deleted with a foreign whole (`deletedWith`) as
+  a direct delete.
 - Not yet: an upload operation for folders (the kernel carries the declaration but has no upload
   route yet); a conversion of projects of earlier builds to seats.
 

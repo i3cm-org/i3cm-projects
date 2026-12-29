@@ -402,6 +402,12 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let on = params["on"].as_str().unwrap_or("");
     let end = params["end"].as_str().unwrap_or("");
     let other = param_str(params, "other");
+    // the links the kernel makes for a new object (a create with `sameWholeAs`, an object of a
+    // clone; `op` is that create) are settled by the object's create hook, which runs before them
+    // and holds the same rules: settled once
+    if on == "link" && params["op"]["op"] == "create" {
+        return Ok(json!({}));
+    }
     match (params["type"].as_str(), on, end, other) {
         (Some(PROJECT), "create", _, _) => {
             let Some(p) = get_live(sys, id)? else {
@@ -561,7 +567,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         (Some(folders::FOLDER), "create", _, _) => folders::settle_new_folder(host, sys, id)?,
         (Some(PARTY), "link" | "unlink", "partyProject" | "role" | "who", Some(other)) => {
-            parties::settle_party(host, sys, id, on, end, other)?;
+            parties::settle_party(host, sys, id, on, end, other, replacing(params))?;
         }
         (Some(STEP), "link", "stepProject", Some(project)) => {
             let Some(s) = get_live(sys, id)? else {
