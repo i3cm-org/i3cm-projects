@@ -19,7 +19,7 @@ env:
   # from there). Folders, room kinds and seats are not released yet: pinned to a commit of the
   # kernel's development branch for rooms and seats; switch back to the kernel's tag once it
   # releases them.
-  KERNEL_REF: 1ed3a41c29de09b01237e2531e71766980f47d86
+  KERNEL_REF: 56d889ebd0b8aeff222290633aaad11b8ea99620
   # packages of the required modules tasks and dms (URL and SHA-256): typecat and pack.mjs build
   # the catalog with them, so a release can be packed
   MODULE_DEPS: |
