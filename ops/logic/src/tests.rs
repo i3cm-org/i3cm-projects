@@ -2537,11 +2537,23 @@ impl Handle<'_> {
                 }
             }
             // as the kernel: locks the object until the order ends, without a new version; an
-            // object the handle does not read does not exist for it
+            // object the handle does not read does not exist for it, and only who may write one of
+            // its types holds it (the module's account: in `projects`)
             "hold" => {
                 let id = resolve(created, op["id"].as_str().unwrap());
                 if !self.fake.exists(&id) {
                     return Err(kernel_error("object.not_found", json!({ "id": id })));
+                }
+                let writes = if self.carrier {
+                    self.fake.system_reaches(&id)
+                } else {
+                    !self.fake.state.borrow().read_only.contains(&id)
+                };
+                if !writes {
+                    return Err(kernel_error(
+                        "rights.denied",
+                        json!({ "id": id, "art": "write" }),
+                    ));
                 }
                 self.fake.state.borrow_mut().held.insert(id);
             }
@@ -4091,7 +4103,7 @@ impl Host for Handle<'_> {
         }
         if self.carrier {
             drop(s);
-            if art.ends_with(&format!("@{NEEDS_REPAIR}")) {
+            if art.ends_with(&format!("@{NEEDS_REPAIR}")) || art == format!("write@{PROJECT}") {
                 return Ok(self.fake.system_reaches(id));
             }
             if art == format!("create@{ROLE_KIND}") && self.fake.state.borrow().roles_closed {
@@ -19061,6 +19073,67 @@ fn a_run_of_the_queue_whose_hold_runs_out_writes_nothing() {
     f.state.borrow_mut().held_by_other = None;
     drain_until(&f, |_| false);
     assert_eq!(kim_seats(&f, &rooms), 0);
+}
+
+/// A run of the queue that waits at its hold for a `repairAccess` that takes `NeedsRepair` off:
+/// it reads the project again under the hold, finds nothing waiting and ends without writing and
+/// without a failure.
+#[test]
+fn a_run_of_the_queue_whose_project_was_repaired_while_it_waited_writes_nothing() {
+    let f = Fake::new();
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    remove_kim(&f, &x);
+    assert_eq!(kim_seats(&f, &rooms), 14);
+    let out = drain_until(&f, |_| true);
+    assert_eq!(out[0].as_ref().unwrap()["phase"], json!("marked"));
+    // the other request: what a `repairAccess` that ends its run commits last; where the writes
+    // stood when it committed
+    let after = std::rc::Rc::new(std::cell::Cell::new(None));
+    let (q, a) = (p.clone(), after.clone());
+    f.state.borrow_mut().held_by_other = Some((
+        p.clone(),
+        Some(Box::new(move |f: &Fake| {
+            carrier(f)
+                .order(&json!([{ "op": "detach", "id": q, "type": NEEDS_REPAIR }]))
+                .unwrap();
+            a.set(Some(mark(f)));
+        })),
+    ));
+    let refused = f.state.borrow().refused_orders;
+    // the run ends with `{"project": null}`, which `drain_until` does not list; a failed or
+    // aborted run it would list
+    let out = drain_until(&f, |_| true);
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(f.state.borrow().refused_orders, refused, "nothing refused");
+    let n = after.get().expect("the other request ran");
+    assert_eq!(writes(&f, n), 0, "the run wrote nothing");
+    assert_eq!(kim_seats(&f, &rooms), 14);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// A change that may leave seats at a project the module's account no longer writes (its room
+/// hangs outside `projects`) does not hold it: the kernel would refuse the hold, and the refusal
+/// would take back the whole change. The change goes on without the hold.
+#[test]
+fn a_change_at_a_project_out_of_reach_does_not_hold_it() {
+    let f = Fake::new();
+    let (p, rooms, x) = kim_in_areas(&f, "Small", 2);
+    assert!(kim_seats(&f, &rooms) > 0);
+    f.put("room-out", room_obj("room-root"));
+    let room = f.refs(&p, "room")[0].clone();
+    f.rehang(&room, "room-out");
+    // the fake refuses the hold there, as the kernel does
+    let e = carrier(&f)
+        .order(&json!([{ "op": "hold", "id": p }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "rights.denied", "{e}");
+    let before = f.orders().len();
+    remove_kim(&f, &x);
+    assert_eq!(kim_seats(&f, &rooms), 0);
+    let held = f.orders()[before..]
+        .iter()
+        .any(|(_, o)| ops_of(o).iter().any(|x| x["op"] == "hold"));
+    assert!(!held, "no hold");
 }
 
 /// A change in an explicit transaction that wrote the project before (its version moved within

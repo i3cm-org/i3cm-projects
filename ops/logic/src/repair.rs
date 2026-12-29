@@ -1447,6 +1447,8 @@ fn check_cursor(sys: &dyn Host, project: &str, pos: &Pos) -> Result<bool, String
 /// items. A project whose counting fails is listed in
 /// `failedItems` and left out.
 pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    // the time of the call counts from here: the checks, the hold and its wait take some of it
+    let started = std::time::Instant::now();
     let sys = host.system()?;
     let cursor = param_str(params, "cursor");
     let count = match &params["count"] {
@@ -1499,7 +1501,7 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         && carries(&view, NEEDS_REPAIR)
         && sys.may(project, &format!("write@{NEEDS_REPAIR}"))?;
     let from_core = pos == Pos::Core;
-    let mut rec = Rec::new(sys.as_ref(), count);
+    let mut rec = Rec::since(sys.as_ref(), count, started);
     let next = reconcile_project(&mut rec, project, pos, None, true, relink)?;
     if queued && from_core && rec.failed.is_empty() {
         mark_core_done(sys.as_ref(), project, next.as_ref())?;
@@ -2433,12 +2435,14 @@ fn first_reachable(
 /// are left the position stays at the core (`core>…` where the repair goes on past it afterwards,
 /// `queue_pos`), and such a section is progress, not a failure; after `SEAT_TURNS` such sections
 /// in a row the rest of the queue gets a run. The run holds its project before it reads it
-/// (`lock_project`) and keeps the hold until it commits: at most `REPAIR_SEAT_TIME` (6 s) from
-/// the start of the run for the seats, and the few writes that end it. A change of the project
-/// meanwhile waits for the run (the kernel's lock wait is 5 s; past it the change is refused with
-/// `order.retry` and is repeated), and a run waits for a change the same way, which costs it no
-/// failure. Refused, writing nothing, for an account that may not create rooms in `projects`
-/// as the module's account may: a request of a person runs nothing here.
+/// (`lock_project`) and keeps the hold until it commits, up to the kernel's 10 s limit of the
+/// run: the seats take at most `REPAIR_SEAT_TIME` (6 s) from its start, its reads and the writes
+/// that end it the rest. A change of the project meanwhile waits for the run (the kernel's lock
+/// wait is 5 s; past it the change is refused with `order.retry` and is repeated), and a run waits
+/// for a change the same way, which costs it no failure; a run whose project a `repairAccess`
+/// took out of the queue while it waited ends without writing (`{project: null}`). Refused,
+/// writing nothing, for an account that may not create rooms in `projects` as the module's
+/// account may: a request of a person runs nothing here.
 ///
 /// Answers `{project, phase}` (`phase`: `marked`, `section`, `done`, `failed`, `given_up`,
 /// `finding`, `finding_failed`), or `{project: null}` when no project waits.
@@ -2475,12 +2479,22 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
             && get_live(sys, &x)?.is_some_and(|v| turns(&v) >= SEAT_TURNS)
             && let Some(y) = other_waiting(sys, &x, &mut look)?
         {
-            // the project of this run is held before anything else is written
-            lock_project(sys, &y)?;
-            sys.order(
-                &json!([{ "op": "update", "id": x, "types": { NEEDS_REPAIR: { "turns": null } } }]),
-            )?;
-            id = Some(y);
+            // both are held before either is read for a write, in the order of their ids (two
+            // orders that hold the same objects in opposite order end in a deadlock): `y` is taken
+            // only where it still waits, and `x` gets its turns again only as it stands under the
+            // hold. Where `y` waits no more, this run stays with `x` (read again below)
+            let (a, b) = if x < y { (&x, &y) } else { (&y, &x) };
+            lock_project(sys, a)?;
+            lock_project(sys, b)?;
+            if get_live(sys, &y)?.is_some_and(|v| carries(&v, NEEDS_REPAIR)) {
+                if get_live(sys, &x)?
+                    .is_some_and(|v| carries(&v, NEEDS_REPAIR) && turns(&v) >= SEAT_TURNS)
+                {
+                    sys.order(&json!([{ "op": "update", "id": x,
+                        "types": { NEEDS_REPAIR: { "turns": null } } }]))?;
+                }
+                id = Some(y);
+            }
         }
         if id.is_some() || look.more {
             break;
@@ -2492,9 +2506,14 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     };
     // held before its view is read (`lock_project`; a second hold in the same request is free):
     // a change that leaves seats for the queue waits for this run, or this run for it, and every
-    // write of the run below follows the state the change committed
+    // write of the run below follows the state the change committed. A project deleted while the
+    // run waited answers the hold with `object.not_found`, and the kernel takes back the run (a
+    // failed order aborts it whatever the code answers): it wrote nothing, and the next run does
+    // not find the project
     lock_project(sys, &id)?;
-    let Some(view) = get_live(sys, &id)? else {
+    // a `repairAccess` that committed while this run waited may have taken `NeedsRepair` off: then
+    // nothing waits here any more, and the run ends without writing
+    let Some(view) = get_live(sys, &id)?.filter(|v| carries(v, NEEDS_REPAIR)) else {
         return Ok(json!({ "project": null }));
     };
     if needs(&view, "findingState").and_then(|v| v.as_str().map(String::from))

@@ -740,12 +740,18 @@ fn spill_unseats(ops: &mut Vec<Value>, seated: usize, areas: &BTreeSet<&str>) ->
 }
 
 /// Holds the live project `project` (`repair::lock_project`); `false`, holding nothing, where it
-/// is gone or no project.
+/// is gone or no project. The hold needs write on one of the project's types: one the module's
+/// account may not write (out of reach, its room hangs outside `projects`) is not held, as
+/// `repairAccess` does not hold it, and the change goes on without the hold. A refused hold would
+/// abort the whole change (a failed order aborts the order whatever the code answers), so the
+/// project is read first as well: a hold of a deleted one answers `object.not_found`.
 fn hold_live(sys: &dyn Host, project: &str) -> Result<bool, String> {
     if !bare(sys, project)?.is_some_and(|v| carries(&v, PROJECT)) {
         return Ok(false);
     }
-    super::repair::lock_project(sys, project)?;
+    if sys.may(project, &format!("write@{PROJECT}"))? {
+        super::repair::lock_project(sys, project)?;
+    }
     Ok(true)
 }
 
