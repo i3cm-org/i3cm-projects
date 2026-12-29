@@ -201,6 +201,12 @@ export class NeedsRepair {
   turns?: Int;
   /** When the project last gave way to another project of the queue (after its turns with seats open, or as one of the rest for a project with seats open); of the projects with seats open that all had their turns, the one that gave way first goes next, and the rest gets a run once each of them gave way since it last did. */
   yieldedAt?: DateTime;
+  /** The area (its ID) where the schedule's reading of seats goes on: the areas before it were settled when it read them. A change that leaves seats to the queue takes it back to the first area (empty). */
+  seatsFrom?: string;
+  /** The area (its ID) where the schedule's sweep for unseats goes on: a change that leaves unseats to the queue starts a round over every area from here, and the schedule reads for unseats ahead of any seat until the round is through. */
+  unseatsFrom?: string;
+  /** How many areas the sweep for unseats still reads; empty when no sweep is on. */
+  unseatsLeft?: Int;
 }
 
 /**

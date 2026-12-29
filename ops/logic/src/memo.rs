@@ -104,6 +104,9 @@ impl Host for Memo<'_> {
         self.seats.borrow_mut().insert(room.to_string(), v.clone());
         Ok(v)
     }
+    fn seats_of(&self, carrier: &str) -> Result<Value, String> {
+        self.inner.seats_of(carrier)
+    }
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
         self.inner.may(id, art)
     }
@@ -163,6 +166,9 @@ impl Host for Forgetting<'_, '_> {
     }
     fn seat_holders(&self, room: &str) -> Result<Value, String> {
         self.inner.seat_holders(room)
+    }
+    fn seats_of(&self, carrier: &str) -> Result<Value, String> {
+        self.inner.seats_of(carrier)
     }
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
         self.inner.may(id, art)
@@ -262,6 +268,9 @@ mod tests {
         fn seat_holders(&self, _: &str) -> Result<Value, String> {
             self.0.read(&self.0.seats)?;
             Ok(json!({ "seats": [], "n": self.0.seats.get() }))
+        }
+        fn seats_of(&self, _: &str) -> Result<Value, String> {
+            Ok(json!({ "seats": [] }))
         }
         fn system(&self) -> Result<Box<dyn Host + '_>, String> {
             Ok(Box::new(Handle(self.0)))

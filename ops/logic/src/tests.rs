@@ -456,6 +456,8 @@ struct State {
     locals: BTreeSet<String>,
     /// Reads so far: `get`, `ends`, `query`, `may` and `room_children`, each call one.
     reads: usize,
+    /// Calls of `seats_of` so far.
+    seats_of_calls: usize,
     /// What those reads touched, as the kernel's cost grows with it: each read one, and on top a
     /// `get` one per reference target it answers and `ends` one per ID it answers.
     touched: usize,
@@ -1058,6 +1060,42 @@ impl Fake {
                 .collect(),
             None => vec![],
         }
+    }
+
+    /// The seats `carrier` holds directly (`seats-of`; the stand-in names no seat held through a
+    /// group): every seat group with a live membership of it.
+    fn seats_of_json(&self, carrier: &str) -> Value {
+        let groups: Vec<(String, String)> = {
+            let st = self.state.borrow();
+            st.objects
+                .iter()
+                .filter(|(_, o)| o.has("base:Group"))
+                .filter_map(|(id, o)| {
+                    let name = o.attrs.get("base:Group")?.get("name")?.as_str()?;
+                    name.starts_with("seat:")
+                        .then(|| (id.clone(), name.to_string()))
+                })
+                .collect()
+        };
+        let mut seats = vec![];
+        for (g, name) in groups {
+            if !self.exists(&g) {
+                continue;
+            }
+            let Some((room, seat)) = name["seat:".len()..].rsplit_once(':') else {
+                continue;
+            };
+            let holds = self
+                .refs(&g, "memberships")
+                .iter()
+                .filter(|m| self.exists(m))
+                .any(|m| self.refs(m, "member").iter().any(|x| x == carrier));
+            if holds {
+                seats.push(json!({ "room": room, "seat": seat,
+                    "kind": self.room_kind(room) }));
+            }
+        }
+        json!({ "seats": seats })
     }
 
     /// The seats of the room's kind, with their holders (`seat-holders`).
@@ -3546,6 +3584,11 @@ impl Host for Handle<'_> {
             return Err(kernel_error("store.unavailable", json!({ "id": room })));
         }
         Ok(self.fake.seats_json(room))
+    }
+    fn seats_of(&self, carrier: &str) -> Result<Value, String> {
+        self.fake.state.borrow_mut().reads += 1;
+        self.fake.state.borrow_mut().seats_of_calls += 1;
+        Ok(self.fake.seats_of_json(carrier))
     }
     fn get(&self, id: &str) -> Result<Value, String> {
         self.tick();
@@ -19503,23 +19546,24 @@ fn a_run_reads_the_areas_only_as_far_as_its_seats_go() {
 
 /// A run of the queue takes access away before it seats: with seats open in the first areas (as
 /// people added to a large project leave them to the queue) and a holder nobody names any more in
-/// the last area, the unseat goes in the first run, although the seats before it fill the run.
+/// the last area, whose unseat a change left to the queue (a sweep, `seats::Cursor`), the unseat
+/// goes in the first run, although the seats before it fill the run.
 #[test]
 fn a_run_takes_an_unseat_behind_open_seats_first() {
     use super::seats::REPAIR_ELAPSED_MS;
     let f = Fake::new();
-    let (p, rooms, _) = kim_in_areas(&f, "Crowd", 30);
+    let (p, rooms, _) = kim_in_areas(&f, "Crowd", 50);
     person(&f, "lee");
-    // kim's seats in the first 29 area rooms open (58 seats, more than one run writes), and lee,
+    // kim's seats in the first 49 area rooms open (98 seats, more than one run writes), and lee,
     // whom no party names, seated in the last one
-    let mut ops: Vec<Value> = rooms[..29]
+    let mut ops: Vec<Value> = rooms[..49]
         .iter()
         .flat_map(|r| {
             ["readers", "writers"]
                 .map(|s| json!({ "op": "unseat", "room": r, "seat": s, "holder": "kim" }))
         })
         .collect();
-    ops.push(json!({ "op": "seat", "room": rooms[29], "seat": "readers", "holder": "lee" }));
+    ops.push(json!({ "op": "seat", "room": rooms[49], "seat": "readers", "holder": "lee" }));
     f.caller()
         .system()
         .unwrap()
@@ -19530,7 +19574,7 @@ fn a_run_takes_an_unseat_behind_open_seats_first() {
         &f,
         &p,
         json!({ "repairReason": super::repair::REASON_SEATS,
-            "position": super::repair::SEATS_ONLY }),
+            "position": super::repair::SEATS_ONLY, "unseatsLeft": super::seats::SWEEP_ALL }),
     );
     REPAIR_ELAPSED_MS.with(|c| c.set(Some(0)));
     drain_until(&f, |out| {
@@ -19540,19 +19584,136 @@ fn a_run_takes_an_unseat_behind_open_seats_first() {
     REPAIR_ELAPSED_MS.with(|c| c.set(None));
     // the first work run: lee is out, and kim's seats are back as far as the run's time went
     assert!(
-        !f.seat_holders_of(&rooms[29], "readers")
+        !f.seat_holders_of(&rooms[49], "readers")
             .contains(&"lee".to_string())
     );
     let seated = kim_seats(&f, &rooms);
-    assert!(seated > 2 && seated < 60, "{seated}");
+    assert!(seated > 2 && seated < 100, "{seated}");
     assert!(f.obj(&p).has(NEEDS_REPAIR));
     drain_until(&f, |_| false);
-    assert_eq!(kim_seats(&f, &rooms), 60);
+    assert_eq!(kim_seats(&f, &rooms), 100);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
+/// In a large project people added left hundreds of seats to the queue from the first area on,
+/// and a person removed meanwhile still sits in the last areas. The queue's sweep for unseats
+/// reads around the areas from where it stands, as far as half of a run's time goes (here 25 ms an
+/// area: 46 areas a run), and writes the unseats it finds before any seat: the removed person is
+/// out of every area within ceil(110 / 46) = 3 work runs, while seats are still open, and the
+/// seats follow.
+#[test]
+fn a_sweep_takes_unseats_in_the_last_areas_within_a_few_runs() {
+    use super::seats::{REPAIR_ELAPSED_MS, REPAIR_READ_MS};
+    let f = Fake::new();
+    let (p, rooms, _) = kim_in_areas(&f, "Crowd", 110);
+    person(&f, "lee");
+    // kim's seats open in the first 100 area rooms (200 seats, several runs), lee seated in the
+    // last ten, as a removal leaves them
+    let mut ops: Vec<Value> = rooms[..100]
+        .iter()
+        .flat_map(|r| {
+            ["readers", "writers"]
+                .map(|s| json!({ "op": "unseat", "room": r, "seat": s, "holder": "kim" }))
+        })
+        .collect();
+    for r in &rooms[100..] {
+        for s in ["readers", "writers"] {
+            ops.push(json!({ "op": "seat", "room": r, "seat": s, "holder": "lee" }));
+        }
+    }
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&Value::Array(ops))
+        .unwrap();
+    assert_eq!(kim_seats(&f, &rooms), 20);
+    assert_eq!(area_seats_of(&f, &rooms, "lee"), 20);
+    set_needs_repair(
+        &f,
+        &p,
+        json!({ "repairReason": super::repair::REASON_SEATS,
+            "position": super::repair::SEATS_ONLY, "unseatsLeft": super::seats::SWEEP_ALL }),
+    );
+    // 1 150 ms of reads at 25 ms an area: 46 areas a sweep run
+    REPAIR_READ_MS.with(|c| c.set(Some(25)));
+    let work = std::cell::Cell::new(0);
+    drain_until(&f, |out| {
+        if out
+            .as_ref()
+            .is_ok_and(|o| o["phase"] == "section" || o["phase"] == "done")
+        {
+            work.set(work.get() + 1);
+        }
+        area_seats_of(&f, &rooms, "lee") == 0 || work.get() == 10
+    });
+    assert_eq!(area_seats_of(&f, &rooms, "lee"), 0);
+    assert!(
+        work.get() <= 110_usize.div_ceil(46),
+        "{} work runs",
+        work.get()
+    );
+    // the seats are still open: the unseats did not wait for them
+    assert!(kim_seats(&f, &rooms) < 220, "{}", kim_seats(&f, &rooms));
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "unseatsLeft"), Value::Null);
+    drain_until(&f, |_| false);
+    REPAIR_READ_MS.with(|c| c.set(None));
+    REPAIR_ELAPSED_MS.with(|c| c.set(None));
+    assert_eq!(kim_seats(&f, &rooms), 220);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// The reading of seats goes on where the last run left (`seatsFrom`): a run reads the areas from
+/// the first one with seats open, not from the first area, so its time goes into seats (here
+/// 25 ms an area: the 200 seats at about 60 weights each go in four or five runs instead of
+/// reading the settled areas first every time), and the last run takes `NeedsRepair` off.
+#[test]
+fn the_reading_of_seats_goes_on_where_the_last_run_left() {
+    use super::seats::{REPAIR_ELAPSED_MS, REPAIR_READ_MS};
+    let f = Fake::new();
+    let (p, rooms, _) = kim_in_areas(&f, "Crowd", 110);
+    let ops: Vec<Value> = rooms[..100]
+        .iter()
+        .flat_map(|r| {
+            ["readers", "writers"]
+                .map(|s| json!({ "op": "unseat", "room": r, "seat": s, "holder": "kim" }))
+        })
+        .collect();
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&Value::Array(ops))
+        .unwrap();
+    set_needs_repair(
+        &f,
+        &p,
+        json!({ "repairReason": super::repair::REASON_SEATS,
+            "position": super::repair::SEATS_ONLY }),
+    );
+    REPAIR_READ_MS.with(|c| c.set(Some(25)));
+    let seats = std::cell::RefCell::new(vec![kim_seats(&f, &rooms)]);
+    let runs = drain_until(&f, |_| {
+        seats.borrow_mut().push(kim_seats(&f, &rooms));
+        false
+    });
+    REPAIR_READ_MS.with(|c| c.set(None));
+    REPAIR_ELAPSED_MS.with(|c| c.set(None));
+    assert!(runs.iter().all(Result::is_ok), "{runs:?}");
+    assert_eq!(kim_seats(&f, &rooms), 220);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    let seats = seats.into_inner();
+    let work: Vec<usize> = seats
+        .windows(2)
+        .filter(|w| w[1] != w[0])
+        .map(|w| w[1] - w[0])
+        .collect();
+    // every run that seats writes more than the 26 of a run that reads from the first area
+    assert!(work.len() <= 5, "{work:?}");
+    assert!(work[..work.len() - 1].iter().all(|n| *n > 30), "{work:?}");
+}
+
 /// While the queue has seats of a project open already, a person removed takes the unseats at the
-/// project's rooms and a share of 1 s of area unseats at once (10 at 40 areas, 93 ms each), and
+/// project's rooms and a share of 0.5 s of area unseats at once (5 at 40 areas, 93 ms each), and
 /// leaves the rest to the queue: several people removed in one order then fit into the kernel's
 /// 10 s for the whole order, which each hook's own clock does not see.
 #[test]
@@ -19572,9 +19733,133 @@ fn a_removal_while_seats_are_queued_takes_a_share_of_area_unseats() {
         !f.seat_holders_of(&room, "members")
             .contains(&"kim".to_string())
     );
-    assert_eq!(kim_seats(&f, &rooms), 70);
+    assert_eq!(kim_seats(&f, &rooms), 75);
     drain_until(&f, |_| false);
     assert_eq!(kim_seats(&f, &rooms), 0);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// A removal while the queue has seats of the project open reads only the area rooms the person
+/// sits in (`seats-of`), as many as its share of area unseats takes, not every area room: in a
+/// project of 110 areas it reads a tenth of what a removal without the queue reads, takes the
+/// project's rooms and 4 area unseats at once, starts a sweep for the rest, and the queue ends
+/// them.
+#[test]
+fn a_removal_while_seats_are_queued_reads_only_the_persons_seats() {
+    // without the queue: every area room is read
+    let f = Fake::new();
+    let (_, _, x) = kim_in_areas(&f, "Crowd", 110);
+    let before = f.reads();
+    remove_kim(&f, &x);
+    let full = f.reads() - before;
+    // with the queue open
+    let f = Fake::new();
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 110);
+    let room = f.refs(&p, "room")[0].clone();
+    set_needs_repair(
+        &f,
+        &p,
+        json!({ "repairReason": super::repair::REASON_SEATS,
+            "position": super::repair::SEATS_ONLY }),
+    );
+    let before = f.reads();
+    let calls = f.state.borrow().seats_of_calls;
+    remove_kim(&f, &x);
+    let held = f.reads() - before;
+    assert_eq!(f.state.borrow().seats_of_calls, calls + 1);
+    assert!(held * 4 < full, "{held} reads against {full}");
+    assert!(
+        !f.seat_holders_of(&room, "members")
+            .contains(&"kim".to_string())
+    );
+    assert_eq!(kim_seats(&f, &rooms), 220 - 4);
+    assert_eq!(
+        f.attr(&p, NEEDS_REPAIR, "unseatsLeft"),
+        json!(super::seats::SWEEP_ALL)
+    );
+    drain_until(&f, |_| false);
+    assert_eq!(kim_seats(&f, &rooms), 0);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// An entry right after its area, while the queue still seats the area's readers: the seats past
+/// the budget of one change go to the queue as well, instead of counting the seats the queue holds
+/// open and refusing the entry (`projects.too_large`). The queue seats the rest.
+#[test]
+fn an_entry_while_the_queue_seats_its_area_leaves_seats_over_the_budget_to_it() {
+    let f = Fake::new();
+    let members = uuid_people(&f, 11, 131);
+    let p = project_with(&f, "Crowd", &members);
+    let a = area(&f, &p, "All");
+    let r = f.refs(&a, "room")[0].clone();
+    assert_eq!(f.seat_holders_of(&r, "readers").len(), 131);
+    // 45 readers still open in the queue
+    let ops: Vec<Value> = members[..45]
+        .iter()
+        .map(|m| json!({ "op": "unseat", "room": r, "seat": "readers", "holder": m }))
+        .collect();
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&Value::Array(ops))
+        .unwrap();
+    set_needs_repair(
+        &f,
+        &p,
+        json!({ "repairReason": super::repair::REASON_SEATS,
+            "position": super::repair::SEATS_ONLY }),
+    );
+    let member = role_of(&f, KEY_MEMBER);
+    // 131 writers and 45 readers: 176 seats, 132 fit into one change
+    entry(&f, &a, &member, "write").unwrap();
+    let seated =
+        f.seat_holders_of(&r, "readers").len() + f.seat_holders_of(&r, "writers").len() - 86;
+    assert_eq!(seated, 132, "{seated}");
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    drain_until(&f, |_| false);
+    assert_eq!(f.seat_holders_of(&r, "readers").len(), 131);
+    assert_eq!(f.seat_holders_of(&r, "writers").len(), 131);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// A hand-over in 50 areas that runs short of time (the call has used 3 s): the earlier manager's
+/// area seats go with the queue (`pending`), the next manager gets the project's rooms at once and
+/// the area seats from the queue; after it, the next manager sits in every area room and the
+/// earlier one in none.
+#[test]
+fn the_queue_seats_the_next_manager_after_a_hand_over_short_of_time() {
+    use super::seats::CALL_ELAPSED_MS;
+    let f = Fake::new();
+    person(&f, "zoe");
+    let me = f.caller().me();
+    let p = project_with(&f, "Fifty", &[]);
+    let rooms: Vec<String> = (0..50)
+        .map(|i| {
+            let a = area(&f, &p, &format!("F{i}"));
+            f.refs(&a, "room")[0].clone()
+        })
+        .collect();
+    CALL_ELAPSED_MS.with(|c| c.set(Some(3_000)));
+    let out = op(&f, "handOverProject", json!({ "project": p, "to": "zoe" }));
+    CALL_ELAPSED_MS.with(|c| c.set(None));
+    let out = out.unwrap();
+    assert_eq!(out["pending"], json!(true), "{out}");
+    let zoe = |f: &Fake| {
+        rooms
+            .iter()
+            .filter(|r| f.seat_holders_of(r, "manager").contains(&"zoe".to_string()))
+            .count()
+    };
+    assert!(zoe(&f) < 50, "{}", zoe(&f));
+    drain_until(&f, |_| false);
+    for r in &rooms {
+        assert_eq!(f.seat_holders_of(r, "manager"), vec!["zoe".to_string()]);
+    }
+    assert!(
+        rooms
+            .iter()
+            .all(|r| !f.seat_holders_of(r, "manager").contains(&me))
+    );
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
@@ -19774,14 +20059,14 @@ fn area_seats_of(f: &Fake, rooms: &[String], who: &str) -> usize {
 }
 
 /// Adding a person bounds the area seats by the time of the hook's call as well: the project's
-/// rooms at once, then as many area seats as end within `ORDER_SEAT_TIME_MS` of the call's start
+/// rooms at once, then as many area seats as end within `ORDER_SEAT_ADD_MS` of the call's start
 /// at 30 ms each; the repair queue seats the rest. lee, a contributor, gets 4 seats at the
 /// project's rooms and 80 in 40 area rooms.
 #[test]
 fn adding_a_person_bounds_its_area_seats_by_the_time_of_the_call() {
     use super::seats::CALL_ELAPSED_MS;
-    // 3 500 - 2 000 - 4 x 30 = 1 380 ms: 46 area seats
-    for (ms, seated) in [(0, 80), (2_000, 46), (5_000, 0)] {
+    // 3 000 - 2 000 - 4 x 30 = 880 ms: 29 area seats
+    for (ms, seated) in [(0, 80), (2_000, 29), (5_000, 0)] {
         let f = Fake::new();
         let (p, rooms, _) = kim_in_areas(&f, "Crowd", 40);
         person(&f, "lee");
@@ -19838,7 +20123,7 @@ fn people_added_together_leave_their_area_seats_to_the_queue() {
     let out = f.caller().order(&Value::Array(ops));
     CALL_ELAPSED_MS.with(|c| c.set(None));
     out.unwrap();
-    assert_eq!(area_seats_of(&f, &rooms, "lee"), 46);
+    assert_eq!(area_seats_of(&f, &rooms, "lee"), 29);
     assert_eq!(area_seats_of(&f, &rooms, "max"), 0);
     assert_eq!(area_seats_of(&f, &rooms, "ned"), 0);
     // no seat at an area room besides lee's in the order
@@ -19847,7 +20132,7 @@ fn people_added_together_leave_their_area_seats_to_the_queue() {
         .flat_map(|(_, o)| o.as_array().cloned().unwrap_or_default())
         .filter(|o| o["op"] == "seat" && rooms.iter().any(|r| o["room"] == json!(r)))
         .count();
-    assert_eq!(at_areas, 46);
+    assert_eq!(at_areas, 29);
     let general = f.refs(&p, "generalRoom")[0].clone();
     for w in ["lee", "max", "ned"] {
         assert!(

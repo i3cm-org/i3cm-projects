@@ -2260,8 +2260,24 @@ fn queue_pos(view: &Value) -> (Pos, Option<Pos>) {
     }
 }
 
+/// What a change left to the repair queue (`queue_op`): seats, unseats, or both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Left {
+    pub seats: bool,
+    pub unseats: bool,
+}
+
+impl Left {
+    /// Both: where it is not known which (`seats::reseat_area`, a write the time cut off).
+    pub(crate) const BOTH: Left = Left {
+        seats: true,
+        unseats: true,
+    };
+}
+
 /// The operation that puts the project (viewed as `p`) into the repair queue for seats a change
-/// left over, as the module's account. Its runs settle the project's seats first, in bounded parts
+/// left over (`left`, which starts the queue's reading of seats anew or a sweep for unseats,
+/// `seats::Cursor`), as the module's account. Its runs settle the project's seats first, in bounded parts
 /// (`settle_project_repair`), and go on with the rest of the project only once none is open; the
 /// filter `repairSeats` takes such projects before the rest of the queue. A project already in the
 /// queue becomes one for seats (a project the upgrade from before 0.5.0 queued keeps its linking);
@@ -2271,10 +2287,13 @@ fn queue_pos(view: &Value) -> (Pos, Option<Pos>) {
 /// always writes `NeedsRepair`, also where nothing changes. The change that sends it held the
 /// project before it read `p` (`lock_project`), so no run of the queue or `repairAccess` works on
 /// the project between that read and its commit.
-pub(crate) fn queue_op(p: &Value, project: &str) -> Value {
+pub(crate) fn queue_op(p: &Value, project: &str, left: Left) -> Value {
     if !carries(p, NEEDS_REPAIR) {
         let mut values = fresh_needs_repair(REASON_SEATS);
         values["position"] = json!(SEATS_ONLY);
+        if left.unseats {
+            values["unseatsLeft"] = json!(seats::SWEEP_ALL);
+        }
         return json!({ "op": "attach", "id": project, "type": NEEDS_REPAIR, "values": values });
     }
     let reason = if relinks(p) {
@@ -2283,6 +2302,15 @@ pub(crate) fn queue_op(p: &Value, project: &str) -> Value {
         REASON_SEATS
     };
     let mut values = json!({ "repairReason": reason });
+    // the queue's reading of seats starts again at the first area where seats were left (or the
+    // project was not at its core for seats), and a sweep for unseats starts its round anew from
+    // where it stands where unseats were left (`seats::Cursor`)
+    if left.seats || !seats_queued(p) {
+        values["seatsFrom"] = Value::Null;
+    }
+    if left.unseats {
+        values["unseatsLeft"] = json!(seats::SWEEP_ALL);
+    }
     let (pos, _) = queue_pos(p);
     if pos != Pos::Core {
         values["position"] = json!(format!("{CORE_THEN}{}", pos.encode()));

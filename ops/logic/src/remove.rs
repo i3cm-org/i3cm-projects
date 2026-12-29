@@ -111,6 +111,10 @@ impl Host for Counted<'_> {
         self.tick();
         self.inner.seat_holders(room)
     }
+    fn seats_of(&self, carrier: &str) -> Result<Value, String> {
+        self.tick();
+        self.inner.seats_of(carrier)
+    }
     fn system(&self) -> Result<Box<dyn Host + '_>, String> {
         self.inner.system()
     }

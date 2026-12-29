@@ -80,6 +80,10 @@ impl Host for Kernel<'_> {
         parse(self.conn().seat_holders(room, None))
     }
 
+    fn seats_of(&self, carrier: &str) -> Result<Value, String> {
+        parse(self.conn().seats_of(carrier))
+    }
+
     fn system(&self) -> Result<Box<dyn Host + '_>, String> {
         Ok(Box::new(Kernel::Carrier(
             self.conn().impersonate(projects_logic::CARRIER)?,

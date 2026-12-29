@@ -167,6 +167,11 @@ pub trait Host {
     /// without a kind answers no seats, one the handle's identity does not read
     /// `object.not_found`.
     fn seat_holders(&self, room: &str) -> Result<Value, String>;
+    /// The seats `carrier` (an account or a group) holds (`seats-of`, kernel feature `seats`),
+    /// itself or through groups it belongs to: `{"seats": [{"room", "seat", "kind", "via"?}]}`,
+    /// `via` the group of its own it holds the seat through; rooms the handle's identity reads
+    /// only.
+    fn seats_of(&self, carrier: &str) -> Result<Value, String>;
     /// A handle acting as the module's carrier `projects:system`, which grants: only hooks use it
     /// (and removeStep, removeArea and repairAccess, after checking the caller's right).
     fn system(&self) -> Result<Box<dyn Host + '_>, String>;
