@@ -204,6 +204,8 @@ fn status_of(id: &str) -> u16 {
         | "projects.area_foreign"
         | "projects.area_moves"
         | "projects.area_not_empty"
+        | "projects.area_removing"
+        | "projects.seats_changed"
         | "projects.entry_linked"
         | "projects.too_many_areas"
         | "projects.too_many_folders"
@@ -1756,6 +1758,10 @@ fn file_targets(
         }
         None => default_area,
     };
+    // nothing goes into an area `removeArea` takes apart
+    if let Some(a) = &area {
+        areas::refuse_removing(sys, a)?;
+    }
     let room = match &area {
         Some(a) => Some(
             get_live(sys, a)?
@@ -1817,6 +1823,28 @@ pub(crate) fn new_end(params: &Value) -> Option<&str> {
 /// explicit unlink. In the `after` phase the new link is in place for the unlink events as well.
 pub(crate) fn replacing(params: &Value) -> bool {
     params["op"]["op"] == "link" && params["op"]["replace"] == true
+}
+
+/// The value the operation of a `before` hook (`create`, `update`, `attach`) gives the attribute
+/// `key` of the type `owner`: under `op.types[owner]`, else under any other type key of the
+/// operation but those in `skip`. The kernel may list the attributes of a supertype under the key
+/// of the subtype the object carries, so a guard that read the owner's key alone would miss a
+/// value written through a subtype. `skip` names types of other modules that carry an attribute of
+/// the same name (`tasks:Task.status` beside `projects:Project.status`).
+pub(crate) fn op_value<'a>(
+    params: &'a Value,
+    owner: &str,
+    key: &str,
+    skip: &[&str],
+) -> Option<&'a Value> {
+    let types = params["op"]["types"].as_object()?;
+    if let Some(v) = types.get(owner).and_then(|m| m.get(key)) {
+        return Some(v);
+    }
+    types
+        .iter()
+        .filter(|(t, _)| t.as_str() != owner && !skip.contains(&t.as_str()))
+        .find_map(|(_, m)| m.get(key))
 }
 
 /// A link hook for an object the module's account does not read (gone, or never readable) that

@@ -18209,3 +18209,421 @@ fn new_other_never_lets_a_party_or_step_into_an_existing_project() {
     let e = guard(&f, DEPENDENCY, "link", "dep", "successor", &s).unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
 }
+
+// ---------- removeArea in parts: obstacles first, the way back ----------
+
+/// An area of 131 members with a write entry: 263 seats, too many to remove in one order.
+fn crowded_area(f: &Fake, tag: u32) -> (String, String, String) {
+    let members = uuid_people(f, tag, 131);
+    let p = project_with(f, "Crowd", &members);
+    let a = area(f, &p, "All");
+    let r = f.refs(&a, "room")[0].clone();
+    entry(f, &a, &role_of(f, KEY_MEMBER), "write").unwrap();
+    assert_eq!(f.seat_holders_of(&r, "writers").len(), 131);
+    (p, a, r)
+}
+
+/// Whatever would stop the last call stops the first, before the mark or any seat: a protecting
+/// reference at the area, and a task on it that other tasks link to.
+#[test]
+fn remove_area_in_parts_refuses_its_obstacles_before_the_first_part() {
+    for obstacle in ["reference", "task"] {
+        let f = Fake::new();
+        let (_, a, r) = crowded_area(&f, 20);
+        match obstacle {
+            "reference" => {
+                f.put(
+                    "bill",
+                    obj("other:Record", "room-dms", json!({ "title": "Bill" })),
+                );
+                f.link("other:Record.about", "bill", &a);
+            }
+            _ => {
+                person(&f, "ann");
+                open_task_on(&f, &a);
+                f.put("sub", obj(TASK, "room-dms", json!({ "title": "Next" })));
+                f.link("tasks:Task.series", "sub", &a);
+            }
+        }
+        let n = f.orders().len();
+        let e = op(&f, "removeArea", json!({ "id": a })).unwrap_err();
+        let want = if obstacle == "reference" {
+            "projects.referenced"
+        } else {
+            "projects.task_linked"
+        };
+        assert_eq!((error_id(&e), status(&e)), (want.into(), 409), "{e}");
+        assert!(f.orders()[n..].is_empty(), "{obstacle}: nothing written");
+        assert_ne!(f.attr(&a, AREA, "removing"), json!(true), "{obstacle}");
+        assert_eq!(f.seat_holders_of(&r, "writers").len(), 131, "{obstacle}");
+    }
+    // the parties named for the area point at it as well: they go in the last call, and do not
+    // stop the first
+    let f = Fake::new();
+    let (p, a, _) = crowded_area(&f, 21);
+    person(&f, "kim");
+    let auditor = tenant_role(&f, "tenant:auditor", "read", json!({}));
+    f.caller()
+        .order(&area_party(&f, &p, &a, &auditor, "kim"))
+        .unwrap();
+    let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
+    assert_eq!(out["done"], json!(false), "{out}");
+}
+
+/// A part takes people's seats away: it needs the right to appoint, also where the area is
+/// nobody's only access (the members keep "General").
+#[test]
+fn remove_area_in_parts_needs_the_right_to_appoint() {
+    let f = Fake::new();
+    let (p, a, r) = crowded_area(&f, 22);
+    person(&f, "bob");
+    let room = f.refs(&p, "room")[0].clone();
+    f.put(
+        "asg-bob",
+        obj(
+            "base:Assignment",
+            &room,
+            json!({ "profile": access::PROFILE_MANAGER }),
+        ),
+    );
+    f.link("base:Assignment.holder", "asg-bob", "bob");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let e = op(&f, "removeArea", json!({ "id": a })).unwrap_err();
+    f.state.borrow_mut().caller_as = None;
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert!(e.contains("\"art\":\"appoint\""), "{e}");
+    assert_ne!(f.attr(&a, AREA, "removing"), json!(true));
+    assert_eq!(f.seat_holders_of(&r, "writers").len(), 131);
+}
+
+/// `cancel: true` takes a removal begun back: the mark goes and every seat comes back; it needs
+/// the right to appoint as well.
+#[test]
+fn remove_area_cancel_gives_the_seats_back() {
+    let f = Fake::new();
+    let (p, a, r) = crowded_area(&f, 23);
+    let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
+    assert_eq!(out["unseated"], json!(51), "{out}");
+    assert_eq!(f.seat_holders_of(&r, "writers").len(), 80);
+    // without the right to appoint: refused, the mark stays
+    person(&f, "bob");
+    let room = f.refs(&p, "room")[0].clone();
+    f.put(
+        "asg-bob",
+        obj(
+            "base:Assignment",
+            &room,
+            json!({ "profile": access::PROFILE_MANAGER }),
+        ),
+    );
+    f.link("base:Assignment.holder", "asg-bob", "bob");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let e = op(&f, "removeArea", json!({ "id": a, "cancel": true })).unwrap_err();
+    f.state.borrow_mut().caller_as = None;
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert_eq!(f.attr(&a, AREA, "removing"), json!(true));
+    let e = op(&f, "removeArea", json!({ "id": a, "cancel": "yes" })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.bad_params");
+    // the manager takes it back
+    let out = op(&f, "removeArea", json!({ "id": a, "cancel": true })).unwrap();
+    assert_eq!(out["cancelled"], json!(true), "{out}");
+    assert_eq!(out["seated"], json!(51), "{out}");
+    assert_eq!(out["pending"], json!(0), "{out}");
+    assert_ne!(f.attr(&a, AREA, "removing"), json!(true));
+    assert_eq!(f.seat_holders_of(&r, "writers").len(), 131);
+    assert_eq!(f.seat_holders_of(&r, "readers").len(), 131);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    // the area takes new entries again, and a second cancel changes nothing
+    let out = op(&f, "removeArea", json!({ "id": a, "cancel": true })).unwrap();
+    assert_eq!(
+        (out["cancelled"].clone(), out["seated"].clone()),
+        (json!(false), json!(0))
+    );
+    let visitor = tenant_role(&f, "tenant:visitor", "none", json!({}));
+    entry(&f, &a, &visitor, "read").unwrap();
+}
+
+/// More seats to give back than one order seats: the cancel gives back 132, and the repair queue
+/// the rest in its next run.
+#[test]
+fn remove_area_cancel_leaves_the_rest_to_the_repair_queue() {
+    let f = Fake::new();
+    let members = uuid_people(&f, 24, 131);
+    let p = project_with(&f, "Crowd", &members);
+    let a = area(&f, &p, "All");
+    let r = f.refs(&a, "room")[0].clone();
+    entry(&f, &a, &role_of(&f, KEY_MEMBER), "write").unwrap();
+    let more = uuid_people(&f, 25, 69);
+    let member = role_of(&f, KEY_MEMBER);
+    for chunk in more.chunks(10) {
+        let ops: Vec<Value> = chunk
+            .iter()
+            .flat_map(|w| party(&f, &p, &member, Some(w)).as_array().unwrap().clone())
+            .collect();
+        f.caller().order(&Value::Array(ops)).unwrap();
+    }
+    let seats = |f: &Fake| {
+        ["manager", "readers", "writers"]
+            .iter()
+            .map(|s| f.seat_holders_of(&r, s).len())
+            .sum::<usize>()
+    };
+    assert_eq!(seats(&f), 401);
+    let mut unseated = 0;
+    for _ in 0..3 {
+        let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
+        assert_eq!(out["done"], json!(false), "{out}");
+        unseated += out["unseated"].as_u64().unwrap() as usize;
+    }
+    assert_eq!(unseated, 180);
+    let out = op(&f, "removeArea", json!({ "id": a, "cancel": true })).unwrap();
+    assert_eq!(out["seated"], json!(132), "{out}");
+    assert_eq!(out["pending"], json!(48), "{out}");
+    assert_ne!(f.attr(&a, AREA, "removing"), json!(true));
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    assert_eq!(
+        f.attr(&p, NEEDS_REPAIR, "repairReason"),
+        json!(super::repair::REASON_SEATS)
+    );
+    assert_eq!(seats(&f), 401 - 48);
+    drain_until(&f, |_| false);
+    assert_eq!(seats(&f), 401);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// Nothing links into an area being removed: a new entry, a party named for it, a folder's
+/// default area, an item filed there (directly or through such a folder).
+#[test]
+fn nothing_links_into_an_area_being_removed() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = area(&f, &p, "Costs");
+    let offers = folder_in(&f, &p, "Offers", None);
+    let drafts = folder_in(&f, &p, "Drafts", None);
+    f.caller()
+        .order(&json!([{ "op": "link", "reference": "projects:Folder.defaultArea", "from": drafts, "to": costs }]))
+        .unwrap();
+    f.put(
+        "bill",
+        obj(DOCUMENT, "room-root", json!({ "title": "Bill" })),
+    );
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&json!([{ "op": "update", "id": costs, "types": { AREA: { "removing": true } } }]))
+        .unwrap();
+    let refused = |e: Result<(), String>, what: &str| {
+        let e = e.unwrap_err();
+        assert_eq!(
+            (error_id(&e), status(&e)),
+            ("projects.area_removing".into(), 409),
+            "{what}: {e}"
+        );
+    };
+    let visitor = tenant_role(&f, "tenant:visitor", "none", json!({}));
+    refused(entry(&f, &costs, &visitor, "read").map(|_| ()), "entry");
+    person(&f, "kim");
+    let auditor = tenant_role(&f, "tenant:auditor", "read", json!({}));
+    refused(
+        f.caller()
+            .order(&area_party(&f, &p, &costs, &auditor, "kim"))
+            .map(|_| ()),
+        "party",
+    );
+    refused(
+        f.caller()
+            .order(&json!([{ "op": "link", "reference": "projects:Folder.defaultArea", "from": offers, "to": costs }]))
+            .map(|_| ()),
+        "defaultArea",
+    );
+    refused(
+        op(
+            &f,
+            "fileItem",
+            json!({ "item": "bill", "target": p, "area": costs }),
+        )
+        .map(|_| ()),
+        "fileItem area",
+    );
+    refused(
+        op(
+            &f,
+            "fileItem",
+            json!({ "item": "bill", "target": p, "folder": drafts }),
+        )
+        .map(|_| ()),
+        "fileItem folder",
+    );
+    // taken back, it takes them again
+    op(&f, "removeArea", json!({ "id": costs, "cancel": true })).unwrap();
+    let guest = tenant_role(&f, "tenant:guest", "none", json!({}));
+    entry(&f, &costs, &guest, "read").unwrap();
+    op(
+        &f,
+        "fileItem",
+        json!({ "item": "bill", "target": p, "area": costs }),
+    )
+    .unwrap();
+}
+
+/// Removing one person is never refused for the number of their seats: a contributor in 40 areas
+/// holds 84 seats; the project's rooms and 66 area seats go at once, the other 14 in the next run
+/// of the repair queue. A hand-over says so with `pending`.
+#[test]
+fn removing_a_person_from_many_areas_leaves_the_rest_to_the_repair_queue() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    person(&f, "kim");
+    let contributor = role_of(&f, KEY_CONTRIBUTOR);
+    f.caller()
+        .order(&party(&f, &p, &contributor, Some("kim")))
+        .unwrap();
+    let rooms: Vec<String> = (0..40)
+        .map(|i| {
+            let a = area(&f, &p, &format!("A{i}"));
+            f.refs(&a, "room")[0].clone()
+        })
+        .collect();
+    let kims = |f: &Fake| {
+        rooms
+            .iter()
+            .map(|r| {
+                ["readers", "writers"]
+                    .iter()
+                    .filter(|s| f.seat_holders_of(r, s).contains(&"kim".to_string()))
+                    .count()
+            })
+            .sum::<usize>()
+    };
+    assert_eq!(kims(&f), 80);
+    let x = party_id(&f, &p, KEY_CONTRIBUTOR, "kim");
+    f.caller()
+        .order(&json!([{ "op": "unlink", "id": x, "end": "who", "target": "kim" }]))
+        .unwrap();
+    // the project's rooms at once
+    let project_room = f.refs(&p, "room")[0].clone();
+    let general = f.refs(&p, "generalRoom")[0].clone();
+    for (room, seat) in [
+        (&project_room, "members"),
+        (&project_room, "participants"),
+        (&general, "writers"),
+    ] {
+        assert!(
+            !f.seat_holders_of(room, seat).contains(&"kim".to_string()),
+            "{seat}"
+        );
+    }
+    assert_eq!(kims(&f), 14);
+    assert_eq!(
+        f.attr(&p, NEEDS_REPAIR, "repairReason"),
+        json!(super::repair::REASON_SEATS)
+    );
+    drain_until(&f, |_| false);
+    assert_eq!(kims(&f), 0);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    // a hand-over of a manager in 68 areas or more: 3 + 68 seats, one too many for one order
+    for i in 40..68 {
+        area(&f, &p, &format!("A{i}"));
+    }
+    person(&f, "zoe");
+    let out = op(&f, "handOverProject", json!({ "project": p, "to": "zoe" })).unwrap();
+    assert_eq!(out["pending"], json!(true), "{out}");
+    drain_until(&f, |_| false);
+    for a in f.refs(&p, "areas") {
+        let r = f.refs(&a, "room")[0].clone();
+        assert_eq!(f.seat_holders_of(&r, "manager"), vec!["zoe".to_string()]);
+    }
+}
+
+/// The guards read a value under any type key of the operation: the kernel may list a
+/// supertype's attributes under the subtype's key.
+#[test]
+fn guards_read_values_under_a_subtype_key() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let a = area(&f, &p, "Costs");
+    let sub = "other:Sub";
+    let e = dispatch(
+        &f.caller(),
+        "guardArea",
+        &json!({ "phase": "before", "on": "update", "type": AREA, "id": a,
+            "op": { "op": "update", "id": a, "types": { sub: { "removing": true } } } }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.use_operation", "{e}");
+    let member = role_of(&f, KEY_MEMBER);
+    let e = dispatch(
+        &f.caller(),
+        "guardRole",
+        &json!({ "phase": "before", "on": "update", "type": ROLE_KIND, "id": member,
+            "op": { "op": "update", "id": member, "types": { sub: { "access": "none" } } } }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.module_role", "{e}");
+    let e = dispatch(
+        &f.caller(),
+        "guardState",
+        &json!({ "phase": "before", "on": "update", "type": PROJECT, "id": p,
+            "op": { "op": "update", "id": p, "types": { sub: { "status": "active" } } } }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.status_deprecated", "{e}");
+    // `tasks:Task.status` of the finding is another attribute
+    dispatch(
+        &f.caller(),
+        "guardState",
+        &json!({ "phase": "before", "on": "update", "type": PROJECT, "id": p,
+            "op": { "op": "update", "id": p, "types": { TASK: { "status": "done" } } } }),
+    )
+    .unwrap();
+    // NeedsRepair attached by an administrator names every attribute, under whichever key
+    f.admin();
+    let attach = |values: Value| {
+        dispatch(
+            &f.caller(),
+            "guardState",
+            &json!({ "phase": "before", "on": "create", "type": NEEDS_REPAIR, "id": p,
+                "op": { "op": "attach", "id": p, "types": values } }),
+        )
+    };
+    attach(json!({
+        NEEDS_REPAIR: { "repairReason": "x", "failures": null, "lastError": null },
+        sub: { "attemptAt": null, "position": null, "findingState": null },
+    }))
+    .unwrap();
+    let e = attach(json!({
+        NEEDS_REPAIR: { "repairReason": "x", "failures": null, "lastError": null },
+        sub: { "attemptAt": null, "position": null },
+    }))
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.needs_repair_incomplete", "{e}");
+    // the default mark of a party, set by someone without the right to appoint
+    let x = party_id(&f, &p, KEY_MEMBER, "ann");
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = dispatch(
+        &f.caller(),
+        "guardParty",
+        &json!({ "phase": "before", "on": "update", "type": PARTY, "id": x,
+            "op": { "op": "update", "id": x, "types": { sub: { "byDefault": true } } } }),
+    )
+    .unwrap_err();
+    f.state.borrow_mut().caller_as = None;
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+}
+
+/// A part the kernel refuses because a holder read before it had left answers
+/// `projects.seats_changed` (call again); any other error stays as it is.
+#[test]
+fn a_part_whose_holder_left_meanwhile_asks_to_call_again() {
+    let e = areas::seats_changed(
+        "a",
+        kernel_error("seat.not_holder", json!({ "holder": "kim" })),
+    );
+    assert_eq!(
+        (error_id(&e), status(&e)),
+        ("projects.seats_changed".into(), 409)
+    );
+    assert!(hint(&e).contains("again"), "{e}");
+    let other = kernel_error("lock.held", json!({}));
+    assert_eq!(areas::seats_changed("a", other.clone()), other);
+}

@@ -947,10 +947,9 @@ pub fn guard_role(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let key = attr_str(&v, ROLE_KIND, "key").unwrap_or("");
     let ours = MODULE_ROLES.iter().any(|(k, ..)| *k == key);
     let on = params["on"].as_str().unwrap_or("");
-    let values = &params["op"]["types"][ROLE_KIND];
+    // a value may stand under another type key of the operation (`op_value`)
     let changes = |k: &str| {
-        values
-            .get(k)
+        op_value(params, ROLE_KIND, k, &[TASK])
             .is_some_and(|n| Some(n) != attr(&v, ROLE_KIND, k).or(Some(&Value::Null)))
     };
     if ours
@@ -1015,6 +1014,13 @@ pub fn guard_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let on = params["on"].as_str().unwrap_or("");
     let end = params["end"].as_str().unwrap_or("");
     let replace = replacing(params);
+    // nobody is named for an area `removeArea` takes apart, also not a new party of a create
+    if on == "link"
+        && end == "area"
+        && let Some(a) = param_str(params, "other")
+    {
+        areas::refuse_removing(sys, a)?;
+    }
     // the new party of a create with `sameWholeAs` or of a clone (the kernel runs the link hooks
     // of those links before the object is made, naming it in `new`): judged as a party without
     // links, from the other end (`may_join` for its project). A link at any other party the
@@ -1026,7 +1032,7 @@ pub fn guard_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
         None => return Ok(json!({})),
     };
     if on == "update" {
-        let marks = params["op"]["types"][PARTY]["byDefault"] == json!(true)
+        let marks = op_value(params, PARTY, "byDefault", &[TASK]) == Some(&json!(true))
             && attr(&v, PARTY, "byDefault").and_then(Value::as_bool) != Some(true);
         if !marks || host.me() == sys.me() {
             return Ok(json!({}));
@@ -1188,7 +1194,10 @@ pub(crate) fn guard_party_delete(sys: &dyn Host, id: &str) -> Result<(), String>
 /// check it as any such write (who may name the manager, `settleAccess`; exactly one manager,
 /// `checkParties`) and hand the seat `manager` on. The module's carrier `projects:clerk` only reads (the catalog of roles and
 /// the parties, which the caller may not read in full). On an archived project the block stops the
-/// manager: there an administrator of projects hands it over. Returns `{project, manager, party}`.
+/// manager: there an administrator of projects hands it over. Returns `{project, manager, party}`,
+/// with `pending: true` where the earlier manager's seats are more than one order unseats (a
+/// project of 68 areas or more): the rest of their area seats go in the next run of the repair
+/// queue (`seats::settle_project`).
 pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let project = param_str(params, "project")
         .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
@@ -1231,11 +1240,19 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
     // the earlier `who` ends in the same step, its unlink checked as an appointment with the
     // manager party as it was, then the link names the next manager, before the end state's
     // manager rule.
+    let mut pending = false;
     let party = match parties(sys, project)?
         .into_iter()
         .find(|(_, r, _)| r.as_deref() == Some(role.as_str()))
     {
         Some((id, _, who)) => {
+            // the earlier manager holds the project room's `manager` and `participants`, the read
+            // room's `readers` and `manager` of every area room: past what one order unseats, the
+            // hook leaves the rest of the area seats to the repair queue (`seats::settle_project`)
+            if who.as_deref().is_some_and(|w| w != to) {
+                let areas = all_ends(sys, project, "areas")?.len();
+                pending = 3 + areas > super::seats::UNSEAT_MAX;
+            }
             ops.push(
                 json!({ "op": "update", "id": id, "types": { PARTY: { "byDefault": null } } }),
             );
@@ -1265,5 +1282,9 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
         .as_str()
         .map(String::from)
         .unwrap_or(party);
-    Ok(json!({ "project": project, "manager": to, "party": party }))
+    let mut answer = json!({ "project": project, "manager": to, "party": party });
+    if pending {
+        answer["pending"] = json!(true);
+    }
+    Ok(answer)
 }

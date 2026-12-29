@@ -49,6 +49,22 @@ pub(crate) fn removing(view: &Value) -> bool {
     attr(view, AREA, "removing").and_then(Value::as_bool) == Some(true)
 }
 
+/// Refuses with `projects.area_removing` (409) a link into area `area` while `removeArea` takes it
+/// apart (`Area.removing`): a new entry, a party named for it, a folder's `defaultArea`, an item
+/// filed into it. Its seats go in parts; whatever joined now would be seated nowhere and go with
+/// the area. `removeArea` with `cancel: true` takes the mark back.
+pub(crate) fn refuse_removing(sys: &dyn Host, area: &str) -> Result<(), String> {
+    if !get_live(sys, area)?.is_some_and(|v| removing(&v)) {
+        return Ok(());
+    }
+    Err(error(
+        "projects.area_removing",
+        "the area is being removed",
+        json!({ "area": area }),
+        "link into another area; to keep this one, call removeArea with cancel true first",
+    ))
+}
+
 /// The live areas of a project, with their entries.
 pub(crate) fn areas(sys: &dyn Host, project: &str) -> Result<Vec<AreaRow>, String> {
     let ids = all_ends(sys, project, "areas")?;
@@ -291,9 +307,8 @@ pub fn guard_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // seating anyone in the area's room, so nobody else sets or clears it
     if on == "create" || on == "update" {
         let sys = host.system()?;
-        let marks = params["op"]["types"][AREA]
-            .as_object()
-            .is_some_and(|m| m.contains_key("removing"));
+        // under any type key: the kernel may list the attribute under a subtype's key
+        let marks = op_value(params, AREA, "removing", &[]).is_some();
         if marks && host.me() != sys.me() {
             return Err(error(
                 "projects.use_operation",
@@ -308,6 +323,14 @@ pub fn guard_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys = host.system()?;
     let carrier = host.me() == sys.me();
     let end = params["end"].as_str().unwrap_or("");
+    // no new entry at an area `removeArea` takes apart, also for a new entry of a create
+    if on == "link"
+        && end == "accessArea"
+        && params["type"] == AREA_ACCESS
+        && let Some(a) = param_str(params, "other")
+    {
+        refuse_removing(sys.as_ref(), a)?;
+    }
     // the new object of a create with `sameWholeAs` (the kernel runs the link hooks of its links
     // before the object is made, naming it in `new`): judged as an object without links, from the
     // other end (the create hook `settleAccess` asks the right to appoint). A link at any other
@@ -460,12 +483,20 @@ fn takes_people_out(
 /// group in its room. The whole order must fit into one call (`seats::RemoveAreaCost`: the
 /// project's parties, the seats of the room, the content and folders and the parties named for
 /// the area). Where only the seats are too many, the call takes some of them off instead, a part:
-/// it marks the area `removing` (from then on the hooks seat nobody new in its room) and unseats
-/// as many holders as must go before the rest fits, at most `seats::REMOVE_AREA_PART`, writers
-/// first, in one order, and answers `{area, project, done: false, unseated, seats}`; the caller
-/// calls again. Where the content and the named parties alone are too many, it is refused with
-/// `projects.too_large` before anything is written. Returns
-/// `{area, project, done: true, moved, unassignedTasks}` once the area is gone.
+/// it marks the area `removing` (from then on the hooks seat nobody new in its room, and nothing
+/// links into the area: `projects.area_removing`) and unseats as many holders as must go before
+/// the rest fits, at most `seats::REMOVE_AREA_PART`, writers first, in one order, and answers
+/// `{area, project, done: false, unseated, seats}`; the caller calls again (`expectVersions`
+/// belongs to the call that marks: the mark changes the area's version). A part takes people's
+/// seats away, so it always needs the right to appoint. Before a part writes anything, it refuses
+/// what would stop the last call: a task on the area that other tasks link to
+/// (`projects.task_linked`), and a live reference that protects the area (`projects.referenced`,
+/// asked of `blockers` with the area deleted on trial; the room is not tried, see the comment at
+/// the call). A part the kernel refuses because a holder left meanwhile answers
+/// `projects.seats_changed`: call again. Where the content and the named parties alone are too
+/// many, it is refused with `projects.too_large` before anything is written. Returns
+/// `{area, project, done: true, moved, unassignedTasks}` once the area is gone. With `cancel:
+/// true` it takes a removal begun back instead (`cancel_removal`).
 pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the area"))?;
     get_kind(host, id, AREA, "id")?;
@@ -477,6 +508,16 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
             return Err(bad_params(
                 "moveContent",
                 "give true to move the area's content to General, or leave it out",
+            ));
+        }
+    };
+    let cancel = match &params["cancel"] {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => {
+            return Err(bad_params(
+                "cancel",
+                "give true to take back a removal begun in parts, or leave it out",
             ));
         }
     };
@@ -504,6 +545,9 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "reopen the project first",
         ));
     }
+    if cancel {
+        return cancel_removal(host, sys, id, &project, expect);
+    }
     let room = get_live(sys, id)?.and_then(|v| one_ref(&v, "room"));
     // removing an area takes people out of it, as unlinking `who` would: a filled party named for
     // it, or a filled party of a role without access in the project that the area's entry opens
@@ -513,9 +557,14 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // the project's parties, read once: for the right to appoint, the parties named for the
     // area, and the estimate of the order
     let (own, named) = parties::split_parties(sys, &project)?;
+    let mut appointed = false;
     if takes_people_out(sys, &project, id, &own, &named)? {
         access::check_appoint(host, sys, &project, None, "area")?;
+        appointed = true;
     }
+    // a task on the area is taken off with it; one that other tasks link to stands in the way:
+    // asked here, before any part is written
+    let area_task = super::repair::task_off(sys, id)?;
     let inside = match &room {
         Some(r) => room_objects(sys, r)?,
         None => vec![],
@@ -634,6 +683,24 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if over > 0
         && let Some(r) = &room
     {
+        // a part takes people's seats away, whoever they are: always an appointment
+        if !appointed {
+            access::check_appoint(host, sys, &project, None, "area")?;
+        }
+        // what stands in the way of the delete is asked before a part is written: the kernel
+        // deletes the area (with its entries) on trial for the caller and names what protects
+        // it; the parties named for the area point at it and go in the last call. The room is not
+        // asked here: its trial would end every seat of the room, as costly as the removal the
+        // parts are there to avoid. The last call asks about the whole order after its deletes,
+        // and `cancel` takes a removal begun back
+        refuse_referenced(
+            host,
+            &[id.to_string()],
+            &[id],
+            &[(parties::PARTY, "area")],
+            "live references point at the area: objects whose references protect it",
+            "release or delete what points at the area first (the blockers name it); nothing was taken apart yet",
+        )?;
         let take = over.min(seats::REMOVE_AREA_PART);
         let mut part: Vec<Value> = vec![];
         // the mark first: from here on the hooks seat nobody new in the area's room
@@ -650,7 +717,11 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 }
             }
         }
-        sys.order(&with_versions(Value::Array(part), expect))?;
+        // the seats were read before the order: someone who left the area meanwhile (a settle
+        // of another order, a second call) is no holder any more, and the kernel refuses the
+        // order. Nothing was written; the next call reads the seats again
+        sys.order(&with_versions(Value::Array(part), expect))
+            .map_err(|e| seats_changed(id, e))?;
         return Ok(json!({
             "area": id,
             "project": project,
@@ -665,7 +736,7 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     for g in &own_groups {
         unassigned.count(sys, g);
     }
-    ops.extend(super::repair::task_off(sys, id)?);
+    ops.extend(area_task);
     ops.push(json!({ "op": "delete", "id": id }));
     if let Some(r) = &room {
         ops.push(json!({ "op": "delete", "id": r }));
@@ -687,4 +758,50 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let mut out = json!({ "area": id, "project": project, "moved": moved, "done": true });
     unassigned.answer(&mut out);
     Ok(out)
+}
+
+/// `projects.seats_changed` (409) for an order of a part the kernel refused because a holder read
+/// before it had left (`seat.not_holder`); any other error as it is.
+pub(crate) fn seats_changed(id: &str, e: String) -> String {
+    if !super::repair::is_error(&e, "seat.not_holder") {
+        return e;
+    }
+    error(
+        "projects.seats_changed",
+        "the seats of the area's room changed while this call took them off",
+        json!({ "id": id }),
+        "call removeArea again: it reads the seats anew",
+    )
+}
+
+/// `removeArea` with `cancel: true`: takes back a removal begun in parts. The caller's rights are
+/// those of `removeArea` (checked before) and the right to appoint at the project
+/// (`check_appoint`), as the parts took seats away. As the module's account it clears the mark
+/// `removing` (with `expectVersions`, the area), then gives the seats back as a settle of the
+/// areas would, as many as one change takes (`seats::reseat_area`, 132 seats at most); the rest
+/// go in the next run of the repair queue, which the same order puts the project into, or at
+/// once with a further call with `cancel`. An area without the mark only gets its missing seats.
+/// Answers `{area, project, cancelled, seated, pending}`: `cancelled` whether the mark was
+/// taken back, `seated` the seats changed, `pending` those left for the queue.
+fn cancel_removal(
+    host: &dyn Host,
+    sys: &dyn Host,
+    id: &str,
+    project: &str,
+    expect: Option<Map<String, Value>>,
+) -> Result<Value, String> {
+    access::check_appoint(host, sys, project, None, "area")?;
+    let marked = get_live(sys, id)?.is_some_and(|v| removing(&v));
+    if marked {
+        let clear = json!([{ "op": "update", "id": id, "types": { AREA: { "removing": null } } }]);
+        sys.order(&with_versions(clear, expect))?;
+    }
+    let (seated, pending) = seats::reseat_area(sys, project, id)?;
+    Ok(json!({
+        "area": id,
+        "project": project,
+        "cancelled": marked,
+        "seated": seated,
+        "pending": pending,
+    }))
 }

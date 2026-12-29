@@ -352,7 +352,11 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   with it, and folders naming it as `defaultArea` lose it (refused while a protecting reference
  *   points at them; tasks that lose a group as assignee are counted, `unassignedTasks`). An area
  *   whose room seats too many people for one order is removed in parts: each call marks it
- *   `removing` and unseats at most 60 holders (`done: false`), until the call that fits deletes it.
+ *   `removing` and unseats at most 60 holders (`done: false`), until the call that fits deletes it;
+ *   each part needs the right to appoint, and what would stop the delete (a protecting reference
+ *   at the area, a task with links of other tasks) is refused before the first part. With
+ *   `cancel: true` it takes a removal begun back: the mark goes and the seats come back (132 at
+ *   once, the rest by the repair queue). Nothing links into a marked area (`projects.area_removing`).
  * - setupRoles (lifecycle activate; upgradeAccess does it too): puts the module's roles
  *   projects:manager, projects:member and projects:contributor into the catalog, by key, once.
  * - projectState (data source): progress() and state() of a project, computed from its steps and

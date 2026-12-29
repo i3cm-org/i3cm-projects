@@ -695,14 +695,14 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
         // the kernel brings back the values of a type attached before: a NeedsRepair attached by
         // hand names every attribute, so that no count or position of an earlier queue returns
         if t == NEEDS_REPAIR && on == "create" {
-            // the kernel passes an attach as `{op: "attach", id, types: {T: values}}`
-            let values = &params["op"]["types"][NEEDS_REPAIR];
+            // the kernel passes an attach as `{op: "attach", id, types: {T: values}}`; a value may
+            // stand under another type key of the operation (`op_value`)
             let fresh = super::repair::fresh_needs_repair("");
             let missing: Vec<&String> = fresh
                 .as_object()
                 .into_iter()
                 .flat_map(|o| o.keys())
-                .filter(|k| values.get(k.as_str()).is_none())
+                .filter(|k| op_value(params, NEEDS_REPAIR, k, &[TASK]).is_none())
                 .collect();
             if !missing.is_empty() {
                 return Err(error(
@@ -761,8 +761,8 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// - `archived` and `on_hold` are cleared only by the project's manager, an administrator of
 ///   projects or the module's account (`projects.not_permitted`).
 fn guard_status(host: &dyn Host, params: &Value, on: &str) -> Result<Value, String> {
-    let values = &params["op"]["types"][PROJECT];
-    let Some(new) = values.get("status") else {
+    // `tasks:Task.status` (the finding attached to a project) is another attribute
+    let Some(new) = op_value(params, PROJECT, "status", &[TASK]) else {
         return Ok(json!({}));
     };
     let sys = host.system()?;

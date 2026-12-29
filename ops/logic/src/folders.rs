@@ -672,6 +672,7 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     "name an area of the same project",
                 ));
             }
+            areas::refuse_removing(sys, area)?;
             manages(host, sys, &project, id, "defaultArea").map(|_| json!({}))
         }
         ("unlink", "defaultArea") | ("update", _) => match current {

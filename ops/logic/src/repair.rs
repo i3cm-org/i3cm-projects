@@ -2079,6 +2079,22 @@ pub(crate) fn fresh_needs_repair(reason: &str) -> Value {
 pub const REASON_UPGRADE: &str = "upgrade";
 pub const REASON_UPGRADE_RELINK: &str = "upgrade from before 0.5.0";
 
+/// `repairReason` of a project whose seats a change left partly for the queue: a person removed
+/// from more area rooms than one order unseats (`seats::settle_project`), or an area whose removal
+/// was cancelled with more seats to give back than one order seats (`removeArea` with `cancel`).
+pub const REASON_SEATS: &str = "seats left for the queue";
+
+/// The operation that puts the project (viewed as `p`) into the repair queue for seats a change
+/// left over, as the module's account: its next run settles every seat of the project (unbounded,
+/// `settle_project_repair`). None where the project waits there already: that run settles them as
+/// well (a project the queue gave up on waits for `retryRepair` or `repairAccess`).
+pub(crate) fn queue_op(p: &Value, project: &str) -> Option<Value> {
+    (!carries(p, NEEDS_REPAIR)).then(|| {
+        json!({ "op": "attach", "id": project, "type": NEEDS_REPAIR,
+            "values": fresh_needs_repair(REASON_SEATS) })
+    })
+}
+
 /// Whether the repair of the project links what `concerns` names at `attachments`: only for a
 /// project the upgrade from before 0.5.0 queued.
 fn relinks(view: &Value) -> bool {

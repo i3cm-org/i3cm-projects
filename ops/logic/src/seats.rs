@@ -303,10 +303,16 @@ pub(crate) fn leads_step_in(sys: &dyn Host, holder: &str, project: &str) -> Resu
 /// (`access::check_appoint`), and a full settle follows changes that need no right to appoint.
 /// Whoever still holds the seat keeps it; `repairAccess` clears it (`settle_project_repair`).
 ///
-/// The change is refused with `projects.too_large` before any seat is written where it unseats
-/// too many people for one call (`check_area_cost`, counting the people it unseats): a change at
-/// one party unseats one account or group, from at most the project room's three seats, "General",
-/// the read room and two seats of each area room.
+/// A full settle is refused with `projects.too_large` before any seat is written where it unseats
+/// too many people for one call (`check_area_cost`, counting the people it unseats). A change at
+/// one party (`only`: `who` unlinked or relinked, the party deleted, its role changed, a hand-over)
+/// unseats one account or group, from at most the project room's three seats, "General", the read
+/// room and two seats of each area room: a writer holds 4 + 2 x A seats in a project of A areas,
+/// the manager 3 + A. Taking someone's access away is never refused: where those are more than one
+/// call unseats (`UNSEAT_MAX`, 70: a writer in 34 areas or more, the manager in 68 or more), the
+/// seats of the project's rooms and as many area seats as fit go in this order, and the same order
+/// puts the project into the repair queue (`repair::queue_op`), whose next run (a minute or two
+/// later, unbounded) takes the remaining area seats off.
 pub(crate) fn settle_project(
     sys: &dyn Host,
     project: &str,
@@ -465,7 +471,20 @@ fn settle_rooms(
             unseated,
             archived(&p).then_some(w.areas.len()),
         )?,
-        Mode::Project if unseated > 0 => check_area_cost(project, 0, unseated, None)?,
+        Mode::Project if unseated > 0 => {
+            if let Err(e) = check_area_cost(project, 0, unseated, None) {
+                // taking one person's access away is never refused: the project's rooms come
+                // first in `ops`, so they and as many area seats as fit go now, and the repair
+                // queue takes the rest off in its next run
+                if only.is_none() {
+                    return Err(e);
+                }
+                spill_unseats(&mut ops);
+                if let Some(q) = super::repair::queue_op(&p, project) {
+                    ops.push(q);
+                }
+            }
+        }
         _ => {}
     }
     if !ops.is_empty() {
@@ -557,6 +576,92 @@ pub(crate) fn check_area_cost(
         }),
         "give or take the access through fewer roles or fewer people at once (at most about 70 people lose a seat in one order): change the parties of the role in smaller orders, or split the project; to remove an area, call removeArea, which takes its seats off in parts; in an archived project, reopen it first",
     ))
+}
+
+/// Most people one change unseats within `AREA_BUDGET`: 70 (750 + 70 x 160 = 11 950).
+pub(crate) const UNSEAT_MAX: usize = (AREA_BUDGET - AREA_COST_BASE) / AREA_COST_UNSEAT;
+
+/// Drops the unseats of `ops` past `UNSEAT_MAX`, keeping the order of the rest (every seat, and
+/// the first unseats: the project's rooms before the area rooms); answers how many it dropped.
+fn spill_unseats(ops: &mut Vec<Value>) -> usize {
+    let mut kept = 0;
+    let before = ops.len();
+    ops.retain(|o| {
+        if o["op"] != "unseat" {
+            return true;
+        }
+        kept += 1;
+        kept <= UNSEAT_MAX
+    });
+    before - ops.len()
+}
+
+/// Gives the seats of area `area`'s room back after `removeArea` took some off in parts and its
+/// mark was taken back (`removeArea` with `cancel`): seats and unseats there as a settle of the
+/// areas would, as many as one change takes (`AREA_BUDGET`: 132 seats at most), and answers
+/// `(changed, pending)`. With seats pending it puts the project into the repair queue in the same
+/// order (`repair::queue_op`), whose next run gives back the rest; a further `cancel` call gives
+/// back the next ones at once. Nothing at a closed project or an area without a room.
+pub(crate) fn reseat_area(
+    sys: &dyn Host,
+    project: &str,
+    area: &str,
+) -> Result<(usize, usize), String> {
+    let Some(p) = project_view(sys, project)? else {
+        return Ok((0, 0));
+    };
+    if state::closed(&p) {
+        return Ok((0, 0));
+    }
+    let Some(room) = get_live(sys, area)?.and_then(|v| one_ref(&v, "room")) else {
+        return Ok((0, 0));
+    };
+    let w = wanted(sys, project, None)?;
+    let Some((_, manager, readers, writers, _)) = w.areas.iter().find(|a| a.0 == room) else {
+        return Ok((0, 0));
+    };
+    let cur = seats_at(sys, &room)?;
+    let none: Vec<String> = vec![];
+    let mut all = vec![];
+    for (seat, want) in [
+        (SEAT_MANAGER, manager),
+        (SEAT_READERS, readers),
+        (SEAT_WRITERS, writers),
+    ] {
+        diff(
+            &mut all,
+            &room,
+            seat,
+            cur.get(seat).unwrap_or(&none),
+            want,
+            None,
+        );
+    }
+    let areas = archived(&p).then_some(w.areas.len());
+    let mut ops = vec![];
+    let (mut seated, mut unseated) = (0, 0);
+    for o in &all {
+        let (s, u) = if o["op"] == "unseat" {
+            (seated, unseated + 1)
+        } else {
+            (seated + 1, unseated)
+        };
+        if area_cost(s, u, areas) > AREA_BUDGET {
+            break;
+        }
+        (seated, unseated) = (s, u);
+        ops.push(o.clone());
+    }
+    let pending = all.len() - ops.len();
+    if pending > 0
+        && let Some(q) = super::repair::queue_op(&p, project)
+    {
+        ops.push(q);
+    }
+    if !ops.is_empty() {
+        sys.order(&Value::Array(ops))?;
+    }
+    Ok((seated + unseated, pending))
 }
 
 /// What the kernel takes, in statements, for `removeArea`: one order that deletes the area with
