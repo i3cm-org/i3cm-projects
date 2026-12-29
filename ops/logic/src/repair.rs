@@ -186,6 +186,9 @@ struct Rec<'a> {
     failures: usize,
     /// The project's core left seat changes for the next call (`seats::settle_project_repair`).
     seats_open: bool,
+    /// The repair ends with the project's core (a project queued for its seats alone,
+    /// `seats_only`): nothing after it is looked at.
+    core_only: bool,
 }
 
 impl<'a> Rec<'a> {
@@ -220,6 +223,7 @@ impl<'a> Rec<'a> {
             reads: 0,
             failures: 0,
             seats_open: false,
+            core_only: false,
         }
     }
 
@@ -1037,6 +1041,10 @@ fn reconcile_project(
                 if rec.seats_open {
                     return Ok(Some(Pos::Core));
                 }
+                // queued for its seats alone: with the seats settled, the repair is done
+                if rec.core_only {
+                    return Ok(None);
+                }
                 ctx = Some(c);
                 resume.take().unwrap_or(Pos::Attach(None))
             }
@@ -1780,6 +1788,21 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
                     requeued += 1;
                     writes += 1;
                 }
+                // queued for its seats alone, it would end with its core: the upgrade needs the
+                // whole repair after it (`SEATS_ONLY`)
+                if seats_only(&v) && sys.may(&project, &format!("write@{NEEDS_REPAIR}"))? {
+                    let seats_reason = if reason == REASON_UPGRADE_RELINK {
+                        REASON_SEATS_RELINK
+                    } else {
+                        REASON_SEATS
+                    };
+                    let resume = format!("{CORE_THEN}{}", Pos::Attach(None).encode());
+                    sys.order(
+                        &json!([{ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
+                        "repairReason": seats_reason, "position": resume } } }]),
+                    )?;
+                    writes += 1;
+                }
             } else if !sys.may(&project, &format!("create@{NEEDS_REPAIR}"))? {
                 // a refused order would take back the whole upgrade and hold the module: a
                 // project the module's account does not reach (its room hangs outside
@@ -2159,6 +2182,20 @@ fn given_up(p: &Value) -> bool {
 /// it once they are settled (`queue_op`).
 const CORE_THEN: &str = "core>";
 
+/// The position of a project queued for its seats alone (`queue_op` on a project without
+/// `NeedsRepair`): the core, and nothing after it. The run that settles the last seat takes
+/// `NeedsRepair` off at once, and so does a `repairAccess` that settled the core
+/// (`mark_core_done`). An upgrade that finds such a project turns it into a full repair
+/// (`upgrade_access`: `core>a:`).
+pub(crate) const SEATS_ONLY: &str = "core>.";
+
+/// Whether the project (viewed as `view`) is queued for its seats alone (`SEATS_ONLY`).
+pub(crate) fn seats_only(view: &Value) -> bool {
+    carries(view, NEEDS_REPAIR)
+        && attr_str(view, NEEDS_REPAIR, "repairReason") == Some(REASON_SEATS)
+        && attr_str(view, NEEDS_REPAIR, "position") == Some(SEATS_ONLY)
+}
+
 /// Where the queue's repair of the project (viewed as `view`) stands: the position, and for
 /// `core>…` the core with the position it goes on at after the core (`queue_op`).
 fn queue_pos(view: &Value) -> (Pos, Option<Pos>) {
@@ -2185,8 +2222,9 @@ fn queue_pos(view: &Value) -> (Pos, Option<Pos>) {
 /// the project between that read and its commit.
 pub(crate) fn queue_op(p: &Value, project: &str) -> Value {
     if !carries(p, NEEDS_REPAIR) {
-        return json!({ "op": "attach", "id": project, "type": NEEDS_REPAIR,
-            "values": fresh_needs_repair(REASON_SEATS) });
+        let mut values = fresh_needs_repair(REASON_SEATS);
+        values["position"] = json!(SEATS_ONLY);
+        return json!({ "op": "attach", "id": project, "type": NEEDS_REPAIR, "values": values });
     }
     let reason = if relinks(p) {
         REASON_SEATS_RELINK
@@ -2541,8 +2579,10 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     }
     let relink = relinks(&view);
     let (pos, resume) = queue_pos(&view);
+    let core_only = seats_only(&view);
     parties::ensure_roles(sys)?;
     let mut rec = Rec::since(sys, false, started);
+    rec.core_only = core_only;
     let failures = needs(&view, "failures")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
@@ -2585,6 +2625,7 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
             };
             let at = if yields { Value::Null } else { json!(now) };
             let position = match (&p, &resume) {
+                (Pos::Core, _) if core_only => SEATS_ONLY.to_string(),
                 (Pos::Core, Some(r)) => format!("{CORE_THEN}{}", r.encode()),
                 _ => p.encode(),
             };
@@ -2643,7 +2684,8 @@ fn other_waiting(sys: &dyn Host, id: &str, look: &mut Look) -> Result<Option<Str
 /// left nothing out and goes on past the core (`next`): the queue's position follows (the seats
 /// are settled) to where the queue itself goes on after the core (`core>X`: `X`), or to the
 /// project's attachments, never to the call's own cursor; so the seats open again only when a
-/// change leaves some for the queue later (`queue_op`). Runs under the call's hold.
+/// change leaves some for the queue later (`queue_op`). A project queued for its seats alone
+/// (`SEATS_ONLY`) needs nothing more: `NeedsRepair` goes. Runs under the call's hold.
 fn mark_core_done(sys: &dyn Host, id: &str, next: Option<&Pos>) -> Result<(), String> {
     if next.is_none_or(|p| *p == Pos::Core) {
         return Ok(());
@@ -2651,6 +2693,13 @@ fn mark_core_done(sys: &dyn Host, id: &str, next: Option<&Pos>) -> Result<(), St
     let Some(view) = get_live(sys, id)?.filter(seats_queued) else {
         return Ok(());
     };
+    // queued for its seats alone: they are settled, so nothing is left to repair
+    if seats_only(&view) {
+        let mut ops = vec![json!({ "op": "detach", "id": id, "type": NEEDS_REPAIR })];
+        ops.extend(clear_point(&view, id, POINT_REPAIR));
+        sys.order(&Value::Array(ops))?;
+        return Ok(());
+    }
     let resume = queue_pos(&view).1.unwrap_or(Pos::Attach(None));
     sys.order(
         &json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: {

@@ -343,6 +343,8 @@ fn is_deleted(view: &Value) -> bool {
 
 /// Run an operation or hook by name.
 pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, String> {
+    // the time of the call counts from here (`seats::unseats_in_time`)
+    let _clock = seats::CallClock::begin();
     match op {
         "createProject" => create_project(host, params),
         "cloneProject" => clone_project(host, params),

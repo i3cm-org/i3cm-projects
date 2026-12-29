@@ -313,8 +313,10 @@ pub(crate) fn leads_step_in(sys: &dyn Host, holder: &str, project: &str) -> Resu
 /// in a project of A areas, the manager 3 + A. Taking someone's access away is never refused:
 /// where the seats and unseats of the order (`settle_project_after`: with the seats other settles
 /// of the same order make, such as the next manager's in a hand-over) pass what one call
-/// takes (`check_area_cost`; at most `UNSEAT_MAX`, 70, unseats), the unseats at the project's
-/// rooms and as many area unseats as fit go in this order, and the same order puts the project
+/// takes (`check_area_cost`; at most `UNSEAT_MAX`, 70, unseats), or would run past
+/// `ORDER_SEAT_TIME_MS` (6 s) from the start of the call, the wait for the hold and the reads
+/// included (`unseats_in_time`), the unseats at the project's rooms and as many area unseats as
+/// fit go in this order, and the same order puts the project
 /// into the repair queue (`repair::queue_op`), which takes the remaining area seats off in bounded
 /// parts, one per run, before anything else of the project (`settle_project_repair`).
 pub(crate) fn settle_project(
@@ -402,6 +404,100 @@ impl RepairLimit {
         let b = (AREA_BUDGET as u64 * left / total) as usize / (1 + self.failures);
         b.max(AREA_COST_BASE + AREA_COST_UNSEAT)
     }
+}
+
+/// The clock of the call the module code runs in: an operation, a hook or a run of a schedule
+/// (`dispatch` starts it, `CallClock`). The kernel ends module code 10 s after its order began
+/// (`module.timeout`), and the time a request waits for a lock (a hold another request keeps, at
+/// most 5 s, then `order.retry`) counts against the same 10 s. A hook runs as a call of its own:
+/// its clock starts when the kernel calls it, which is the start of the client's order or a little
+/// after it (the hooks that ran before it in the same order are not seen).
+pub(crate) struct CallClock {
+    before: Option<std::time::Instant>,
+}
+
+thread_local! {
+    static CALL_STARTED: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// In tests: the time the call has used, in milliseconds. `None` leaves the bound by time out
+    /// (`unseats_in_time`): the fake answers at once, and a test that counts seats sees the bound
+    /// of the weights alone.
+    pub(crate) static CALL_ELAPSED_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+impl CallClock {
+    /// Starts the clock of a call; dropped, it gives back the clock of a call around it (a hook
+    /// the tests run inside an operation; the kernel runs each call on its own).
+    pub(crate) fn begin() -> Self {
+        let before = CALL_STARTED.with(|c| c.replace(Some(std::time::Instant::now())));
+        CallClock { before }
+    }
+}
+
+impl Drop for CallClock {
+    fn drop(&mut self) {
+        CALL_STARTED.with(|c| c.set(self.before));
+    }
+}
+
+/// The time the current call has used, in milliseconds; `None` outside a call (and in tests
+/// without `CALL_ELAPSED_MS`).
+fn call_elapsed_ms() -> Option<u64> {
+    #[cfg(test)]
+    {
+        CALL_ELAPSED_MS.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        CALL_STARTED
+            .with(std::cell::Cell::get)
+            .map(|s| s.elapsed().as_millis() as u64)
+    }
+}
+
+/// The time from the start of a call until which the seat changes of one change (a person
+/// removed, a hand-over, a part of `removeArea`, `cancel`) may run: 6 s, as for a run of the queue
+/// (`REPAIR_SEAT_TIME`). The rest of the kernel's 10 s is left for what follows the seats in the
+/// same order (the hooks after it, the seats of the next manager in a hand-over, the commit) and
+/// for load.
+pub(crate) const ORDER_SEAT_TIME_MS: u64 = 6_000;
+/// The time one seating takes, rounded up from about 26 ms (`AREA_BUDGET`).
+const SEAT_MS: u64 = 30;
+/// The time one unseating takes in a project without areas, rounded up from about 78 ms, and the
+/// millisecond it grows by for every `UNSEAT_MS_AREAS` area rooms of the project: the kernel of
+/// 0.13.0-beta.5 took 70 unseats of one person in 6.7 s at 40 areas and in 8.2 s at 110 areas at
+/// little load (the reads of the call included), so the estimate is 93 ms at 40 areas and 116 ms
+/// at 110, above both.
+const UNSEAT_MS: u64 = 80;
+const UNSEAT_MS_AREAS: u64 = 3;
+
+/// The estimate of one unseating in a project of `areas` area rooms, in milliseconds.
+pub(crate) fn unseat_ms(areas: usize) -> u64 {
+    UNSEAT_MS + areas as u64 / UNSEAT_MS_AREAS
+}
+
+/// How many further unseats fit into the current call before `ORDER_SEAT_TIME_MS`, in a project of
+/// `areas` area rooms, beside `seated` seatings and `unseated` unseatings the same order makes
+/// already: the time the call used so far (the wait for a hold and the reads included) and the
+/// estimates of what the order writes. `None` where no clock runs (outside a call).
+pub(crate) fn unseats_in_time(areas: usize, seated: usize, unseated: usize) -> Option<usize> {
+    let used = call_elapsed_ms()?;
+    let u = unseat_ms(areas);
+    let planned = used + seated as u64 * SEAT_MS + unseated as u64 * u;
+    Some((ORDER_SEAT_TIME_MS.saturating_sub(planned) / u) as usize)
+}
+
+/// Whether a change with `seated` seatings and `unseated` unseatings in a project of `areas` area
+/// rooms still ends before `ORDER_SEAT_TIME_MS` of the current call (always where no clock runs).
+fn in_time(areas: usize, seated: usize, unseated: usize) -> bool {
+    let Some(used) = call_elapsed_ms() else {
+        return true;
+    };
+    used + seated as u64 * SEAT_MS + unseated as u64 * unseat_ms(areas) <= ORDER_SEAT_TIME_MS
 }
 
 /// What `settle_rooms` brings in step, and how it is bounded.
@@ -716,24 +812,39 @@ pub(crate) const UNSEAT_MAX: usize = (AREA_BUDGET - AREA_COST_BASE) / AREA_COST_
 
 /// Drops area unseats of `ops` that do not fit into one change beside its `seated` seats (the
 /// order's, those of an earlier settle of it included) and the unseats kept before them
-/// (`area_cost`, `AREA_BUDGET`; at most `UNSEAT_MAX`), keeping the order of the rest: every seat,
-/// every unseat at a room other than the area rooms `areas` (the project's rooms, a few at most),
-/// and the first area unseats. Answers how many it dropped.
+/// (`area_cost`, `AREA_BUDGET`; at most `UNSEAT_MAX`) or that would run past `ORDER_SEAT_TIME_MS`
+/// of the call (`unseats_in_time`, with the time one unseat takes in a project of as many area
+/// rooms as `areas` names), keeping the order of the rest: every seat, every unseat at a room
+/// other than the area rooms `areas` (the project's rooms, a few at most: they go even where the
+/// time is up), and the first area unseats. Answers how many it dropped.
 fn spill_unseats(ops: &mut Vec<Value>, seated: usize, areas: &BTreeSet<&str>) -> usize {
+    let at_area = |o: &Value| o["room"].as_str().is_some_and(|r| areas.contains(r));
+    // the unseats at the project's rooms always go now; the area unseats as long as they end
+    // before `ORDER_SEAT_TIME_MS` of the call (the wait for the hold and the reads included)
+    let fixed = ops
+        .iter()
+        .filter(|o| o["op"] == "unseat" && !at_area(o))
+        .count();
+    let timed = unseats_in_time(areas.len(), seated, fixed).unwrap_or(usize::MAX);
     let mut kept = 0;
+    let mut kept_areas = 0;
     let before = ops.len();
     ops.retain(|o| {
         if o["op"] != "unseat" {
             return true;
         }
-        if !o["room"].as_str().is_some_and(|r| areas.contains(r)) {
+        if !at_area(o) {
             kept += 1;
             return true;
         }
-        if kept + 1 > UNSEAT_MAX || area_cost(seated, kept + 1, None) > AREA_BUDGET {
+        if kept + 1 > UNSEAT_MAX
+            || area_cost(seated, kept + 1, None) > AREA_BUDGET
+            || kept_areas >= timed
+        {
             return false;
         }
         kept += 1;
+        kept_areas += 1;
         true
     });
     before - ops.len()
@@ -757,7 +868,8 @@ fn hold_live(sys: &dyn Host, project: &str) -> Result<bool, String> {
 
 /// Gives the seats of area `area`'s room back after `removeArea` took some off in parts and its
 /// mark was taken back (`removeArea` with `cancel`): seats and unseats there as a settle of the
-/// areas would, as many as one change takes (`AREA_BUDGET`: 132 seats at most), and answers
+/// areas would, as many as one change takes (`AREA_BUDGET`: 132 seats at most) and as end before
+/// `ORDER_SEAT_TIME_MS` of the call (`in_time`), and answers
 /// `(changed, pending)`. With seats pending it puts the project into the repair queue in the same
 /// order (`repair::queue_op`), whose next run gives back the rest; a further `cancel` call gives
 /// back the next ones at once. Nothing at a closed project or an area without a room.
@@ -808,7 +920,7 @@ pub(crate) fn reseat_area(
         } else {
             (seated + 1, unseated)
         };
-        if area_cost(s, u, areas) > AREA_BUDGET {
+        if area_cost(s, u, areas) > AREA_BUDGET || !in_time(w.areas.len(), s, u) {
             break;
         }
         (seated, unseated) = (s, u);

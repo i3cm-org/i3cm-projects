@@ -19250,6 +19250,7 @@ fn repair_access_past_the_core_gives_the_queue_its_own_resume() {
     let f = Fake::new();
     let (p, _, x) = kim_in_areas(&f, "Crowd", 40);
     f.admin();
+    set_needs_repair(&f, &p, json!({}));
     remove_kim(&f, &x);
     assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), Value::Null);
     TIME_UP_AT.with(|c| c.set(Some(0)));
@@ -19259,6 +19260,23 @@ fn repair_access_past_the_core_gives_the_queue_its_own_resume() {
     HARD_UP_AT.with(|c| c.set(None));
     assert_eq!(out.unwrap()["done"], json!(false));
     assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), json!("a:"));
+    // a project queued for its seats alone needs nothing more once the core settled them
+    let f = Fake::new();
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    f.admin();
+    remove_kim(&f, &x);
+    assert_eq!(
+        f.attr(&p, NEEDS_REPAIR, "position"),
+        json!(super::repair::SEATS_ONLY)
+    );
+    TIME_UP_AT.with(|c| c.set(Some(0)));
+    HARD_UP_AT.with(|c| c.set(Some(0)));
+    let out = op(&f, "repairAccess", json!({ "project": p }));
+    TIME_UP_AT.with(|c| c.set(None));
+    HARD_UP_AT.with(|c| c.set(None));
+    assert_eq!(out.unwrap()["done"], json!(false));
+    assert_eq!(kim_seats(&f, &rooms), 0);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
 /// A project with seats open gets at most `SEAT_TURNS` sections in a row while the rest of the
@@ -19368,7 +19386,7 @@ fn many_seats_left_over_go_in_bounded_runs_until_none_is_left() {
             // a run that took seats off kept the repair at its core, or went past it once none
             // was left
             let pos = f.attr(&p, NEEDS_REPAIR, "position");
-            assert!(n == 0 || pos == json!("core"), "{pos}");
+            assert!(n == 0 || pos == json!(super::repair::SEATS_ONLY), "{pos}");
         }
         l.push(n);
         false
@@ -19446,6 +19464,134 @@ fn a_project_with_seats_open_goes_before_the_rest_of_the_queue() {
     for u in &upgraded {
         assert!(!f.obj(u).has(NEEDS_REPAIR), "{u}");
     }
+}
+
+/// Removing one person bounds the area unseats by the time of the hook's call as well: those
+/// that end within `ORDER_SEAT_TIME_MS` of its start (the wait for the hold and the reads
+/// included), at the estimate per unseat for the project's area rooms; the project's rooms always
+/// go. kim holds 4 seats at the project's rooms and 80 in 40 area rooms (93 ms each).
+#[test]
+fn removing_a_person_bounds_its_area_unseats_by_the_time_of_the_call() {
+    use super::seats::{CALL_ELAPSED_MS, unseat_ms};
+    assert_eq!(unseat_ms(40), 93);
+    assert_eq!(unseat_ms(110), 116);
+    for (ms, left) in [(0, 20), (4_000, 63), (7_000, 80)] {
+        let f = Fake::new();
+        let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+        CALL_ELAPSED_MS.with(|c| c.set(Some(ms)));
+        remove_kim(&f, &x);
+        CALL_ELAPSED_MS.with(|c| c.set(None));
+        assert_eq!(kim_seats(&f, &rooms), left, "{ms} ms");
+        let general = f.refs(&p, "generalRoom")[0].clone();
+        assert!(
+            !f.seat_holders_of(&general, "writers")
+                .contains(&"kim".to_string()),
+            "{ms} ms: the project's rooms go at once"
+        );
+        assert_eq!(
+            f.attr(&p, NEEDS_REPAIR, "position"),
+            json!(super::repair::SEATS_ONLY)
+        );
+        drain_until(&f, |_| false);
+        assert_eq!(kim_seats(&f, &rooms), 0);
+        assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    }
+}
+
+/// A project queued for its seats alone leaves the queue with the run that takes the last seat
+/// off: no further sections after its core.
+#[test]
+fn seats_alone_leave_the_queue_with_the_last_seat() {
+    let f = Fake::new();
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    remove_kim(&f, &x);
+    assert_eq!(kim_seats(&f, &rooms), 14);
+    let runs = drain_until(&f, |_| kim_seats(&f, &rooms) == 0);
+    let last = runs.last().unwrap().as_ref().unwrap();
+    assert_eq!(last["phase"], json!("done"), "{runs:?}");
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    // the run that marks, then the run that works
+    assert_eq!(runs.len(), 2, "{runs:?}");
+}
+
+/// An upgrade that finds a project queued for its seats alone makes it a full repair: the
+/// queue goes on at the attachments after the core.
+#[test]
+fn an_upgrade_turns_seats_alone_into_a_full_repair() {
+    let f = Fake::new();
+    let (p, _, x) = kim_in_areas(&f, "Crowd", 40);
+    remove_kim(&f, &x);
+    assert_eq!(
+        f.attr(&p, NEEDS_REPAIR, "position"),
+        json!(super::repair::SEATS_ONLY)
+    );
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.8.0-alpha.2",
+        "to": "0.8.0-alpha.3" });
+    dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), json!("core>a:"));
+    assert_eq!(
+        f.attr(&p, NEEDS_REPAIR, "repairReason"),
+        json!(super::repair::REASON_SEATS)
+    );
+    // one unit per run: the sections after the core follow
+    use super::repair::{HARD_UP_AT, TIME_UP_AT};
+    TIME_UP_AT.with(|c| c.set(Some(0)));
+    HARD_UP_AT.with(|c| c.set(Some(0)));
+    let runs = drain_until(&f, |_| false);
+    TIME_UP_AT.with(|c| c.set(None));
+    HARD_UP_AT.with(|c| c.set(None));
+    let sections = runs
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .filter(|o| o["project"] == json!(p) && o["phase"] == "section")
+        .count();
+    assert!(sections > 0, "{runs:?}");
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// A part of `removeArea` and its `cancel` end within `ORDER_SEAT_TIME_MS` of the call as well:
+/// fewer unseats (at least one) or seats where the call's reads took long; the rest of a cancel
+/// goes with the queue.
+#[test]
+fn a_part_and_a_cancel_follow_the_time_of_the_call() {
+    use super::seats::CALL_ELAPSED_MS;
+    let f = Fake::new();
+    let (p, a, r) = crowded_area(&f, 27);
+    // 1 area room: 80 ms per unseat, 1 000 ms left
+    CALL_ELAPSED_MS.with(|c| c.set(Some(5_000)));
+    let out = op(&f, "removeArea", json!({ "id": a }));
+    CALL_ELAPSED_MS.with(|c| c.set(None));
+    let out = out.unwrap();
+    assert_eq!(out["done"], json!(false), "{out}");
+    assert_eq!(out["unseated"], json!(12), "{out}");
+    CALL_ELAPSED_MS.with(|c| c.set(Some(9_000)));
+    let out = op(&f, "removeArea", json!({ "id": a }));
+    CALL_ELAPSED_MS.with(|c| c.set(None));
+    assert_eq!(out.unwrap()["unseated"], json!(1));
+    assert_eq!(f.seat_holders_of(&r, "writers").len(), 131 - 13);
+    // the cancel gives back what fits by 30 ms a seat: 33 within 1 000 ms
+    CALL_ELAPSED_MS.with(|c| c.set(Some(5_000)));
+    let out = op(&f, "removeArea", json!({ "id": a, "cancel": true }));
+    CALL_ELAPSED_MS.with(|c| c.set(None));
+    let out = out.unwrap();
+    assert_eq!(out["cancelled"], json!(true), "{out}");
+    assert_eq!(out["seated"], json!(13), "{out}");
+    assert_eq!(out["pending"], json!(0), "{out}");
+    // more to give back than fits: one part of 51
+    let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
+    assert_eq!(out["done"], json!(false), "{out}");
+    let gone = 131 - f.seat_holders_of(&r, "writers").len();
+    assert!(gone > 33, "{gone}");
+    CALL_ELAPSED_MS.with(|c| c.set(Some(5_000)));
+    let out = op(&f, "removeArea", json!({ "id": a, "cancel": true }));
+    CALL_ELAPSED_MS.with(|c| c.set(None));
+    let out = out.unwrap();
+    assert_eq!(out["seated"], json!(33), "{out}");
+    assert_eq!(out["pending"], json!(gone - 33), "{out}");
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    drain_until(&f, |_| false);
+    assert_eq!(f.seat_holders_of(&r, "writers").len(), 131);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
 /// The share of a repair call's seats: by the time left until `REPAIR_SEAT_TIME`, less after

@@ -485,7 +485,8 @@ fn takes_people_out(
 /// the area). Where only the seats are too many, the call takes some of them off instead, a part:
 /// it marks the area `removing` (from then on the hooks seat nobody new in its room, and nothing
 /// links into the area: `projects.area_removing`) and unseats as many holders as must go before
-/// the rest fits, at most `seats::REMOVE_AREA_PART`, writers first, in one order, and answers
+/// the rest fits, at most `seats::REMOVE_AREA_PART` and as many as end within 6 s of the call
+/// (`seats::unseats_in_time`; at least one), writers first, in one order, and answers
 /// `{area, project, done: false, unseated, seats}`; the caller calls again (`expectVersions`
 /// belongs to the call that marks: the mark changes the area's version). A part takes people's
 /// seats away, so it always needs the right to appoint. Before a part writes anything, it refuses
@@ -710,7 +711,12 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "live references point at the area: objects whose references protect it",
             "release or delete what points at the area first (the blockers name it); nothing was taken apart yet",
         )?;
-        let take = over.min(seats::REMOVE_AREA_PART);
+        // at most `REMOVE_AREA_PART`, and only as many as end before `ORDER_SEAT_TIME_MS` of
+        // this call (its reads and a wait for a hold included); at least one, so that every part
+        // gets on
+        let areas = all_ends(sys, &project, "areas")?.len();
+        let timed = seats::unseats_in_time(areas, 0, 0).unwrap_or(usize::MAX);
+        let take = over.min(seats::REMOVE_AREA_PART).min(timed).max(1);
         let mut part: Vec<Value> = vec![];
         // the mark first: from here on the hooks seat nobody new in the area's room. Every part
         // writes it (again), so that the version it expects is checked: the kernel compares an
