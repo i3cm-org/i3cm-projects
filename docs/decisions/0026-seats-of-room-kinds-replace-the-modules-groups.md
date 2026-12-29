@@ -31,7 +31,12 @@ reference may derive from seats (`@seat`), written by the kernel in the same ord
    only. `projectMembers` means "reads the project through a role": every filled party of a role
    with access read or write other than the manager's.
 3. A step's lead is set with the operation `setStepLead` (and `stepLead` of `addStep`), with the
-   checks that the hook on `stepLead` made before.
+   checks that the hook on `stepLead` made before: the caller may appoint at the project (its
+   manager, a member, an administrator of projects or, where allowed, the current lead) and also
+   writes the step, as linking `stepLead` required; while the project's seat `manager` is empty
+   the caller must write the project as well. Seating as the module's account alone must not let
+   a member who only reads the plan, or anyone at all while the seat `manager` is empty, take a
+   step's lead.
 4. The seat profiles stay ordinary profiles without `assign: "data"`: a tenant administrator who
    may grant can assign one directly at a room. That gives its rights, not a seat; the module
    neither makes nor ends such assignments.

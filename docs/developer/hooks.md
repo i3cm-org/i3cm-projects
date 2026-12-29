@@ -283,6 +283,11 @@ The hook reads no overall state. A seat left by its holder, or a room without it
 heal by itself; the next change of the project's parties seats again, and an administrator repairs
 the rest with `repairAccess` ([operations.md](operations.md#repairaccess)).
 
+The same holds for a seat profile a tenant administrator assigns directly at one of the rooms of a
+project that is already archived: no hook of the module runs on an assignment of the kernel, so the
+holder is not blocked until the group `archived` is settled again, by the next change of the
+project's seats or by `repairAccess` for the project, which closes the gap.
+
 ### The archive block
 
 Only the kernel writes the assignments of a seat's group, so the block `archived` of an archived
@@ -291,8 +296,16 @@ holds `archived` at the project room and at every area room of the project, one 
 assignment, and its members are every holder of a seat of the project's rooms (project room,
 "General", read room, step rooms, step read rooms, area rooms) and whoever holds a seat profile
 directly at one of these rooms or at a room below the project room or the read room. At most 5000
-objects are looked through for that (`projects.too_large`, 409, beyond). Taking `Archived` off ends
-the group with its memberships and assignments; a closed project keeps it.
+objects of any kind in these rooms are looked through for that, and at most 500 child rooms of the
+project room and of the read room (as many as the kernel lists at once); beyond either the archive
+is refused with `projects.too_large` (409) rather than leave rooms out. A direct holder the
+module's account cannot read (an agent a person invited, for example) cannot be made a member and is
+left out; the block reaches it only through the person's own seat or assignment. Taking `Archived`
+off ends the group with its memberships and assignments; a closed project keeps it.
+
+A direct holder of `projects:manager` at an archived project is blocked like any seat holder, and
+it cannot reopen the project either: `reopenProject` asks whether the caller is named in a
+manager party of the project (directly or through a group) or holds `projects:admin`.
 
 ### Parties
 
@@ -487,13 +500,21 @@ A step's lead may also be set by a holder of the seat `members` of the project r
 project has `leadMayHandOver` set to `true`, the step's current lead (a holder of the seat `lead`
 of the step room, also through groups) may also set that step's lead with `setStepLead`, to hand
 the step over; once it has left the seat, it no longer may. For `leadMayHandOver`, a missing value
-counts as `false`; `createProject` takes it as a parameter.
+counts as `false`; `createProject` takes it as a parameter. Whoever sets a step's lead (with
+`setStepLead` or `stepLead` of `addStep`), the module's account aside, must in addition write the
+step, as linking `stepLead` asked before the seats: a member whose role only reads the plan names
+no lead, and neither does anyone the block of an archived project stops.
 
 While the project's seat `manager` is empty, or the project is not built yet (no project room),
 anyone who may write the project may appoint. This covers the order that creates a project; the
-manager rule then checks the creator at the end of the order. It also means that a project left
-without a manager can be claimed by anyone who writes it: when the last manager leaves, an
-administrator should name a new one.
+manager rule then checks the creator at the end of the order. For a step's lead, the module asks
+for write on the project explicitly in that case, besides the write on the step. It also means that
+a project left without a manager can be claimed by anyone who writes it: when the last manager
+leaves, an administrator should name a new one.
+
+A seat change that alters a derived reference (`projectManager`, `projectMembers`, `stepLead`)
+writes the project or step; while another order holds a lock on it, the kernel refuses the change
+with `lock.held`.
 
 Otherwise the order is refused with `projects.not_permitted` (404), `params.art: "appoint"` and
 `params.end` naming the end. The check runs in the identity of the order, right after the

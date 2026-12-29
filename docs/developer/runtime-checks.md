@@ -1,9 +1,13 @@
 # Runtime checks on a real kernel
 
-This is the test plan for running `projects` 0.5.0 on a real kernel. It describes the groups of
-the builds up to 0.8.0-alpha.1; from 0.8.0-alpha.2 the seats of room kinds take their place
-([decision 0026](../decisions/0026-seats-of-room-kinds-replace-the-modules-groups.md)), and the
-checks that name groups, decoys or duplicates apply to those earlier builds only. The unit tests in
+This is the test plan for running `projects` on a real kernel. From 0.8.0-alpha.2 the seats of
+room kinds replace the module's groups
+([decision 0026](../decisions/0026-seats-of-room-kinds-replace-the-modules-groups.md)): the checks
+below expect seats where they concern a build of 0.8.0-alpha.2 or later (C1, C5, C7, C17, C84,
+C130 and [Seats](#seats-080-alpha2) are written for seats). A check that names one of the
+module's groups other than `archived`, a decoy or a duplicate group (C53, C55 and the like)
+applies to builds up to 0.8.0-alpha.1 only; on a later build, read "group `x`" as "seat `x`" of the
+room named, or skip it where it is about decoys and duplicates. The unit tests in
 `ops/logic/src/tests.rs` already cover the logic against an in-memory stand-in for the kernel (see
 [building.md](building.md#testing)). This plan names what only a real kernel can show: what its
 cascades cost, how its placements, locks and lifecycle sections behave, and whether the rights
@@ -136,9 +140,11 @@ Each case is: action → expected. "Plain order" means not through an operation.
 
 ### Create and roles
 
-- C1. `owner` calls `createProject` naming `owner` as manager → project room, read room and the
-  three groups `members`, `manager`, `participants`; the project lies only in its project room;
-  `owner` writes P, `mem` reads it, `outsider` gets 404.
+- C1. `owner` calls `createProject` naming `owner` as manager → project room (kind
+  `projects:project`) with the seats `manager` (`owner`), `members`, `participants`, the read room
+  (`projects:attached`, seat `readers`) and "General" (`projects:general`, seat `writers`); the
+  kernel shows `projectManager` `owner`, derived from the seat; the project lies only in its
+  project room; `owner` writes P, `mem` reads it, `outsider` gets 404.
 - C2. `owner` creates a project (a) with `mem` as manager, (b) with a group `owner` is not in,
   (c) with a group `owner` is in; (a) and (b) also as plain orders → (a), (b)
   `projects.not_permitted` and nothing is left; (c) works. `padmin` may do all three.
@@ -151,14 +157,19 @@ Each case is: action → expected. "Plain order" means not through an operation.
   `fileItem` work for an agent with enough rights. From 0.6.0 no operation answers
   `operation.human_only` (decision 0023); the operations ask for rights of profiles instead, see C99
   to C108 and C116.
-- C5. `owner` calls `addStep` with lead `lead1` → step room, read room, group `lead` with `lead1`,
-  `lead` in `participants`; the step lies in the project room and the step room. `mem` gets
-  `projects.not_permitted`.
+- C5. `owner` calls `addStep` with lead `lead1` → step room (kind `projects:step`) with `lead1` on
+  its seat `lead`, `stepLead` derived as `lead1`; the step read room (`projects:stepAttached`) with
+  `lead1` on `readers`; `lead1` on `participants` of the project room; the step lies of its own in
+  the project room only. A member whose role only reads the plan calls `addStep` or `setStepLead`
+  → `projects.not_permitted`.
 - C6. Structure at the first link of a step (order of `stepProject` and `stepLead`, group names
   per project) → unit tests, skip.
-- C7. `tadmin` deletes P's group `participants`. `owner` calls `addStep` on P; `second` moves a
-  step from Q to P with `moveStep` → both `projects.group_missing` with `params.project` and
-  `params.group`, nothing written. After `padmin` runs `repairAccess` for P, both work.
+- C7. `owner` leaves the seat `participants` of P's project room by a plain order (`unseat`, which
+  the kernel allows any holder) and `tadmin` takes `lead1` off it → `owner` still manages P (the
+  seat `manager` stays); `lead1` no longer reads the plan. `owner` calls `addStep` on P → works,
+  and seats the new lead on `participants`; `lead1` stays off until `padmin` runs `repairAccess`
+  for P, which seats `lead1` again (`created`, `ended` and `moved` do not count seats). Up to
+  0.8.0-alpha.1: deleting P's group `participants` gave `projects.group_missing`.
 - C8. `lead1` loads P in the Gantt → reads the project, both steps and S1 → S2; moves S1; moving
   S2 gives `rights.denied`; cannot change P.
 - C9. `lead1` changes `lag` of S1 → S2, changes a dependency whose successor is S1, and deletes
@@ -182,13 +193,13 @@ Each case is: action → expected. "Plain order" means not through an operation.
 - C16. `owner` hands `projectManager` to `second` (unlink `owner` and link `second` in one order)
   → `second` writes P, `owner` does not and cannot take it back.
 - C17. `tadmin` assigns the profile `manager` to `outsider` at P's project room, without
-  membership in the group `manager`. `outsider` in plain orders links himself at
+  a seat `manager` (up to 0.8.0-alpha.1: without membership in the group `manager`). `outsider` in plain orders links himself at
   `projectMembers`, takes `projectManager` (unlink and link in one order), unlinks `mem`, takes
   `stepLead` of S1 → each time `projects.not_permitted` with `params.art: "appoint"`; no
   membership starts or ends. `mem` may set a step's lead only where they write the step. `padmin`
   may do all of it; an account with `projects:admin` only as a masked copy, or at a room beside
-  P, may not. Project R whose group `manager` is empty: `outsider` with write on R makes himself
-  manager.
+  P, may not. Project R whose seat `manager` is empty: `outsider` with write on R makes himself
+  manager; with write on a step of R but not on R itself, `outsider` names no lead of that step.
 - C18. `owner` hands `stepLead` of S1 to `lead2` → `lead2` writes S1 and reads its step room;
   `lead1` reads neither the step room nor the plan.
 - C19. Hand-over by the lead: (a) P without `leadMayHandOver`: `lead1` hands S1 to `lead2` →
@@ -467,9 +478,10 @@ These need a kernel with transaction hooks.
   `partyProject`, `role`, `who` in one order) → `outsider` reads P. `mem` (a member) tries the same
   for another account → `projects.not_permitted`; `mem` adds an unfilled party → works, nobody
   gains access. A party in `projects:member` naming a `base:Person` → `projects.party_needs_account`.
-- C84. `owner` adds a party in `projects:contributor` for `mem` → group `contributors` in the project
-  room with `member` there, `contributor` at "General" and `attachedReader`, a member of
-  `participants`; `mem` creates a document in "General"; once P is archived, `mem` no longer writes there.
+- C84. `owner` adds a party in `projects:contributor` for `mem` → `mem` on the seat `members` of the
+  project room (profile `member`), on `writers` of "General" (`contributor`) and `readers` of the
+  read room (`attachedReader`), and on `participants`; `projectMembers` shows `mem`; `mem` creates
+  a document in "General"; once P is archived, `mem` no longer writes there.
 - C85. Two manager parties at the end of an order → `projects.manager_count`; `admin` changes the
   manager as one order (unlink `who` of the old party, delete it, add the new one) → works, and
   the old manager loses the group `manager` when the order ends. Deleting a filled party directly,
@@ -765,12 +777,13 @@ further project P2.
   first call for a step with 70 dependencies can exceed the kernel's time limit for module code and
   answer `module.timeout`; nothing is written. Until a later kernel, remove some dependencies first
   (fewer than 70) and check the rest of C129 with them.
-- C130. R's party names the group `lead` of S4 at `who` → `removeStep` S4 → the first call answers
-  `projects.referenced` naming the party (`field` `who`, `target` the group) and `params.ids`
-  `[S4]` only; nothing written. With a caller who does not read the group, the call that deletes
-  the step answers it instead, and its order goes back. Then unlink that `who`, and `tadmin`
-  assigns a task to the group `lead` (`assignees`) → `removeStep` S4 works, its last call answers
-  `unassignedTasks` 1, and the task no longer names the group.
+- C130. R's party names the group of the seat `lead` of S4's step room at `who` → `removeStep` S4
+  → the first call answers `projects.referenced` naming the party (`field` `who`, `target` the
+  seat's group) and `params.ids` `[S4]` only; nothing written. With a caller who does not read the
+  group, the call that deletes the step answers it instead, and its order goes back. Then unlink
+  that `who`, and `tadmin` assigns a task to the seat's group (`assignees`) → `removeStep` S4
+  works, its last call answers `unassignedTasks` 1, and the task no longer names the group (the
+  seat ends with the step room).
 - C131. R's party names a group of F at `who` → `removeFolder` F → `projects.referenced`; nothing
   written (F, its room, groups and parties still exist; content with `moveContent` stays where it
   was). With only a document that concerns F and a task assigned to a group of F → `removeFolder`
@@ -1017,6 +1030,41 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   starts `repairQueue` by request (`POST /v1/modules/projects/ops/repairQueue`); record whether the module
   refuses it (`projects.not_permitted`) or runs it in the administrator's identity, with every
   write checked, as 0022 expects for an account that may create rooms in `projects`.
+
+### Seats (0.8.0-alpha.2)
+
+The timed checks record the kernel's time for the call (from its log), the number of orders and,
+where the module answers one, `done`. Each is run twice: once cold, once again unchanged.
+
+- C152. Who names a lead (`setStepLead`, and `stepLead` of `addStep`): (a) `mem` as a member whose
+  role writes the plan names `lead2` for S1 → works. (b) A member whose role only reads the plan
+  (a party of a role with access `read`) → `projects.not_permitted`, also through the kernel's
+  seat route (`seat` with `room` the step room, `seat` `lead`). (c) Project R whose seat `manager`
+  is empty: `outsider` with read on R's plan only → `projects.not_permitted`; with write on the
+  step but not on R → `projects.not_permitted`; with write on both → works. (d) A `remove` of
+  someone who does not lead the step changes nothing. (e) Another order holds a lock on S1 →
+  the seat change is refused with `lock.held`.
+- C153. Archiving at size, timed: a project with 60 member parties and (a) 50, (b) 100 steps, each
+  with a lead → `archiveProject`; record the time. Expected: the group `archived` holds every seat
+  holder, `archived` is assigned at the project room and every area room; nobody taking part
+  writes. Then `reopenProject`, timed → the group is gone. Record the size at which the call
+  meets the kernel's time limit, if it does.
+- C154. The limits of the block: a project room with more than 5000 objects in the project's
+  rooms, or with more than 500 child rooms → `archiveProject` answers `projects.too_large` and
+  nothing is archived.
+- C155. Areas at size, timed: a project with N parties (N = 20, 60) creates an area and an entry
+  that gives the member role access → the seats of the area room follow in the same call; record
+  the time for each N, and for `removeArea`.
+- C156. Repair of a drifted project, timed: the project of C153 (b); `tadmin` unseats 30 holders
+  across the project room, "General", the read room and 20 step rooms and seats 5 accounts the
+  parties do not name → `repairAccess` for the project until `done: true`; record the time of
+  each call and the number of calls. Expected: the seats as the parties say; a second run
+  changes nothing.
+- C157. Direct seat profiles after archiving: `tadmin` assigns `projects:member` to `outsider`
+  directly at the project room of an archived project → `outsider` is not blocked until
+  `repairAccess` runs for the project; afterwards `outsider` is a member of the group `archived`.
+  The same for an agent invited by `owner`: it is left out of the group (the module cannot read
+  it), with no error.
 
 ### Package and user interface
 

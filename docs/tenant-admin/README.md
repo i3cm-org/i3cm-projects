@@ -11,7 +11,7 @@
 > Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
-> steps, keeping their groups and assignments. Projects are archived, never deleted. For production use
+> steps, keeping their seats. Projects are archived, never deleted. For production use
 > 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
 > line.
 >
@@ -27,8 +27,8 @@
 > before removing a heavily linked step.
 
 A tenant administrator activates the module and assigns three of its profiles. The rights of the
-people who work in projects follow from the data: the module keeps groups in each project's rooms
-in line with who is named as manager, member or lead, and assigns its profiles to these groups. How
+people who work in projects follow from the data: the module seats whoever is named as manager,
+member or lead on the seats of each project's rooms, and the kernel assigns the seats' profiles. How
 profiles, rooms, groups and assignments work in general is in the kernel's
 [tenant administration guide](https://github.com/i3cm-org/i3cm-base/blob/main/docs/tenant-admin/README.md)
 and [profiles-and-rights.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/tenant-admin/profiles-and-rights.md).
@@ -189,11 +189,12 @@ no operation asks whether the caller is a person
 for a right of a profile, and an agent a person invited holds it only through a copy of that
 person's assignment. With a copy of `admin` such an agent closes and resumes archived projects,
 retries repairs, takes findings off (`settleFinding`) and counts with `repairAccess`; an agent of a manager holds none of these, since
-the manager's profile comes from a group. A tenant administrator whose `base:admin` holds `freeze` on every type closes
+the manager's profile comes from the seat `manager` of the project room, a group of the kernel. A tenant administrator whose `base:admin` holds `freeze` on every type closes
 projects as well, deliberately. `closeProject` (the manager or `admin`, who hold `freeze`) closes an archived project for good: it is
 frozen with its parts and shows the state of that moment; work goes on in a copy. Nothing else
 freezes a project; while it needs repair it is not closed. Access to a closed project ends
-through its groups, which you keep: a membership or assignment you end there stays ended, since
+through its seats and its group `archived`, which you keep: a seating, membership or assignment you
+end there stays ended, since
 `repairAccess` creates no access at a closed project again. A role one of its parties has can no
 longer be deleted (`projects.role_in_use`). From kernel 0.13.0-beta.1 on everything else a closed
 project names (the items attached to it, accounts, a role used only at an area entry) can be
@@ -242,8 +243,8 @@ them needs `write` on the state type, which no profile of people holds. People u
 
 ## Attached tasks and documents
 
-Who reads attached items: what is attached to a project is read by the groups assigned at
-the project's read room, that is the project's members and its manager; what is attached to a
+Who reads attached items: what is attached to a project is read by the holders of the seat
+`readers` of the project's read room, that is the project's members and its manager; what is attached to a
 step is read by those and by the step's lead, through the step's read room. A step's lead who is
 not a member does not read what is attached to the project.
 
@@ -273,6 +274,22 @@ project or an administrator takes it out of the archive with `reopenProject`. Pr
 deleted, archived ones neither: deleting a project is refused for everyone, administrators
 included. Documents, mails and tasks in a project are deleted on their own.
 
+The block reaches whoever holds a seat of the project's rooms, and whoever holds a seat profile
+assigned directly at one of them. Someone who holds `projects:manager` there directly (not through
+the seat) is blocked as well, but cannot reopen the project: `reopenProject` asks for a manager
+named in the project's parties or `projects:admin`. A seat profile you assign directly after the
+project was archived does not block its holder at once, since the module sees no assignment of the
+kernel: run `repairAccess` for the project, which closes that gap. A direct holder the module's
+account cannot read (an agent a person invited) is left out of the block.
+
+Archiving looks through at most 5000 objects of any kind in the project's rooms (project room,
+"General", read room, area rooms, step rooms and their read rooms), and the project room and the
+read room may have at most 500 child rooms. Beyond either, `archiveProject` is refused with
+`projects.too_large` rather than leave anyone out of the block: move content out of the project's
+rooms, or split the project, then archive again. Archiving, a change of a project's areas and
+`repairAccess` write the seats of all the project's rooms at once; the time they take grows with
+the number of steps, areas and people taking part.
+
 ## Repairing access
 
 The module keeps the seats in step with each change, but it does not notice changes made past it:
@@ -297,7 +314,8 @@ A step whose dates break a schedule rule is left out and listed in `failedItems`
 repair again. A project or step whose room hangs outside `projects` (or that lies of its own in a
 room outside it) is left out as well, with `projects.out_of_reach`, before anything of it is
 written: the module's account moves and removes only below `projects`. Hang the room back below
-`projects`, then repair again. Details are in [developer/operations.md](../developer/operations.md#repairaccess).
+`projects`, then repair again. A project whose project room, read room or "General" has no kind (made
+by a build before 0.8.0-alpha.2) is left out with `projects.room_without_kind`. Details are in [developer/operations.md](../developer/operations.md#repairaccess).
 
 ## Partly removed projects
 
@@ -313,7 +331,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -X
   -d '{"project": "<project id>"}'
 ```
 
-Then run `repairAccess` for it (a holder of `projects:admin` without a mask). It restores the memberships of `members` and writes nothing
+Then run `repairAccess` for it (a holder of `projects:admin` without a mask). It seats again whoever the parties name and writes nothing
 where nothing is missing:
 
 ```sh

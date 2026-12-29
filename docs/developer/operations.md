@@ -342,6 +342,13 @@ What still grows with the data, and may meet the kernel's time limit for one ord
 - the pieces that cannot be split: the last call of `removeStep` deletes the step rooms with the
   seat `lead`, and `repairAccess` brings all seats of a project in step at once, outside its
   budget, reading the project's parties;
+- the seat writes outside any budget: archiving a project or taking it out of the archive (the
+  group `archived`, one membership per holder of a seat of its rooms and one assignment per
+  project room and area room), a change of a project's areas or of the access of their entries
+  (the seats of every area room), and `repairAccess` (every seat of the project's rooms). Their
+  cost grows with the number of rooms (steps, areas) and of seat holders; the runtime checks
+  measure it ([runtime-checks.md](runtime-checks.md)) and give the sizes known to stay within the
+  kernel's time limit;
 - the list of a project's steps or attachments, which `repairAccess` reads once
   per call (one read for up to 500 IDs).
 
@@ -418,15 +425,21 @@ fills; the kernel derives `stepLead` from it, and a link at `stepLead` is refuse
 (`attribute.derived`). The caller reads the step and may appoint at its project
 ([hooks.md](hooks.md#who-may-appoint)): the manager, a member, an administrator of projects, or the
 current lead where the project has `leadMayHandOver`, in one call (no order of link and unlink to
-keep). At an archived project the block stops everyone who takes part; the operation then asks
-for write on the step as well. A closed project refuses with `projects.closed`.
+keep). In every case the caller must also write the step (`write@projects:Step`), as linking
+`stepLead` asked before 0.8.0-alpha.2: a member who only reads the plan names no lead. While the
+project's seat `manager` is empty, where anyone may appoint, the caller must write the project as
+well. Otherwise the call is refused with `projects.not_permitted`. At an archived project the block
+stops everyone who takes part, since it takes away the write on the step. A closed project refuses
+with `projects.closed`. A project or step another order holds a lock on refuses the change with the
+kernel's `lock.held`, since the seat changes the derived `stepLead`.
 
 The module's account seats the new lead and unseats the others; in the same call the lead takes
 `readers` of the step's read room and `participants` of the project room, and a former lead who
 leads no other step of the project leaves `participants`. Anything but an account or group is
 refused with `projects.party_needs_account`. The seat names the operation, so the kernel's own
-route for a seat's operation (`room`, `seat`, `holder`, `change`) reaches it as well. Answers
-`{step, lead}`.
+route for a seat's operation (`room`, `seat`, `holder`, `change`) reaches it as well; a `remove`
+of a `holder` who does not lead the step changes nothing, checks nothing and answers the current
+lead. Answers `{step, lead}`.
 
 ## `removeStep`
 
@@ -543,7 +556,12 @@ there), then an administrator of projects runs `repairAccess` again.
 The counts, for this call: `created` rooms created, `ended` what ended, `moved` placements and
 rooms set right; seats are brought in step without being counted. A room of the module that lacks
 its kind (made by an earlier build) has no seats; the repair does not give it one (only the
-kernel's lifecycle hooks may), so such a project stays without access until it is converted. After
+kernel's lifecycle hooks may), so such a project stays without access until it is converted. A
+project whose project room, read room or "General" has no kind, or another one, is left out before
+anything of it is written, with `projects.room_without_kind` in `failedItems`, and the run goes on.
+The seats are written outside the budget of the call, all at once per project; their cost grows
+with the project's rooms and seat holders (see
+[Sections and the write budget](#sections-and-the-write-budget)). After
 the steps, the last calls also count
 `strandedItems`, items lying only in the project's read rooms that neither the project nor one of
 its steps links any more, and `orphanRooms`, rooms below the project room or read room that belong
@@ -847,7 +865,8 @@ Every error carries a `hint` in English with the next step.
 | `projects.referenced` | 409 | `removeStep`, `removeArea`: live references from outside that protect their target point at what the operation deletes (a clone's `clonedFrom`, references of other modules not marked `@weak`, such as a document's `concerns` with `dms` before 0.7.0-alpha.22); `params.ids` (the step or area only), `params.blockers` (at most 100, each `{object, type, field, target}`, as the kernel's `object.referenced` names them, by the caller's rights), `params.total`, `params.more_hidden`, `params.hidden_settings` and `params.total_capped` (when present). Release the references first; nothing is written |
 | `projects.task_linked` | 409 | `removeStep`, `removeArea`, replacing the default party: a task attached to what the module would delete has subtasks, occurrences of a series or a series whose current occurrence it is; `params.id` (the object carrying the task), `params.ends` (`subtasks`, `occurrences`, `currentOf`). Those links are data of other tasks: take them off in `tasks` first; nothing is written |
 | `projects.has_frozen_items` | 409 | up to 0.6.x, `removeStep`: frozen items were attached through `concerns`; from 0.7.0 no longer given (frozen references do not count) |
-| `projects.too_large` | 409 | the group `archived` of a project is to be built, and the project's rooms hold more than 5000 objects to look through for direct holders of seat profiles |
+| `projects.too_large` | 409 | the group `archived` of a project is to be built, and the project's rooms (project room, "General", read room, area rooms, step rooms and step read rooms) hold more than 5000 objects of any kind to look through for direct holders of seat profiles, or the project room or its read room has more child rooms than the kernel lists at once (500): the module refuses rather than leave rooms out of the block. Move content out of the project's rooms, or split the project, then archive again |
+| `projects.room_without_kind` | 409 | `repairAccess`: a room of the project (project room, read room, "General") has no kind or another one, so it has no seats (a room of a build before 0.8.0-alpha.2). It appears as `errorId` in `failedItems`, the project is left out before anything is written and the run goes on |
 | `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are archived, not deleted |
 | `projects.state_conflict` | 409 | a step linked to or from a cancelled project or a dependency changed in one (`guardPlan`; the plan of a project on hold stays open), `OnHold` for a cancelled or archived project, `Cancelled` for an archived one or (attached directly) one on hold, `closeProject` for a project that is not archived; `params.state` names the state present, `params.wanted` the change |
 | `projects.closed` | 409 | `reopenProject`, `resumeProject`, `fileItem` or `removeStep` on a closed (frozen) project or a step of one, before anything is written: work goes on in a copy |
@@ -877,7 +896,7 @@ Every error carries a `hint` in English with the next step.
 | `projects.folder_room` | 409 | a folder hung into a project lies of its own in a room its new parent does not lie in (`params.allowed` lists the rooms it may lie in) |
 | `projects.too_many_folders` | 409 | a folder hung into a project has more than 200 sub-folders at all levels below it, more than the module checks within the time of a hook |
 | `projects.folder_type_fixed` | 409 | the type `projects:Folder` detached from a folder |
-| `projects.upgrade_unsupported` | 409 | the upgrade hook, for an upgrade from a version before 0.8.0 to 0.8.0 or later while the tenant has projects: the conversion of existing projects is not built yet. The kernel keeps the new package and holds the module in that tenant (`module.upgrade_pending`) until the hook succeeds; the data stays, nobody gains rights. Install the earlier package again or restore the backup |
+| `projects.upgrade_unsupported` | 409 | the upgrade hook, for an upgrade from a version before 0.8.0-alpha.2 to 0.8.0-alpha.2 or later while the tenant has projects: the conversion of existing projects is not built yet. The kernel keeps the new package and holds the module in that tenant (`module.upgrade_pending`) until the hook succeeds; the data stays, nobody gains rights. Install the earlier package again or restore the backup |
 | `projects.folder_fixed` | 409 | a project folder unlinked from or linked to a project, hung below another folder, or deleted, by anyone but the module's account |
 | `projects.too_many_areas` | 409 | a project has more than 200 areas, more than the module keeps in step |
 | `projects.general_missing` | 409 | `removeArea` with `moveContent` in a project from before the room "General": an administrator of projects runs `repairAccess` for the project first |
@@ -912,3 +931,5 @@ for gets `projects.not_permitted`, as a person does.
   estimates until measured on a kernel.
 - The manager rule and `reopenProject` look through at most 500 groups of the
   caller.
+- Archiving a project looks through at most 5000 objects in its rooms, of any kind, and refuses a
+  project room or read room with more than 500 child rooms (`projects.too_large`).

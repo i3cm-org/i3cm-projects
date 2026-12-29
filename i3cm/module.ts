@@ -142,7 +142,7 @@ export const profiles: ProfileDef[] = [
    * part of an item.
    */
   { name: "system",
-    selfService: "module account: keeps rooms, groups and assignments in step with the project data inside hooks, which check the writer first",
+    selfService: "module account: keeps rooms, seats and the archive block in step with the project data inside hooks, which check the writer first",
     rights: [
     { sign: "+", art: ["read", "place", "remove"], types: ["*"], room: "projects" },
     { sign: "+", art: ["create", "write", "delete", "place", "remove"], types: ["base:Room"], room: "projects" },
@@ -271,7 +271,7 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  * create or end assignments, groups, memberships or tokens and to move rooms (404 grant.reserved,
  * reason delegated), and the whole order goes back. So such an agent, whatever rights were copied
  * to it, does not create projects, add, move or remove steps, name a step's lead, create or remove
- * areas (every area room holds an assignment of the project's group manager), fill or empty a
+ * areas (every area room has seats the module fills), fill or empty a
  * role with access, hand a project over, archive or reopen it, nor take Archived off directly;
  * repairAccess run by it stops where it would write an assignment or a membership. Each call is
  * one order: an operation that runs in several calls (removeStep, repairAccess with a cursor)
@@ -281,20 +281,20 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  * reopenProject and resumeProject end the block of an archived project for its manager or an
  * administrator of projects, the profiles that hold `delete` on Archived and OnHold; closeProject
  * freezes for whoever holds `freeze` on the project.
- * - createProject, addStep, addDependency: as the caller; the hook settleAccess builds the rooms,
- *   groups and assignments of a new project or step in the same order, and the project folder of
+ * - createProject, addStep, addDependency: as the caller; the hook settleAccess builds the rooms
+ *   and seats of a new project or step in the same order, and the project folder of
  *   a new project. The parties a new project
  *   names are written by `system`: the kernel fixes a call's rights when it starts, so the
- *   manager's group the caller has just got acts only from its next call.
+ *   manager's seat the caller has just got acts only from its next call.
  * - cloneProject: the project's manager or an administrator of projects, who may create a project,
  *   copies a project as `system` (the kernel's clone, which creates every object in `projects`):
  *   values, steps, dependencies, parties and the project folder with its folders (without what
  *   they file and without `defaultArea`), not its state types, attachments, areas and area
  *   parties; the create hooks settleAccess of the copy and of each cloned step, party,
- *   dependency and folder (`clonedFrom`) build its rooms, groups and access and move each part
+ *   dependency and folder (`clonedFrom`) build its rooms, seats and access and move each part
  *   into the copy's project room. The copy is active, also of an archived or closed project.
  * - moveStep: the clerk places the step in the new project room; the caller relinks it (guardPlan);
- *   the hook settleAccess moves its placements, rooms and group.
+ *   the hook settleAccess moves its placements and rooms and seats its lead.
  * - removeStep (`delete` on the step): refuses while live references from outside that protect
  *   their target point at the step (blockers; weak ones end with it, and the tasks that lose its
  *   group as assignee are counted, `unassignedTasks`); the deletion runs in sections within a budget of reads and writes (`done: false` asks
@@ -322,7 +322,7 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   the caller; what they file stays where it lies. The project folder goes only with its project.
  * - removeArea (`delete` on the area): the project's manager or an administrator of projects
  *   removes an area; its content is refused, or with moveContent moved to the project's
- *   room "General" in the same order, where more roles read it; its parties, groups and room go
+ *   room "General" in the same order, where more roles read it; its parties, seats and room go
  *   with it, and folders naming it as `defaultArea` lose it (refused while a protecting reference
  *   points at them; tasks that lose a group as assignee are counted, `unassignedTasks`).
  * - setupRoles (lifecycle activate; upgradeAccess does it too): puts the module's roles
@@ -330,14 +330,14 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  * - projectState (data source): progress() and state() of a project, computed from its steps and
  *   its state types; nothing stores them.
  * - repairAccess (projects:admin, proven by `create` on RoleKind in `projects/roles`, or for one
- *   project by projects:admin assigned at its room or above): full reconciliation of a project's rooms, groups,
- *   memberships, assignments and placements in sections, or counts what it would change; without a
- *   project it counts across the tenant. It creates assignments and memberships through `system`.
+ *   project by projects:admin assigned at its room or above): full reconciliation of a project's rooms, seats,
+ *   the group archived and placements in sections, or counts what it would change; without a
+ *   project it counts across the tenant. It seats and unseats through `system`, outside its write budget.
  *   It converts a project of an earlier build first (as repairQueue does); complete and with
  *   nothing left out, it takes NeedsRepair off.
  * - repairQueue (schedule, every minute, as `system`): one project carrying NeedsRepair per run
  *   (filter repairQueue): marks an attempt, and in the next run converts the project from the
- *   form of an earlier build (removal, status, projectManager, projectMembers) and reconciles it
+ *   form of an earlier build (removal, status) and reconciles it
  *   as far as the budget goes; done, it takes NeedsRepair off. A failed attempt counts in
  *   `failures`; after 5 the project stays with NeedsRepair and its finding (a tasks:Task part with
  *   the role projects:admin) names the point, until repairAccess or retryRepair.
@@ -346,18 +346,18 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  * - settleFinding (the same right): takes the finding off the project as `system`, with all its
  *   points; tasks lets nobody close a task with a role, so this is how a person settles one.
  * Hook handlers (hookOnly):
- * - settleAccess: the rooms, groups, memberships and assignments a single change needs; with
+ * - settleAccess: the rooms and seats a single change needs; with
  *   Archived attached or taken off, the block and the place of the project room; with a state type
  *   attached, who attached it (`heldBy`, `cancelledBy`, `archivedBy`); with a step linked to
  *   another project, its placement in the old project room ends and its rooms move along. A project created
  *   by a person gets a manager party for its creator (byDefault), which a manager party added
- *   later replaces. A party linked or unlinked brings the group of its role in step with the
+ *   later replaces. A party linked or unlinked brings the seats its role gives in step with the
  *   project's parties of that role; naming someone in a role with access needs the right to grant
  *   at the project (its manager, an administrator of projects).
  * - guardParty (phase before): a party that names someone in a role with access does not leave
  *   its project or move to another one.
  * - settleAccess on areas, entries and a party's area: an area gets its room below
- *   projects/folders; the assignments at every area room of the project follow the roles, the
+ *   projects/folders; the seats of every area room of the project follow the roles, the
  *   entries and the parties named for an area (plus rights only, nothing inherited from another
  *   area; the manager reaches every area; the block of an archived project reaches every area
  *   room). A new project gets its project folder; a cloned folder moves into the copy's project
