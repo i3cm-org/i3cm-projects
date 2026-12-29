@@ -356,11 +356,14 @@ holds up to two seats per area, and where that is more than the server unseats i
 writer in 34 areas or more, the manager handing over in 43 or more, as the next manager's seats
 count as well), the project's rooms and the first area seats go at once and the rest with the
 repair queue (`handOverProject` says `pending: true`). The queue takes such a project before any
-other work and gives the rest back in parts, one a minute, each up to 70 seats (fewer in a large
+other work and takes the rest off in parts, one a minute, each up to 70 seats (fewer in a large
 project, whose reads take part of the run's time): a writer in 110 areas loses the last of 154
 remaining seats after about four minutes; where several projects wait with seats, one after
 another. This also holds where the project was in the queue already (after an update of the
-module) or the queue had given up on it: the project starts there again. Until then that person
+module) or the queue had given up on it: the project's seats go first, and its other repair
+work goes on where it stood afterwards; about one run in four goes to other projects waiting in
+the queue. A change made while the queue works on the project's seats may be refused with
+`version.changed`; make it again. Until then that person
 can still reach the remaining areas; where that cannot wait, deactivate the account in the
 kernel. Meanwhile a change of an area of the project may still be refused for its size where it
 also changes someone who keeps some access in the project; wait until the queue is through. An order that creates
