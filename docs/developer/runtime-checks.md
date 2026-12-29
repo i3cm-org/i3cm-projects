@@ -939,13 +939,17 @@ project folder without a default area. The kernel lets a right on `projects:Fold
   (documented: create at most about 50 in one order; 100 ran past the kernel's limit in an earlier build).
 - C151. An area "Offers" and a folder F6 below the project folder with `defaultArea` "Offers". A
   `projects:Folder` H created by `owner` in the room of "Offers" in an order of its own, then
-  linked below F6 in a later order → works for `owner` and `padmin` (`tadmin`:
-  `projects.not_permitted` from `guardFolder`): hanging an existing folder below one that lies in
-  rooms it does not lie in places it there, for which the kernel asks `place` on
-  `projects:Folder`, and from 0.8.0-alpha.3 the profiles `manager` (at the rooms of its projects)
-  and `admin` hold it (before, `rights.denied` with `art: "place"`). H lies of its own in the
-  area room, where F6 lies as well, so `projects.folder_room` does not come. `removeArea` "Offers" without `moveContent` → `projects.area_not_empty` (H,
-  made there of its own, is content); with `moveContent` → works, H lies in "General".
+  linked below F6 in a later order → refused for `owner` and `padmin` with the kernel's
+  `rights.denied` (`params.art: "place"`): hanging an existing folder below one that lies in rooms
+  it does not lie in (here P's project room) places it there, for which the kernel asks `place` on
+  `projects:Folder`, and no profile of people holds it (0.8.0-alpha.3 as finally built; an
+  earlier build of it gave `manager` and `admin` the right). `tadmin` → refused as well
+  (`projects.not_permitted` from `guardFolder`, or the kernel's `rights.denied`; record which
+  comes first). `moveFolder` H below F6 → `projects.folder_moves`: H is in no project yet, so
+  the operation does not hang it in. A folder for the area is created below F6 instead (the
+  kernel's route for sub-folders) → works, it lies in the area room through F6. H stays where it
+  was made, of its own in the area room: `removeArea` "Offers" without `moveContent` →
+  `projects.area_not_empty` (H is content); with `moveContent` → works, H lies in "General".
 
 ### Repair queue (0.6.0)
 
@@ -1203,7 +1207,10 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   stay refused. As `owner`: an entry's `accessRole` with `replace` → works (from 0.8.0-alpha.3
   the profile `manager` holds write on entries; before, the kernel's
   `rights.denied`, `art: "write"`); a dependency's `successor` with `replace` to another step of
-  P → works (`place` on dependencies, as for folders); a step's `stepProject` with `replace` → the
+  P → the kernel's `rights.denied` (`art: "place"`, the new successor's step room: a dependency
+  is a part of its successor, and no profile of people holds `place`); deleting the dependency and
+  `addDependency` with the new successor → works; a dependency's `predecessor` with `replace` →
+  works (no part end); a step's `stepProject` with `replace` → the
   kernel's `rights.denied` (`art: "place"`): steps move with `moveStep`. No seat changes in any of the refused orders.
 - C164. `setStepLead` without reading (0.8.0-alpha.3): a caller who cannot read the project names
   a lead it cannot read → `projects.bad_params` (`param: "lead"`), the same answer before and
@@ -1362,20 +1369,23 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   without placing the step in Q's project room first → the kernel's `rights.denied`
   (`params.art: "place"`, `type: "projects:Step"`): a step follows its project into its rooms,
   and no profile of people holds `place` on steps. `moveStep` → works; it writes that link.
-- C180. A folder moved into another project (kernels after 0.13.0-beta.4.1): `owner` manages P and
-  Q. A folder F7 of P without default area, with two sub-folders, lying only through its parent:
-  `owner` links `parent` of F7 to Q's project folder with `"replace": true` → works (from
-  0.8.0-alpha.3: the folders follow their new parent into Q's project
-  room, for which the kernel asks `place` on `projects:Folder` there, which the profile `manager`
-  holds now; before, `rights.denied` with `art: "place"`); F7 and its sub-folders lie in Q's
-  project room and no longer in P's, their filings stay. The same into a folder of P with a
-  default area (F7 then lies in the area's room as well) → works. The same by `second` (manages
-  Q, only reads P) → the kernel's `rights.denied` (`params.art: "write"`, `type: "base:Folder"`)
-  before the module's check, since `second` does not write P's folders; by someone who manages P
-  only → `projects.not_permitted` (`params.art: "create"`, the link into Q). The plain link of Q's
-  project folder beside the old parent → `projects.folder_moves` (`guardFolder`, before the
-  kernel's `cardinality.violated`). A folder of P with a default area of P, or with a sub-folder
-  that names one → `projects.area_foreign`. Nothing written in the refused orders. (A folder
+- C180. A folder moved into another project with `moveFolder` (0.8.0-alpha.3, kernels after
+  0.13.0-beta.4.1): `owner` manages P and Q. A folder F7 of P without default area, with two
+  sub-folders, lying only through its parent: `owner` links `parent` of F7 to Q's project folder
+  directly with `"replace": true` → the kernel's `rights.denied` (`params.art: "place"`): the
+  folders would follow their new parent into Q's project room, and no profile of people holds
+  `place`. `moveFolder` with `folder` F7 and `parent` Q's project folder → works (`moved: true`,
+  `project` Q; the link is written by `projects:system`); F7 and its sub-folders lie in Q's project
+  room and no longer in P's, their filings stay. Record the statements and the time. Within P,
+  below a folder of P with a default area: the direct link → `rights.denied` (`art: "place"`,
+  the area's room); `moveFolder` → works, F7 then lies in the area's room as well. The same
+  operation by `second` (manages Q, only reads P) or by someone who manages P only →
+  `projects.not_permitted` (`params.art: "move"`), nothing written. The plain link of Q's project
+  folder beside the old parent → `projects.folder_moves` (`guardFolder`, before the kernel's
+  `cardinality.violated`). `moveFolder` of a folder of P with a default area of P, or with a
+  sub-folder that names one → `projects.area_foreign`; below itself or one of its sub-folders →
+  `projects.folder_cycle`; with 201 sub-folders → `projects.too_large`; in an archived project →
+  `projects.not_permitted`. Nothing written in the refused calls. (A folder
   that lies of its own in P's project room as well, for `projects.folder_room`, cannot be made
   through the kernel: a `projects:Folder` created with `room` and `parent` lies through its whole
   only. Covered by the unit tests.)
@@ -1401,14 +1411,15 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `projects:manager` and `projects:admin`: they hold `freeze` on projects, which only
   `closeProject` uses as its check (the hook `guardFreeze` lets only the clerk freeze; see
   [decision 0021](../decisions/0021-projects-are-frozen-only-when-closed.md)), and no carrier
-  holds those profiles; from 0.8.0-alpha.3 they also hold `place` on `projects:Folder` and
-  `projects:Dependency`, for moves that follow a new whole into its rooms. The right `freeze` of
+  holds those profiles. No profile of people holds `place` (an earlier build of 0.8.0-alpha.3
+  gave `manager` and `admin` `place` on folders and dependencies; no longer). The right `freeze` of
   the clerk on the `@noFreeze` type `projects:NeedsRepair` brings no warning (checked with
   0.13.0-alpha.1; record whether the kernel's own check at sync warns), nor does the schedule
   `repairQueue`. The warning
   `operation.grants_without_human` is expected for 0.5.0 and in 0.6.0 for the six operations that
   act as `system` (`createProject`, `removeStep`, `removeFolder`, `repairAccess`, `retryRepair`,
-  `settleFinding`; see [building.md](building.md)), from 0.7.0 also for `cloneProject`. The 0.4.0
+  `settleFinding`; see [building.md](building.md)), from 0.7.0 also for `cloneProject`, from
+  0.8.0-alpha.3 also for `moveFolder`. The 0.4.0
   package is refused by the kernel with `module.conditions_unsupported`. No right in
   `i3cm/module.ts` carries `when`.
 - C58. Pages per level, zoom as a personal setting, type icons and colours from the kernel's

@@ -134,9 +134,11 @@ kernel, `base:Folder`); below it the manager and `admin` create folders (`projec
 free tree, move them within the project or into another project they manage as well, rename and
 delete them (directly or with `removeFolder`; sub-folders go with a folder, filed items stay). A
 moved folder follows its new parent into its rooms, for which the kernel asks `place` on
-`projects:Folder`: the profiles `manager` and `admin` hold it, as `place` on
-`projects:Dependency` for hanging a dependency at another step. A step moves to another project
-with `moveStep` only. Folders file items without owning them
+`projects:Folder`, and no profile of people holds `place`: a move within the rooms the folder
+lies in already is a plain link of its new parent, a move below a folder in an area or into
+another project goes through `moveFolder`, which checks that the caller manages both projects
+and then moves the folder as the module's account. A dependency is changed to another successor
+by deleting it and adding a new one. A step moves to another project with `moveStep` only. Folders file items without owning them
 (`fileItem` with `folder`) and carry no access of their own: they lie in the project room. A
 folder can name an area as its default area; it then lies in that area's room as well, and items
 filed into it with `fileItem` are placed there. In a copy of a project the folders come along
@@ -326,7 +328,7 @@ This bound is lower than the archive's for now, since areas took longer per stat
 measurements; it may rise once new measurements allow it. An order that creates an area together
 with an entry counts as two such changes; for more than about 50 people, add the entry in an
 order of its own. Folders: a folder hung into a project or moved takes at most 200 sub-folders
-along (`projects.too_many_folders`), `removeFolder` deletes at most 200 with a folder
+along (`projects.too_many_folders`; `moveFolder`: `projects.too_large`), `removeFolder` deletes at most 200 with a folder
 (`projects.too_large`: remove some of them first); create at most about 50 folders in one order.
 
 ## Repairing access

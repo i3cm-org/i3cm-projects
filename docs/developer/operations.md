@@ -22,9 +22,10 @@ in the caller's identity what the caller may write directly, bundled in one call
 check those writes exactly as they check a plain order. The module's two accounts:
 
 - `projects:system` holds `grant`. It writes only in hooks (rooms, seats, the group `archived`
-  with its memberships and assignments, placements in read rooms) and in four operations, after
-  they checked the caller's right (`addStep` and `setStepLead` for the seat `lead`, `removeStep`,
-  `removeArea`, `repairAccess`).
+  with its memberships and assignments, placements in read rooms) and in operations, after
+  they checked the caller's right (among them `addStep` and `setStepLead` for the seat `lead`,
+  `removeStep`, `removeArea`, `repairAccess`, and `moveFolder` for the link of a folder's new
+  parent, which needs `place` in its rooms).
 - `projects:clerk` holds no `grant`, creates nothing, places only documents, tasks and steps, takes
   `OnHold` and `Archived` off and clears the deprecated `status`. Operations use it, after they
   checked the caller, only where the kernel offers the caller no right yet (table below).
@@ -44,6 +45,7 @@ check those writes exactly as they check a plain order. The module's two account
 | `closeProject` | the clerk freezes the project | the operation (`freeze` on the project, held by the manager and `projects:admin`, and by `base:admin` through `*`; archived; not in the form of an earlier build; no open finding); `guardFreeze` lets only the clerk freeze a project |
 | `handOverProject` | the caller | the operation (write on the project); `settleAccess` (who may name the manager), `checkParties` |
 | `removeFolder` | the caller | the operation (`delete` on the folder); `guardFolder` |
+| `moveFolder` | `projects:system`: the link of the new parent with `replace` | the operation (who manages the folder's project and the new parent's project, neither archived; no cycle, at most 200 sub-folders; into another project as hanging a folder in); `guardFolder` lets the module's account through, `checkFolders` |
 | `removeStep`, `removeArea`, `repairAccess`, `retryRepair`, `settleFinding` | `projects:system` | the operation: `delete` on the step (and write on the project), `delete` on the area; for `repairAccess`, `retryRepair` and `settleFinding` `create` on `projects:RoleKind` in `projects/roles` (only `projects:admin`; for one project also `projects:admin` at its room or above) |
 | `repairQueue` (schedule) | `projects:system`, as the kernel runs schedules | `guardState` and the hooks of each write; a request runs it in the caller's identity and rights |
 | `projectState` | reads only (data source) | the kernel (read on the project) |
@@ -265,6 +267,7 @@ meanwhile by asking `blockers` again right after the deletes. `repairAccess` tak
 | `handOverProject` | `project`, `to` (an account or group the caller reads); optional `expectVersions` (the project) | write on the project; `settleAccess` checks who may name the manager (whoever the manager party names, also through groups, or `projects:admin`). An archived project only an administrator of projects hands over: the block stops its manager | the manager party names `to` instead (in the caller's own order: `to` linked at `who` with `replace: true`, which ends the earlier `who` in the same step; created where the project has none); the party's default mark ends. Refused with `projects.party_needs_account` for anything but an account or group | `project`, `manager`, `party` |
 | `removeArea` | `id`; optional `moveContent` (boolean), `expectVersions` (the area) | `delete` on the area (the manager, `projects:admin`); where the area is someone's only access (a filled party named for it, or a filled party of a role without access in the project that an entry opens the area to) also the right to appoint at the project (the seat `manager` or `projects:admin`; `projects.not_permitted` with `params.art: "appoint"`): removing the area takes those people out; not while the project is archived | refuses an area with content in its room (folders that name it as their default area are no content: their link ends with the area; a folder that lies there of its own is content) (`projects.area_not_empty`); with `moveContent` what lies only in the area moves to the project's room "General" in the same order, where more roles may see it, and what lies elsewhere too only leaves the area. **Mind entries with access `none`:** a role that such an entry closed the area to reads "General" through its access in the project, so it sees everything `moveContent` moves there, content the area kept from it until then; move such content elsewhere first (or file it into another area), then remove the area. Then, in one order, the area's parties are emptied and deleted, the area (with its entries) and its room deleted, which ends the room's seats; refused with `projects.referenced` (the order goes back) while a live reference from outside that protects its target points at what it deletes, as the kernel's `blockers` names it right after the deletes (from `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 on an item's `concerns` and a task's assignees are weak and do not count; with `dms` 0.5.4, as the kernel's image bundles it, a document's `concerns` still does); tasks assigned to a seat's group of the area lose that assignee and are counted. A group other than a seat's lying in the area's room is refused, also with `moveContent` (the kernel keeps a group in its room) | `area`, `project`, `moved`, `unassignedTasks`, `unassignedTasksCapped` when capped |
 | `removeFolder` | `id` (a `projects:Folder`) | `delete` on the folder (the manager, `projects:admin`) | deletes the folder in the caller's identity; its sub-folders go with it as parts, the items it files stay where they lie. A project folder is not removed (`projects.wrong_type`; `guardFolder` refuses its delete); a folder with more than 200 sub-folders at all levels neither (`projects.too_large`, `params.max`: remove some of them first) | `folder`, `project` |
+| `moveFolder` | `folder` (a `projects:Folder`), `parent` (the project folder or a folder of a project); optional `expectVersions` (the folder) | the caller manages the folder's project and the new parent's project (the seat `manager`, also through groups, or `projects:admin`); neither archived | moves the folder with its sub-folders below `parent`, within its project or into another one, see [below](#movefolder) | `folder`, `parent`, `project` (the new parent's), `moved` |
 | `projectState` | `project` | read on the project | data source: computes `progress()` and `state()`, see [below](#projectstate) | `project`, `progress`, `state`, `states`, `needsRepair` |
 | `repairAccess` | optional `project`, `cursor`, `count` | `create` on `projects:RoleKind` in `projects/roles`, which of the profiles of people only `projects:admin` holds (without a mask); with `project` also read on it, and there `projects:admin` without a mask at the project's room or above suffices | reconciles a project's rooms, seats and placements in full, in sections, or only counts; without `project` counts across the tenant, see [below](#repairaccess) | `done`, `cursor`, `created`, `ended`, `moved`, `strandedItems`, `orphanRooms`, `failed`, `failedItems`; without `project` also `withoutSeats`, `items` |
 | `retryRepair` | `project` | as `repairAccess` with `project` | puts a project the repair queue gave up on back into it: `failures`, `attemptAt` and `lastError` of `NeedsRepair` cleared, the position kept; the point `repair` of its finding stays until the repair is done | `project`, `queued` (`false` without `NeedsRepair`) |
@@ -278,8 +281,10 @@ otherwise). Apart from `handOverProject` there is no operation for parties: the 
 administrators of projects create, change and delete them directly
 ([types.md](types.md#parties-and-roles)). Areas and their entries are created the same way;
 only their deletion goes through `removeArea` ([types.md](types.md#areas)). Folders too are
-created, moved within their project, renamed and deleted directly by the manager and
-administrators of projects ([types.md](types.md#folders)); `removeFolder` is a comfort. The
+created, moved within the rooms they lie in, renamed and deleted directly by the manager and
+administrators of projects ([types.md](types.md#folders)); `removeFolder` is a comfort. A folder
+that would follow its new parent into rooms it does not lie in yet moves with `moveFolder`
+only. The
 project folder is created by the module with the project.
 
 Not built yet: an upload operation for folders (the kernel declares `upload` in `folderTypes` but
@@ -320,6 +325,39 @@ then a link; a plain link beside the old project is refused by the kernel with
 that has its rooms while either project is archived (`guardPlan`, also for an administrator of
 projects); the kernel refuses it without `place` in the new project room, which only the clerk
 holds.
+
+## `moveFolder`
+
+Moves a folder of a project (`projects:Folder`) with its sub-folders below a new parent: the
+project folder or another folder of the same project or of another one. A folder follows its
+parent into its rooms (the project room, the room of the default area of a folder above it), and
+linking it to a parent in rooms it does not lie in yet needs `place` on `projects:Folder` there,
+which no profile of people holds: a `place` right would let whoever holds it put any folder or
+dependency they read into the rooms of their projects, past every hook. So the operation checks
+the caller first and then links `base:Folder.parent` to the new parent with `"replace": true` as
+`projects:system`; `guardFolder` lets the module's account through, and `checkFolders` sees the
+folder below a parent at the end of the order.
+
+The checks, as the caller: it reads the folder and the new parent; the folder is a
+`projects:Folder` (`projects.wrong_type`: the project folder does not move), the new parent the
+project folder or a folder of a project (`projects.wrong_type`; `projects.folder_moves` for one
+in no project); the caller manages the folder's project and the new parent's project, as
+`guardFolder` asks for a move (`projects.not_permitted`, `params.art: "move"`); neither project is
+archived (`projects.not_permitted`); the folder does not come below itself or one of its
+sub-folders (`projects.folder_cycle`, 409) and brings at most 200 sub-folders at all levels along
+(`projects.too_large`, 409, `params.max`). Into another project it is judged as a folder hung in:
+it lies of its own only in rooms its new parent lies in (`projects.folder_room`), only
+`projects:Folder`s hang below it (`projects.folder_plain`), and neither it nor a folder below it
+names a default area of the old project (`projects.area_foreign`: unlink it first). A folder that
+hangs below `parent` already answers `moved: false` and writes nothing. A folder in no project
+(made of its own in a room, never hung in) is not hung in by the operation: create folders where
+they belong.
+
+A move within the rooms the folder lies in already, below another folder of the project room,
+stays a plain link of the new parent with `replace` by the manager or an administrator of
+projects ([hooks.md](hooks.md#folders)); where it would reach a room the folder does not lie in,
+the kernel refuses it (`rights.denied`, `art: "place"`). A dependency follows its successor in the
+same way: its successor is changed by deleting it and adding a new one (`addDependency`).
 
 ## Sections and the write budget
 
@@ -917,6 +955,7 @@ Every error carries a `hint` in English with the next step.
 | `projects.foreign_type` | 409 | an object of the module would carry a type it may not carry beside its own: a type of another module other than a task (`tasks:Task`, `tasks:Deadline`, `tasks:Open`, `tasks:Escalation`), a second of the module's main types, a state type on anything but a project, `base:Folder` on anything but a folder; at an attach or a create, for everyone; `params.id`, `params.type`, `params.types` ([parts and wholes](hooks.md#parts-and-wholes)) |
 | `projects.foreign_part` | 409 | an object of the module would become a part of another object through a part end of another type (a task's `parent`, a folder's `of`), at the link, at attaching a type of the module to an object linked so, or at a create with `sameWholeAs` of an object carrying a task; `params.id`, `params.end` |
 | `projects.folder_plain` | 409 | a folder that is not a `projects:Folder` hung below one of the module's folders: a plain `base:Folder` (the kernel's route for sub-folders makes one with `"type": "base:Folder"`) or another module's folder; or a folder hung into a project with such a folder below it (`params.id` names that one); also a plain folder created with `sameWholeAs` one of the module's folders, refused by `checkFolders` at the end of the order |
+| `projects.folder_cycle` | 409 | `moveFolder` would hang a folder below itself or one of its sub-folders |
 | `projects.folder_room` | 409 | a folder hung into a project lies of its own in a room its new parent does not lie in (`params.allowed` lists the rooms it may lie in) |
 | `projects.too_many_folders` | 409 | a folder hung into a project, or moved within it, has more than 200 sub-folders at all levels below it, more than the module checks within the time of a hook |
 | `projects.folder_type_fixed` | 409 | the type `projects:Folder` detached from a folder |
@@ -966,7 +1005,8 @@ for gets `projects.not_permitted`, as a person does.
 - `createProject` names at most 10 members.
 - A folder hung into a project, or moved within it, brings at most 200 sub-folders along (all
   levels below it); the module reads each of them in the hook. Hang or move larger trees in part
-  by part. `removeFolder` deletes at most 200 sub-folders with a folder (`projects.too_large`).
+  by part. `removeFolder` deletes at most 200 sub-folders with a folder, and `moveFolder` moves
+  at most 200 along (`projects.too_large`).
   Create at most about 50 folders in one order.
 - `checkParties` counts at most 100 roles with a minimum.
 - Lists in the parameters of an error name at most 50 entries, with the `total`.

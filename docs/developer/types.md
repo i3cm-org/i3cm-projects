@@ -227,8 +227,9 @@ project room and need no room of their own.
 
 Inherited from `base:Folder`: `name`, `parent`, `items` (`@weak`, `@noClone`, any type, end
 `_folders`) and `compartment`. A folder stays below the project folder of its project
-(`projects.folder_moves`); the manager and administrators of projects create, move within the
-project, rename and delete folders (`removeFolder` or a plain delete: its sub-folders go with it
+(`projects.folder_moves`); the manager and administrators of projects create, move (directly
+within the rooms a folder lies in, else with `moveFolder`, also into another project they
+manage), rename and delete folders (`removeFolder` or a plain delete: its sub-folders go with it
 as parts, the filed items stay). Who may write a folder files items into it. The profiles name
 `projects:ProjectFolder` and `projects:Folder`, never `base:Folder`: a right on a folder type
 covers the `base:Folder` part of its objects (kernel feature `folders`), and one level down the
@@ -250,12 +251,16 @@ detached (`projects.folder_type_fixed`).
 The kernel ends a folder's own placements in the rooms its parent lies in only when the folder is
 created in the same order that links it. Hanging an existing folder below a folder of a project
 whose rooms it does not lie in yet is placing it there: the kernel asks for the right `place` on
-`projects:Folder` in those rooms, for the folder and every sub-folder that follows it. The
-profile `manager` holds it at the rooms of its projects, `projects:admin` below `projects`
-(0.8.0-alpha.3; before, only the module's account held it, and such a move or a move into
-another project was refused with `rights.denied`, `art: "place"`). A folder made of its own in an
-area's room and never hung in is content of that area, and `removeArea` asks for `moveContent`
-for it.
+`projects:Folder` in those rooms, for the folder and every sub-folder that follows it. No profile
+of people holds it: such a direct link is refused with `rights.denied` (`art: "place"`). A move
+of a folder of a project into rooms it does not lie in yet (below a folder in an area, or into
+another project) goes through `moveFolder`, which checks the caller and links as the module's
+account ([operations.md](operations.md#movefolder)); a folder made of its own in another room
+is not hung in, it is created where it belongs instead. A folder made of its own in an area's
+room and never hung in is content of that area, and `removeArea` asks for `moveContent` for it.
+The same holds for a dependency, a part of its successor: hung at another successor it would
+follow that step into its step room, so the successor is changed by deleting the dependency and
+adding a new one.
 
 ## Areas
 

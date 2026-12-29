@@ -170,7 +170,7 @@ source's whole and is checked as a link there.
 | `projects:Step.room` | module | `guardEnds` | | the step room, seated by the module |
 | `projects:Step.attachedRoom` | module | `guardEnds` | | the step's read room |
 | `projects:Step.attachments` | free | `settleAttachments` | | as at the project |
-| `projects:Dependency.successor` | replace | `guardPlan` | `sameWholeAs`, clone | plan only; write on the successor's project. A dependency is a part of its successor and follows it into its step room: the manager and administrators of projects hold `place` on dependencies for a change of the successor |
+| `projects:Dependency.successor` | replace | `guardPlan` | `sameWholeAs`, clone | plan only; write on the successor's project. A dependency is a part of its successor and lies in its step room: hung at another successor it follows that step into its step room, which the kernel asks `place` on `projects:Dependency` for; no profile of people holds it, so the successor is changed by deleting the dependency and adding a new one (`addDependency`) |
 | `projects:Dependency.predecessor` | replace | `guardPlan` | clone | plan only; write on the successor's project |
 | `projects:OnHold.heldBy` | free | | | a record of who did it (`@weak`); gives no access |
 | `projects:Cancelled.cancelledBy` | free | | | as `heldBy` |
@@ -183,14 +183,14 @@ source's whole and is checked as a link there.
 | `projects:ProjectFolder.parent` | module | `guardFolder` | | the project folder hangs below no folder |
 | `projects:ProjectFolder.of` | module | `guardFolder` | | the project folder belongs to its project over `project` |
 | `projects:ProjectFolder.items` | free | | | filing gives no rights; the kernel asks write on the folder and read on the item |
-| `projects:Folder.parent` | within | `guardFolder` | `sameWholeAs`, clone | the manager hangs folders in and moves them (a link of the new parent with `replace`; into another project by who manages both); `checkFolders` refuses a folder left without a parent. The folder and its sub-folders follow their new parent into its rooms (another project's room, an area's room): the kernel asks `place` on `projects:Folder` there, which the manager holds at the rooms of its projects and administrators of projects below `projects` |
+| `projects:Folder.parent` | within | `guardFolder` | `sameWholeAs`, clone | the manager hangs folders in and moves them within the rooms they lie in (a link of the new parent with `replace`); `checkFolders` refuses a folder left without a parent. A folder that follows its new parent into rooms it does not lie in yet (another project's room, an area's room) needs `place` on `projects:Folder` there, which no profile of people holds: such a move goes through `moveFolder` (who manages both projects), which links as the module's account |
 | `projects:Folder.of` | module | `guardFolder` | `sameWholeAs` | a folder of a project hangs below its project folder only |
 | `projects:Folder.items` | free | | | as at the project folder |
 | `projects:Folder.defaultArea` | replace | `guardFolder` | | places the folder in an area's room; the manager links it, one area of the same project |
 | `projects:Area.areaProject` | once | `guardArea` | `sameWholeAs` | an area stays in its project (`projects.area_moves`) |
 | `projects:Area.room` | module | `guardEnds` | | the area room, seated by the module |
 | `projects:AreaAccess.accessArea` | once (detach to delete) | `guardArea` | `sameWholeAs` | an entry stays at its area (`projects.area_moves`); unlinked before its delete, an appointment |
-| `projects:AreaAccess.accessRole` | replace | `guardArea` | | a change is an appointment (`settleAccess`); the manager and administrators of projects hold write on entries for it |
+| `projects:AreaAccess.accessRole` | replace | `guardArea` | | a change is an appointment (`settleAccess`, the right to appoint at the entry's project); the manager holds write on entries at the rooms of its own projects only, administrators of projects below `projects` |
 
 ### Parts and wholes
 
@@ -770,13 +770,16 @@ no other module's folders beyond hanging one below another.
   `projects.area_foreign`), so a move into another project needs whoever manages both (as
   `moveStep` for a step). The folder and its sub-folders follow their new parent into its rooms
   (another project's room, an area's room), for which the kernel asks `place` on
-  `projects:Folder` in each of those rooms: the manager holds it at the rooms of its projects, an
-  administrator of projects below `projects` (from 0.8.0-alpha.3; before, such a move was refused
-  with `rights.denied`, `art: "place"`). The right also lets them place a folder or a dependency
-  they read directly in those rooms, which no hook sees; that shares the folder (with its
-  sub-folders) or the dependency alone, not what a folder files (filing is `@weak`), and the
-  module still takes a folder's project from the chain of its parents. No other profile of
-  people holds `place` or `remove`. A folder left without a parent at the end of an order is refused
+  `projects:Folder` in each room the folder does not lie in yet. No profile of people holds
+  `place` (nor `remove`): a direct link is refused there by the kernel (`rights.denied`,
+  `art: "place"`), and such a move goes through the operation `moveFolder`, which checks the
+  caller as this hook does and then links the new parent as the module's account, which the hook
+  lets through ([operations.md](operations.md#movefolder)). A `place` right of people would let
+  them put any folder or dependency they read into the rooms of their projects, which no hook
+  sees. A move within the rooms the folder lies in already (below another folder of the project
+  room) stays a direct link. The same holds for an existing folder hung in from another room
+  (made in an area's room, then hung below a folder of the project room): create it where it
+  belongs instead (the kernel's route for sub-folders). A folder left without a parent at the end of an order is refused
   (`projects.folder_moves`, `checkFolders`). On a kernel without `replace`, a folder that lies in
   a room of its own as well may be unlinked first and then hung in anew, under the same rules
   (0.8.0-alpha.3; before, every unlink at `parent` was refused). Hanging a

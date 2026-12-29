@@ -100,8 +100,10 @@ that converts existing projects.
 - Every project gets a project folder (`projects:ProjectFolder`, a `base:Folder`) when it is
   created, a part of the project. It is the module's folder type (`folderTypes`). Below it, folders
   (`projects:Folder`) form a free tree through the kernel's `base:Folder.parent`; they lie where
-  the project lies and have no room of their own. A folder stays in its project; the manager or
-  an administrator of projects moves it within the project, renames it and removes it
+  the project lies and have no room of their own. A folder stays below the project folder of a
+  project; the manager or an administrator of projects moves it (with a link of its new parent
+  within the rooms it lies in, with `moveFolder` below a folder in an area or into another project
+  it manages as well), renames it and removes it
   (`removeFolder`, which deletes it with its sub-folders as the caller; filed items stay). The
   manager creates folders where their parent lies (the project room, or an area's room the parent
   lies in through its default area); the type `projects:Folder` is not taken off a folder. A plain
@@ -164,8 +166,9 @@ that converts existing projects.
 - After 0.8.0-alpha.3, for a kernel that checks the maximum of an end at the link, runs link hooks
   for the links of `sameWholeAs` and copies and delete hooks for parts deleted with a whole of
   another module: `handOverProject` and `moveStep` relink with `link` and `replace: true`; a
-  folder moves with a link of its new parent with `replace: true`, into another project by whoever
-  manages both. The guards take a link with `replace` as its unlink and link, judge the new object
+  folder moves with a link of its new parent with `replace: true` within the rooms it lies in, and
+  with `moveFolder` (written by the module's account, for whoever manages both projects) into rooms
+  it does not lie in yet, since no profile of people holds `place`. The guards take a link with `replace` as its unlink and link, judge the new object
   of a create or copy (hook parameter `new`) from the other end, refuse a link at an object the
   module's account does not read, and judge a part deleted with a foreign whole (`deletedWith`) as
   a direct delete.
