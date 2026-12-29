@@ -67,6 +67,18 @@ pub(crate) fn refuse_removing(sys: &dyn Host, area: &str) -> Result<(), String> 
 
 /// The live areas of a project, with their entries.
 pub(crate) fn areas(sys: &dyn Host, project: &str) -> Result<Vec<AreaRow>, String> {
+    let mut out = vec![];
+    for id in area_ids(sys, project)? {
+        if let Some(row) = area_row(sys, &id)? {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+/// The IDs of a project's areas, in the order of its end `areas`; refused with
+/// `projects.too_many_areas` past `MAX_AREAS`.
+pub(crate) fn area_ids(sys: &dyn Host, project: &str) -> Result<Vec<String>, String> {
     let ids = all_ends(sys, project, "areas")?;
     if ids.len() > MAX_AREAS {
         return Err(error(
@@ -76,29 +88,30 @@ pub(crate) fn areas(sys: &dyn Host, project: &str) -> Result<Vec<AreaRow>, Strin
             "merge areas, or split the project",
         ));
     }
-    let mut out = vec![];
-    for id in ids {
-        let Some(v) = get_live(sys, &id)? else {
-            continue;
-        };
-        let mut entries = vec![];
-        for e in all_ends(sys, &id, "accessEntries")? {
-            if let Some(ev) = get_live(sys, &e)?
-                && refs_of(&ev, "accessArea") == [id.as_str()]
-                && let Some(r) = sole_ref(&ev, "accessRole")?
-            {
-                let a = attr_str(&ev, AREA_ACCESS, "access").unwrap_or("none");
-                entries.push((r, a.to_string()));
-            }
+    Ok(ids)
+}
+
+/// One area with its entries; `None` where it is gone.
+pub(crate) fn area_row(sys: &dyn Host, id: &str) -> Result<Option<AreaRow>, String> {
+    let Some(v) = get_live(sys, id)? else {
+        return Ok(None);
+    };
+    let mut entries = vec![];
+    for e in all_ends(sys, id, "accessEntries")? {
+        if let Some(ev) = get_live(sys, &e)?
+            && refs_of(&ev, "accessArea") == [id]
+            && let Some(r) = sole_ref(&ev, "accessRole")?
+        {
+            let a = attr_str(&ev, AREA_ACCESS, "access").unwrap_or("none");
+            entries.push((r, a.to_string()));
         }
-        out.push(AreaRow {
-            id,
-            room: one_ref(&v, "room"),
-            entries,
-            removing: removing(&v),
-        });
     }
-    Ok(out)
+    Ok(Some(AreaRow {
+        id: id.to_string(),
+        room: one_ref(&v, "room"),
+        entries,
+        removing: removing(&v),
+    }))
 }
 
 /// The access `role` has in area `id`: the area's entry for it, else its own. Areas inherit
@@ -485,7 +498,7 @@ fn takes_people_out(
 /// the area). Where only the seats are too many, the call takes some of them off instead, a part:
 /// it marks the area `removing` (from then on the hooks seat nobody new in its room, and nothing
 /// links into the area: `projects.area_removing`) and unseats as many holders as must go before
-/// the rest fits, at most `seats::REMOVE_AREA_PART` and as many as end within 6 s of the call
+/// the rest fits, at most `seats::REMOVE_AREA_PART` and as many as end within 4 s of the call
 /// (`seats::unseats_in_time`; at least one), writers first, in one order, and answers
 /// `{area, project, done: false, unseated, seats}`; the caller calls again (`expectVersions`
 /// belongs to the call that marks: the mark changes the area's version). A part takes people's
@@ -712,7 +725,7 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "release or delete what points at the area first (the blockers name it); nothing was taken apart yet",
         )?;
         // at most `REMOVE_AREA_PART`, and only as many as end before `ORDER_SEAT_TIME_MS` of
-        // this call (its reads and a wait for a hold included); at least one, so that every part
+        // this call (its reads and a wait for a hold it took included); at least one, so that every part
         // gets on
         let areas = all_ends(sys, &project, "areas")?.len();
         let timed = seats::unseats_in_time(areas, 0, 0).unwrap_or(usize::MAX);

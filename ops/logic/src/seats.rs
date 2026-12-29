@@ -188,59 +188,106 @@ fn area_seats(access: &str) -> &'static [&'static str] {
 }
 
 fn wanted(sys: &dyn Host, project: &str, only: Option<&str>) -> Result<Wanted, String> {
-    let (rows, named) = parties_for(sys, project, only)?;
-    let mut roles: BTreeMap<String, Option<Role>> = BTreeMap::new();
-    let mut carriers: BTreeMap<String, bool> = BTreeMap::new();
-    let mut role = |sys: &dyn Host, r: &str| -> Result<Option<Role>, String> {
-        if let Some(x) = roles.get(r) {
+    let mut people = People::read(sys, project, only)?;
+    let mut out = people.base();
+    for f in areas::areas(sys, project)? {
+        if let Some(a) = people.area(sys, &f)? {
+            out.areas.push(a);
+        }
+    }
+    Ok(out)
+}
+
+/// The parties of a project with their roles, read once; the seats of each area follow from them
+/// area by area (`area`), so that the repair reads only the areas it gets to (`settle_rooms`).
+struct People {
+    /// the project's parties with their role, filled by a carrier
+    filled: Vec<(String, Role)>,
+    /// the parties named for an area
+    named: Vec<areas::AreaParty>,
+    roles: BTreeMap<String, Option<Role>>,
+    carriers: BTreeMap<String, bool>,
+    manager: BTreeSet<String>,
+    members: BTreeSet<String>,
+    writers: BTreeSet<String>,
+}
+
+impl People {
+    fn read(sys: &dyn Host, project: &str, only: Option<&str>) -> Result<Self, String> {
+        let (rows, named) = parties_for(sys, project, only)?;
+        let mut me = People {
+            filled: vec![],
+            named,
+            roles: BTreeMap::new(),
+            carriers: BTreeMap::new(),
+            manager: BTreeSet::new(),
+            members: BTreeSet::new(),
+            writers: BTreeSet::new(),
+        };
+        for (_, r, w) in &rows {
+            let (Some(r), Some(w)) = (r, w) else {
+                continue;
+            };
+            let Some(role) = me.role(sys, r)? else {
+                continue;
+            };
+            if !me.carrier(sys, w)? {
+                continue;
+            }
+            if role.key == KEY_MANAGER {
+                me.manager.insert(w.clone());
+            } else if role.access == "read" || role.access == "write" {
+                me.members.insert(w.clone());
+                if role.access == "write" {
+                    me.writers.insert(w.clone());
+                }
+            }
+            me.filled.push((w.clone(), role));
+        }
+        Ok(me)
+    }
+
+    fn role(&mut self, sys: &dyn Host, r: &str) -> Result<Option<Role>, String> {
+        if let Some(x) = self.roles.get(r) {
             return Ok(x.clone());
         }
         let x = read_role(sys, r)?;
-        roles.insert(r.to_string(), x.clone());
+        self.roles.insert(r.to_string(), x.clone());
         Ok(x)
-    };
-    let mut carrier = |sys: &dyn Host, w: &str| -> Result<bool, String> {
-        if let Some(x) = carriers.get(w) {
+    }
+
+    fn carrier(&mut self, sys: &dyn Host, w: &str) -> Result<bool, String> {
+        if let Some(x) = self.carriers.get(w) {
             return Ok(*x);
         }
         let x = super::carrier(sys, w)?;
-        carriers.insert(w.to_string(), x);
+        self.carriers.insert(w.to_string(), x);
         Ok(x)
-    };
-    let mut out = Wanted::default();
-    // the project's parties with their role, filled by a carrier
-    let mut filled: Vec<(String, Role)> = vec![];
-    for (_, r, w) in &rows {
-        let (Some(r), Some(w)) = (r, w) else {
-            continue;
-        };
-        let Some(role) = role(sys, r)? else {
-            continue;
-        };
-        if !carrier(sys, w)? {
-            continue;
-        }
-        if role.key == KEY_MANAGER {
-            out.manager.insert(w.clone());
-        } else if role.access == "read" || role.access == "write" {
-            out.members.insert(w.clone());
-            if role.access == "write" {
-                out.writers.insert(w.clone());
-            }
-        }
-        filled.push((w.clone(), role));
     }
-    let all: Vec<AreaRow> = areas::areas(sys, project)?;
-    for f in &all {
+
+    /// Who should sit at the project's rooms, without the areas.
+    fn base(&self) -> Wanted {
+        Wanted {
+            manager: self.manager.clone(),
+            members: self.members.clone(),
+            writers: self.writers.clone(),
+            areas: vec![],
+        }
+    }
+
+    /// Who should sit at the room of area `f`; `None` for an area without a room. An area's
+    /// access depends on its own entries only (`areas::access_in`).
+    fn area(&mut self, sys: &dyn Host, f: &AreaRow) -> Result<Option<AreaSeats>, String> {
         let Some(room) = &f.room else {
-            continue;
+            return Ok(None);
         };
+        let all = std::slice::from_ref(f);
         let (mut readers, mut writers) = (BTreeSet::new(), BTreeSet::new());
         let mut put = |w: &str, role: &Role| {
             if role.key == KEY_MANAGER {
                 return;
             }
-            for seat in area_seats(&areas::access_in(&all, &f.id, role)) {
+            for seat in area_seats(&areas::access_in(all, &f.id, role)) {
                 if *seat == SEAT_READERS {
                     readers.insert(w.to_string());
                 } else {
@@ -248,32 +295,31 @@ fn wanted(sys: &dyn Host, project: &str, only: Option<&str>) -> Result<Wanted, S
                 }
             }
         };
-        for (w, role) in &filled {
+        for (w, role) in &self.filled {
             put(w, role);
         }
-        for (_, r, w, area) in &named {
-            if *area != f.id {
-                continue;
-            }
-            let (Some(r), Some(w)) = (r, w) else {
+        let named: Vec<(String, String)> = self
+            .named
+            .iter()
+            .filter(|(_, _, _, area)| *area == f.id)
+            .filter_map(|(_, r, w, _)| Some((r.clone()?, w.clone()?)))
+            .collect();
+        for (r, w) in named {
+            let Some(role) = self.role(sys, &r)? else {
                 continue;
             };
-            let Some(role) = role(sys, r)? else {
-                continue;
-            };
-            if carrier(sys, w)? {
-                put(w, &role);
+            if self.carrier(sys, &w)? {
+                put(&w, &role);
             }
         }
-        out.areas.push((
+        Ok(Some((
             room.clone(),
-            out.manager.clone(),
+            self.manager.clone(),
             readers,
             writers,
             f.removing,
-        ));
+        )))
     }
-    Ok(out)
 }
 
 /// Whether `holder` leads a step of `project` (the seat `lead` of the step's room, read from the
@@ -314,8 +360,8 @@ pub(crate) fn leads_step_in(sys: &dyn Host, holder: &str, project: &str) -> Resu
 /// where the seats and unseats of the order (`settle_project_after`: with the seats other settles
 /// of the same order make, such as the next manager's in a hand-over) pass what one call
 /// takes (`check_area_cost`; at most `UNSEAT_MAX`, 70, unseats), or would run past
-/// `ORDER_SEAT_TIME_MS` (6 s) from the start of the call, the wait for the hold and the reads
-/// included (`unseats_in_time`), the unseats at the project's rooms and as many area unseats as
+/// `ORDER_SEAT_TIME_MS` (4 s) from the start of the call, its reads included (`unseats_in_time`;
+/// a wait for a hold before the hook started is not seen, see there), the unseats at the project's rooms and as many area unseats as
 /// fit go in this order, and the same order puts the project
 /// into the repair queue (`repair::queue_op`), which takes the remaining area seats off in bounded
 /// parts, one per run, before anything else of the project (`settle_project_repair`).
@@ -368,21 +414,28 @@ pub(crate) struct Settled {
     pub pending: usize,
 }
 
-/// How much one call of the repair settles: the kernel ends module code 10 s after the call began,
-/// the reads and every order of the call included (also for a run of a schedule). The seat changes
-/// may take the call up to `REPAIR_SEAT_TIME` from its start, weighed as in `area_cost` (one change
-/// within `AREA_BUDGET` takes up to about 5.7 s); after failed attempts (`failures`) a share of
-/// that, `1 / (1 + failures)`. At least one change goes in every call, so that each one makes
-/// progress.
+/// How much one call of the repair settles. The call holds the project from its start (a run of
+/// the queue: from the hold after it found its project; `repairAccess`: from its hold) until it
+/// commits, and a change of the project waits for that hold, its wait counting against the
+/// kernel's 10 s of the change (`module.timeout`). So the hold is kept short: the seat changes run
+/// until `REPAIR_SEAT_TIME` from the hold (`started`), the reads of the call after the hold
+/// included, weighed as in `area_cost` without the rest of the order (`repair_cost`; about two
+/// weights a millisecond, `AREA_BUDGET_MS`); after failed attempts (`failures`) a share of that,
+/// `1 / (1 + failures)`. At least one change goes in every call, so that each one makes progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RepairLimit {
     pub started: std::time::Instant,
     pub failures: usize,
 }
 
-/// The time from the start of a repair call until which its seat changes may run (see
-/// `RepairLimit`): 6 s, leaving the rest of the 10 s for the reads and the rest of the call.
-pub(crate) const REPAIR_SEAT_TIME: std::time::Duration = std::time::Duration::from_secs(6);
+/// The time from the hold of a repair call until which its seat changes may run (see
+/// `RepairLimit`): 2.3 s. With the writes that end the call and its commit the hold lasts about
+/// 2.5 to 3 s, so that a change that waits for it keeps about 7 s of the kernel's 10 s for its own
+/// work (`ORDER_SEAT_TIME_MS`) and the kernel's.
+pub(crate) const REPAIR_SEAT_TIME: std::time::Duration = std::time::Duration::from_millis(2_300);
+
+/// The time the weights of `AREA_BUDGET` stand for: 6 s (an unseat, 160, about 78 ms).
+const AREA_BUDGET_MS: u64 = 6_000;
 
 #[cfg(test)]
 thread_local! {
@@ -391,7 +444,7 @@ thread_local! {
 }
 
 impl RepairLimit {
-    /// The budget of the seat changes, in the weights of `area_cost`.
+    /// The budget of the seat changes, in the weights of `area_cost` (`repair_cost`).
     pub(crate) fn budget(&self) -> usize {
         #[allow(unused_mut)]
         let mut used = self.started.elapsed().as_millis() as u64;
@@ -399,10 +452,9 @@ impl RepairLimit {
         if let Some(ms) = REPAIR_ELAPSED_MS.with(std::cell::Cell::get) {
             used = ms;
         }
-        let total = REPAIR_SEAT_TIME.as_millis() as u64;
-        let left = total.saturating_sub(used);
-        let b = (AREA_BUDGET as u64 * left / total) as usize / (1 + self.failures);
-        b.max(AREA_COST_BASE + AREA_COST_UNSEAT)
+        let left = (REPAIR_SEAT_TIME.as_millis() as u64).saturating_sub(used);
+        let b = (AREA_BUDGET as u64 * left / AREA_BUDGET_MS) as usize / (1 + self.failures);
+        b.max(AREA_COST_UNSEAT)
     }
 }
 
@@ -411,7 +463,10 @@ impl RepairLimit {
 /// (`module.timeout`), and the time a request waits for a lock (a hold another request keeps, at
 /// most 5 s, then `order.retry`) counts against the same 10 s. A hook runs as a call of its own:
 /// its clock starts when the kernel calls it, which is the start of the client's order or a little
-/// after it (the hooks that ran before it in the same order are not seen).
+/// after it. Not seen: the hooks that ran before it in the same order, and the wait for the locks
+/// the kernel takes before the hooks run (the changed object and its wholes, such as the project
+/// of a party a run of the repair holds: up to the length of that hold, `REPAIR_SEAT_TIME`). A
+/// wait for a hold the module code itself takes (`repair::lock_project`) is seen.
 pub(crate) struct CallClock {
     before: Option<std::time::Instant>,
 }
@@ -460,11 +515,12 @@ fn call_elapsed_ms() -> Option<u64> {
 }
 
 /// The time from the start of a call until which the seat changes of one change (a person
-/// removed, a hand-over, a part of `removeArea`, `cancel`) may run: 6 s, as for a run of the queue
-/// (`REPAIR_SEAT_TIME`). The rest of the kernel's 10 s is left for what follows the seats in the
-/// same order (the hooks after it, the seats of the next manager in a hand-over, the commit) and
-/// for load.
-pub(crate) const ORDER_SEAT_TIME_MS: u64 = 6_000;
+/// removed, a hand-over, a part of `removeArea`, `cancel`) may run: 4 s. The call cannot see the
+/// time its order waited before it (for the hold of a repair call, at most about 3 s,
+/// `REPAIR_SEAT_TIME`; the kernel takes the hold before the hooks run), so the rest of the
+/// kernel's 10 s is left for that wait, for what follows the seats in the same order (the hooks
+/// after it, the seats of the next manager in a hand-over, the commit) and for load.
+pub(crate) const ORDER_SEAT_TIME_MS: u64 = 4_000;
 /// The time one seating takes, rounded up from about 26 ms (`AREA_BUDGET`).
 const SEAT_MS: u64 = 30;
 /// The time one unseating takes in a project without areas, rounded up from about 78 ms, and the
@@ -482,8 +538,8 @@ pub(crate) fn unseat_ms(areas: usize) -> u64 {
 
 /// How many further unseats fit into the current call before `ORDER_SEAT_TIME_MS`, in a project of
 /// `areas` area rooms, beside `seated` seatings and `unseated` unseatings the same order makes
-/// already: the time the call used so far (the wait for a hold and the reads included) and the
-/// estimates of what the order writes. `None` where no clock runs (outside a call).
+/// already: the time the call used so far (its reads and a wait for a hold it took included) and
+/// the estimates of what the order writes. `None` where no clock runs (outside a call).
 pub(crate) fn unseats_in_time(areas: usize, seated: usize, unseated: usize) -> Option<usize> {
     let used = call_elapsed_ms()?;
     let u = unseat_ms(areas);
@@ -536,7 +592,14 @@ fn settle_rooms(
     let Some(room) = one_ref(&p, "room") else {
         return Ok(Settled::default());
     };
-    let w = wanted(sys, project, only)?;
+    // the repair reads the areas one by one, only as far as its seat changes go (below); every
+    // other settle reads them all
+    let lazy = matches!(mode, Mode::Repair(_));
+    let mut w = if lazy {
+        People::read(sys, project, only)?.base()
+    } else {
+        wanted(sys, project, only)?
+    };
     let mut ops = vec![];
     let none: Vec<String> = vec![];
     if !areas_only {
@@ -599,42 +662,35 @@ fn settle_rooms(
             );
         }
     }
-    for (r, manager, readers, writers, removing) in &w.areas {
-        let cur = seats_at(sys, r)?;
-        // an area `removeArea` takes apart seats nobody new: whoever still sits keeps the seat
-        // while the data justifies it, and the parts take off the rest
-        let still = |seat: &str, want: &BTreeSet<String>| -> BTreeSet<String> {
-            if !*removing {
-                return want.clone();
+    // whether the repair left areas unread: their seats are for its next call
+    let mut more = false;
+    if let Mode::Repair(limit) = mode {
+        // in the order of the project's areas, so that every call gets further: an area whose
+        // seats are settled adds nothing, and the next call reads on past it. Reading stops once
+        // the changes found pass what this call settles (`RepairLimit`), counting the time of
+        // the reads
+        let mut people = People::read(sys, project, only)?;
+        let ids = areas::area_ids(sys, project)?;
+        for id in &ids {
+            if repair_cost(&ops) > limit.budget() {
+                more = true;
+                break;
             }
-            let had = cur.get(seat).unwrap_or(&none);
-            want.iter().filter(|h| had.contains(h)).cloned().collect()
-        };
-        let (readers, writers) = (&still(SEAT_READERS, readers), &still(SEAT_WRITERS, writers));
-        diff(
-            &mut ops,
-            r,
-            SEAT_MANAGER,
-            cur.get(SEAT_MANAGER).unwrap_or(&none),
-            manager,
-            only,
-        );
-        diff(
-            &mut ops,
-            r,
-            SEAT_READERS,
-            cur.get(SEAT_READERS).unwrap_or(&none),
-            readers,
-            only,
-        );
-        diff(
-            &mut ops,
-            r,
-            SEAT_WRITERS,
-            cur.get(SEAT_WRITERS).unwrap_or(&none),
-            writers,
-            only,
-        );
+            let Some(f) = areas::area_row(sys, id)? else {
+                continue;
+            };
+            let Some(a) = people.area(sys, &f)? else {
+                continue;
+            };
+            let cur = seats_at(sys, &a.0)?;
+            area_diff(&mut ops, &a, &cur, only);
+            w.areas.push(a);
+        }
+    } else {
+        for a in &w.areas {
+            let cur = seats_at(sys, &a.0)?;
+            area_diff(&mut ops, a, &cur, only);
+        }
     }
     let unseats = |ops: &[Value]| ops.iter().filter(|o| o["op"] == "unseat").count();
     let unseated = unseats(&ops);
@@ -670,21 +726,21 @@ fn settle_rooms(
             // in parts, in the order of `ops` (the project's rooms first): the next call of the
             // repair goes on with the rest
             let budget = limit.budget();
-            let (mut s, mut u) = (0, 0);
+            let mut cost = 0;
             let mut keep = 0;
             for o in &ops {
-                let (s2, u2) = if o["op"] == "unseat" {
-                    (s, u + 1)
+                let c = if o["op"] == "unseat" {
+                    AREA_COST_UNSEAT
                 } else {
-                    (s + 1, u)
+                    AREA_COST_SEAT
                 };
-                if keep > 0 && area_cost(s2, u2, None) > budget {
+                if keep > 0 && cost + c > budget {
                     break;
                 }
-                (s, u) = (s2, u2);
+                cost += c;
                 keep += 1;
             }
-            pending = ops.len() - keep;
+            pending = ops.len() - keep + usize::from(more);
             ops.truncate(keep);
         }
         _ => {}
@@ -701,6 +757,49 @@ fn settle_rooms(
         settle_archive(sys, project, only)?;
     }
     Ok(Settled { seated, pending })
+}
+
+/// The operations that bring the seats of one area room in step (`a`, as `People::area` answers
+/// it) from `cur`; with `only`, for that holder alone. An area `removeArea` takes apart seats
+/// nobody new: whoever still sits keeps the seat while the data justifies it, and the parts take
+/// off the rest.
+fn area_diff(
+    ops: &mut Vec<Value>,
+    a: &AreaSeats,
+    cur: &BTreeMap<String, Vec<String>>,
+    only: Option<&str>,
+) {
+    let (r, manager, readers, writers, removing) = a;
+    let none: Vec<String> = vec![];
+    let still = |seat: &str, want: &BTreeSet<String>| -> BTreeSet<String> {
+        if !*removing {
+            return want.clone();
+        }
+        let had = cur.get(seat).unwrap_or(&none);
+        want.iter().filter(|h| had.contains(h)).cloned().collect()
+    };
+    let (readers, writers) = (&still(SEAT_READERS, readers), &still(SEAT_WRITERS, writers));
+    for (seat, want) in [
+        (SEAT_MANAGER, manager),
+        (SEAT_READERS, readers),
+        (SEAT_WRITERS, writers),
+    ] {
+        diff(ops, r, seat, cur.get(seat).unwrap_or(&none), want, only);
+    }
+}
+
+/// What the seat changes `ops` weigh in a call of the repair (`RepairLimit`): the seats and
+/// unseats as in `area_cost`, without the rest of the order, whose reads the call's time counts.
+fn repair_cost(ops: &[Value]) -> usize {
+    ops.iter()
+        .map(|o| {
+            if o["op"] == "unseat" {
+                AREA_COST_UNSEAT
+            } else {
+                AREA_COST_SEAT
+            }
+        })
+        .sum()
 }
 
 /// While the repair queue still has seats of the project to settle (`repair::seats_queued`): drops
@@ -820,7 +919,7 @@ pub(crate) const UNSEAT_MAX: usize = (AREA_BUDGET - AREA_COST_BASE) / AREA_COST_
 fn spill_unseats(ops: &mut Vec<Value>, seated: usize, areas: &BTreeSet<&str>) -> usize {
     let at_area = |o: &Value| o["room"].as_str().is_some_and(|r| areas.contains(r));
     // the unseats at the project's rooms always go now; the area unseats as long as they end
-    // before `ORDER_SEAT_TIME_MS` of the call (the wait for the hold and the reads included)
+    // before `ORDER_SEAT_TIME_MS` of the call (its reads included)
     let fixed = ops
         .iter()
         .filter(|o| o["op"] == "unseat" && !at_area(o))

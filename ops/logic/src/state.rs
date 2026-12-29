@@ -699,13 +699,13 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
             // stand under another type key of the operation (`op_value`)
             let fresh = super::repair::fresh_needs_repair("");
             let mut missing: Vec<&String> = vec![];
-            // `turns` only shares the runs of the queue out: a value that comes back with the
-            // type does no harm, so it need not be named
+            // `turns` and `yieldedAt` only share the runs of the queue out: a value that comes
+            // back with the type does no harm, so they need not be named
             for k in fresh
                 .as_object()
                 .into_iter()
                 .flat_map(|o| o.keys())
-                .filter(|k| *k != "turns")
+                .filter(|k| *k != "turns" && *k != "yieldedAt")
             {
                 if op_value(params, NEEDS_REPAIR, k, &[TASK])?.is_none() {
                     missing.push(k);

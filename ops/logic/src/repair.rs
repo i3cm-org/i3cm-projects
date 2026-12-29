@@ -37,8 +37,8 @@ use std::collections::BTreeMap;
 pub const BUDGET: usize = 50;
 /// Writes one work run of the schedule `repairQueue` may cause: more than a call of `repairAccess`,
 /// since an attempt takes a run of its own each minute, and a party costs few reads since its hooks
-/// settle only the account it names.
-pub const QUEUE_BUDGET: usize = 200;
+/// settle only the account it names; bounded so that the run's hold stays short (`HELD_LIMIT`).
+pub const QUEUE_BUDGET: usize = 100;
 /// Time after which a call starts no further unit once it wrote (or counts only): the kernel ends
 /// module code after 10 s, the reads and the hooks of its writes included (`module.timeout`, which
 /// takes the call back and counts as a failed run of a schedule). A call aims at 5 s at most, half
@@ -48,6 +48,13 @@ pub const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// that only read (a large project that fits) is cut there. Safe, since every such unit moves the
 /// position on, so the next call goes on after it.
 pub const HARD_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+/// `TIME_LIMIT` and `HARD_LIMIT` of a call that holds its project (a run of the queue, a call of
+/// `repairAccess` that writes), counted from the hold: a change of the project waits for the hold
+/// until the call commits, and that wait counts against the kernel's 10 s of the change. With the
+/// unit begun before the limit and the commit the hold lasts about 3 s at most, as long as the
+/// seats of such a call take (`seats::REPAIR_SEAT_TIME`).
+pub const HELD_LIMIT: std::time::Duration = std::time::Duration::from_millis(1_500);
+pub const HELD_HARD_LIMIT: std::time::Duration = std::time::Duration::from_millis(2_000);
 /// Reads after which a call starts no further unit, whatever the budget of writes says: a read is
 /// a tenth of a write in the budget, but takes the kernel 12 to 15 ms, so a call that reads much
 /// is cut here, at some 3 to 4 s, before the clock does it.
@@ -177,8 +184,11 @@ struct Rec<'a> {
     reach: BTreeMap<String, bool>,
     /// The project in progress is closed: nothing that gives access is written there.
     closed: bool,
-    /// When the call began, for `TIME_LIMIT`.
+    /// When the call began (a call that holds its project: when it took the hold), for
+    /// `TIME_LIMIT`, and the limits themselves (`held`).
     started: std::time::Instant,
+    time_limit: std::time::Duration,
+    hard_limit: std::time::Duration,
     /// Reads of the call so far (in the units of `spend`), for `READ_MAX`.
     reads: usize,
     /// Failed attempts before this call (the repair queue's), for the share of the seats
@@ -220,10 +230,22 @@ impl<'a> Rec<'a> {
             reach: BTreeMap::new(),
             closed: false,
             started,
+            time_limit: TIME_LIMIT,
+            hard_limit: HARD_LIMIT,
             reads: 0,
             failures: 0,
             seats_open: false,
             core_only: false,
+        }
+    }
+
+    /// As `since`, for a call that holds its project from `held` on: the shorter limits of a hold
+    /// (`HELD_LIMIT`, `HELD_HARD_LIMIT`), counted from it.
+    fn held(sys: &'a dyn Host, held: std::time::Instant) -> Self {
+        Rec {
+            time_limit: HELD_LIMIT,
+            hard_limit: HELD_HARD_LIMIT,
+            ..Self::since(sys, false, held)
         }
     }
 
@@ -361,7 +383,7 @@ impl<'a> Rec<'a> {
         if let Some(at) = TIME_UP_AT.with(std::cell::Cell::get) {
             return self.spent >= at;
         }
-        self.started.elapsed() > TIME_LIMIT
+        self.started.elapsed() > self.time_limit
     }
 
     /// Whether the call ran past `HARD_LIMIT`. The tests set the point in spent tenths instead.
@@ -370,7 +392,7 @@ impl<'a> Rec<'a> {
         if let Some(at) = HARD_UP_AT.with(std::cell::Cell::get) {
             return self.spent >= at;
         }
-        self.started.elapsed() > HARD_LIMIT
+        self.started.elapsed() > self.hard_limit
     }
 
     /// A project or step left out with its error; the run goes on.
@@ -1486,8 +1508,10 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // a change that leaves seats for the queue waits for this call, or this call for it, and
     // `NeedsRepair` goes only under this hold. A project the module's account may not write (out
     // of reach) is not held; nothing of it is written either
+    let mut held = None;
     if !count && sys.may(project, &format!("write@{PROJECT}"))? {
         lock_project(sys.as_ref(), project)?;
+        held = Some(std::time::Instant::now());
     }
     // a cursor starting with `!`: an earlier call of this run left something out
     let (left_out, cursor) = match cursor.and_then(|c| c.strip_prefix('!')) {
@@ -1509,7 +1533,11 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         && carries(&view, NEEDS_REPAIR)
         && sys.may(project, &format!("write@{NEEDS_REPAIR}"))?;
     let from_core = pos == Pos::Core;
-    let mut rec = Rec::since(sys.as_ref(), count, started);
+    // a call that holds the project keeps the hold short: its limits count from the hold
+    let mut rec = match held {
+        Some(at) => Rec::held(sys.as_ref(), at),
+        None => Rec::since(sys.as_ref(), count, started),
+    };
     let next = reconcile_project(&mut rec, project, pos, None, true, relink)?;
     if queued && from_core && rec.failed.is_empty() {
         mark_core_done(sys.as_ref(), project, next.as_ref())?;
@@ -2140,7 +2168,7 @@ pub const ATTEMPT_MINUTE_SECS: i64 = 60;
 /// was attached to the object before, so an attachment names them all.
 pub(crate) fn fresh_needs_repair(reason: &str) -> Value {
     json!({ "repairReason": reason, "failures": null, "lastError": null, "attemptAt": null,
-        "position": null, "findingState": null, "turns": null })
+        "position": null, "findingState": null, "turns": null, "yieldedAt": null })
 }
 
 /// `repairReason` of the upgrade; the second also links what `concerns` names at `attachments`
@@ -2409,6 +2437,18 @@ fn first_reachable(
     look: &mut Look,
     accept: &dyn Fn(&str) -> Result<bool, String>,
 ) -> Result<Option<String>, String> {
+    Ok(reachable(sys, filter, look, accept, 1)?.into_iter().next())
+}
+
+/// As `first_reachable`, the first `max` such projects.
+fn reachable(
+    sys: &dyn Host,
+    filter: &str,
+    look: &mut Look,
+    accept: &dyn Fn(&str) -> Result<bool, String>,
+    max: usize,
+) -> Result<Vec<String>, String> {
+    let mut out = vec![];
     let mut after = String::new();
     loop {
         let mut q = json!({ "where": format!("@projects:{filter}"), "limit": QUEUE_PAGE });
@@ -2427,7 +2467,11 @@ fn first_reachable(
             if sys.may(id, &format!("write@{NEEDS_REPAIR}"))?
                 && sys.may(id, &format!("delete@{NEEDS_REPAIR}"))?
             {
-                return Ok(Some(id.to_string()));
+                out.push(id.to_string());
+                if out.len() >= max {
+                    return Ok(out);
+                }
+                continue;
             }
             if look.seen.insert(id.to_string()) {
                 look.count += 1;
@@ -2438,13 +2482,13 @@ fn first_reachable(
             }
             if look.count >= QUEUE_LOOK_MAX {
                 look.more = true;
-                return Ok(None);
+                return Ok(out);
             }
         }
         // only `next` ends the pages: a full page of IDs may carry fewer views, even none
         match found["next"].as_str() {
             Some(n) if !n.is_empty() => after = n.to_string(),
-            _ => return Ok(None),
+            _ => return Ok(out),
         }
     }
 }
@@ -2466,18 +2510,22 @@ fn first_reachable(
 ///
 /// A project with a mark comes first (by ID), so that the mark of one project does not grow old
 /// while another is worked on; then a project whose finding is pending (`finding_run`); then a
-/// project whose seats are open (`repairSeats`, `queue_op`); then the queue by ID. A project past
-/// its core that ends a section while a project with seats open waits gives way: it keeps its
-/// position without a mark (`yielded`). The project's seats go in parts bounded by the time of the
-/// run (`seats::RepairLimit`): the kernel's 10 s hold for the whole run of a schedule; while seats
-/// are left the position stays at the core (`core>…` where the repair goes on past it afterwards,
-/// `queue_pos`), and such a section is progress, not a failure; after `SEAT_TURNS` such sections
-/// in a row the rest of the queue gets a run. The run holds its project before it reads it
-/// (`lock_project`) and keeps the hold until it commits, up to the kernel's 10 s limit of the
-/// run: the seats take at most `REPAIR_SEAT_TIME` (6 s) from its start, its reads and the writes
-/// that end it the rest. A change of the project meanwhile waits for the run (the kernel's lock
-/// wait is 5 s; past it the change is refused with `order.retry` and is repeated), and a run waits
-/// for a change the same way, which costs it no failure; a run whose project a `repairAccess`
+/// project whose seats are open (`repairSeats`, `queue_op`), in rounds (`seats_turn`); then the
+/// queue by ID. A project past its core that ends a section while a project with seats open waits
+/// gives way: it keeps its position without a mark (`yielded`). The project's seats go in parts
+/// bounded by the time of the run (`seats::RepairLimit`); while seats are left the position stays
+/// at the core (`core>…` where the repair goes on past it afterwards, `queue_pos`), and such a
+/// section is progress, not a failure. After `SEAT_TURNS` such sections in a row a project with
+/// seats open gives way to any other project of the queue that waits (`yielded`, with seats open
+/// or not): the next project with seats open that has not had its turns, and once each had them,
+/// one run for the rest of the queue. The run holds its project before it reads it
+/// (`lock_project`) and keeps the hold until it commits. The hold is kept short, since a change of
+/// the project waits for it and the wait counts against the change's 10 s: the seats take at most
+/// `REPAIR_SEAT_TIME` (2.3 s) from the hold, the units after the core start only within
+/// `HELD_LIMIT` of it, so the hold lasts about 3 s at most. A change of the project meanwhile
+/// waits for the run (the kernel's lock wait is 5 s; past it the change is refused with
+/// `order.retry` and is repeated), and a run waits for a change the same way, which costs it no
+/// failure; a run whose project a `repairAccess`
 /// took out of the queue while it waited ends without writing (`{project: null}`). Refused,
 /// writing nothing, for an account that may not create rooms in `projects` as the module's
 /// account may: a request of a person runs nothing here.
@@ -2485,8 +2533,6 @@ fn first_reachable(
 /// Answers `{project, phase}` (`phase`: `marked`, `section`, `done`, `failed`, `given_up`,
 /// `finding`, `finding_failed`), or `{project: null}` when no project waits.
 pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
-    // the time of the run counts from here: finding the project and the roles take some of it
-    let started = std::time::Instant::now();
     let sys = host;
     let top = need_module_room(sys, ROOM_PROJECTS)?;
     if !sys.may(&top, "create@base:Room")? {
@@ -2509,31 +2555,11 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
         "repairSeats",
         "repairQueue",
     ] {
-        id = first_reachable(sys, filter, &mut look, &|_| Ok(true))?;
-        // a project with seats open that had its turns gives this run to the rest of the queue,
-        // and gets its turns again
-        if filter == "repairSeats"
-            && let Some(x) = id.clone()
-            && get_live(sys, &x)?.is_some_and(|v| turns(&v) >= SEAT_TURNS)
-            && let Some(y) = other_waiting(sys, &x, &mut look)?
-        {
-            // both are held before either is read for a write, in the order of their ids (two
-            // orders that hold the same objects in opposite order end in a deadlock): `y` is taken
-            // only where it still waits, and `x` gets its turns again only as it stands under the
-            // hold. Where `y` waits no more, this run stays with `x` (read again below)
-            let (a, b) = if x < y { (&x, &y) } else { (&y, &x) };
-            lock_project(sys, a)?;
-            lock_project(sys, b)?;
-            if get_live(sys, &y)?.is_some_and(|v| carries(&v, NEEDS_REPAIR)) {
-                if get_live(sys, &x)?
-                    .is_some_and(|v| carries(&v, NEEDS_REPAIR) && turns(&v) >= SEAT_TURNS)
-                {
-                    sys.order(&json!([{ "op": "update", "id": x,
-                        "types": { NEEDS_REPAIR: { "turns": null } } }]))?;
-                }
-                id = Some(y);
-            }
-        }
+        id = if filter == "repairSeats" {
+            seats_turn(sys, &mut look)?
+        } else {
+            first_reachable(sys, filter, &mut look, &|_| Ok(true))?
+        };
         if id.is_some() || look.more {
             break;
         }
@@ -2549,6 +2575,9 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     // failed order aborts it whatever the code answers): it wrote nothing, and the next run does
     // not find the project
     lock_project(sys, &id)?;
+    // the run's limits count from here: a change of the project waits for this hold until the
+    // run commits (`Rec::held`, `seats::RepairLimit`)
+    let held = std::time::Instant::now();
     // a `repairAccess` that committed while this run waited may have taken `NeedsRepair` off: then
     // nothing waits here any more, and the run ends without writing
     let Some(view) = get_live(sys, &id)?.filter(|v| carries(v, NEEDS_REPAIR)) else {
@@ -2581,7 +2610,7 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     let (pos, resume) = queue_pos(&view);
     let core_only = seats_only(&view);
     parties::ensure_roles(sys)?;
-    let mut rec = Rec::since(sys, false, started);
+    let mut rec = Rec::held(sys, held);
     rec.core_only = core_only;
     let failures = needs(&view, "failures")
         .and_then(|v| v.as_i64())
@@ -2619,11 +2648,13 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
             let seats_left = p == Pos::Core;
             let turn = if seats_left { turns(&view) + 1 } else { 0 };
             let yields = if seats_left {
-                turn >= SEAT_TURNS && other_waiting(sys, &id, &mut Look::default())?.is_some()
+                turn >= SEAT_TURNS && any_waiting(sys, &id)?
             } else {
                 seats_waiting(sys, &id)?
             };
             let at = if yields { Value::Null } else { json!(now) };
+            // the time a project with seats open gave way, for the order of the next round
+            // (`seats_turn`)
             let position = match (&p, &resume) {
                 (Pos::Core, _) if core_only => SEATS_ONLY.to_string(),
                 (Pos::Core, Some(r)) => format!("{CORE_THEN}{}", r.encode()),
@@ -2634,6 +2665,9 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
             let left = failures / 2;
             let mut values = json!({ "attemptAt": at, "position": position,
                 "turns": if turn > 0 { json!(turn) } else { Value::Null } });
+            if yields && seats_left {
+                values["yieldedAt"] = json!(now);
+            }
             if left == 0 {
                 values["failures"] = Value::Null;
                 values["lastError"] = Value::Null;
@@ -2663,9 +2697,77 @@ fn seats_waiting(sys: &dyn Host, id: &str) -> Result<bool, String> {
     Ok(first_reachable(sys, "repairSeats", &mut look, &|x| Ok(x != id))?.is_some())
 }
 
-/// Sections in a row a project with seats open gets while the rest of the queue waits; then the
-/// rest gets one run (`repair_queue`).
+/// Sections in a row a project with seats open gets while another project of the queue waits
+/// (with seats open or not); then it gives way (`repair_queue`, `seats_turn`).
 pub const SEAT_TURNS: i64 = 3;
+
+/// Most projects with seats open whose turns one run gives back (`seats_turn`); the others get
+/// them in a later round.
+const TURNS_RESET_MAX: usize = 20;
+
+/// Whether a project other than `id` waits in the queue (with seats open or not) that the
+/// module's account writes.
+fn any_waiting(sys: &dyn Host, id: &str) -> Result<bool, String> {
+    let mut look = Look::default();
+    Ok(first_reachable(sys, "repairQueue", &mut look, &|x| Ok(x != id))?.is_some())
+}
+
+/// The project with seats open whose turn it is, in rounds: first one that has not had its
+/// `SEAT_TURNS` sections yet (by ID; a project that gave way keeps its `turns` until the round
+/// ends). When every one had its turns, the round ends: the rest of the queue gets one run (the
+/// first project without seats open, `other_waiting`), and every project with seats open gets its
+/// turns again; with no rest waiting, the one that gave way first (`yieldedAt`) runs. So no project with seats open waits
+/// for more than a round, and the rest gets a run in each round. Those whose turns are given back
+/// and the rest's project are held before any of them is read for a write, in the order of their
+/// IDs (two orders that hold the same objects in opposite order end in a deadlock).
+fn seats_turn(sys: &dyn Host, look: &mut Look) -> Result<Option<String>, String> {
+    let fresh = first_reachable(sys, "repairSeats", look, &|x| {
+        Ok(get_live(sys, x)?.is_some_and(|v| turns(&v) < SEAT_TURNS))
+    })?;
+    if fresh.is_some() || look.more {
+        return Ok(fresh);
+    }
+    let tired = reachable(sys, "repairSeats", look, &|_| Ok(true), TURNS_RESET_MAX)?;
+    let Some(first) = tired.first().cloned() else {
+        return Ok(None);
+    };
+    let rest = other_waiting(sys, &first, look)?;
+    let mut held: Vec<&String> = tired.iter().chain(rest.iter()).collect();
+    held.sort_unstable();
+    held.dedup();
+    for h in held {
+        lock_project(sys, h)?;
+    }
+    // under the holds: only where the project still waits and still had its turns. The one that
+    // gave way first (`yieldedAt`; never is first, then by ID) goes next where no rest waits
+    let mut ops = vec![];
+    let mut next: Option<(String, String)> = None;
+    for t in &tired {
+        let Some(v) = get_live(sys, t)?.filter(|v| carries(v, NEEDS_REPAIR)) else {
+            continue;
+        };
+        if turns(&v) >= SEAT_TURNS {
+            ops.push(
+                json!({ "op": "update", "id": t, "types": { NEEDS_REPAIR: { "turns": null } } }),
+            );
+        }
+        let since = needs(&v, "yieldedAt")
+            .and_then(|x| x.as_str().map(String::from))
+            .unwrap_or_default();
+        if next.as_ref().is_none_or(|(s, _)| since < *s) {
+            next = Some((since, t.clone()));
+        }
+    }
+    if !ops.is_empty() {
+        sys.order(&Value::Array(ops))?;
+    }
+    if let Some(y) = rest
+        && get_live(sys, &y)?.is_some_and(|v| carries(&v, NEEDS_REPAIR))
+    {
+        return Ok(Some(y));
+    }
+    Ok(Some(next.map_or(first, |(_, t)| t)))
+}
 
 /// The sections in a row the project (viewed as `view`) had with seats open (`turns`).
 fn turns(view: &Value) -> i64 {

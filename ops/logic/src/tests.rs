@@ -19331,6 +19331,119 @@ fn a_project_with_seats_open_shares_the_queue() {
     }
 }
 
+/// Two projects with seats open share the queue in rounds: neither gets more than `SEAT_TURNS`
+/// sections in a row while the other waits, also where the older one is already in progress
+/// when the other comes, and both are through in the end.
+#[test]
+fn projects_with_seats_open_take_turns() {
+    use super::repair::SEAT_TURNS;
+    use super::seats::REPAIR_ELAPSED_MS;
+    let f = Fake::new();
+    let (a, ra, xa) = kim_in_areas(&f, "Alpha", 40);
+    // a second project of kim's (kim exists already)
+    let b = project_with(&f, "Beta", &[]);
+    let contributor = role_of(&f, KEY_CONTRIBUTOR);
+    f.caller()
+        .order(&party(&f, &b, &contributor, Some("kim")))
+        .unwrap();
+    let rb: Vec<String> = (0..40)
+        .map(|i| {
+            let x = area(&f, &b, &format!("B{i}"));
+            f.refs(&x, "room")[0].clone()
+        })
+        .collect();
+    let xb = party_id(&f, &b, KEY_CONTRIBUTOR, "kim");
+    // one unseat a run: 14 sections each
+    REPAIR_ELAPSED_MS.with(|c| c.set(Some(6_000)));
+    remove_kim(&f, &xa);
+    assert_eq!(kim_seats(&f, &ra), 14);
+    // the first project is in progress, past its turns, when the second comes
+    let n = std::cell::Cell::new(0);
+    drain_until(&f, |out| {
+        if out.as_ref().is_ok_and(|o| o["phase"] == "section") {
+            n.set(n.get() + 1);
+        }
+        n.get() == SEAT_TURNS as usize + 1
+    });
+    remove_kim(&f, &xb);
+    assert_eq!(kim_seats(&f, &rb), 14);
+    let order = std::cell::RefCell::new(vec![]);
+    drain_until(&f, |out| {
+        if let Ok(o) = out
+            && (o["phase"] == "section" || o["phase"] == "done")
+        {
+            order
+                .borrow_mut()
+                .push(o["project"].as_str().unwrap_or("").to_string());
+        }
+        !f.obj(&a).has(NEEDS_REPAIR) && !f.obj(&b).has(NEEDS_REPAIR)
+    });
+    REPAIR_ELAPSED_MS.with(|c| c.set(None));
+    let order = order.into_inner();
+    let last_a = order.iter().rposition(|id| *id == a).expect("a ran");
+    let last_b = order.iter().rposition(|id| *id == b).expect("b ran");
+    // while both wait, never more than SEAT_TURNS sections of one in a row
+    let mut row = (String::new(), 0);
+    for id in &order[..last_a.min(last_b)] {
+        row = if *id == row.0 {
+            (id.clone(), row.1 + 1)
+        } else {
+            (id.clone(), 1)
+        };
+        assert!(row.1 <= SEAT_TURNS as usize, "{order:?}");
+    }
+    // the second project got its first section before the first project was through
+    let first_b = order.iter().position(|id| *id == b).unwrap();
+    assert!(first_b < last_a, "{order:?}");
+    assert!(first_b <= 1, "{order:?}");
+    assert_eq!(kim_seats(&f, &ra), 0);
+    assert_eq!(kim_seats(&f, &rb), 0);
+}
+
+/// A run of the queue reads the areas only as far as its seats go: with time for one change, it
+/// stops reading at the first area with seats open (here behind the 33 settled at once), and the
+/// next runs go on from there; the last one, which finds nothing more, takes `NeedsRepair` off.
+#[test]
+fn a_run_reads_the_areas_only_as_far_as_its_seats_go() {
+    use super::seats::REPAIR_ELAPSED_MS;
+    let f = Fake::new();
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 110);
+    remove_kim(&f, &x);
+    assert_eq!(kim_seats(&f, &rooms), 154);
+    REPAIR_ELAPSED_MS.with(|c| c.set(Some(6_000)));
+    let reads = std::cell::RefCell::new(vec![]);
+    let last = std::cell::Cell::new(f.reads());
+    drain_until(&f, |out| {
+        let now = f.reads();
+        if out.as_ref().is_ok_and(|o| o["phase"] == "section") {
+            reads.borrow_mut().push(now - last.get());
+        }
+        last.set(now);
+        reads.borrow().len() == 1
+    });
+    REPAIR_ELAPSED_MS.with(|c| c.set(None));
+    assert_eq!(kim_seats(&f, &rooms), 153);
+    // a full read of 110 areas reads each area, its entries and its room's seats
+    let first = reads.into_inner()[0];
+    assert!(first < 2 * 110, "{first} reads");
+    drain_until(&f, |_| false);
+    assert_eq!(kim_seats(&f, &rooms), 0);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// The budgets of a change and of a run of the queue together stay below the kernel's 10 s: a
+/// change waits at most for the hold of a run (`REPAIR_SEAT_TIME` and about 0.7 s for the writes
+/// that end it and the commit), then takes `ORDER_SEAT_TIME_MS` for its seats and about 1.5 s for
+/// the rest of its order and the kernel.
+#[test]
+fn a_change_and_a_run_of_the_queue_share_the_ten_seconds() {
+    let hold = super::seats::REPAIR_SEAT_TIME.as_millis() as u64 + 700;
+    assert!(hold <= 3_000, "{hold}");
+    assert!(super::repair::HELD_HARD_LIMIT.as_millis() as u64 + 1_000 <= 3_000);
+    let change = super::seats::ORDER_SEAT_TIME_MS + 1_500;
+    assert!(hold + change < 10_000 - 1_000, "{hold} + {change}");
+}
+
 /// Seats left over at a project the queue gave up on: it goes back into the queue (failures, last
 /// error, mark and finding state cleared), and its seats are taken off.
 #[test]
@@ -19355,7 +19468,7 @@ fn seats_left_over_put_a_given_up_project_back_into_the_queue() {
 }
 
 /// More seats left over than one run takes: 220 area seats, 66 at once, the other 154 in runs of
-/// at most 70 unseats each, the repair staying at its core until none is open. A partial run is
+/// at most 28 unseats each (`REPAIR_SEAT_TIME` from the run's hold), the repair staying at its core until none is open. A partial run is
 /// progress, not a failure. Meanwhile a change of an area counts its own seats only: kim's are
 /// the queue's.
 #[test]
@@ -19397,11 +19510,13 @@ fn many_seats_left_over_go_in_bounded_runs_until_none_is_left() {
             .all(|r| r.as_ref().unwrap()["phase"] != "failed")
     );
     let left = left.into_inner();
+    // 28 unseats a run (`REPAIR_SEAT_TIME`, 2.3 s from the hold): 154 seats in 6 runs
     assert_eq!(
         left.windows(2).filter(|w| w[0] != w[1]).count(),
-        3,
+        6,
         "{left:?}"
     );
+    assert!(left.windows(2).all(|w| w[0] - w[1] <= 28), "{left:?}");
     assert_eq!(kim_seats(&f, &rooms), 0);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
     REPAIR_ELAPSED_MS.with(|c| c.set(None));
@@ -19475,7 +19590,7 @@ fn removing_a_person_bounds_its_area_unseats_by_the_time_of_the_call() {
     use super::seats::{CALL_ELAPSED_MS, unseat_ms};
     assert_eq!(unseat_ms(40), 93);
     assert_eq!(unseat_ms(110), 116);
-    for (ms, left) in [(0, 20), (4_000, 63), (7_000, 80)] {
+    for (ms, left) in [(0, 41), (2_000, 63), (5_000, 80)] {
         let f = Fake::new();
         let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
         CALL_ELAPSED_MS.with(|c| c.set(Some(ms)));
@@ -19558,7 +19673,7 @@ fn a_part_and_a_cancel_follow_the_time_of_the_call() {
     let f = Fake::new();
     let (p, a, r) = crowded_area(&f, 27);
     // 1 area room: 80 ms per unseat, 1 000 ms left
-    CALL_ELAPSED_MS.with(|c| c.set(Some(5_000)));
+    CALL_ELAPSED_MS.with(|c| c.set(Some(3_000)));
     let out = op(&f, "removeArea", json!({ "id": a }));
     CALL_ELAPSED_MS.with(|c| c.set(None));
     let out = out.unwrap();
@@ -19570,7 +19685,7 @@ fn a_part_and_a_cancel_follow_the_time_of_the_call() {
     assert_eq!(out.unwrap()["unseated"], json!(1));
     assert_eq!(f.seat_holders_of(&r, "writers").len(), 131 - 13);
     // the cancel gives back what fits by 30 ms a seat: 33 within 1 000 ms
-    CALL_ELAPSED_MS.with(|c| c.set(Some(5_000)));
+    CALL_ELAPSED_MS.with(|c| c.set(Some(3_000)));
     let out = op(&f, "removeArea", json!({ "id": a, "cancel": true }));
     CALL_ELAPSED_MS.with(|c| c.set(None));
     let out = out.unwrap();
@@ -19582,7 +19697,7 @@ fn a_part_and_a_cancel_follow_the_time_of_the_call() {
     assert_eq!(out["done"], json!(false), "{out}");
     let gone = 131 - f.seat_holders_of(&r, "writers").len();
     assert!(gone > 33, "{gone}");
-    CALL_ELAPSED_MS.with(|c| c.set(Some(5_000)));
+    CALL_ELAPSED_MS.with(|c| c.set(Some(3_000)));
     let out = op(&f, "removeArea", json!({ "id": a, "cancel": true }));
     CALL_ELAPSED_MS.with(|c| c.set(None));
     let out = out.unwrap();
@@ -19609,10 +19724,13 @@ fn the_seats_of_a_repair_call_follow_the_time_left() {
         REPAIR_ELAPSED_MS.with(|c| c.set(None));
         b
     };
-    assert_eq!(at(0, 0), super::seats::AREA_BUDGET);
-    assert_eq!(at(3_000, 0), super::seats::AREA_BUDGET / 2);
-    assert_eq!(at(0, 1), super::seats::AREA_BUDGET / 2);
-    assert_eq!(at(9_000, 0), 750 + 160);
+    // 2.3 s from the hold at about two weights a millisecond: 28 unseats of 160
+    assert_eq!(at(0, 0), 4_600);
+    assert_eq!(at(1_150, 0), 2_300);
+    assert_eq!(at(0, 1), 2_300);
+    // past the time: one change
+    assert_eq!(at(2_300, 0), 160);
+    assert_eq!(at(9_000, 0), 160);
 }
 
 /// A hand-over in a large project counts the next manager's seats: in 50 areas the earlier

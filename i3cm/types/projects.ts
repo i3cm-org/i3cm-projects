@@ -197,8 +197,10 @@ export class NeedsRepair {
    * once written, `failed` when it could not be written (`lastError` says why).
    */
   findingState?: Enum<"pending" | "raised" | "failed">;
-  /** Sections in a row the schedule gave the project while its seats were open; at 3 the rest of the queue gets a run. */
+  /** Sections in a row the schedule gave the project while its seats were open; at 3 it gives way to another project of the queue that waits. */
   turns?: Int;
+  /** When the project last gave way after its turns; of the projects with seats open that all had their turns, the one that gave way first goes next. */
+  yieldedAt?: DateTime;
 }
 
 /**
