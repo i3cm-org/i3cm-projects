@@ -183,10 +183,11 @@ that converts existing projects.
 - Bounds measured on the kernel image of 0.13.0-beta.5 (no seat changed in more than 850 attempts
   of four accounts to gain or take access past the module): archiving estimates 75 statements per
   member of the block, 25 per room looked at and 5 per assignment found there, 5 to 8 % above the
-  statements measured, within a budget of 12 000: 150 people with few steps, 60 people with 49
-  steps, 30 with 66, 10 with 77 (the largest archive measured, 10 696 statements, took 4.5 s). A
-  change of an area seats or unseats at most 132 people at once (budget 12 000, an area for 107
-  parties took 2.9 s). `moveFolder`, and a folder hung in or moved, take at most 200 sub-folders
+  statements measured, within a budget of 12 000: 150 people in a project without steps or areas
+  (about one fewer per step), 60 people with 49 steps, 30 with 66, 10 with 77 (the slowest archive
+  measured, 9 329 statements, took 5.7 s; the largest, 10 696 statements, 4.3 to 4.5 s). A change
+  of an area seats or unseats at most 132 people at once (budget 12 000, an area for 107 parties
+  took 2.9 s); an area and its entries for more than about 60 people go in orders of their own. `moveFolder`, and a folder hung in or moved, take at most 200 sub-folders
   along (`projects.too_many_folders`; 200 in about 4 s); `removeFolder` deletes at most 150
   (`projects.too_large`; 200 took about 8 s). The kernel's query by room gets slower with many
   objects in a room (about 23 ms a call at 5 000), which adds time to archiving, not statements.

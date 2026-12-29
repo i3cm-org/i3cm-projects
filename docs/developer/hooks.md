@@ -519,12 +519,14 @@ call in an empty room, about 23 ms at 5 000 objects): that adds time to the arch
 statements. It allows 12 000, checked on the seats before the assignments are read, after every page of
 them, and on everyone found. A block that passes takes at most about 11 100 to 11 400 statements
 (the most where nearly all of it is new members), about 4.5 to 7 seconds at the 0.4 to 0.6 ms per
-statement measured on a moderately loaded server (the largest archive measured, 120 × 0, took
-5.7 s), which leaves the kernel's limit of 10 seconds for one call some room. With every step led
-by a person of its own, 150 people (the manager included) on the seats of a project with few
-steps fit, 60 people with 49 steps, 30 with 66 or 10 with 77 (estimated: 60 × 49 11 945, 10 × 77
-11 970); 151 people, 60 people with 50 steps, 30 with 67 and 10 with 78
-people do not. Only work that is done counts toward this budget: a block set already that adds
+statement measured on a moderately loaded server (the slowest archive measured, 120 × 0 with
+9 329 statements, took 5.7 s; the largest, 139 × 0 with 10 696 statements, took 4.3 to 4.5 s),
+which leaves the kernel's limit of 10 seconds for one call some room. With every step led by a
+person of its own, 150 people (the manager included) in a project without steps or areas fit
+(about one fewer per step: 149 × 0 estimates exactly 12 000, 147 × 1 11 985, 148 × 1 12 060 is
+refused), 60 people with 49 steps, 30 with 66 or 10 with 77 (estimated: 60 × 49 11 940, 10 × 77
+11 970); 151 people without steps, 148 parties with one step, 60 people with 50 steps, 30 with 67 and 10
+with 78 people do not. Only work that is done counts toward this budget: a block set already that adds
 nobody and misses no assignment passes whatever its size, so `repairAccess` on an archived project
 that writes nothing is never refused. A refusal names `holders` (the members still to make),
 `rooms` (the rooms looked at), `found` (the assignments found at them so far), `cost` and `max`,
@@ -740,9 +742,13 @@ statements, estimate 3 % above), areas of an archived project with 66 people 2.4
 (7 391 to 8 409, estimate 13 to 19 % above; each further area room took about 204 statements, not
 320). The budget allows 132 seat changes at once, about 3.6 s by that rate: an area for 131
 parties and the manager, or, in an archived project with 55 people, 14 areas, with 66 people 12.
-An order that creates an area together with an entry that gives its role write makes two changes, each checked on its own (60 parties: 10 888
-statements, about 4 to 5 s on an idle server); for more than about 50 people, link the entries in
-an order of their own.
+An order that creates an area together with an entry that gives its role write makes two
+changes, and several changes of areas or entries in one order are each checked on their own
+against the budget, while the kernel's limit of 10 seconds holds for the whole order: an area and
+a write entry for 60 parties took 10 888 statements, about 4 to 5 s on an idle server, and for
+131 parties they would take about 23 000 statements, past the limit, although each passes alone.
+Do not create an area and its entries for more than about 60 people in one order; link the
+entries in an order of their own.
 
 **`guardArea`** (phase `before`) keeps an area in its project and an entry at its area
 (`projects.area_moves`, 409), refuses every plain delete of an area by anyone but the module's
@@ -847,9 +853,10 @@ ran past the kernel's limit on a loaded server. Measured on the kernel image of 
 sub-folder deleted takes about 69 statements and 0.04 s: 200 took 8.0 to 8.3 s at moderate load,
 too near the limit, so the bound is 150 (about 6 s), below the 200 a move takes along (about 40
 statements and 0.02 s per sub-folder, 4 s for 200). The kernel's own work for each sub-folder
-deleted stays, so a direct `delete` of a large tree (well beyond 200 sub-folders), which no bound of the module stops, may run past the
-kernel's limit of 10 seconds for one call and be refused as a whole: delete large trees with
-`removeFolder`, part by part. The placement rule `folderInArea` puts a folder with a default area in that
+deleted stays, so a direct `delete` of a large tree (beyond about 150 sub-folders) may run past
+the kernel's limit of 10 seconds for one call and be refused as a whole. The module does not bound a direct
+delete (only `removeFolder` counts the sub-folders): delete large trees with `removeFolder`, part
+by part. The placement rule `folderInArea` puts a folder with a default area in that
 area's room, and its sub-folders with it.
 
 ### Who may appoint

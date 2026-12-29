@@ -1099,8 +1099,9 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   whose block would take longer than one call (the estimate of [hooks.md](hooks.md), at most
   12 000) → `archiveProject` answers `projects.too_large` with `params.cost` and `params.max` at
   once, nothing archived. Expected: accepted for 60 × 0, 60 × 20, 30 × 25, 10 × 50, 30 × 50,
-  120 × 0, 139 × 0, 149 × 0, 60 × 35, 60 × 40, 60 × 49, 10 × 60, 10 × 65 and 10 × 77; refused for
-  150 × 0, 60 × 50, 60 × 100 and 10 × 78 (10 of the 60 in a contributor role). Record
+  120 × 0, 139 × 0, 149 × 0, 147 × 1, 60 × 35, 60 × 40, 60 × 49, 30 × 66, 10 × 60, 10 × 65 and
+  10 × 77; refused for 150 × 0, 148 × 1, 60 × 50, 60 × 100, 30 × 67 and 10 × 78 (10 of the 60 in a
+  contributor role). Record
   `params.cost` (or the estimate, for an accepted size, with 75 per holder, 25 per room and 5 per
   assignment found at the rooms) beside the statements measured, and the statements of the
   queries by room alone per room (`query` of `base:Assignment` with `room` at every room looked
@@ -1108,8 +1109,8 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   were measured on the kernel image of 0.13.0-beta.5 (about 71 statements per holder, about 27 per
   room with its assignment, the query one SQL statement per room); the estimate should lie 5 to
   8 % above the statements measured, and no accepted archive should go past about 11 500
-  statements, or 7 seconds on an idle server. For every
-  size that was accepted, `reopenProject` works, by the manager and by `padmin`, within the time
+  statements, nor take more than about 4.5 s at low load, up to about 7 s at moderate load. For
+  every size that was accepted, `reopenProject` works, by the manager and by `padmin`, within the time
   limit; record its statements against the archive's (expected about half).
 - C154. No bound on what lies in the rooms (kernel feature `query-room`): a project with 6 000
   documents in its project room and in a step room, and `tadmin` assigning `projects:lead`
@@ -1132,7 +1133,10 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `params.max` 12 000), no seat written; with 131 → works, timed: expected about 4 s with little
   load (measured on the kernel image of 0.13.0-beta.5: 107 parties in 2.9 s and 9 614 statements,
   about 0.30 ms per statement). An entry linked to its area before its role seats once, at the link
-  of the role.
+  of the role. An area plus a write entry in one order at 100 and 131 parties: each change is
+  checked on its own, the kernel's limit holds for the order; record the time and the statements
+  (estimated about 23 000 at 131, past the limit; the documented advice is at most about 60 people
+  in one such order).
 - C156. Repair of a drifted project, timed: a project of 60 member parties and 100 steps, each
   with a lead (as in C153), not archived; `tadmin` unseats 30 holders
   across the project room, "General", the read room and 20 step rooms → `repairAccess` for the

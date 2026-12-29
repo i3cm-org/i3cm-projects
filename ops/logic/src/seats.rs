@@ -872,12 +872,14 @@ const REOPEN_COST_MEMBER: usize = 30;
 const REOPEN_COST_HELD: usize = 150;
 /// Most statements the estimate of one order may reach: 12 000. With the estimate 5 to 8 % above
 /// the archives measured, a block that passes takes at most about 11 100 to 11 400 statements (the
-/// most where nearly all of it is new members: 150 people on a project with few steps), about 4.5
+/// most where nearly all of it is new members: 150 people on a project without steps), about 4.5
 /// to 7 seconds at 0.4 to 0.6 ms per statement measured on a moderately loaded server (139 × 0:
 /// 10 696 in 4.3 to 4.5 s; 120 × 0: 9 329 in 5.4 to 5.7 s), which leaves the kernel's limit of 10
 /// seconds for one call some room. It allows 150 people (the manager included) on the seats of a
-/// project with few steps, 60 people with 49 steps, 30 with 66 or 10 with 77 (every step led by a
-/// person of its own); not 151 people, 60 people with 50 steps, 30 with 67 or 10 with 78.
+/// project without steps or areas (149 × 0 is exactly 12 000; about one fewer per step: 147 × 1
+/// 11 985 passes, 148 × 1 12 060 does not), 60 people with 49 steps, 30 with 66 or 10 with 77
+/// (every step led by a person of its own); not 151 people, 60 people with 50 steps, 30 with 67 or
+/// 10 with 78.
 /// Reopening stays far below it: its group would need about 350 members to reach it.
 pub(crate) const BLOCK_BUDGET: usize = 12_000;
 

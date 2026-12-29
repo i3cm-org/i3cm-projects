@@ -316,11 +316,11 @@ the kernel's limit of 10 seconds):
   direct ones).
 
 The weights are measured with the kernel's query by room (kernel 0.13.0-beta.5). In practice, with
-every step led by a person of its own: 150 people (the manager included) in a project with few
-steps, 60 people with 49 steps, 30 people with 66 steps or 10 people with 77 steps fit; 151
-people, 60 people with 50 steps, 30 people with 67 steps and 10 people with 78 steps do not.
+every step led by a person of its own: 150 people (the manager included) in a project without
+steps or areas (about one fewer per step), 60 people with 49 steps, 30 people with 66 steps or 10 people with 77 steps fit; 151
+people without steps, 148 parties with one step, 60 people with 50 steps, 30 people with 67 steps and 10 people with 78 steps do not.
 Measured, archiving 60 people took about 5 000 statements and 2 seconds, 139 people about 10 700
-statements and 4.5 seconds, 60 people with 35 steps about 9 400 statements and 4 seconds on a
+statements and 4.3 to 4.5 seconds, 120 people about 9 300 statements and 5.7 seconds (the slowest), 60 people with 35 steps about 9 400 statements and 4 seconds on a
 moderately loaded test server. The number of objects in the project's rooms does not change the
 number of statements, but it does change the time: the kernel's query by room goes through
 everything lying in a room, so each room with many objects adds to the time of archiving (about
@@ -343,8 +343,10 @@ people taking part. A change of an area or of an area's entry that would seat or
 `projects.too_large` before anything is written (in an archived project fewer, as the block
 follows: with 55 people up to 14 areas, with 66 people 12). It uses the archive's budget of
 12 000; measured, an area for 107 parties took 2.9 seconds. An order that creates an area together
-with an entry counts as two such changes; for more than about 50 people, add the entry in an
-order of its own. Folders: a folder hung into a project or moved takes at most 200 sub-folders
+with an entry counts as two such changes, each checked on its own, but the kernel's limit of 10
+seconds holds for the whole order: an area and a write entry for 131 people would take about
+23 000 statements, past the limit. Do not create an area and its entries for more than about 60
+people in one order; add the entries in an order of their own. Folders: a folder hung into a project or moved takes at most 200 sub-folders
 along (`projects.too_many_folders`, `moveFolder` as well; 200 took about 4 seconds), `removeFolder`
 deletes at most 150 with a folder (`projects.too_large`: remove some of them first; 200 took about 8
 seconds, too near the limit); a folder with many more sub-folders deleted

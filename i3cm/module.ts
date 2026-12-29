@@ -339,8 +339,8 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   refuses every other change to it. Work goes on in a copy.
  * - handOverProject: the project's manager or an administrator of projects names the next manager
  *   in its own order; the hook settleAccess checks it and ends the earlier `who`.
- * - removeFolder (`delete` on the folder): deletes a folder of a project with its sub-folders (at most 150), as
- *   the caller; what they file stays where it lies. The project folder goes only with its project.
+ * - removeFolder (`delete` on the folder): deletes a folder of a project with its sub-folders
+ *   (at most 150), as the caller; what they file stays where it lies. The project folder goes only with its project.
  * - moveFolder: the caller manages the folder's project and the new parent's project (seat
  *   `manager` or an administrator of projects), neither archived; no cycle, at most 200 sub-folders,
  *   and into another project the rules of hanging a folder in (rooms, folders below, no default

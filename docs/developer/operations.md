@@ -1038,7 +1038,7 @@ for gets `projects.not_permitted`, as a person does.
   call may run (`projects.too_large` with `params.cost` and `params.max`: 500 for the archiving
   order, 75 per member of the group `archived` and 150 per assignment of the block still to make,
   25 per room looked at, 5 per assignment found there, measured on the kernel image of
-  0.13.0-beta.5, at most 12 000: 150 people with few steps, 60 people with 49 steps, 30 with 66,
+  0.13.0-beta.5, at most 12 000: 150 people in a project without steps or areas (about one fewer per step), 60 people with 49 steps, 30 with 66,
   10 with 77; see [hooks.md](hooks.md)). The query by room gets slower with many objects in a
   room (about 23 ms a call at 5 000), which adds time, not statements. A block that adds nobody is not refused, and
   adding a member to the block of an archived project is refused where the whole group would no
