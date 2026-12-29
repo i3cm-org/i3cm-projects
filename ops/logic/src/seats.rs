@@ -439,7 +439,9 @@ fn settle_rooms(
 /// | area, 40 parties | 41 | 4 132 | 4 235 |
 /// | entry member write, 40 parties | 40 | 4 321 | 4 150 |
 /// | area and entry in one order, 60 parties (two changes) | 61 + 60 | 10 888 | 11 785 |
+/// | area, 131 parties | 132 | 11 610 | 11 970 |
 /// | area of an archived project, 55 parties, 1st and 7th area | 56 | 7 263, 9 174 | 7 530, 9 450 |
+/// | area of an archived project, 66 parties, 1st and 12th area | 66 | 8 495, 12 443 | 8 380, 11 900 |
 ///
 /// - the rest of the order (the hooks, reading the parties, the areas and the seats): 750;
 /// - one person seated or unseated at an area room (the kernel's membership in the seat group, with
@@ -451,13 +453,22 @@ const AREA_COST_BASE: usize = 750;
 const AREA_COST_SEAT: usize = 85;
 const AREA_COST_ARCHIVED: usize = 1_700;
 const AREA_COST_ARCHIVED_AREA: usize = 320;
+/// Most statements the estimate of one change of an area may reach: 10 000, below the budget of
+/// the block (`BLOCK_BUDGET`), since an area's statements took longer. The module read each person
+/// once more by type for the area's seats; the kernel answered that read in about 18 ms over the
+/// accounts and groups of a tenant of 3 000, about 2 s for 56 people. That read is gone (`peek`
+/// reads the object alone now), and the largest areas measured come to about 4 to 7 seconds
+/// without it at little load (131 parties: 9.4 s measured, 4.6 s of it that read; an area of an
+/// archived project of 66 people with 5 area rooms: 8.7 s, about 2.5 s of it). The budget allows
+/// about 100 people seated or unseated at once, and in an archived project of 66 people about 6
+/// area rooms.
+const AREA_BUDGET: usize = 10_000;
 
 /// Refuses a change of an area or of an area's entry with `projects.too_large`, before any seat
-/// is written, where its estimate passes the budget of one order (`BLOCK_BUDGET`, as for the
-/// block of an archived project): it would fail on the kernel's limit for one call. `areas` is the
-/// number of area rooms of an archived project, none for one that is not archived. The order is
-/// refused as a whole; one that creates an area and its entries together makes two such changes,
-/// each checked on its own.
+/// is written, where its estimate passes the budget of one change (`AREA_BUDGET`): it would run
+/// near or past the kernel's limit for one call. `areas` is the number of area rooms of an
+/// archived project, none for one that is not archived. The order is refused as a whole; one that
+/// creates an area and its entries together makes two such changes, each checked on its own.
 pub(crate) fn check_area_cost(
     project: &str,
     seat_changes: usize,
@@ -467,13 +478,13 @@ pub(crate) fn check_area_cost(
     if let Some(n) = areas {
         cost += AREA_COST_ARCHIVED + n * AREA_COST_ARCHIVED_AREA;
     }
-    if cost <= BLOCK_BUDGET {
+    if cost <= AREA_BUDGET {
         return Ok(());
     }
     Err(error(
         "projects.too_large",
         "the change of the area seats or unseats too many people to do it in one order",
-        json!({ "project": project, "seats": seat_changes, "cost": cost, "max": BLOCK_BUDGET }),
+        json!({ "project": project, "seats": seat_changes, "cost": cost, "max": AREA_BUDGET }),
         "give the access through fewer roles or fewer people at once, or split the project; in an archived project, reopen it first",
     ))
 }
@@ -780,21 +791,21 @@ fn all_blocked(
 ///
 /// The archive grows by about 80 statements per holder (50 × 0 to 55 × 0: 397 for 5) and 35 per
 /// room (the step rooms of 10 × 10 and 20 × 20 once the holders are taken off); the objects that
-/// are not assignments are listed only, about 2 each (a refusal after 5 001 documents took
-/// 10 532). The estimate counts the objects on top of the holders (about four per holder: 254 in
-/// the rooms of a project of 61 holders) and lies 7 to 12 % above every measurement, the margin
-/// for the fit's error.
+/// are not assignments are listed only, about 1 each. Without the objects the estimate lies 2 to
+/// 3 % above every archive measured on the kernel of rooms and seats (60 × 20: 8 427 measured;
+/// 30 × 25: 6 838; 10 × 50: 8 914; 30 × 50: 10 456; 120 × 0: 10 204); the objects, about four to
+/// six per holder, add the margin for the fit's error.
 /// - the rest of the order that archives a project (its state, the project room's move, the
 ///   hooks): 500, counted only where the group is made;
 /// - one new member of the group (a membership and its two links): 80;
 /// - one assignment of the block at a room (alone in its order): 150;
 /// - one room looked at (its seats and the list of what lies there): 35;
-/// - one object looked through in those rooms: 2.
+/// - one object looked through in those rooms: 1.
 const BLOCK_COST_BASE: usize = 500;
 const BLOCK_COST_MEMBER: usize = 80;
 const BLOCK_COST_ASSIGNMENT: usize = 150;
 const BLOCK_COST_ROOM: usize = 35;
-const BLOCK_COST_OBJECT: usize = 2;
+const BLOCK_COST_OBJECT: usize = 1;
 /// Reopening deletes the group as one, and the kernel ends each of its memberships (about 30
 /// statements each) and each assignment it holds (about 150, the area rooms' included), after a
 /// base of about 950 (55 × 0: 2 365–2 627 measured, 2 780 estimated).
@@ -802,11 +813,12 @@ const REOPEN_COST_BASE: usize = 950;
 const REOPEN_COST_MEMBER: usize = 30;
 const REOPEN_COST_HELD: usize = 150;
 /// Most statements the estimate of one order may reach: 12 000. With the estimate above the
-/// measurements, a block that passes takes at most about 11 000, under 5 seconds at the 0.3 to
-/// 0.4 ms the kernel takes per statement, which leaves the kernel's limit of 10 seconds for one
-/// call room for a loaded server. It allows about 120 people on the seats of a project with few
-/// steps, 60 people with 35 steps, 30 with 50 or 10 with 65 (every step led by a person of its
-/// own). Reopening stays far below it: its group would need about 350 members to reach it.
+/// measurements, a block that passes takes at most about 11 000 statements, 5 to 7 seconds
+/// measured on a loaded server (30 × 50: 10 456 in 6.6 to 6.9 s), which leaves the kernel's limit
+/// of 10 seconds for one call some room. It allows about 130 people on the seats of a project with
+/// few steps, 60 people with 35 steps, 30 with 50 or 10 with 65 (every step led by a person of its
+/// own); not 60 people with 50 steps or 140 people. Reopening stays far below it: its group would
+/// need about 350 members to reach it.
 pub(crate) const BLOCK_BUDGET: usize = 12_000;
 
 /// The work besides the new members that the block in hand will do (`check_block_cost`).

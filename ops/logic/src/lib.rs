@@ -130,6 +130,15 @@ pub trait Host {
     /// One object: `room`, `types` (`[{type, implied}]`), `parts` (`[{type, attributes}]`),
     /// `references` (`{end: [id, …]}`, at most 100 per end) and `referencesTruncated`.
     fn get(&self, id: &str) -> Result<Value, String>;
+    /// One object as `get`, with `references` for the ends named in `ends` only (none for an
+    /// empty list; the kernel's `get-with`). `get` checks read on every target of every end, which
+    /// for an object many others point at (an account, a group, a folder with many sub-folders)
+    /// costs hundreds of statements; naming the ends needed reads only those. A handle without
+    /// `get-with` answers the full view, which holds the ends named as well.
+    fn get_with(&self, id: &str, ends: &[&str]) -> Result<Value, String> {
+        let _ = ends;
+        self.get(id)
+    }
     /// IDs at a reference end, from `offset`, at most `limit` (1 to 500).
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String>;
     /// Objects of a type; `{"equals": {attr: value}}` answers an array of at most 200.
@@ -1831,65 +1840,54 @@ fn get_live(sys: &dyn Host, id: &str) -> Result<Option<Value>, String> {
 }
 
 /// The view of `id` as an object of type `t` the handle reads, without its references; `None`
-/// where the query does not answer it (not of that type, not readable, gone). `get` lists every
+/// where the handle does not read it, it is not of that type, or it is gone. `get` lists every
 /// reference end with up to 100 targets, each checked for read: for an object many others point
 /// at (an account with its memberships and parties, a role with its parties in every project) that
-/// costs hundreds of statements. A query by ID (`after` the ID just below, one object) reads the
-/// object alone. An ID that is no UUID, or a query that fails, is read with `get`.
+/// costs hundreds of statements. `get-with` without ends reads the object alone. (A query by ID,
+/// `after` the ID just below and one object, read the same, but the kernel pages it over every
+/// readable object of the type in the rooms the handle reads: about 18 ms a call over the
+/// accounts and groups of a tenant of 3 000.)
 pub(crate) fn peek(host: &dyn Host, id: &str, t: &str) -> Result<Option<Value>, String> {
-    let Some(before) = uuid_before(id) else {
-        return Ok(get_live(host, id)?.filter(|v| carries(v, t)));
-    };
-    let found = match host.query(t, &json!({ "after": before, "limit": 1 })) {
-        Ok(f) => f,
-        Err(_) => return Ok(get_live(host, id)?.filter(|v| carries(v, t))),
-    };
-    let item = found["items"]
-        .as_array()
-        .and_then(|a| a.first())
-        .filter(|v| v["id"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(id)));
-    Ok(item.cloned())
+    Ok(bare(host, id)?.filter(|v| carries(v, t)))
 }
 
-/// The project's view for the hooks that keep its rooms and seats: its attributes, types and state
-/// (`peek`), and of its references only its rooms (`room`, `generalRoom`, `attachedRoom`, read
-/// with `ends`). A project's full view lists its steps, parties, areas and the holders of its
+/// The view of `id` without references (`get-with` without ends), `None` if the handle does not
+/// read it or it is gone (deleted by the open order).
+pub(crate) fn bare(host: &dyn Host, id: &str) -> Result<Option<Value>, String> {
+    live_with(host, id, &[])
+}
+
+/// The view of `id` with the references of `ends` only (`get-with`), `None` if the handle does not
+/// read it or it is gone (deleted by the open order).
+pub(crate) fn live_with(host: &dyn Host, id: &str, ends: &[&str]) -> Result<Option<Value>, String> {
+    match host.get_with(id, ends) {
+        Ok(v) if is_deleted(&v) => Ok(None),
+        Ok(v) => Ok(Some(v)),
+        Err(e) if is_not_found(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The project's view for the hooks that keep its rooms and seats: its attributes, types and state,
+/// and of its references only its rooms (`room`, `generalRoom`, `attachedRoom`), in one
+/// `get-with`. A project's full view lists its steps, parties, areas and the holders of its
 /// seats, each checked for read, and the hooks read it again after every write of theirs.
 pub(crate) fn project_view(sys: &dyn Host, project: &str) -> Result<Option<Value>, String> {
-    let Some(mut v) = peek(sys, project, PROJECT)? else {
-        return Ok(None);
-    };
-    if v.get("references").is_some() {
-        // read with `get` (an ID that is no UUID): the full view
-        return Ok(Some(v));
-    }
-    let mut refs = Map::new();
-    for end in ["room", "generalRoom", "attachedRoom"] {
-        if let Some(r) = one_end(sys, project, end)? {
-            refs.insert(end.to_string(), json!([r]));
-        }
-    }
-    v["references"] = Value::Object(refs);
-    Ok(Some(v))
+    Ok(
+        live_with(sys, project, &["room", "generalRoom", "attachedRoom"])?
+            .filter(|v| carries(v, PROJECT)),
+    )
 }
 
-/// Whether `id` is an account or a group the handle reads (`parties::is_carrier`), asked by type
-/// (`peek` on `base:Carrier`) rather than with `get`. Where the query does not answer it, the view
-/// decides, so a kernel that lists a supertype differently is only slower, never wrong.
+/// Whether `id` is an account or a group the handle reads (`parties::is_carrier`), from its view
+/// without references (`bare`).
 pub(crate) fn carrier(host: &dyn Host, id: &str) -> Result<bool, String> {
-    if peek(host, id, "base:Carrier")?.is_some() {
-        return Ok(true);
-    }
-    Ok(get_live(host, id)?.is_some_and(|v| parties::is_carrier(&v)))
+    Ok(bare(host, id)?.is_some_and(|v| parties::is_carrier(&v)))
 }
 
-/// Whether the handle reads `id` at all: an account or group by type (`carrier`), anything else by
-/// its view.
+/// Whether the handle reads `id` at all, from its view without references (`bare`).
 pub(crate) fn reads(host: &dyn Host, id: &str) -> Result<bool, String> {
-    if peek(host, id, "base:Carrier")?.is_some() {
-        return Ok(true);
-    }
-    Ok(get_live(host, id)?.is_some())
+    Ok(bare(host, id)?.is_some())
 }
 
 /// An item was linked at or unlinked from `attachments` of a project or step (phase `after`): as
@@ -2228,6 +2226,11 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
             let Some(project) = other else {
                 return Ok(json!({}));
             };
+            // a step the module's account does not read: refused, unless it is the new step of a
+            // create or copy (`new`), as the other end below
+            if params["on"] == "link" && new_end(params) != Some("id") && bare(sys, id)?.is_none() {
+                return Err(unseen_link(id, "stepProject"));
+            }
             // a link to a project the module's account does not read: refused, unless it is the
             // project a copy makes in the same step (`new`), whose create the kernel checks
             if params["on"] == "link" && get_live(sys, project)?.is_none() {
@@ -2259,6 +2262,11 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
             // successor is linked, the predecessor linked now stands in (checkPlan wants both in
             // the same project)
             let linked_successor = params["on"] == "link" && params["end"] == "successor";
+            // a dependency the module's account does not read: refused, unless it is the new
+            // dependency of a create or copy (`new`)
+            if params["on"] == "link" && new_end(params) != Some("id") && bare(sys, id)?.is_none() {
+                return Err(unseen_link(id, params["end"].as_str().unwrap_or("")));
+            }
             // a link to a step the module's account does not read: refused (below, with the read
             // of its project), unless it is a step a copy makes in the same step (`new`), checked
             // with its own project

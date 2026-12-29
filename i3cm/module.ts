@@ -30,10 +30,12 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * kernel that checks the maximum of an end at the link needs to move a part in one step. Such a
  * kernel also runs link hooks for the links of `sameWholeAs` and clones (the parameter `new`
  * names the object not made yet) and delete hooks for parts deleted with a whole of another module
- * (`deletedWith`); the hooks below handle both, and older kernels pass them by.
+ * (`deletedWith`); the hooks below handle both, and older kernels pass them by. `get-with`: the
+ * code reads objects without their references, or with the few ends it needs (i3cm:module
+ * 0.13.0), rather than listing every reference with its read checks.
  */
 export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.8.0-alpha.3",
-  minKernel: "0.13.0-beta.3", kernelFeatures: ["folders", "room-kinds", "seats", "blockers", "clone", "weak-references", "link-replace"] };
+  minKernel: "0.13.0-beta.3", kernelFeatures: ["folders", "room-kinds", "seats", "blockers", "clone", "weak-references", "link-replace", "get-with"] };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
 
 /*
@@ -67,7 +69,10 @@ export const profiles: ProfileDef[] = [
    * Writes the project, creates and writes steps, dependencies, documents and tasks in its rooms,
    * names the parties, puts the project on hold, cancels and archives it (attaches the state types;
    * takes off OnHold and Archived). Creates, renames, moves and deletes the folders of the project,
-   * files into every folder, and creates areas and their entries. Deletes steps and areas through
+   * files into every folder, and creates areas and changes and deletes their entries. Holds `place`
+   * on folders and dependencies: a folder moved below another (also into another project it
+   * manages, or below a folder in an area) and a dependency hung at another successor follow their
+   * new whole into its rooms, which the kernel asks `place` for there. Deletes steps and areas through
    * removeStep and removeArea (the hooks guardDelete and guardArea refuse deleting them directly). Holds `freeze` on the
    * project and its state types, for closeProject: the hook guardFreeze lets only the module's
    * account `clerk` freeze a project, so the right counts only as the operation's check. The seat
@@ -79,8 +84,10 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["create", "write", "delete"], types: ["projects:Party"] },
     { sign: "+", art: ["create", "write", "delete"], types: ["projects:Folder"] },
     { sign: "+", art: ["write"], types: ["projects:ProjectFolder"] },
-    { sign: "+", art: ["create", "delete"], types: ["projects:Area", "projects:AreaAccess"] },
+    { sign: "+", art: ["create", "delete"], types: ["projects:Area"] },
+    { sign: "+", art: ["create", "write", "delete"], types: ["projects:AreaAccess"] },
     { sign: "+", art: ["create", "write"], types: ["projects:Step", "projects:Dependency"] },
+    { sign: "+", art: ["place"], types: ["projects:Folder", "projects:Dependency"] },
     { sign: "+", art: ["delete"], types: ["projects:Step", "projects:Dependency"] },
     { sign: "+", art: ["create"], types: ["projects:OnHold", "projects:Cancelled", "projects:Archived"] },
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived"] },
@@ -124,12 +131,14 @@ export const profiles: ProfileDef[] = [
    * also of an archived one, and keeps the tenant's roles in the catalog: `create` on RoleKind in
    * `projects/roles` is the right repairAccess asks for, since no other profile of people holds it.
    * Holds `freeze` on projects for closeProject, as the manager does. Creates project folders, as
-   * it creates projects, for a copy of a project (the kernel's clone).
+   * it creates projects, for a copy of a project (the kernel's clone). Holds `place` on folders and
+   * dependencies, as the manager does, to move them.
    */
   { name: "admin", includes: ["projects:directory"], rights: [
     { sign: "+", art: ["read", "write", "create"], types: ["projects:Project", "projects:Step", "projects:Dependency"], room: "projects" },
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["projects:Party"], room: "projects" },
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["projects:Folder", "projects:Area", "projects:AreaAccess"], room: "projects" },
+    { sign: "+", art: ["place"], types: ["projects:Folder", "projects:Dependency"], room: "projects" },
     { sign: "+", art: ["read", "write", "create"], types: ["projects:ProjectFolder"], room: "projects" },
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["projects:RoleKind"], room: "projects/roles" },
     { sign: "+", art: ["read", "create"], types: ["projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },

@@ -1075,11 +1075,14 @@ pub fn guard_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     super::ends::check(host, sys, PARTY, on, end, id, replace)?;
     // a project that a copy makes in the same step as the party (`new` names it) is the caller's
-    // own copy, whose create the kernel checks
-    if (on, end) == ("link", "partyProject") && new_end(params) != Some("other") {
+    // own copy, whose create the kernel checks. Only one that does not exist yet: a project the
+    // module's account reads is no new one, whatever `new` says, and is judged as any other
+    if (on, end) == ("link", "partyProject") {
         let project = param_str(params, "other")
             .ok_or_else(|| bad_params("other", "hooks on links are called with the other end"))?;
-        may_join(host, sys, project)?;
+        if new_end(params) != Some("other") || get_live(sys, project)?.is_some() {
+            may_join(host, sys, project)?;
+        }
     }
     Ok(json!({}))
 }

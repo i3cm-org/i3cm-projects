@@ -26,14 +26,16 @@ pub(crate) const BASE_FOLDER: &str = "base:Folder";
 /// Most levels the module walks up a chain of folders to find its project folder.
 const MAX_LEVELS: usize = 256;
 /// Most sub-folders (at every level below it) a folder may bring along when it is hung into a
-/// project or moved within one: the walk reads each one and its ends, and the kernel moves the
-/// placements of each, within the time one call has (a move of 201 took 5.9 s).
+/// project or moved within one, and that `removeFolder` deletes with it: the walk reads each one
+/// and its ends, and the kernel moves the placements of each (a move of 200 took 4.3 s and 6 881
+/// statements) or deletes it with the delete hook of each, which passes after one read when its
+/// folder is deleted with it.
 pub(crate) const MAX_SUB_FOLDERS: usize = 200;
 
 /// The live project folder of `project`, if it has one.
 pub(crate) fn project_folder(sys: &dyn Host, project: &str) -> Result<Option<String>, String> {
     for x in all_ends(sys, project, "projectFolder")? {
-        if get_live(sys, &x)?.is_some() {
+        if bare(sys, &x)?.is_some() {
             return Ok(Some(x));
         }
     }
@@ -45,7 +47,7 @@ pub(crate) fn project_folder(sys: &dyn Host, project: &str) -> Result<Option<Str
 /// so that `projects:ProjectFolder` is the type it was created with. Nothing while the project has
 /// one or has no room yet.
 pub(crate) fn ensure_project_folder(sys: &dyn Host, project: &str) -> Result<(), String> {
-    let Some(p) = get_live(sys, project)? else {
+    let Some(p) = live_with(sys, project, &["room"])? else {
         return Ok(());
     };
     if project_folder(sys, project)?.is_some() {
@@ -72,7 +74,9 @@ pub(crate) fn top_of(sys: &dyn Host, id: &str) -> Result<Option<String>, String>
         if seen.contains(&x) || seen.len() >= MAX_LEVELS {
             return Ok(None);
         }
-        let Some(v) = get_live(sys, &x)? else {
+        // the end `parent` only: a folder's full view lists its sub-folders and what it files,
+        // each checked for read
+        let Some(v) = live_with(sys, &x, &["parent"])? else {
             return Ok(None);
         };
         if carries(&v, PROJECT_FOLDER) {
@@ -89,7 +93,7 @@ pub(crate) fn project_of_folder(sys: &dyn Host, id: &str) -> Result<Option<Strin
     let Some(top) = top_of(sys, id)? else {
         return Ok(None);
     };
-    Ok(get_live(sys, &top)?.and_then(|v| one_ref(&v, "project")))
+    Ok(live_with(sys, &top, &["project"])?.and_then(|v| one_ref(&v, "project")))
 }
 
 /// A cloned project folder or folder (hook `settleAccess` on create with `clonedFrom`): the
@@ -103,7 +107,7 @@ pub(crate) fn settle_cloned_folder(
 ) -> Result<(), String> {
     // a cloned project folder is the folder of the copied project, and its only one: a clone of
     // the folder alone (which hangs at the same project) or of one without a project is refused
-    if let Some(v) = get_live(sys, id)?
+    if let Some(v) = live_with(sys, id, &["project"])?
         && carries(&v, PROJECT_FOLDER)
     {
         // refused where the copy has no project or a project folder besides this one
@@ -139,7 +143,7 @@ pub(crate) fn settle_new_folder(host: &dyn Host, sys: &dyn Host, id: &str) -> Re
     if host.me() == sys.me() {
         return Ok(());
     }
-    let Some(v) = get_live(sys, id)? else {
+    let Some(v) = live_with(sys, id, &["of", "parent"])? else {
         return Ok(());
     };
     if !refs_of(&v, "of").is_empty() {
@@ -163,7 +167,7 @@ pub(crate) fn settle_new_folder(host: &dyn Host, sys: &dyn Host, id: &str) -> Re
 /// Refused (`projects.folder_room`) where the folder lies of its own in a room its parent does not
 /// lie in, of any origin.
 fn in_parent_rooms(sys: &dyn Host, id: &str, v: &Value, parent: &str) -> Result<(), String> {
-    let allowed = get_live(sys, parent)?
+    let allowed = bare(sys, parent)?
         .map(|t| rooms_any(&t))
         .unwrap_or_default();
     let own = access::own_rooms(v);
@@ -207,7 +211,7 @@ pub fn check_folders(host: &dyn Host, params: &Value) -> Result<Value, String> {
             .as_array()
             .is_some_and(|k| k.iter().any(|x| x == "unlink"));
         if unlinked
-            && let Some(v) = get_live(host, id)?
+            && let Some(v) = live_with(host, id, &["parent"])?
             && carries(&v, FOLDER)
             && refs_of(&v, "parent").is_empty()
         {
@@ -219,7 +223,7 @@ pub fn check_folders(host: &dyn Host, params: &Value) -> Result<Value, String> {
             ));
         }
         for child in all_ends(host, id, "children")? {
-            if let Some(v) = get_live(host, &child)?
+            if let Some(v) = bare(host, &child)?
                 && !carries(&v, FOLDER)
             {
                 return Err(plain(&child, id));
@@ -346,7 +350,7 @@ fn only_folders_below(sys: &dyn Host, id: &str, project: &str) -> Result<(), Str
                 if seen.contains(&c) {
                     continue;
                 }
-                let Some(cv) = get_live(sys, &c)? else {
+                let Some(cv) = live_with(sys, &c, &["defaultArea"])? else {
                     continue;
                 };
                 if !carries(&cv, FOLDER) {
@@ -368,9 +372,17 @@ fn only_folders_below(sys: &dyn Host, id: &str, project: &str) -> Result<(), Str
 
 /// Refused (`projects.too_many_folders`) when more than [`MAX_SUB_FOLDERS`] folders hang below
 /// `id`, at any depth: a folder moved within its project takes them along, as one hung in does.
-/// Reads only the ends `children` (every folder below a folder of a project is a
-/// `projects:Folder` already), and stops past the bound.
 fn count_below(sys: &dyn Host, id: &str) -> Result<(), String> {
+    if more_below(sys, id, MAX_SUB_FOLDERS)? {
+        return Err(too_many_folders(id));
+    }
+    Ok(())
+}
+
+/// Whether more than `max` folders hang below `id`, at any depth. Reads only the ends `children`
+/// (every folder below a folder of a project is a `projects:Folder` already), and stops past the
+/// bound.
+fn more_below(sys: &dyn Host, id: &str, max: usize) -> Result<bool, String> {
     let mut seen: BTreeSet<String> = BTreeSet::from([id.to_string()]);
     let mut level = vec![id.to_string()];
     while !level.is_empty() {
@@ -380,15 +392,15 @@ fn count_below(sys: &dyn Host, id: &str) -> Result<(), String> {
                 if !seen.insert(c.clone()) {
                     continue;
                 }
-                if seen.len() - 1 > MAX_SUB_FOLDERS {
-                    return Err(too_many_folders(id));
+                if seen.len() - 1 > max {
+                    return Ok(true);
                 }
                 next.push(c);
             }
         }
         level = next;
     }
-    Ok(())
+    Ok(false)
 }
 
 fn too_many_folders(id: &str) -> String {
@@ -420,6 +432,24 @@ fn area_fits(sys: &dyn Host, id: &str, v: &Value, project: &str) -> Result<(), S
 fn other_end(params: &Value) -> Result<&str, String> {
     param_str(params, "other")
         .ok_or_else(|| bad_params("other", "hooks on links are called with the other end"))
+}
+
+/// Whether the hook runs for a folder deleted along with the folder the order deletes
+/// (`deletedWith`, a delete, not a detach): a sub-folder of a folder of projects (or of a project
+/// folder) is one of its parts, below it in the same project, and `guardFolder` judged the delete
+/// of that folder already, in the same identity, before the kernel runs the hooks of its parts.
+/// Judging every sub-folder again would walk the chain above it and ask for the manager once per
+/// sub-folder (about 140 statements and 0.1 s each, beyond the time of one call at 50 to 100
+/// sub-folders). Reads the deleted folder alone; a part deleted with anything else (a project, an
+/// object of another type) is judged as usual.
+fn deleted_with_its_folder(sys: &dyn Host, params: &Value) -> Result<bool, String> {
+    let Some(whole) = params["deletedWith"].as_str() else {
+        return Ok(false);
+    };
+    if params["op"]["op"] != "delete" || params["id"].as_str() == Some(whole) {
+        return Ok(false);
+    }
+    Ok(bare(sys, whole)?.is_some_and(|w| carries(&w, FOLDER) || carries(&w, PROJECT_FOLDER)))
 }
 
 /// Hook `guardFolder` (phase `before`), in the writer's identity; the module's account passes.
@@ -457,10 +487,15 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return guard_folder_create(host, params);
     }
     let id = hook_id(params)?;
-    let sys = host.system()?;
-    let sys = sys.as_ref();
+    let boxed = host.system()?;
+    // the chain of folders above is read once per call, also where a move reads it for both ends
+    let memo = super::memo::Memo::new(boxed.as_ref());
+    let sys: &dyn Host = &memo;
     let on = params["on"].as_str().unwrap_or("");
     let end = params["end"].as_str().unwrap_or("");
+    if on == "delete" && deleted_with_its_folder(sys, params)? {
+        return Ok(json!({}));
+    }
     // the policy of a folder's end first, the module's account included: `of` is the module's,
     // a second default area is refused whatever else the folder names (a project folder's ends
     // are all the module's: `projects.folder_fixed` below)
@@ -471,7 +506,9 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if host.me() == sys.me() {
         return Ok(json!({}));
     }
-    let Some(v) = get_live(sys, id)? else {
+    // the ends the rules below look at; a folder's full view lists its sub-folders and what it
+    // files, each checked for read
+    let Some(v) = live_with(sys, id, &["project", "defaultArea"])? else {
         if on != "link" {
             return Ok(json!({}));
         }
@@ -479,16 +516,33 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
         // hooks of its links before the folder is made, naming it in `new`): judged by the types
         // of the operation. Hung below one of the module's folders only as a projects:Folder, and
         // only by who manages that folder's project; what hangs below it, and its rooms, are
-        // checked again after the create (`checkFolders`, `settleAccess`). A link at any other
-        // folder the module's account does not read is refused
+        // checked again after the create (`checkFolders`, `settleAccess`). Any other folder the
+        // module's account does not read: on `base:Folder.parent`, judged by its types as the
+        // writer sees them (as `guardTypes` does): refused where nobody reads it or the writer
+        // sees one of the module's folder types, otherwise a folder of another module (in a room
+        // the module does not read, a parked one) that moves freely unless its new parent is one
+        // of the module's folders. A link at any other end is refused
         if new_end(params) != Some("id") {
-            return Err(super::unseen_link(id, end));
+            if (on, end) != ("link", "parent") {
+                return Err(super::unseen_link(id, end));
+            }
+            let seen = super::ends::types_seen(host, sys, id)?;
+            if seen.is_empty() || seen.iter().any(|t| t.starts_with("projects:")) {
+                return Err(super::unseen_link(id, end));
+            }
+            let target = other_end(params)?;
+            if bare(sys, target)?
+                .is_some_and(|t| carries(&t, PROJECT_FOLDER) || carries(&t, FOLDER))
+            {
+                return Err(plain(id, target));
+            }
+            return Ok(json!({}));
         }
         if (on, end) == ("link", "parent") {
             let target = other_end(params)?;
             let types = super::ends::op_types(params);
             let ours = |t: &str| types.iter().any(|x| x == t);
-            let target_ours = get_live(sys, target)?
+            let target_ours = bare(sys, target)?
                 .is_some_and(|t| carries(&t, PROJECT_FOLDER) || carries(&t, FOLDER));
             if ours(FOLDER) {
                 let Some(to) = project_of_folder(sys, target)? else {
@@ -511,8 +565,8 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
             return Ok(json!({}));
         }
         let target = other_end(params)?;
-        let ours = get_live(sys, target)?
-            .is_some_and(|t| carries(&t, PROJECT_FOLDER) || carries(&t, FOLDER));
+        let ours =
+            bare(sys, target)?.is_some_and(|t| carries(&t, PROJECT_FOLDER) || carries(&t, FOLDER));
         if ours {
             return Err(plain(id, target));
         }
@@ -626,6 +680,7 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// with its sub-folders as the caller, who needs `delete` on it (the project's manager, an
 /// administrator of projects); what they file stays where it lies, only the filing ends. The
 /// project folder goes only with its project (`projects.wrong_type`: it is no `projects:Folder`).
+/// A folder with more than [`MAX_SUB_FOLDERS`] sub-folders is refused (`projects.too_large`).
 /// Returns `{folder, project}`.
 pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id =
@@ -638,6 +693,16 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "only who holds delete on the folder, the project's manager or an administrator of projects, removes it",
             json!({ "id": id, "art": "delete" }),
             "ask the project's manager or an administrator of projects; in an archived project, reopen it first",
+        ));
+    }
+    // the kernel deletes the sub-folders with it, each with its checks, within the time of one
+    // call: as many as a move takes along, no more
+    if more_below(host, id, MAX_SUB_FOLDERS)? {
+        return Err(error(
+            "projects.too_large",
+            "the folder has more sub-folders than one call deletes",
+            json!({ "id": id, "max": MAX_SUB_FOLDERS }),
+            "remove some of its sub-folders first (removeFolder on each), then the folder",
         ));
     }
     // as far as the caller reads the folders above
@@ -675,5 +740,5 @@ pub(crate) fn check_target_folder(
             "the project's manager files into every folder, a role with write access into the folders of its areas; file without folder, or ask the project's manager",
         ));
     }
-    Ok(get_live(sys, folder)?.and_then(|v| one_ref(&v, "defaultArea")))
+    Ok(live_with(sys, folder, &["defaultArea"])?.and_then(|v| one_ref(&v, "defaultArea")))
 }

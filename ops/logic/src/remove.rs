@@ -77,6 +77,10 @@ impl Host for Counted<'_> {
         self.tick();
         self.inner.get(id)
     }
+    fn get_with(&self, id: &str, ends: &[&str]) -> Result<Value, String> {
+        self.tick();
+        self.inner.get_with(id, ends)
+    }
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
         self.tick();
         self.inner.ends(id, end, offset, limit)

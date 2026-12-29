@@ -36,6 +36,11 @@ impl Host for Kernel<'_> {
         parse(self.conn().get(id))
     }
 
+    fn get_with(&self, id: &str, ends: &[&str]) -> Result<Value, String> {
+        let options = serde_json::json!({ "ends": ends }).to_string();
+        parse(self.conn().get_with(id, &options))
+    }
+
     fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
         parse(self.conn().query(t, &filter.to_string()))
     }

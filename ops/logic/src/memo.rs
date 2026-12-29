@@ -13,10 +13,12 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 type EndsKey = (String, String, u32, u32);
+type WithKey = (String, Vec<String>);
 
 pub(crate) struct Memo<'a> {
     inner: &'a dyn Host,
     gets: RefCell<BTreeMap<String, Value>>,
+    withs: RefCell<BTreeMap<WithKey, Value>>,
     ends: RefCell<BTreeMap<EndsKey, Vec<String>>>,
     rooms: RefCell<Option<Value>>,
     seats: RefCell<BTreeMap<String, Value>>,
@@ -27,6 +29,7 @@ impl<'a> Memo<'a> {
         Memo {
             inner,
             gets: RefCell::new(BTreeMap::new()),
+            withs: RefCell::new(BTreeMap::new()),
             ends: RefCell::new(BTreeMap::new()),
             rooms: RefCell::new(None),
             seats: RefCell::new(BTreeMap::new()),
@@ -36,6 +39,7 @@ impl<'a> Memo<'a> {
     /// Forgets everything read so far.
     pub(crate) fn forget(&self) {
         self.gets.borrow_mut().clear();
+        self.withs.borrow_mut().clear();
         self.ends.borrow_mut().clear();
         self.rooms.borrow_mut().take();
         self.seats.borrow_mut().clear();
@@ -52,6 +56,19 @@ impl Host for Memo<'_> {
         }
         let v = self.inner.get(id)?;
         self.gets.borrow_mut().insert(id.to_string(), v.clone());
+        Ok(v)
+    }
+    fn get_with(&self, id: &str, ends: &[&str]) -> Result<Value, String> {
+        // a full view read before holds every end
+        if let Some(v) = self.gets.borrow().get(id) {
+            return Ok(v.clone());
+        }
+        let key = (id.to_string(), ends.iter().map(|e| e.to_string()).collect());
+        if let Some(v) = self.withs.borrow().get(&key) {
+            return Ok(v.clone());
+        }
+        let v = self.inner.get_with(id, ends)?;
+        self.withs.borrow_mut().insert(key, v.clone());
         Ok(v)
     }
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
@@ -126,6 +143,9 @@ impl Host for Forgetting<'_, '_> {
     }
     fn get(&self, id: &str) -> Result<Value, String> {
         self.inner.get(id)
+    }
+    fn get_with(&self, id: &str, ends: &[&str]) -> Result<Value, String> {
+        self.inner.get_with(id, ends)
     }
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
         self.inner.ends(id, end, offset, limit)

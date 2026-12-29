@@ -354,10 +354,11 @@ pub(crate) fn misfit(types: &[String]) -> Option<String> {
 
 /// The types of `id` as the writer and the module's account see them (each may be kept from a
 /// type the other reads), implied supertypes included; empty for an object neither reads.
-fn types_seen(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<Vec<String>, String> {
+pub(crate) fn types_seen(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = vec![];
     for h in [host, sys] {
-        let v = match h.get(id) {
+        // the types only: without its references (an account or a folder lists many)
+        let v = match h.get_with(id, &[]) {
             Ok(v) => v,
             Err(e) if is_not_found(&e) => continue,
             Err(e) => return Err(e),

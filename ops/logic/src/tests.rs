@@ -3413,6 +3413,28 @@ impl Host for Handle<'_> {
         Ok(view)
     }
 
+    fn get_with(&self, id: &str, ends: &[&str]) -> Result<Value, String> {
+        self.tick();
+        let (mut view, _) = self.view(id)?;
+        // as the kernel's `get-with`: `references` for the ends named only, none for no ends
+        let o = view.as_object_mut().expect("a view is an object");
+        let refs = o.remove("references").unwrap_or(json!({}));
+        o.remove("referencesTruncated");
+        if !ends.is_empty() {
+            let mut kept = Map::new();
+            let mut answered = 0;
+            for e in ends {
+                if let Some(t) = refs.get(*e) {
+                    answered += t.as_array().map_or(0, |a| a.len().min(100));
+                    kept.insert(e.to_string(), t.clone());
+                }
+            }
+            self.touch(answered);
+            o.insert("references".to_string(), Value::Object(kept));
+        }
+        Ok(view)
+    }
+
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
         self.tick();
         let out = (|| -> Result<Vec<String>, String> {
@@ -14804,7 +14826,9 @@ fn adding_a_dependency_reads_little_more_for_each_dependency_the_successor_has()
             "addDependency, {n} dependencies at the successor: operation {operation:?}, transaction hooks {hooks:?} (reads, touched)"
         );
     }
-    // the guard before a link at the successor, on its own
+    // the guard before a link at the successor, on its own (of a dependency the module reads)
+    let room = f.refs(&p, "room")[0].clone();
+    f.put("new", obj(DEPENDENCY, &room, json!({})));
     let mark = f.cost();
     guard(&f, DEPENDENCY, "link", "new", "successor", &s).unwrap();
     let guard_cost = cost_since(&f, mark);
@@ -14824,8 +14848,9 @@ fn adding_a_dependency_reads_little_more_for_each_dependency_the_successor_has()
         hooks_at_40.0 <= 135 && hooks_at_40.1 <= 720,
         "hooks at 40 dependencies {hooks_at_40:?}"
     );
-    // the guard reads one end of the successor, not its view with every dependency
-    assert!(guard_cost.0 <= 4 && guard_cost.1 <= 65, "{guard_cost:?}");
+    // the guard reads one end of the successor, not its view with every dependency (and the
+    // dependency itself without its references, whether the module's account reads it)
+    assert!(guard_cost.0 <= 5 && guard_cost.1 <= 65, "{guard_cost:?}");
 }
 
 #[test]
@@ -15558,7 +15583,8 @@ fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done(
     assert!(e.contains(&format!("\"max\":{BLOCK_BUDGET}")), "{e}");
     assert_eq!(BLOCK_BUDGET, 12_000);
     // the sizes of the measurements, every step led by a person of its own, with four objects per
-    // holder: 60 x 0, 60 x 20, 30 x 25 and 10 x 50 fit; 60 x 50 does not
+    // holder (1 each): 60 x 0 to 130 x 0, 60 x 20, 30 x 25, 10 x 50, 60 x 35 and 10 x 65 fit;
+    // 60 x 50, 140 x 0, 60 x 40 and 10 x 70 do not
     let size = |m: usize, s: usize| {
         let holders = m + s + 1;
         (
@@ -15576,22 +15602,23 @@ fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done(
         (30, 25),
         (10, 50),
         (120, 0),
+        (130, 0),
         (60, 35),
         (10, 65),
     ] {
         let (w, c) = size(m, s);
         check_block_cost("p", &w, &[], &c).unwrap_or_else(|e| panic!("{m} x {s}: {e}"));
     }
-    for (m, s) in [(60, 50), (130, 0), (60, 40), (10, 70)] {
+    for (m, s) in [(60, 50), (140, 0), (60, 40), (10, 70)] {
         let (w, c) = size(m, s);
         let e = check_block_cost("p", &w, &[], &c).unwrap_err();
         assert_eq!(error_id(&e), "projects.too_large", "{m} x {s}");
     }
-    // the objects looked through count: 5 000 of them with 50 people are past the budget
-    check_block_cost("p", &people(50), &[], &fresh).unwrap();
+    // the objects looked through count: 5 000 of them with 80 people are past the budget
+    check_block_cost("p", &people(80), &[], &fresh).unwrap();
     let e = check_block_cost(
         "p",
-        &people(50),
+        &people(80),
         &[],
         &BlockCost {
             looked: 5_000,
@@ -15659,30 +15686,33 @@ fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done(
 #[test]
 fn area_cost_counts_the_seat_changes_and_the_block_of_an_archived_project() {
     use super::seats::check_area_cost;
-    // 750 + 132 x 85 = 11 970 fits, 133 seat changes do not
-    check_area_cost("p", 132, None).unwrap();
-    let e = check_area_cost("p", 133, None).unwrap_err();
+    // 750 + 108 x 85 = 9 930 fits, 109 seat changes do not
+    check_area_cost("p", 108, None).unwrap();
+    let e = check_area_cost("p", 109, None).unwrap_err();
     assert_eq!(error_id(&e), "projects.too_large");
     let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
-    assert_eq!(params["seats"], json!(133));
-    assert_eq!(params["max"], json!(12_000));
+    assert_eq!(params["seats"], json!(109));
+    assert_eq!(params["max"], json!(10_000));
     // an area and its entry for 60 parties in one order: two changes, each fits
     check_area_cost("p", 61, None).unwrap();
     check_area_cost("p", 60, None).unwrap();
-    // an archived project with 55 parties: its 14th area fits, the 15th does not
-    // (750 + 56 x 85 + 1 700 + n x 320)
-    check_area_cost("p", 56, Some(14)).unwrap();
-    let e = check_area_cost("p", 56, Some(15)).unwrap_err();
+    // an archived project with 55 parties: its 8th area fits, the 9th does not
+    // (750 + 56 x 85 + 1 700 + n x 320); with 66 parties the 6th fits, the 7th does not
+    check_area_cost("p", 56, Some(8)).unwrap();
+    let e = check_area_cost("p", 56, Some(9)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.too_large");
+    check_area_cost("p", 66, Some(6)).unwrap();
+    let e = check_area_cost("p", 66, Some(7)).unwrap_err();
     assert_eq!(error_id(&e), "projects.too_large");
 }
 
 #[test]
 fn an_area_that_would_seat_too_many_people_at_once_is_refused_before_any_seat() {
     let f = Fake::new();
-    let members = uuid_people(&f, 7, 132);
+    let members = uuid_people(&f, 7, 108);
     let p = project_with(&f, "Crowd", &members);
     let room = f.refs(&p, "room")[0].clone();
-    // the manager and 132 members on the seats of the new area room: 133 seat changes
+    // the manager and 108 members on the seats of the new area room: 109 seat changes
     let e = f
         .caller()
         .order(&json!([
@@ -15700,11 +15730,11 @@ fn an_area_that_would_seat_too_many_people_at_once_is_refused_before_any_seat() 
     }
     // one member fewer: the area is made, everyone seated
     let f = Fake::new();
-    let members = uuid_people(&f, 8, 131);
+    let members = uuid_people(&f, 8, 107);
     let p = project_with(&f, "Crowd", &members);
     let a = area(&f, &p, "All");
     let r = f.refs(&a, "room")[0].clone();
-    assert_eq!(f.seat_holders_of(&r, "readers").len(), 131);
+    assert_eq!(f.seat_holders_of(&r, "readers").len(), 107);
 }
 
 #[test]
@@ -17156,4 +17186,115 @@ fn every_main_type_and_foreign_part_end_has_its_guard_and_its_row() {
         let row = format!("| `{t}.{end}` |");
         assert!(docs.contains(&row), "hooks.md lacks the row {row}");
     }
+}
+
+/// A sub-folder deleted along with its folder (`deletedWith` a folder of projects, the hook's `op`
+/// the delete) is judged by that folder's own delete: one read, without the chain above it or the
+/// question who manages the project. A sub-folder deleted with anything else is judged as usual.
+#[test]
+fn a_sub_folder_deleted_with_its_folder_passes_after_one_read() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder_in(&f, &p, "Costs", None);
+    let offers = folder_in(&f, &p, "Offers", Some(&costs));
+    person(&f, "bob");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let hook = |with: &str| {
+        json!({ "phase": "before", "on": "delete", "type": FOLDER, "id": offers,
+            "deletedWith": with, "op": { "op": "delete", "id": with } })
+    };
+    let before = f.reads();
+    dispatch(&f.caller(), "guardFolder", &hook(&costs)).unwrap();
+    assert!(f.reads() - before <= 1, "{}", f.reads() - before);
+    // deleted with the project (not a folder): judged as a delete of its own
+    let e = dispatch(&f.caller(), "guardFolder", &hook(&p)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    // the folder deleted itself: its own hook refuses bob, so its parts never get that far
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "delete", "id": costs }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert!(f.exists(&costs) && f.exists(&offers));
+    // the manager removes it with its sub-folders
+    f.state.borrow_mut().caller_as = None;
+    op(&f, "removeFolder", json!({ "id": costs })).unwrap();
+    assert!(!f.exists(&costs) && !f.exists(&offers));
+}
+
+/// `link parent` at a folder the module's account does not read (in a parked room, say): judged
+/// by the types the writer sees. A folder of another module moves freely, except below one of the
+/// module's folders; a folder of projects, or one nobody reads, is refused.
+#[test]
+fn a_foreign_folder_the_module_does_not_read_moves_but_not_into_a_project() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let top = f.refs(&p, "projectFolder")[0].clone();
+    let out = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "x", "room": "room-dms", "types": { "base:Folder": { "name": "X" } } },
+            { "op": "create", "ref": "z", "room": "room-dms", "types": { "base:Folder": { "name": "Z" } } },
+        ]))
+        .unwrap();
+    let (x, z) = (
+        out["x"].as_str().unwrap().to_string(),
+        out["z"].as_str().unwrap().to_string(),
+    );
+    f.state.borrow_mut().park.insert(x.clone());
+    f.state.borrow_mut().park.insert(z.clone());
+    let link = |id: &str, to: &str| {
+        json!({ "phase": "before", "on": "link", "type": folders::BASE_FOLDER, "end": "parent",
+            "id": id, "other": to,
+            "op": { "op": "link", "reference": "base:Folder.parent", "from": id, "to": to, "replace": true } })
+    };
+    dispatch(&f.caller(), "guardFolder", &link(&x, &z)).unwrap();
+    let e = dispatch(&f.caller(), "guardFolder", &link(&x, &top)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_plain", "{e}");
+    // a folder of projects the module's account does not read
+    let costs = folder_in(&f, &p, "Costs", None);
+    f.state.borrow_mut().park.insert(costs.clone());
+    let e = dispatch(&f.caller(), "guardFolder", &link(&costs, &z)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    // a folder nobody reads
+    f.state.borrow_mut().hidden.insert(x.clone());
+    let e = dispatch(&f.caller(), "guardFolder", &link(&x, &z)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+}
+
+/// `new` names the end a create or copy makes in the same step. A project at `partyProject` or
+/// `stepProject` that exists already is no new one, whatever `new` says: it is judged as any
+/// other. A step or dependency the module's account does not read is refused at its own end.
+#[test]
+fn new_other_never_lets_a_party_or_step_into_an_existing_project() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let b = foreign_project(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    f.put("lone", obj(PARTY, &room, json!({})));
+    let e = dispatch(
+        &f.caller(),
+        "guardParty",
+        &json!({ "phase": "before", "on": "link", "type": PARTY, "end": "partyProject",
+            "id": "lone", "other": b, "new": "other" }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    f.put("fresh", obj(STEP, &room, json!({ "name": "fresh" })));
+    let e = dispatch(
+        &f.caller(),
+        "guardPlan",
+        &json!({ "phase": "before", "on": "link", "type": STEP, "end": "stepProject",
+            "id": "fresh", "other": b, "new": "other" }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    // a step and a dependency the module's account does not read
+    f.state.borrow_mut().park.insert("fresh".into());
+    let e = guard(&f, STEP, "link", "fresh", "stepProject", &p).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    f.put("dep", obj(DEPENDENCY, &room, json!({})));
+    f.state.borrow_mut().park.insert("dep".into());
+    let e = guard(&f, DEPENDENCY, "link", "dep", "successor", &s).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
 }
