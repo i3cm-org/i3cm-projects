@@ -698,12 +698,12 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
             // the kernel passes an attach as `{op: "attach", id, types: {T: values}}`; a value may
             // stand under another type key of the operation (`op_value`)
             let fresh = super::repair::fresh_needs_repair("");
-            let missing: Vec<&String> = fresh
-                .as_object()
-                .into_iter()
-                .flat_map(|o| o.keys())
-                .filter(|k| op_value(params, NEEDS_REPAIR, k, &[TASK]).is_none())
-                .collect();
+            let mut missing: Vec<&String> = vec![];
+            for k in fresh.as_object().into_iter().flat_map(|o| o.keys()) {
+                if op_value(params, NEEDS_REPAIR, k, &[TASK])?.is_none() {
+                    missing.push(k);
+                }
+            }
             if !missing.is_empty() {
                 return Err(error(
                     "projects.needs_repair_incomplete",
@@ -762,7 +762,7 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
 ///   projects or the module's account (`projects.not_permitted`).
 fn guard_status(host: &dyn Host, params: &Value, on: &str) -> Result<Value, String> {
     // `tasks:Task.status` (the finding attached to a project) is another attribute
-    let Some(new) = op_value(params, PROJECT, "status", &[TASK]) else {
+    let Some(new) = op_value(params, PROJECT, "status", &[TASK])? else {
         return Ok(json!({}));
     };
     let sys = host.system()?;

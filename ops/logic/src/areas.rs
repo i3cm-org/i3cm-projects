@@ -308,7 +308,7 @@ pub fn guard_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if on == "create" || on == "update" {
         let sys = host.system()?;
         // under any type key: the kernel may list the attribute under a subtype's key
-        let marks = op_value(params, AREA, "removing", &[]).is_some();
+        let marks = op_value(params, AREA, "removing", &[])?.is_some();
         if marks && host.me() != sys.me() {
             return Err(error(
                 "projects.use_operation",
@@ -548,7 +548,10 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if cancel {
         return cancel_removal(host, sys, id, &project, expect);
     }
-    let room = get_live(sys, id)?.and_then(|v| one_ref(&v, "room"));
+    // the area as this call reads it, before its seats: a part expects this version, so that a
+    // `cancel` that gave seats back meanwhile refuses the part instead of having them taken again
+    let area_view = get_live(sys, id)?;
+    let room = area_view.as_ref().and_then(|v| one_ref(v, "room"));
     // removing an area takes people out of it, as unlinking `who` would: a filled party named for
     // it, or a filled party of a role without access in the project that the area's entry opens
     // the area to (a party of a role with access keeps that access in "General", where the content
@@ -693,20 +696,36 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
         // asked here: its trial would end every seat of the room, as costly as the removal the
         // parts are there to avoid. The last call asks about the whole order after its deletes,
         // and `cancel` takes a removal begun back
-        refuse_referenced(
+        let gone: Vec<String> = named
+            .iter()
+            .filter(|(_, _, _, f)| f == id)
+            .map(|(pid, ..)| pid.clone())
+            .collect();
+        refuse_referenced_except(
             host,
             &[id.to_string()],
             &[id],
-            &[(parties::PARTY, "area")],
+            &[],
+            &gone,
             "live references point at the area: objects whose references protect it",
             "release or delete what points at the area first (the blockers name it); nothing was taken apart yet",
         )?;
         let take = over.min(seats::REMOVE_AREA_PART);
         let mut part: Vec<Value> = vec![];
-        // the mark first: from here on the hooks seat nobody new in the area's room
-        if !get_live(sys, id)?.is_some_and(|v| removing(&v)) {
-            part.push(json!({ "op": "update", "id": id, "types": { AREA: { "removing": true } } }));
+        // the mark first: from here on the hooks seat nobody new in the area's room. Every part
+        // writes it (again), so that the version it expects is checked: the kernel compares an
+        // expected version only for an object the order writes
+        part.push(json!({ "op": "update", "id": id, "types": { AREA: { "removing": true } } }));
+        let mut expect = expect.clone();
+        if let Some(v) = area_view.as_ref().map(|v| &v["_version"])
+            && !v.is_null()
+        {
+            expect
+                .get_or_insert_with(Map::new)
+                .entry(id.to_string())
+                .or_insert_with(|| v.clone());
         }
+        let caller_expects = params["expectVersions"].get(id).is_some();
         // writers before readers: whoever writes there loses that first
         let mut unseated = 0;
         for seat in [seats::SEAT_WRITERS, seats::SEAT_READERS] {
@@ -721,7 +740,7 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
         // of another order, a second call) is no holder any more, and the kernel refuses the
         // order. Nothing was written; the next call reads the seats again
         sys.order(&with_versions(Value::Array(part), expect))
-            .map_err(|e| seats_changed(id, e))?;
+            .map_err(|e| seats_changed(id, e, caller_expects))?;
         return Ok(json!({
             "area": id,
             "project": project,
@@ -761,9 +780,12 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// `projects.seats_changed` (409) for an order of a part the kernel refused because a holder read
-/// before it had left (`seat.not_holder`); any other error as it is.
-pub(crate) fn seats_changed(id: &str, e: String) -> String {
-    if !super::repair::is_error(&e, "seat.not_holder") {
+/// before it had left (`seat.not_holder`), or because the area changed since this call read it
+/// (`version.changed` on the version the part expects of its own, not one the caller gave:
+/// `caller_expects`); any other error as it is.
+pub(crate) fn seats_changed(id: &str, e: String, caller_expects: bool) -> String {
+    let moved = !caller_expects && super::repair::is_error(&e, "version.changed");
+    if !super::repair::is_error(&e, "seat.not_holder") && !moved {
         return e;
     }
     error(

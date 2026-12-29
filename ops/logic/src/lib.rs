@@ -243,6 +243,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.foreign_room"
         | "projects.too_many_groups"
         | "projects.needs_repair_incomplete"
+        | "projects.ambiguous_value"
         | "projects.party_needs_account" => 422,
         _ => 400,
     }
@@ -266,6 +267,21 @@ pub(crate) fn refuse_referenced(
     description: &str,
     hint: &str,
 ) -> Result<(), String> {
+    refuse_referenced_except(host, ask, named, skip, &[], description, hint)
+}
+
+/// As `refuse_referenced`, passing over the blockers `objects` as well (objects the caller deletes
+/// itself later, such as the parties named for an area).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn refuse_referenced_except(
+    host: &dyn Host,
+    ask: &[String],
+    named: &[&str],
+    skip: &[(&str, &str)],
+    objects: &[String],
+    description: &str,
+    hint: &str,
+) -> Result<(), String> {
     let answer = host.blockers(ask)?;
     let listed = answer["blockers"].as_array().cloned().unwrap_or_default();
     let n = listed.len();
@@ -275,6 +291,9 @@ pub(crate) fn refuse_referenced(
             !skip
                 .iter()
                 .any(|(t, f)| b["type"] == *t && b["field"] == *f)
+                && !b["object"]
+                    .as_str()
+                    .is_some_and(|o| objects.iter().any(|x| x == o))
         })
         .collect();
     let hidden = answer["more_hidden"] == true;
@@ -1826,25 +1845,46 @@ pub(crate) fn replacing(params: &Value) -> bool {
 }
 
 /// The value the operation of a `before` hook (`create`, `update`, `attach`) gives the attribute
-/// `key` of the type `owner`: under `op.types[owner]`, else under any other type key of the
-/// operation but those in `skip`. The kernel may list the attributes of a supertype under the key
-/// of the subtype the object carries, so a guard that read the owner's key alone would miss a
-/// value written through a subtype. `skip` names types of other modules that carry an attribute of
-/// the same name (`tasks:Task.status` beside `projects:Project.status`).
+/// `key` of the type `owner`: under `op.types[owner]` or under any other type key of the operation
+/// but those in `skip`. The kernel may list the attributes of a supertype under the key of the
+/// subtype the object carries, so a guard that read the owner's key alone would miss a value
+/// written through a subtype; where the attribute stands under several keys, the kernel writes the
+/// one of the key it takes last, which a guard cannot tell. So a value given under more than one
+/// key must be the same under each, or the operation is refused (`projects.ambiguous_value`).
+/// `skip` names types of other modules that carry an attribute of the same name
+/// (`tasks:Task.status` beside `projects:Project.status`).
 pub(crate) fn op_value<'a>(
     params: &'a Value,
     owner: &str,
     key: &str,
     skip: &[&str],
-) -> Option<&'a Value> {
-    let types = params["op"]["types"].as_object()?;
-    if let Some(v) = types.get(owner).and_then(|m| m.get(key)) {
-        return Some(v);
+) -> Result<Option<&'a Value>, String> {
+    let Some(types) = params["op"]["types"].as_object() else {
+        return Ok(None);
+    };
+    let mut found: Option<&'a Value> = None;
+    let mut keys: Vec<&str> = vec![];
+    for (t, m) in types {
+        if t != owner && skip.contains(&t.as_str()) {
+            continue;
+        }
+        let Some(v) = m.get(key) else {
+            continue;
+        };
+        keys.push(t);
+        match found {
+            Some(f) if f != v => {
+                return Err(error(
+                    "projects.ambiguous_value",
+                    "the operation gives the attribute different values under several type keys",
+                    json!({ "attribute": key, "type": owner, "keys": keys }),
+                    "give the attribute once, under the type that declares it",
+                ));
+            }
+            _ => found = Some(v),
+        }
     }
-    types
-        .iter()
-        .filter(|(t, _)| t.as_str() != owner && !skip.contains(&t.as_str()))
-        .find_map(|(_, m)| m.get(key))
+    Ok(found)
 }
 
 /// A link hook for an object the module's account does not read (gone, or never readable) that

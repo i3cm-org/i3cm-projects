@@ -625,10 +625,15 @@ pub(crate) fn settle_party(
         return Ok(());
     }
     // a change at `who` alone: only that account's or group's seats change, and the one the party
-    // named before a relink
+    // named before a relink. An unlink where the party names another already (a link with
+    // `replace`, as a hand-over makes) is followed in the same order by the seats of whom it names
+    // now (its link event): they count toward what the order takes, as many as the one who leaves
+    // gives up, so that this one keeps fewer area unseats and leaves the rest to the repair queue
     if end == "who" {
+        let follows = on == "unlink" && who.as_deref().is_some_and(|w| w != other);
         for p in &projects {
-            seats::settle_project(sys, p, Some(other))?;
+            let before = if follows { None } else { Some(0) };
+            seats::settle_project_after(sys, p, Some(other), before)?;
             if on == "link"
                 && let Some(w) = &who
                 && w != other
@@ -948,17 +953,15 @@ pub fn guard_role(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let ours = MODULE_ROLES.iter().any(|(k, ..)| *k == key);
     let on = params["on"].as_str().unwrap_or("");
     // a value may stand under another type key of the operation (`op_value`)
-    let changes = |k: &str| {
-        op_value(params, ROLE_KIND, k, &[TASK])
-            .is_some_and(|n| Some(n) != attr(&v, ROLE_KIND, k).or(Some(&Value::Null)))
+    let changes = |k: &str| -> Result<bool, String> {
+        Ok(op_value(params, ROLE_KIND, k, &[TASK])?
+            .is_some_and(|n| Some(n) != attr(&v, ROLE_KIND, k).or(Some(&Value::Null))))
     };
-    if ours
-        && !carrier
-        && (on == "delete"
-            || ["key", "access", "cardinality", "minimum"]
-                .iter()
-                .any(|k| changes(k)))
-    {
+    let mut changed = false;
+    for k in ["key", "access", "cardinality", "minimum"] {
+        changed = changes(k)? || changed;
+    }
+    if ours && !carrier && (on == "delete" || changed) {
         return Err(error(
             "projects.module_role",
             "the module's own roles keep their key, access, cardinality and minimum",
@@ -969,7 +972,7 @@ pub fn guard_role(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // deleted parties are not listed (a delete keeps their links, but the kernel lists no deleted
     // objects at an end); frozen parties of a closed project are, and keep the role
     let in_use = !all_ends(sys.as_ref(), id, "roleParties")?.is_empty();
-    if on == "update" && changes("access") && in_use {
+    if on == "update" && changes("access")? && in_use {
         return Err(error(
             "projects.role_in_use",
             "the access of a role is fixed once a party has it",
@@ -1032,7 +1035,7 @@ pub fn guard_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
         None => return Ok(json!({})),
     };
     if on == "update" {
-        let marks = op_value(params, PARTY, "byDefault", &[TASK]) == Some(&json!(true))
+        let marks = op_value(params, PARTY, "byDefault", &[TASK])? == Some(&json!(true))
             && attr(&v, PARTY, "byDefault").and_then(Value::as_bool) != Some(true);
         if !marks || host.me() == sys.me() {
             return Ok(json!({}));
@@ -1247,12 +1250,10 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
     {
         Some((id, _, who)) => {
             // the earlier manager holds the project room's `manager` and `participants`, the read
-            // room's `readers` and `manager` of every area room: past what one order unseats, the
-            // hook leaves the rest of the area seats to the repair queue (`seats::settle_project`)
-            if who.as_deref().is_some_and(|w| w != to) {
-                let areas = all_ends(sys, project, "areas")?.len();
-                pending = 3 + areas > super::seats::UNSEAT_MAX;
-            }
+            // room's `readers` and `manager` of every area room: past what one order takes beside
+            // the next manager's seats, the hook leaves the rest of the area seats to the repair
+            // queue (`seats::settle_project`); the answer says so where it did
+            pending = who.as_deref().is_some_and(|w| w != to);
             ops.push(
                 json!({ "op": "update", "id": id, "types": { PARTY: { "byDefault": null } } }),
             );
@@ -1283,7 +1284,11 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
         .map(String::from)
         .unwrap_or(party);
     let mut answer = json!({ "project": project, "manager": to, "party": party });
-    if pending {
+    if pending
+        && sys
+            .get(project)
+            .is_ok_and(|v| super::repair::seats_queued(&v))
+    {
         answer["pending"] = json!(true);
     }
     Ok(answer)

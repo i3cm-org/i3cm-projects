@@ -696,6 +696,8 @@ export const filters: Record<string, FilterDef> = {
   repairQueue: { type: "projects:Project", where: "repairReason.exists() and (failures.empty() or failures < 5)" },
   /** Projects of the repair queue with an attempt marked; the schedule takes them first. */
   repairInProgress: { type: "projects:Project", where: "repairReason.exists() and attemptAt.exists()" },
+  /** Projects of the repair queue whose seats are still open: queued for seats, not past the core, not given up; the schedule takes them before the rest of the queue. */
+  repairSeats: { type: "projects:Project", where: "repairReason in ('seats left for the queue', 'seats left for the queue, upgrade from before 0.5.0') and (position.empty() or position = 'core') and (failures.empty() or failures < 5) and findingState.empty()" },
   /** Projects the repair queue gave up on whose finding is still to be written. */
   repairFindings: { type: "projects:Project", where: "findingState = 'pending'" },
   /** Roles every project needs at least one filled party of; checkParties asks it. */
