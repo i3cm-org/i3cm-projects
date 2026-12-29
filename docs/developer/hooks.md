@@ -139,7 +139,15 @@ for these links like for an explicit link; in phase `before` the new object does
 the hook parameter `new` (`"id"` or `"other"`) names it. The guards judge such an object as one
 without links and with the types of the operation, from the other end; a link at any other object
 the module's account does not read is refused (`projects.not_permitted`, `params.art: "link"`)
-rather than judged as one without links. A guard refusing such a link refuses the create or clone;
+rather than judged as one without links, at either end (a step or dependency the module's
+account does not read is refused at its own end, as the project at the other). `new` names only
+an object that does not exist yet: a project at `partyProject` or `stepProject` that the
+module's account reads is judged as any other, whatever `new` says. One exception: a link of
+`base:Folder.parent` at a folder the module's account does not read (one in a room it does not
+read, a parked one) is judged by the folder's types as the writer and the module's account see
+them, as `guardTypes` does. It is refused where nobody reads it or one of them sees a type of the
+module; otherwise it is another module's folder, which moves freely unless its new parent is one
+of the module's folders (`projects.folder_plain`). A guard refusing such a link refuses the create or clone;
 where the caller cannot read the whole, the kernel answers with the generic 409
 `create.link_refused` or `clone.link_refused`. The create hooks (`settleAccess` after the create)
 and, for a folder hung below one of the module's folders, the transaction hook `checkFolders` on
@@ -157,12 +165,12 @@ source's whole and is checked as a link there.
 | `projects:Project.projectManager` | derived | | | from the seat `manager` |
 | `projects:Project.projectMembers` | derived | | | from the seat `members` |
 | `projects:Project.attachments` | free | `settleAttachments` | | many targets; the hook asks the caller's read on each item and places only it in the read room |
-| `projects:Step.stepProject` | replace | `guardPlan` | `sameWholeAs`, clone | moved with `moveStep` (a link with `replace`), write on both projects; with a lead, the right to appoint a lead in the new one |
+| `projects:Step.stepProject` | replace | `guardPlan` | `sameWholeAs`, clone | moved with `moveStep` (a link with `replace`, as the module's account), write on both projects; with a lead, the right to appoint a lead in the new one. A step follows its project into its rooms, which the kernel asks `place` on `projects:Step` for; no profile of people holds it, so a direct link with `replace` is refused by the kernel (`rights.denied`, `art: "place"`) |
 | `projects:Step.stepLead` | derived | | | from the seat `lead` |
 | `projects:Step.room` | module | `guardEnds` | | the step room, seated by the module |
 | `projects:Step.attachedRoom` | module | `guardEnds` | | the step's read room |
 | `projects:Step.attachments` | free | `settleAttachments` | | as at the project |
-| `projects:Dependency.successor` | replace | `guardPlan` | `sameWholeAs`, clone | plan only; write on the successor's project |
+| `projects:Dependency.successor` | replace | `guardPlan` | `sameWholeAs`, clone | plan only; write on the successor's project. A dependency is a part of its successor and follows it into its step room: the manager and administrators of projects hold `place` on dependencies for a change of the successor |
 | `projects:Dependency.predecessor` | replace | `guardPlan` | clone | plan only; write on the successor's project |
 | `projects:OnHold.heldBy` | free | | | a record of who did it (`@weak`); gives no access |
 | `projects:Cancelled.cancelledBy` | free | | | as `heldBy` |
@@ -175,14 +183,14 @@ source's whole and is checked as a link there.
 | `projects:ProjectFolder.parent` | module | `guardFolder` | | the project folder hangs below no folder |
 | `projects:ProjectFolder.of` | module | `guardFolder` | | the project folder belongs to its project over `project` |
 | `projects:ProjectFolder.items` | free | | | filing gives no rights; the kernel asks write on the folder and read on the item |
-| `projects:Folder.parent` | within | `guardFolder` | `sameWholeAs`, clone | the manager hangs folders in and moves them (a link of the new parent with `replace`; into another project by who manages both); `checkFolders` refuses a folder left without a parent |
+| `projects:Folder.parent` | within | `guardFolder` | `sameWholeAs`, clone | the manager hangs folders in and moves them (a link of the new parent with `replace`; into another project by who manages both); `checkFolders` refuses a folder left without a parent. The folder and its sub-folders follow their new parent into its rooms (another project's room, an area's room): the kernel asks `place` on `projects:Folder` there, which the manager holds at the rooms of its projects and administrators of projects below `projects` |
 | `projects:Folder.of` | module | `guardFolder` | `sameWholeAs` | a folder of a project hangs below its project folder only |
 | `projects:Folder.items` | free | | | as at the project folder |
 | `projects:Folder.defaultArea` | replace | `guardFolder` | | places the folder in an area's room; the manager links it, one area of the same project |
 | `projects:Area.areaProject` | once | `guardArea` | `sameWholeAs` | an area stays in its project (`projects.area_moves`) |
 | `projects:Area.room` | module | `guardEnds` | | the area room, seated by the module |
 | `projects:AreaAccess.accessArea` | once (detach to delete) | `guardArea` | `sameWholeAs` | an entry stays at its area (`projects.area_moves`); unlinked before its delete, an appointment |
-| `projects:AreaAccess.accessRole` | replace | `guardArea` | | a change is an appointment (`settleAccess`) |
+| `projects:AreaAccess.accessRole` | replace | `guardArea` | | a change is an appointment (`settleAccess`); the manager and administrators of projects hold write on entries for it |
 
 ### Parts and wholes
 
@@ -192,7 +200,11 @@ the `delete` hooks of such a part for every module whose type it carries (`id` t
 delete over part references of that module only: a cascade within the module's own wholes runs
 no hooks for the parts, by design. The kernel's references (`base:Folder.parent`,
 `base:Folder.of`) and other modules' references count as foreign. So a sub-folder deleted with its
-folder runs `guardFolder` (who manages the project, as for the folder itself), and a party, step,
+folder runs `guardFolder`; where the whole deleted (`deletedWith`, the hook's `op` a delete) is a
+folder of projects or a project folder, its own `guardFolder` judged the delete already, in the
+same identity and before the hooks of its parts, and every sub-folder below it lies in the same
+project: the hook passes after reading that whole alone (without it, each sub-folder walked the
+chain above it and asked for the manager again, about 140 statements and 0.1 s each). A party, step,
 dependency, area, entry or folder deleted with a whole of another module passes the same guards
 as a direct delete (`guardDelete`, `guardArea`, `guardFolder`; a refusal refuses the whole delete,
 and the kernel answers 409 `delete.part_refused` where the caller cannot read the part). Kernels
@@ -211,7 +223,7 @@ against the guard of its whole:
 | `projects:ProjectFolder.project` | project | never | none |
 | `projects:Dependency.successor` | step | only by `removeStep` (`guardDelete`), which checks the step | its dependencies, by design (a dependency itself is deleted directly only by the manager of its successor's project or an administrator of projects, `guardDelete`) |
 | `projects:AreaAccess.accessArea` | area | only by `removeArea` (`guardArea`), which unlinks the entries first and seats again | none left |
-| `projects:Folder.parent` (`base:Folder.parent`, `within`) | the project folder or a folder of the same project | the project folder never; a folder by its project's manager (`removeFolder`, a plain delete) | its sub-folders, by design; each runs `guardFolder` (the kernel's reference is foreign) |
+| `projects:Folder.parent` (`base:Folder.parent`, `within`) | the project folder or a folder of the same project | the project folder never; a folder by its project's manager (`removeFolder`, at most 200 sub-folders, or a plain delete) | its sub-folders, by design; each runs `guardFolder` (the kernel's reference is foreign), which passes after one read when its folder is the one deleted |
 | `projects:Folder.of`, `projects:ProjectFolder.of`, `projects:ProjectFolder.parent` | | never linked (`module`) | |
 
 A project has no part end of its own, so every chain of wholes ends at a project, which is never
@@ -464,17 +476,19 @@ project room and of the read room (as many as the kernel lists at once); beyond 
 is refused with `projects.too_large` (409) rather than leave rooms out. The archive is refused the
 same way, before the group exists, where the block would take longer than one call may run. The
 module estimates the work in statements of the kernel, fitted to measurements of `archiveProject`
-and `reopenProject` on the kernel of the seats (10 × 10, 20 × 20, 50 × 0 and 55 × 0 members ×
-steps, every step led by a person of its own; the estimate lies 7 to 12 % above each
-measurement): 500 for the rest of the archiving order, counted where the group is made; 80 for
-each member still to make (a membership with its two links); 150 for each assignment of the block
-still to make; 35 for each room looked at; 2 for each object looked through. It allows 12 000,
-checked on the seats before the objects are looked through, every page while they are, and on
-everyone found. A block that passes takes at most about 11 000 statements, under 5 seconds at 0.3
-to 0.4 ms per statement, which leaves the kernel's limit of 10 seconds room for a loaded server.
-With every step led by a person of its own, about 120 people on the seats of a project with few
-steps fit, 60 people with 35 steps, 30 with 50 or 10 with 65 (measured: 55 × 0 took 5 068
-statements, 20 × 20 5 288); 60 people with 50 steps do not. Only work that is done counts toward this budget: a block set already that adds nobody and misses
+and `reopenProject` on the kernel of the seats and of rooms and seats (members × steps, every step
+led by a person of its own; without the objects the estimate lies 2 to 3 % above each archive
+measured: 60 × 20 8 427 statements, 30 × 25 6 838, 10 × 50 8 914, 30 × 50 10 456, 120 × 0
+10 204): 500 for the rest of the archiving order, counted where the group is made; 80 for each
+member still to make (a membership with its two links); 150 for each assignment of the block
+still to make; 35 for each room looked at; 1 for each object looked through (about four to six
+per holder, which adds the margin for the fit's error). It allows 12 000, checked on the seats
+before the objects are looked through, every page while they are, and on everyone found. A block
+that passes takes at most about 11 000 statements, 5 to 7 seconds measured on a loaded server,
+which leaves the kernel's limit of 10 seconds for one call some room. With every step led by a
+person of its own, about 130 people on the seats of a project with few steps fit, 60 people with
+35 steps, 30 with 50 or 10 with 65 (estimated: 60 × 35 with 569 objects 11 454, 10 × 65 with 500
+objects 11 885); 60 people with 50 steps and 140 people do not. Only work that is done counts toward this budget: a block set already that adds nobody and misses
 no assignment passes the budget whatever its size. The two bounds on what is looked through still
 hold for it: past 5000 objects in the rooms or past the child rooms the kernel lists at once,
 `repairAccess` on an archived project is refused with `projects.too_large` even where it would
@@ -679,14 +693,21 @@ until its role is linked, so that link settles the area rooms once. A change of 
 entry writes all its seat changes in one order of the module; the cost of each seat change is the
 kernel's (about 85 statements: a membership of the seat's group with its checks). The change is
 refused with `projects.too_large` (409; `params.seats`, `params.cost`, `params.max`) before any
-seat is written where its estimate passes the budget of one order, the same 12 000 statements as
-for the archive block: 750 plus 85 per seat change, and in an archived project 1 700 plus 320 per
-area room for the block that follows (fitted to the measurements: an area with 40 parties 4 132
-statements, an area of an archived project with 55 parties 7 263 to 9 174). That allows about 130
-seat changes at once: an area for about 130 people with access, or, in an archived project with
-55 people, 14 areas. An order that creates an area together with an entry that gives its role
-write makes two changes, each checked on its own (60 parties: 10 888 statements, about 4 to 5 s
-on an idle server); for more than about 60 people, link the entries in an order of their own.
+seat is written where its estimate passes the budget of one change, 10 000 statements: 750 plus 85
+per seat change, and in an archived project 1 700 plus 320 per area room for the block that
+follows (fitted to the measurements: an area with 40 parties 4 132 statements, one with 131
+parties 11 610, an area of an archived project with 55 parties 7 263 to 9 174, with 66 parties
+8 495 to 12 443). The budget is below the archive block's 12 000, since an area's statements took
+longer: up to 9.4 s for 131 parties on a server with little load. Most of that time was a read of
+the module (each person read by type, about 18 ms a call over the accounts and groups of a tenant
+of 3 000, twice per person), which reads the object alone now; without it the largest areas
+allowed are expected to take about 4 to 6 seconds on such a server. The budget allows about 100
+seat changes at once: an area for about 100 people with access, or, in an archived project with
+55 people, 8 areas, with 66 people 6. It can rise again once measurements show the time per
+statement of an area near that of the archive block. An order that creates an area together with
+an entry that gives its role write makes two changes, each checked on its own (60 parties: 10 888
+statements, about 4 to 5 s on an idle server); for more than about 50 people, link the entries in
+an order of their own.
 
 **`guardArea`** (phase `before`) keeps an area in its project and an entry at its area
 (`projects.area_moves`, 409), refuses every plain delete of an area by anyone but the module's
@@ -725,7 +746,9 @@ no other module's folders beyond hanging one below another.
   what lets the profiles' rights on that type reach every level (the kernel carries a right on a
   folder type one level down only). The kernel's route for sub-folders creates a
   `projects:Folder` below the project folder and below a `projects:Folder` by default, at any
-  depth, and it passes;
+  depth, and it passes. A folder the module's account does not read is judged by the types the
+  writer sees ([Reference policies](#reference-policies)): another module's folder moves freely
+  below folders that are not the module's;
 - on a project folder: a create or an attach of the type by anyone but the module's account is
   refused (`projects.folder_fixed`, 409, `params.op` `create` or `attach`), except for the project
   folder a clone of a project takes along (`clonedFrom`); `settleAccess` then refuses a cloned
@@ -745,7 +768,11 @@ no other module's folders beyond hanging one below another.
   another project it needs who manages that one and is judged as hanging the folder in (below:
   its own rooms, the folders below it, and no default area of the first project in it,
   `projects.area_foreign`), so a move into another project needs whoever manages both (as
-  `moveStep` for a step). A folder left without a parent at the end of an order is refused
+  `moveStep` for a step). The folder and its sub-folders follow their new parent into its rooms
+  (another project's room, an area's room), for which the kernel asks `place` on
+  `projects:Folder` in each of those rooms: the manager holds it at the rooms of its projects, an
+  administrator of projects below `projects` (from 0.8.0-alpha.3; before, such a move was refused
+  with `rights.denied`, `art: "place"`). A folder left without a parent at the end of an order is refused
   (`projects.folder_moves`, `checkFolders`). On a kernel without `replace`, a folder that lies in
   a room of its own as well may be unlinked first and then hung in anew, under the same rules
   (0.8.0-alpha.3; before, every unlink at `parent` was refused). Hanging a
@@ -758,16 +785,23 @@ no other module's folders beyond hanging one below another.
   has only `projects:Folder`s below it (`projects.folder_plain`) and at most 200 sub-folders at
   all levels (`projects.too_many_folders`, 409), also one that got its type after its
   sub-folders; a folder moved within its project takes at most 200 sub-folders along as well
-  (`projects.too_many_folders`: the kernel moves the placements of each, 5.9 s for 201). Creating
-  folders below a folder of a project costs about 45 statements each with the hooks: create at
-  most about 100 in one order (200 in one order ran past the kernel's limit of 10 seconds); a link at `defaultArea` names an area of the same project (`projects.area_foreign`), and a link or unlink
+  (`projects.too_many_folders`: the kernel moves the placements of each, 4.3 s and 6 881
+  statements for 200). Creating folders below a folder of a project cost about 250 statements each
+  with the hooks (50 in one order: 12 543 statements, 7.7 s), most of it for reading the folders
+  above with every sub-folder they list and the writer by type; the hooks now read the chain
+  above with its end `parent` only and the writer alone. Create at most about 50 in one order
+  (100 in one order ran past the kernel's limit of 10 seconds before); a link at `defaultArea` names an area of the same project (`projects.area_foreign`), and a link or unlink
   at `defaultArea` needs the manager or an administrator as well; detaching the type
   `projects:Folder` is refused (`projects.folder_type_fixed`, 409); a delete of a folder of a
   project needs the project's manager or an administrator of projects as well, or the module's
   account (`projects.not_permitted`): a profile given directly at the project room is not enough.
 
 A folder is deleted directly or with `removeFolder`; its sub-folders go with it as parts, the
-items it files stay. The placement rule `folderInArea` puts a folder with a default area in that
+items it files stay. `removeFolder` refuses a folder with more than 200 sub-folders at all levels
+(`projects.too_large`, 409): remove some of them first. Each sub-folder runs `guardFolder`, which
+passes after one read when its folder is the one deleted ([Parts and wholes](#parts-and-wholes));
+before, each took about 140 statements and 0.1 s, and 50 sub-folders ran past the kernel's limit
+on a loaded server. The kernel's own work for each sub-folder deleted stays. The placement rule `folderInArea` puts a folder with a default area in that
 area's room, and its sub-folders with it.
 
 ### Who may appoint

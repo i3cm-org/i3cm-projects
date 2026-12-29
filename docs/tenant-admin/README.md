@@ -104,7 +104,8 @@ them in its room; content without an area lies in the project's room "General". 
 role "surveyor" reads the project but not "Costs") or wider (a role "cost auditor" without access
 to the project reads "Costs"). A party can be named for one area only (`area` of the party):
 that person sees the area, not the project. Areas do not nest. Rights are only added, never
-taken: someone in two roles has the wider access. The manager reaches every area; `admin`
+taken: someone in two roles has the wider access. The manager reaches every area and creates,
+changes (the role or access of an entry, a link with `replace`) and deletes entries; `admin`
 creates and changes areas and entries but does not read what lies in them. An area is removed
 empty with the operation `removeArea`, which can move the content to "General" first; that makes
 it visible to more roles, so it is a deliberate choice. In an archived project the block reaches
@@ -130,8 +131,12 @@ that converts existing projects.
 
 Every project gets a project folder when it is created (`projects:ProjectFolder`, a folder of the
 kernel, `base:Folder`); below it the manager and `admin` create folders (`projects:Folder`) as a
-free tree, move them within the project, rename and delete them (directly or with `removeFolder`;
-sub-folders go with a folder, filed items stay). Folders file items without owning them
+free tree, move them within the project or into another project they manage as well, rename and
+delete them (directly or with `removeFolder`; sub-folders go with a folder, filed items stay). A
+moved folder follows its new parent into its rooms, for which the kernel asks `place` on
+`projects:Folder`: the profiles `manager` and `admin` hold it, as `place` on
+`projects:Dependency` for hanging a dependency at another step. A step moves to another project
+with `moveStep` only. Folders file items without owning them
 (`fileItem` with `folder`) and carry no access of their own: they lie in the project room. A
 folder can name an area as its default area; it then lies in that area's room as well, and items
 filed into it with `fileItem` are placed there. In a copy of a project the folders come along
@@ -288,19 +293,19 @@ read room may have at most 500 child rooms. Beyond either, `archiveProject` is r
 `projects.too_large` rather than leave anyone out of the block: move content out of the project's
 rooms, or split the project, then archive again. The same answer comes, before anything is
 written, where setting the block would take longer than one call may run. The module estimates
-the work in the kernel's statements and allows 12 000 (a block that passes takes under 5 seconds
-on an idle server, leaving room for a loaded one):
+the work in the kernel's statements and allows 12 000 (a block that passes takes at most about
+11 000, 5 to 7 seconds measured on a loaded test server, under the kernel's limit of 10 seconds):
 
 - 500 for the rest of the archiving call;
 - 80 for each account or group that joins the block (everyone on a seat of the project's rooms,
   step leads included, and every direct holder of a seat profile there), and 150 for the block's
   assignment at the project room and at each area room;
 - 35 for each room looked at (3 for the project, 1 per area, 2 per step);
-- 2 for each object found in those rooms.
+- 1 for each object found in those rooms.
 
-In practice, with every step led by a person of its own: about 120 people in a project with few
+In practice, with every step led by a person of its own: about 130 people in a project with few
 steps, 60 people with 35 steps, 30 people with 50 steps or 10 people with 65 steps fit; 60 people
-with 50 steps do not. Measured, archiving 55 people took about 5 000 statements and 4 seconds on a
+with 50 steps and 140 people do not. Measured, archiving 55 people took about 5 000 statements and 4 seconds on a
 loaded test server. The child-room bound of 500 is not the one that counts. Remove the steps or
 parties the project no longer needs, or split it. The same bound holds while the project is
 archived: adding someone to the block (a lead or party named by an administrator, a direct
@@ -315,12 +320,14 @@ still checks one by one, so reopening also takes longer with more people; it tak
 long as archiving. Archiving, a change of a project's areas and `repairAccess` write the seats of
 all the project's rooms at once; the time they take grows with the number of steps, areas and
 people taking part. A change of an area or of an area's entry that would seat or unseat more than
-about 130 people at once is refused with `projects.too_large` before anything is written (in an
-archived project fewer, as the block follows: with 55 people, up to 14 areas). An order that
-creates an area together with an entry counts as two such changes; for more than about 60 people,
-add the entry in an order of its own. Folders: a folder hung into a project or moved within it
-takes at most 200 sub-folders along (`projects.too_many_folders`); create at most about 100
-folders in one order.
+about 100 people at once is refused with `projects.too_large` before anything is written (in an
+archived project fewer, as the block follows: with 55 people up to 8 areas, with 66 people 6).
+This bound is lower than the archive's for now, since areas took longer per statement in the
+measurements; it may rise once new measurements allow it. An order that creates an area together
+with an entry counts as two such changes; for more than about 50 people, add the entry in an
+order of its own. Folders: a folder hung into a project or moved takes at most 200 sub-folders
+along (`projects.too_many_folders`), `removeFolder` deletes at most 200 with a folder
+(`projects.too_large`: remove some of them first); create at most about 50 folders in one order.
 
 ## Repairing access
 

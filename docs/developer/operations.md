@@ -264,7 +264,7 @@ meanwhile by asking `blockers` again right after the deletes. `repairAccess` tak
 | `closeProject` | `project`; optional `expectVersions` (the project) | `freeze` on the project (the manager, `projects:admin`), checked by the operation; the project archived | freezes the project for good with its parts, see [below](#closeproject) | `project`, `states`, `changed`, `closed` |
 | `handOverProject` | `project`, `to` (an account or group the caller reads); optional `expectVersions` (the project) | write on the project; `settleAccess` checks who may name the manager (whoever the manager party names, also through groups, or `projects:admin`). An archived project only an administrator of projects hands over: the block stops its manager | the manager party names `to` instead (in the caller's own order: `to` linked at `who` with `replace: true`, which ends the earlier `who` in the same step; created where the project has none); the party's default mark ends. Refused with `projects.party_needs_account` for anything but an account or group | `project`, `manager`, `party` |
 | `removeArea` | `id`; optional `moveContent` (boolean), `expectVersions` (the area) | `delete` on the area (the manager, `projects:admin`); where the area is someone's only access (a filled party named for it, or a filled party of a role without access in the project that an entry opens the area to) also the right to appoint at the project (the seat `manager` or `projects:admin`; `projects.not_permitted` with `params.art: "appoint"`): removing the area takes those people out; not while the project is archived | refuses an area with content in its room (folders that name it as their default area are no content: their link ends with the area; a folder that lies there of its own is content) (`projects.area_not_empty`); with `moveContent` what lies only in the area moves to the project's room "General" in the same order, where more roles may see it, and what lies elsewhere too only leaves the area. **Mind entries with access `none`:** a role that such an entry closed the area to reads "General" through its access in the project, so it sees everything `moveContent` moves there, content the area kept from it until then; move such content elsewhere first (or file it into another area), then remove the area. Then, in one order, the area's parties are emptied and deleted, the area (with its entries) and its room deleted, which ends the room's seats; refused with `projects.referenced` (the order goes back) while a live reference from outside that protects its target points at what it deletes, as the kernel's `blockers` names it right after the deletes (from `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 on an item's `concerns` and a task's assignees are weak and do not count; with `dms` 0.5.4, as the kernel's image bundles it, a document's `concerns` still does); tasks assigned to a seat's group of the area lose that assignee and are counted. A group other than a seat's lying in the area's room is refused, also with `moveContent` (the kernel keeps a group in its room) | `area`, `project`, `moved`, `unassignedTasks`, `unassignedTasksCapped` when capped |
-| `removeFolder` | `id` (a `projects:Folder`) | `delete` on the folder (the manager, `projects:admin`) | deletes the folder in the caller's identity; its sub-folders go with it as parts, the items it files stay where they lie. A project folder is not removed (`projects.wrong_type`; `guardFolder` refuses its delete) | `folder`, `project` |
+| `removeFolder` | `id` (a `projects:Folder`) | `delete` on the folder (the manager, `projects:admin`) | deletes the folder in the caller's identity; its sub-folders go with it as parts, the items it files stay where they lie. A project folder is not removed (`projects.wrong_type`; `guardFolder` refuses its delete); a folder with more than 200 sub-folders at all levels neither (`projects.too_large`, `params.max`: remove some of them first) | `folder`, `project` |
 | `projectState` | `project` | read on the project | data source: computes `progress()` and `state()`, see [below](#projectstate) | `project`, `progress`, `state`, `states`, `needsRepair` |
 | `repairAccess` | optional `project`, `cursor`, `count` | `create` on `projects:RoleKind` in `projects/roles`, which of the profiles of people only `projects:admin` holds (without a mask); with `project` also read on it, and there `projects:admin` without a mask at the project's room or above suffices | reconciles a project's rooms, seats and placements in full, in sections, or only counts; without `project` counts across the tenant, see [below](#repairaccess) | `done`, `cursor`, `created`, `ended`, `moved`, `strandedItems`, `orphanRooms`, `failed`, `failedItems`; without `project` also `withoutSeats`, `items` |
 | `retryRepair` | `project` | as `repairAccess` with `project` | puts a project the repair queue gave up on back into it: `failures`, `attemptAt` and `lastError` of `NeedsRepair` cleared, the position kept; the point `repair` of its finding stays until the repair is done | `project`, `queued` (`false` without `NeedsRepair`) |
@@ -966,7 +966,8 @@ for gets `projects.not_permitted`, as a person does.
 - `createProject` names at most 10 members.
 - A folder hung into a project, or moved within it, brings at most 200 sub-folders along (all
   levels below it); the module reads each of them in the hook. Hang or move larger trees in part
-  by part. Create at most about 100 folders in one order.
+  by part. `removeFolder` deletes at most 200 sub-folders with a folder (`projects.too_large`).
+  Create at most about 50 folders in one order.
 - `checkParties` counts at most 100 roles with a minimum.
 - Lists in the parameters of an error name at most 50 entries, with the `total`.
 - Operations and hooks run under the kernel's limits for module code (10 s per order and per
@@ -981,14 +982,14 @@ for gets `projects.not_permitted`, as a person does.
   project room or read room with more than 500 child rooms (`projects.too_large`). It also refuses
   a project whose block would take longer than one call may run (`projects.too_large` with
   `params.cost` and `params.max`: 500 for the archiving order, 80 per member of the group
-  `archived` and 150 per assignment of the block still to make, 35 per room looked at, 2 per
-  object looked through, at most 12 000: about 120 people with few steps, 60 people with 35
-  steps, 30 with 50; see [hooks.md](hooks.md)). A block that adds nobody is not refused, and
+  `archived` and 150 per assignment of the block still to make, 35 per room looked at, 1 per
+  object looked through, at most 12 000: about 130 people with few steps, 60 people with 35
+  steps, 30 with 50, 10 with 65; see [hooks.md](hooks.md)). A block that adds nobody is not refused, and
   adding a member to the block of an archived project is refused where the whole group would no
   longer fit (950 plus 30 per member and 150 per assignment). `reopenProject` deletes the group in
   one operation; the kernel still checks each of its memberships, so its cost grows with the
   group, about half that of archiving.
-- A change of an area or of an area's entry that would seat or unseat more than about 130 people
+- A change of an area or of an area's entry that would seat or unseat more than about 100 people
   at once (fewer in an archived project) is refused before any seat is written
-  (`projects.too_large` with `params.seats`, `params.cost`, `params.max`; see
+  (`projects.too_large` with `params.seats`, `params.cost`, `params.max` 10 000; see
   [hooks.md](hooks.md#areas)).

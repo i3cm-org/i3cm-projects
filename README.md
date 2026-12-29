@@ -77,7 +77,8 @@ German and English (`de`, `en`).
 Version 0.8.0-alpha.3 on a development branch, not released. It follows the kernel's
 new model of structures, rooms, folders and seats and is built against a development commit of the
 kernel that brings folders (`base:Folder`, kernel feature `folders`), room kinds and seats
-(`room-kinds`, `seats`) and `link` with `replace` (`link-replace`). Only new data is covered:
+(`room-kinds`, `seats`), `link` with `replace` (`link-replace`) and reads with a choice of
+reference ends (`get-with`). Only new data is covered:
 there is no upgrade from 0.7.0 or 0.8.0-alpha.1 yet.
 
 **Do not install 0.8.0 on an instance whose tenants have project data from 0.7.0 or earlier, or

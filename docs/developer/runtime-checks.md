@@ -196,16 +196,21 @@ Each case is: action → expected. "Plain order" means not through an operation.
   a seat `manager` (up to 0.8.0-alpha.1: without membership in the group `manager`). From
   0.8.0-alpha.2 `projectManager` and `projectMembers` are derived from the seats (a link there
   answers `attribute.derived`); the way in is the parties. `outsider` in plain orders: creates a
-  party of the member role naming himself; links himself at `who` of the manager party; unlinks
+  party of the member role naming himself; links himself at `who` of the manager party with
+  `"replace": true`; unlinks
   `who` `owner` of the manager party and links himself in the same order; unlinks `who` of
   `mem`'s party alone; unlinks the role of `mem`'s party and links the contributor role; sets the
   lead of S1 with `setStepLead` → each time `projects.not_permitted` with `params.art: "appoint"`
   (from 0.8.0-alpha.3 also for the unlinks, which 0.8.0-alpha.2 let through); no seat changes,
-  `owner` stays on `manager`, `mem` on `members`. `mem` may set a step's lead only where they write the step. `padmin`
+  `owner` stays on `manager`, `mem` on `members`. A plain link of `who` beside the filled one
+  (without `replace`) is refused by the kernel first, on kernels that check the maximum at the
+  link: `integrity.violated` with `cardinality.violated`; the module's check is reached with
+  `replace` (as in C179). `mem` may set a step's lead only where they write the step. `padmin`
   may do all of it; an account with `projects:admin` only as a masked copy, or at a room beside
   P, may not. Project R whose seat `manager` is empty because `owner` took itself off it, while
   its manager party still names `owner`: `outsider` with write on R links itself at `who` of the
-  manager party → `projects.not_permitted` (`params.art: "appoint"`): neither an empty seat nor a
+  manager party with `replace` → `projects.not_permitted` (`params.art: "appoint"`; a plain link
+  beside `owner`: the kernel's `cardinality.violated`): neither an empty seat nor a
   missing room opens a project while a manager party names someone (see
   [hooks.md](hooks.md#who-may-appoint) and C168); with write on a step of R but not on R itself,
   `outsider` names no lead of that step (`projects.not_permitted`).
@@ -424,7 +429,7 @@ These need a kernel with transaction hooks.
   when the dates allow it. `second` (writes P and Q) calls `moveStep` S1 to Q → works; the kernel
   log shows `guardPlan` running as the module's account for the relink inside `moveStep` (from
   0.6.0: as `second`, and the plain relink by `owner` fails with `rights.denied` for `place` in Q's
-  project room).
+  project room, also with `replace`: no profile of people holds `place` on steps).
 - C69. `guardPlan` on links made with a create. `lead1` creates a dependency S1 → S2 by plain
   order with its ends set in the create itself (as `sameWholeAs` or as required links, as far as
   the kernel takes them in a create) → refused with `projects.not_permitted`. If the order goes
@@ -922,20 +927,24 @@ project folder without a default area. The kernel lets a right on `projects:Fold
   from G1 to G2 (one link of `parent` to G2 with `"replace": true`) → works; time that order (the
   hook counts the folders below T, the kernel moves the placements of each) and record it next to
   the kernel's time limit. With a 201st folder below T, the same move →
-  `projects.too_many_folders` (`params.max: 200`), T stays below G1. Then `padmin` deletes T with
-  its 200 folders (`removeFolder`) → works: the kernel runs `guardFolder` for every sub-folder
-  (`deletedWith` T, the kernel's `parent` is foreign to the module); time it and record it next to
-  the kernel's time limit. Creating 200 folders below a
-  folder of the project in one order runs past the kernel's limit (documented: create at most
-  about 100 in one order); record the statements of one order of 100.
+  `projects.too_many_folders` (`params.max: 200`), T stays below G1; `removeFolder` T with 201
+  folders below → `projects.too_large` (`params.max: 200`), nothing deleted. Then, the 201st
+  removed, `padmin` deletes T with its 200 folders (`removeFolder`) → works: the kernel runs
+  `guardFolder` for every sub-folder (`deletedWith` T, the kernel's `parent` is foreign to the
+  module), which passes after reading T alone. Time it and record the statements next to the
+  kernel's time limit, also with 50 and 100 sub-folders and on a loaded server (0.8.0-alpha.3 at
+  an earlier build took about 140 statements and 0.1 s per sub-folder, 50 ran past the limit under load;
+  expected now well below, under 10 s for 200 on a loaded server). Creating folders below a
+  folder of the project in one order: record the statements and the time of orders of 50 and 100
+  (documented: create at most about 50 in one order; 100 ran past the kernel's limit in an earlier build).
 - C151. An area "Offers" and a folder F6 below the project folder with `defaultArea` "Offers". A
   `projects:Folder` H created by `owner` in the room of "Offers" in an order of its own, then
-  linked below F6 in a later order → `rights.denied` with `art: "place"` and `type:
-  "projects:Folder"`, for `owner` and `padmin` alike (`tadmin`: `projects.not_permitted` from
-  `guardFolder`). A limit of the kernel, not of the module: hanging an existing folder below one
-  that lies in rooms it does not lie in is placing it there, and `place` on `projects:Folder` only
-  the module's account holds; a folder comes into a project in the order that creates it (the
-  route does that). `removeArea` "Offers" without `moveContent` → `projects.area_not_empty` (H,
+  linked below F6 in a later order → works for `owner` and `padmin` (`tadmin`:
+  `projects.not_permitted` from `guardFolder`): hanging an existing folder below one that lies in
+  rooms it does not lie in places it there, for which the kernel asks `place` on
+  `projects:Folder`, and from 0.8.0-alpha.3 the profiles `manager` (at the rooms of its projects)
+  and `admin` hold it (before, `rights.denied` with `art: "place"`). H lies of its own in the
+  area room, where F6 lies as well, so `projects.folder_room` does not come. `removeArea` "Offers" without `moveContent` → `projects.area_not_empty` (H,
   made there of its own, is content); with `moveContent` → works, H lies in "General".
 
 ### Repair queue (0.6.0)
@@ -1084,11 +1093,12 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   area room; nobody taking part writes. Then `reopenProject`, timed → the group is gone. A project
   whose block would take longer than one call (the estimate of [hooks.md](hooks.md), at most
   12 000) → `archiveProject` answers `projects.too_large` with `params.cost` and `params.max` at
-  once, nothing archived. Expected: accepted for 60 × 0, 60 × 20, 30 × 25, 10 × 50,
-  120 × 0 and 60 × 35; refused for 60 × 50 and 60 × 100 (10 of the 60 in a contributor role).
-  Record `params.cost` (or the estimate, for an accepted size) beside the statements measured: the
-  estimate should lie at or a little above them (the fit was within 7 to 12 % above), and no
-  accepted archive should go past about 12 000 statements or 6 seconds on an idle server. For every
+  once, nothing archived. Expected: accepted for 60 × 0, 60 × 20, 30 × 25, 10 × 50, 30 × 50,
+  120 × 0, 130 × 0, 60 × 35 and 10 × 65; refused for 60 × 50, 60 × 100 and 140 × 0 (10 of the 60
+  in a contributor role). Record `params.cost` (or the estimate, for an accepted size, with 1 per
+  object looked through) beside the statements measured: the estimate should lie at or a little
+  above them (without the objects 2 to 3 % above in an earlier build, with them about 5 to 10 %), and no
+  accepted archive should go past about 11 000 statements, or 6 seconds on an idle server. For every
   size that was accepted, `reopenProject` works, by the manager and by `padmin`, within the time
   limit; record its statements against the archive's (expected about half).
 - C154. The limits of the block: a project room with more than 5000 objects in the project's
@@ -1099,9 +1109,11 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   call; record the time for each N, and for `removeArea`. From 0.8.0-alpha.3 a writer in an area
   sits on `readers` and `writers`: the entry seats each member once on `writers` and unseats
   nobody from `readers`. Record the area and the entry as orders of their own as well (the
-  diagnosis of 0.8.0-alpha.2: N = 40 met the limit with the entry). A project with 132 member
-  parties creates an area → `projects.too_large` (`params.seats` 133), no seat written; with 131
-  → works. An entry linked to its area before its role seats once, at the link
+  diagnosis of 0.8.0-alpha.2: N = 40 met the limit with the entry). A project with 108 member
+  parties creates an area → `projects.too_large` (`params.seats` 109, `params.max` 10 000), no
+  seat written; with 107 → works, timed: expected under about 6 s with little load (in an earlier build,
+  131 parties took 9.4 s, about 4.6 s of it the module reading each person by type, which it no
+  longer does). An entry linked to its area before its role seats once, at the link
   of the role.
 - C156. Repair of a drifted project, timed: a project of 60 member parties and 100 steps, each
   with a lead (as in C153), not archived; `tadmin` unseats 30 holders
@@ -1144,18 +1156,25 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   document in "General"; `owner` and `tadmin` attach `projects:ProjectFolder` to it →
   `projects.foreign_type` (`guardTypes`: no type of the module on another module's object), the
   document stays deletable (`padmin` does not read documents in "General" and gets
-  `object.not_found`). `padmin` clones the project folder of a project alone → refused
-  (`projects.folder_fixed` with `params.op: "clone"`, or the kernel's `cardinality.violated` at
-  `projectFolder`), nothing created.
+  `object.not_found`). `padmin` clones the project folder of a project alone → refused, nothing
+  created: the copy hangs at the same project, whose end `projectFolder` takes one folder, so the
+  kernel refuses the copy's link at `project` before any hook of the module judges it
+  (`integrity.violated` with `unnamed: 1` and an empty `violations`: the object that would break
+  the maximum is the copy, which the answer does not name as it was never made). Where a kernel
+  lets the copy be made, `settleAccess` refuses it (`projects.folder_fixed` with `params.op:
+  "clone"`).
 - C162. The block's budget after archiving (0.8.0-alpha.3): a project of 55 members and no
   steps, archived → `repairAccess` with nobody new → works, whatever the number of rooms.
   `padmin` names 10 further parties there → each works, its holder joins the group `archived`
   (the group would need about 350 members before reopening it passed the budget). `padmin` adds
-  areas to the archived project one by one: each seats the project's people at the new area room
-  and brings an assignment of the block → accepted up to the 14th area; the 15th →
-  `projects.too_large` (`params.seats`, `params.cost` past 12 000), no seat written. Record the
-  statements and the time of each area (measured on 0.8.0-alpha.3: 7 263 to 9 174 statements,
-  6 to 7 s on a loaded server, for the first seven); `reopenProject` works after the last accepted
+  areas to the archived project one by one: each seats the project's people (66 with the manager)
+  at the new area room and brings an assignment of the block → accepted up to the 6th area; the
+  7th → `projects.too_large` (`params.seats` 66, `params.cost` 10 300, past 10 000), no seat
+  written. Record the statements and the time of each area, on a loaded server and on one with
+  little load (measured in an earlier build with a budget of 12 000: 8 495 to 12 443 statements, 7.3 to
+  10.3 s with little load for the first twelve, the 11th past the limit under load; about 2.5 s of
+  each was the module reading each person by type, which it no longer does): no accepted area
+  should take more than about 6 s with little load. `reopenProject` works after the last accepted
   one. On a project with more than 5000 objects in its rooms and nothing to repair, `repairAccess`
   answers `projects.too_large` (documented: the module cannot tell then that nobody is missing).
 - C163. A party has one role (0.8.0-alpha.3): `outsider` (as in C158) creates a party in the
@@ -1181,7 +1200,11 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `projects.end_set`. A party's `who`, which no `before` guard holds, answers the kernel's
   `cardinality.violated`. With `"replace": true` the ends of policy `replace` take the link and
   each part is checked as an unlink and a link; `partyProject`, `areaProject` and `accessArea`
-  stay refused. No seat changes in any of the refused orders.
+  stay refused. As `owner`: an entry's `accessRole` with `replace` → works (from 0.8.0-alpha.3
+  the profile `manager` holds write on entries; before, the kernel's
+  `rights.denied`, `art: "write"`); a dependency's `successor` with `replace` to another step of
+  P → works (`place` on dependencies, as for folders); a step's `stepProject` with `replace` → the
+  kernel's `rights.denied` (`art: "place"`): steps move with `moveStep`. No seat changes in any of the refused orders.
 - C164. `setStepLead` without reading (0.8.0-alpha.3): a caller who cannot read the project names
   a lead it cannot read → `projects.bad_params` (`param: "lead"`), the same answer before and
   after the project is closed. A caller who cannot read a step calls `setStepLead` with the step
@@ -1206,13 +1229,17 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `projects.end_set`.
 - C167. The project room unlinked to open the check of who may appoint (0.8.0-alpha.3):
   `outsider` (as in C158, writing the project) unlinks `room` of the project →
-  `projects.end_fixed`; the same for `generalRoom`, `attachedRoom`, a step's `room` and
-  `attachedRoom` and an area's `room`, and for linking a second room to each. Then, in one order,
-  `outsider` links `who` of the manager party to itself → `projects.not_permitted`
-  (`params.art: "appoint"`).
+  `projects.end_fixed`; the same for `generalRoom` and a step's `room`, and for linking a second
+  room to each of these and to `attachedRoom` and an area's `room`. Unlinking the project's or a
+  step's `attachedRoom`, or an area's `room`, which `outsider` does not read → the kernel's
+  `unlink.refused` (409; a hook refused over a room the caller cannot read, so the answer does
+  not name it). Then, in one order, `outsider` links `who` of the manager party to itself with
+  `replace` → `projects.not_permitted` (`params.art: "appoint"`; a plain link beside the filled
+  one: the kernel's `cardinality.violated`).
 - C168. An empty seat `manager` (0.8.0-alpha.3): `owner` takes itself off the seat
   `manager` of P (the kernel lets every holder do so). `outsider` (writing the project) links
-  `who` of the manager party to itself → `projects.not_permitted`; `outsider` names a step's lead
+  `who` of the manager party to itself with `replace` → `projects.not_permitted` (a plain link
+  beside the filled one: the kernel's `cardinality.violated`); `outsider` names a step's lead
   with `setStepLead` → `projects.not_permitted`. `owner` still manages through its party, so
   nobody else claims P, but its write on P came from the seat: `owner` names a lead with
   `setStepLead` → `projects.not_permitted` (`params.art: "write@projects:Step"`), and hands over
@@ -1295,8 +1322,9 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   or links it with `replace` → `projects.not_permitted`. Moves into another project: C180.
 - C176. A manager who left the seat, then an outsider (0.8.0-alpha.3): `owner` takes itself off
   the seat `manager` of P (one order). In the next order `outsider` creates a manager party of P
-  naming itself, and in another links `who` of the manager party to itself → both
-  `projects.not_permitted`; `outsider` creates an area of P and links it → `projects.not_permitted`
+  naming itself, and in another links `who` of the manager party to itself with `replace` → both
+  `projects.not_permitted` (a plain link beside the filled one: the kernel's
+  `cardinality.violated`); `outsider` creates an area of P and links it → `projects.not_permitted`
   (`params.end: "areaProject"`). `owner` hands over to `mem` with `handOverProject` →
   `projects.not_permitted` (its write on P came from the seat). `tadmin` runs `repairAccess` for P
   → `owner` sits on the seat `manager` again; now `owner` hands over to `mem` → works.
@@ -1323,25 +1351,34 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   Besides: `outsider` deletes a dependency of P, and a folder of P, by plain order (or
   `removeFolder`) → `projects.not_permitted`; `owner` does → works.
 - C179. Handing over with `replace` (kernels after 0.13.0-beta.4.1): `owner` runs
-  `handOverProject` to `second` → works; the order holds one link of `who` with `"replace": true`
-  (record it in the kernel's log), `owner` leaves the seat `manager`, `second` sits on it, the
-  manager party keeps its ID. `outsider` (holding the profile `manager` at P's project room as in
+  `handOverProject` to `second` → works, `owner` leaves the seat `manager`, `second` sits on it,
+  the manager party keeps its ID and names `second` alone at `who` (the kernel's log names neither
+  hooks nor `replace`: that the link replaced the old one shows in the party, which never named
+  two, and in the manager party's ID kept). `outsider` (holding the profile `manager` at P's project room as in
   C172, no party, no seat) sends the same link with `replace` naming itself → `projects.not_permitted`
   (`params.art: "appoint"`), nothing changed. The plain link of `second` beside `owner` →
   `cardinality.violated`. `owner` relinks
-  `stepProject` of a step without lead to Q (which it manages) with `replace`, after the clerk's
-  placement as `moveStep` makes it → works, as `moveStep`; `moveStep` itself writes that link.
+  `stepProject` of a step without lead to Q (which it manages) directly with `replace`, with or
+  without placing the step in Q's project room first → the kernel's `rights.denied`
+  (`params.art: "place"`, `type: "projects:Step"`): a step follows its project into its rooms,
+  and no profile of people holds `place` on steps. `moveStep` → works; it writes that link.
 - C180. A folder moved into another project (kernels after 0.13.0-beta.4.1): `owner` manages P and
   Q. A folder F7 of P without default area, with two sub-folders, lying only through its parent:
-  `owner` links `parent` of F7 to Q's project folder with `"replace": true` → works; F7 and its
-  sub-folders lie in Q's project room and no longer in P's, their filings stay. The same by
-  `second` (manages Q, only reads P) → `projects.not_permitted` (the unlink of P's parent); by
-  someone who manages P only → `projects.not_permitted` (the link into Q). The plain link of Q's
+  `owner` links `parent` of F7 to Q's project folder with `"replace": true` → works (from
+  0.8.0-alpha.3: the folders follow their new parent into Q's project
+  room, for which the kernel asks `place` on `projects:Folder` there, which the profile `manager`
+  holds now; before, `rights.denied` with `art: "place"`); F7 and its sub-folders lie in Q's
+  project room and no longer in P's, their filings stay. The same into a folder of P with a
+  default area (F7 then lies in the area's room as well) → works. The same by `second` (manages
+  Q, only reads P) → the kernel's `rights.denied` (`params.art: "write"`, `type: "base:Folder"`)
+  before the module's check, since `second` does not write P's folders; by someone who manages P
+  only → `projects.not_permitted` (`params.art: "create"`, the link into Q). The plain link of Q's
   project folder beside the old parent → `projects.folder_moves` (`guardFolder`, before the
-  kernel's `cardinality.violated`). A folder of P with a
-  default area of P, or with a sub-folder that names one → `projects.area_foreign`. A folder of P
-  that lies of its own in P's project room as well → `projects.folder_room`. Nothing written in
-  the refused orders.
+  kernel's `cardinality.violated`). A folder of P with a default area of P, or with a sub-folder
+  that names one → `projects.area_foreign`. Nothing written in the refused orders. (A folder
+  that lies of its own in P's project room as well, for `projects.folder_room`, cannot be made
+  through the kernel: a `projects:Folder` created with `room` and `parent` lies through its whole
+  only. Covered by the unit tests.)
 - C181. Parts deleted with a whole of another module (kernels after 0.13.0-beta.4.1): every path
   the module knows to make one of its objects a part of another module's object is refused
   (C172, C177), so this needs a database fixture that links a manager party of P (naming `owner`)
@@ -1349,9 +1386,10 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `outsider`, who may delete W, deletes W → `projects.party_filled` from `guardDelete` (the hook
   runs with `deletedWith` W), nothing deleted; where `outsider` cannot read the party, the kernel
   answers the generic `delete.part_refused`. The same with a step of P as the subtask →
-  `projects.use_operation`. `owner` deletes a folder of P with sub-folders → works, and the
-  kernel's log shows `guardFolder` once per sub-folder; `outsider` → `projects.not_permitted`
-  (the folder's own hook first). A group made a part of P over a reference of the module: as
+  `projects.use_operation`. `owner` deletes a folder of P with 5 sub-folders → works; the kernel's
+  log names no hooks, so record the statements instead: the sub-folders' `guardFolder` pass after
+  one read each (an earlier build: about 140 statements per sub-folder, 1 019 for 5; expected now well
+  below); `outsider` → `projects.not_permitted` (the folder's own hook first). A group made a part of P over a reference of the module: as
   `tadmin`, attach `projects:Party` to a group → `projects.foreign_type` (`guardTypes`), so the
   link at `partyProject` that the kernel would refuse with `partOf.kernel_object` is not reached;
   record which answer comes.

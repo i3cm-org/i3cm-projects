@@ -250,11 +250,12 @@ detached (`projects.folder_type_fixed`).
 The kernel ends a folder's own placements in the rooms its parent lies in only when the folder is
 created in the same order that links it. Hanging an existing folder below a folder of a project
 whose rooms it does not lie in yet is placing it there: the kernel asks for the right `place` on
-`projects:Folder`, which only the module's account holds (`rights.denied` with `art: "place"`,
-also for the manager and administrators of projects). So a folder comes into a project in the
-order that creates it, as the route `POST /v1/folders/{id}/children` does; a folder made of its
-own in an area's room and never hung in is content of that area, and `removeArea` asks for
-`moveContent` for it.
+`projects:Folder` in those rooms, for the folder and every sub-folder that follows it. The
+profile `manager` holds it at the rooms of its projects, `projects:admin` below `projects`
+(0.8.0-alpha.3; before, only the module's account held it, and such a move or a move into
+another project was refused with `rights.denied`, `art: "place"`). A folder made of its own in an
+area's room and never hung in is content of that area, and `removeArea` asks for `moveContent`
+for it.
 
 ## Areas
 
