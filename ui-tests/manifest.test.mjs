@@ -254,11 +254,21 @@ test("folders: the project folder is the module's folder type, made with the pro
   const rule = placements.find((r) => r.name === "folderInArea");
   assert.equal(rule?.type, "projects:Folder");
   assert.equal(rule?.target, "defaultArea.room");
-  // nobody but the module account creates or deletes a project folder
+  // nobody but the module account deletes a project folder; it is created by the module account
+  // and, for a copy of a project (the kernel's clone creates the parts with the caller's rights),
+  // by exactly the profiles that create projects. Linking it to a project stays with the module
+  // (guardFolder), a clone links it without a hook.
+  const createsProjects = (p) => grants(p).some((r) => r.art.includes("create") && r.types.includes("projects:Project"));
   for (const p of profiles) for (const r of grants(p)) {
-    if (p.name !== "system" && (r.art.includes("create") || r.art.includes("delete") || r.art.includes("*"))) {
-      assert.ok(!r.types.includes("projects:ProjectFolder"), `${p.name} may create or delete project folders`);
+    if (p.name !== "system" && (r.art.includes("delete") || r.art.includes("*"))) {
+      assert.ok(!r.types.includes("projects:ProjectFolder"), `${p.name} may delete project folders`);
     }
+    if (r.art.includes("create") && r.types.includes("projects:ProjectFolder")) {
+      assert.ok(createsProjects(p), `${p.name} creates project folders but no projects`);
+    }
+  }
+  for (const p of profiles.filter(createsProjects)) {
+    assert.ok(grants(p).some((r) => r.art.includes("create") && r.types.includes("projects:ProjectFolder")), `${p.name} creates projects but not their project folders`);
   }
   // the right on the module's folder types covers their base:Folder part: no profile names
   // base:Folder, which would reach the folders of every module in the same rooms
