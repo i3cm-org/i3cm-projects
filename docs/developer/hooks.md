@@ -771,19 +771,26 @@ most the project room's three seats, "General", the read room and two seats per 
 writer holds 4 + 2 seats per area, so past 70 from 34 areas on (a reader, 3 + 1 per area, from 68
 on); `setStepLead` and `removeStep` unseat one lead. Taking someone's access away is not refused
 for its size, by design: where one account's or group's unseats pass the bound, or would run past
-6 s from the start of the hook's call, the unseats at the project's rooms (they come first, and
-always go, a few at most) and as many area unseats as fit go in this order, and the same order
-puts the project into the repair queue (below). The time is measured from the start of the
-hook's call, so the wait for the hold (below, up to 5 s while a run of the queue holds the
-project) and the reads of the project's rooms count; each further unseat is estimated at
-80 ms plus 1 ms per three area rooms of the project (93 ms at 40 areas, 116 ms at 110), each seat
-of the same order at 30 ms. So a person removed from a project of 110 areas loses some 40 area
-seats at once at little load and fewer after a wait; the rest goes with the queue. The kernel
-counts the wait for a lock against the same 10 s of the order as the hooks: without this bound, a
-removal that waited about 3 s for a run of the queue and then unseated 70 people at 110 areas ran
-into `module.timeout` (400) after 10.35 s. Hooks that ran before this one in the same order are
-not seen by its clock, so a large order of several changes can still reach the limit;
-`module.timeout` takes the whole order back, and the caller may repeat it. What fits counts the
+4 s from the start of the hook's call (`ORDER_SEAT_TIME_MS`), the unseats at the project's rooms
+(they come first, and always go, a few at most) and as many area unseats as fit go in this order,
+and the same order puts the project into the repair queue (below). The time is measured from the
+start of the hook's call: the reads of the project's rooms count, and so does a wait for a hold
+the hook takes itself; each further unseat is estimated at 80 ms plus 1 ms per three area rooms of
+the project (93 ms at 40 areas, 116 ms at 110), each seat of the same order at 30 ms. So a person
+removed from a project of 110 areas loses some 20 area seats at once at little load, at 40 areas
+some 35; the rest goes with the queue.
+
+The kernel counts the wait for a lock against the same 10 s of the order as the hooks, and it
+takes the locks of the changed object and its wholes (a party's project) before the hooks run, so
+a hook does not see that wait. The other side bounds it instead: a run of the queue or a call of
+`repairAccess` holds the project about 3 s at most (below). The worst case of a change that meets
+such a hold is then about 3 s of waiting, 4 to 4.5 s of its own seats and the rest of its order
+and the kernel's work, below the 10 s also under moderate load. With the earlier budgets (6 s for
+a change, 6 s for a run's seats from the run's start) a person removed while a run held the
+project waited about 4.5 s, spent its 6 s and ended in `module.timeout` (400) after 10.1 s, in
+three tries of three. Hooks that ran before this one in the same order are not seen by its clock
+either, so a large order of several changes can still reach the limit; `module.timeout` takes the
+whole order back, and the caller may repeat it. What fits counts the
 seats of the same order as well (`area_cost`): a hand-over unseats the earlier manager from the project room's
 `manager` and `participants`, the read room and each area room's `manager`, 3 + 1 per area, and
 the same order seats the next manager on as many; the unseat counts them (an unlink with
@@ -813,10 +820,11 @@ hook sends as an order of its own lasts until the request commits. So a run and 
 never write over each other: the one that comes second waits for the first and reads what it
 committed. No expected version is involved, so this holds inside an explicit transaction as well
 (where the kernel checks expected versions only at its end, against the version before the
-transaction's first write). The hold lasts until the request commits: for a run of the queue the
-whole run (up to the kernel's 10 s limit of an order; its seats take up to some 6 s of that, see
-below, its reads and the writes that end it the rest), for `repairAccess` the whole call. A change
-of the project waits meanwhile; the kernel waits for a lock up to 5 s, then refuses the change
+transaction's first write). The hold lasts until the request commits: for a run of the queue from
+the hold it takes once it found its project, for `repairAccess` from its hold on. Both keep it
+short, about 3 s at most: their seats run until 2.3 s from the hold (`REPAIR_SEAT_TIME`, below),
+further units start only within 1.5 s of it (`HELD_LIMIT`; none at all past 2 s), and the writes
+that end the call and the commit follow. A change of the project waits meanwhile; the kernel waits for a lock up to 5 s, then refuses the change
 with `order.retry` (409), and the caller repeats it. The wait counts against the 10 s of the
 change's own order: a change that has much to do after it (a person removed from many areas)
 bounds its seats by the time left (above). `order.retry` may also come right after the
@@ -839,27 +847,34 @@ person's unseats to the queue.
 The queue takes such a project (filter `repairSeats`) before the rest of the queue, and a project
 of the rest that is in progress gives way after its current section. A project with seats open
 counts its sections in a row in `turns`: after 3 (`SEAT_TURNS`) it gives way after its section
-where the rest of the queue waits, the next run takes the first project of the rest (marking it,
-then working one section, after which it gives way again), and the seats project starts counting
-anew. So the rest of the queue gets about one section in four while seats are open, and is never
-held up for long.
+(`yielded: true`, `yieldedAt` set) where any other project of the queue waits, with seats open or
+not. The queue serves the projects with seats open in rounds: the next run takes the first of them
+(by ID) that has not had its turns yet; once each had them, the round ends: the first project of
+the rest gets one run (marking it, then working one section, after which it gives way again), and
+every project with seats open gets its turns back; where no rest waits, the one that gave way
+first goes next. So no project with seats open waits for more than a round (three sections of each
+other one), and the rest of the queue gets a section in every round.
 
 The repair settles the seats in parts (`settle_project_repair`, bounded by `RepairLimit`): the
 kernel's 10 s hold for the whole run of a schedule, its reads and every order of it included, as
-for an operation (the kernel sets the same deadline for both). The seat changes of a run may take
-it up to 6 s from its start (`REPAIR_SEAT_TIME`), weighed as above: a run that begins its seats at
-once writes up to 12 000, 70 unseats or 132 seats; one whose reads took 3 s half of that; after
-failed attempts a share of `1 / (1 + failures)`; always at least one change. In a project of 110
-areas a run took 57 unseats in 5.6 to 5.8 s (its reads came first). The project's rooms come
-first, then the area rooms. Where seats are left, the run keeps `position` at `core` (`core>.`,
-`core>…`) and
-marks the next attempt (`phase: section`), a partial part being progress, not a failure; the next
-run (the minute after) goes on. So a person removed from A areas loses the last area seat after
-about `ceil(S / 57)` work runs for S seats left in a large project (at most 70 a run in a small,
-quiet one), one a minute after the run that marks the project: 110 areas, 154 seats left, three
-work runs, about four minutes; fewer seats a run where the project is large enough that its reads
-take seconds, or under load. Other projects with seats open in the queue before it,
-by ID, come first. The queue gives a project up only after five failed attempts, each taking a
+for an operation (the kernel sets the same deadline for both), and a change of the project waits
+for the run's hold (above). The seat changes of a run may take it up to 2.3 s from its hold
+(`REPAIR_SEAT_TIME`), its reads after the hold included, weighed as above without the rest of the
+order (whose time the clock counts): about two weights a millisecond, so a run that begins its
+seats at once writes up to 4 600, 28 unseats or 54 seats; one whose reads took 1.15 s half of
+that; after failed attempts a share of `1 / (1 + failures)`; always at least one change. The
+project's rooms come first, then the area rooms, read one by one and only as far as the run's
+seat changes go: an area whose seats are settled adds nothing, the next run reads on past it, and
+the areas after the last one the run read wait for the next run. Where seats are left, the run
+keeps `position` at `core` (`core>.`, `core>…`) and marks the next attempt (`phase: section`), a
+partial part being progress, not a failure; the next run (the minute after) goes on. The earlier
+bound (6 s from the run's start) took 55 to 57 unseats a run at 110 areas in 6.0 to 6.3 s, and a
+change that met such a run timed out (above); now a run takes about 20 to 28 unseats, fewer where
+it reads many settled areas first (late runs in a large project) or under load, and holds the
+project about 2.5 to 3 s. So a person removed from A areas loses the last area seat after about
+`ceil(S / 22)` work runs for S seats left, one a minute after the run that marks the project: 110
+areas, 181 seats left, about nine work runs, about ten minutes; 40 areas, 45 seats left, two work
+runs, about three minutes. Other projects with seats open share the queue in rounds (above). The queue gives a project up only after five failed attempts, each taking a
 smaller share; an attempt that ends well halves the count (so the share grows back step by step,
 not at once); the next change that leaves seats over puts a given-up project back, as does
 `retryRepair` or `repairAccess`. `repairAccess` holds the project as a run does, call by call
@@ -906,10 +921,11 @@ items to move (7 984) or 15 parties named for it (7 834).
 **A larger area is removed in parts.** Where only the seats are too many, `removeArea` does not
 refuse: the call marks the area `removing` (an attribute only the module sets, `guardArea`) and
 unseats as many holders of the room as must go before the rest fits, at most 60 per call (about
-4.7 s at 78 ms each, besides the call's reads: a part stays at about 5.3 s at little load;
-750 + 60 × 160 = 10 350 by the weights of an area change; measured 4.5 to 5.7 s), and only as
-many as end within 6 s of the call's start by the estimate of the time per unseat (above; at
-least one, so that every part gets on), writers before readers, in one order,
+4.7 s at 78 ms each, besides the call's reads; 750 + 60 × 160 = 10 350 by the weights of an area
+change), and only as many as end within 4 s of the call's start by the estimate of the time per
+unseat (above; at least one, so that every part gets on): about 40 at little load, so that a part
+that waited for the hold of a run of the queue still ends in time (parts took 7.0 to 7.2 s at
+moderate load with the earlier 6 s), writers before readers, in one order,
 and answers `done: false` with `unseated` and `seats` (what the room still seats). From the mark on
 the hooks seat nobody new in that room: whoever still sits keeps the seat while the data justifies
 it, whoever loses the justification is unseated as usual, and no settle undoes a part. Nothing
@@ -1213,8 +1229,8 @@ work, one project per run, in one order. It takes, by ID, first a project with a
 (filter `repairInProgress`), so that its mark does not grow old while another project is worked
 on; then a project whose finding is still to be written (`repairFindings`); then a project
 whose seats are open (`repairSeats`: reason "seats left for the queue", `position` empty or
-starting with `core`, fewer than 5 `failures`, no `findingState`; one that had its `turns` gives
-the run to the first project of the rest, if one waits); then the queue (`repairQueue`: `NeedsRepair`
+starting with `core`, fewer than 5 `failures`, no `findingState`; in rounds: the first that has
+not had its `turns`, then one run for the rest, see the seats above); then the queue (`repairQueue`: `NeedsRepair`
 attached, fewer than 5 `failures`). A project past its core that ends a section while a project
 with seats open waits gives way: it keeps its `position` without a mark (`yielded: true`), and the
 queue comes back to it once no seats are open. A refused order takes back
@@ -1260,11 +1276,13 @@ so the failed runs never come three in a row.
    The kernel gives module code 10 s per call, the reads and the hooks of its writes included,
    the same for a schedule run and an operation; past that it ends the call with `module.timeout`,
    which takes the run back and counts toward the generator's rest. So a work run has a budget of
-   its own (`QUEUE_BUDGET`, 200 writes; `repairAccess` keeps `BUDGET`, 50) and, once it wrote,
-   starts no further unit after 3 s (`TIME_LIMIT`, counted from the start of the run), whatever
-   is left of the budget; a call that wrote nothing yet, or one that only counts, starts none
-   after 4 s (`HARD_LIMIT`; counting, after 3 s): units that only read move the position on, so
-   the next call goes on after them. A read is a tenth of a write in the budget but takes the
+   its own (`QUEUE_BUDGET`, 100 writes; `repairAccess` keeps `BUDGET`, 50) and, once it wrote,
+   starts no further unit after 1.5 s from its hold (`HELD_LIMIT`), whatever is left of the
+   budget; one that wrote nothing yet starts none after 2 s (`HELD_HARD_LIMIT`), so that the hold
+   a change of the project waits for stays at about 3 s (the seats above). A call of
+   `repairAccess` that writes counts the same limits from its hold; one that only counts holds
+   nothing and starts no unit after 3 s (`TIME_LIMIT`) or 4 s (`HARD_LIMIT`) from its start. Units
+   that only read move the position on, so the next call goes on after them. A read is a tenth of a write in the budget but takes the
    kernel 12 to 15 ms on a test server, so a call also starts no unit after 250 reads
    (`READ_MAX`, some 3 to 4 s). A call aims at 5 s at most, half the kernel's limit. The limits are asked at
    the start of a unit: a unit that reserved its writes (a room and the placements it relies on)

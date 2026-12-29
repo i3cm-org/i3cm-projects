@@ -355,22 +355,25 @@ to another role in smaller orders), or remove the area as a whole. Taking one pe
 away (a party removed, emptied or given another role, a hand-over) is not refused for its size:
 one person holds up to two seats per area, and where that is more than the server unseats in one
 go (a writer in 34 areas or more, the manager handing over in 43 or more, as the next manager's
-seats count as well), or more than fits into about 6 seconds from the start of the change (in a
-project with many areas, or when the change first waited for a run of the queue), the project's
-rooms and the first area seats go at once and the rest with the repair queue (`handOverProject`
-says `pending: true`). The server counts the time a change waits for a lock against the same 10
-seconds it allows the change; a change that still runs out of time (`module.timeout`, 400; several
-large changes in one order, or a heavily loaded server) wrote nothing: make it again. The queue takes such a project before any
-other work and takes the rest off in parts, one a minute, each up to 70 seats (fewer in a large
-project, whose reads take part of the run's time: 57 in a project of 110 areas): a writer in 110
-areas loses the last of 154 remaining seats after about four minutes, and where the project was
-in the queue for these seats alone, it leaves the queue with the run that takes the last seat off; where several projects wait with seats, one after
-another. This also holds where the project was in the queue already (after an update of the
-module) or the queue had given up on it: the project's seats go first, and its other repair
-work goes on where it stood afterwards; about one run in four goes to other projects waiting in
-the queue. While the queue (or `repairAccess`) works on a project, changes to that project wait
-until the run (or the `repairAccess` call) is through: a run of the queue takes up to 10 seconds,
-of which its seats take up to about 6. A change that waits longer than 5 s is refused with
+seats count as well), or more than fits into about 4 seconds from the start of the change (in a
+project with many areas: some 20 area seats go at once at 110 areas, some 35 at 40), the
+project's rooms and the first area seats go at once and the rest with the repair queue
+(`handOverProject` says `pending: true`). The server counts the time a change waits for a lock
+against the same 10 seconds it allows the change; as a run of the queue holds a project about 3
+seconds at most, a change that waits for one still ends in time. A change that runs out of time
+all the same (`module.timeout`, 400; several large changes in one order, or a heavily loaded
+server) wrote nothing: make it again. The queue takes such a project before any other work and
+takes the rest off in parts, one a minute, each about 20 to 28 seats (fewer late in a large
+project, whose reads take part of the run's time): a writer in 110 areas loses the last of about
+180 remaining seats after about ten minutes, in 40 areas the last of 45 after about three, and
+where the project was in the queue for these seats alone, it leaves the queue with the run that
+takes the last seat off. Where several projects wait with seats, they take turns: three runs
+each, and one run for other work waiting in the queue after each round. This also holds where
+the project was in the queue already (after an update of the module) or the queue had given up on
+it: the project's seats go first, and its other repair work goes on where it stood afterwards.
+While the queue (or `repairAccess`) works on a project, changes to that project wait until the
+run (or the `repairAccess` call) is through: the queue and `repairAccess` hold a project about 3
+seconds at most. A change that waits longer than 5 s is refused with
 `order.retry` (409); so is, now and then, a change right after such a wait, or one the database
 ends in a deadlock with another; make it again. Projects whose room hangs outside `projects` are
 not held this way. While someone holds a lock on the project (an explicit transaction's lock, or a
