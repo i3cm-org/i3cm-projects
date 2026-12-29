@@ -771,21 +771,49 @@ most the project room's three seats, "General", the read room and two seats per 
 writer holds 4 + 2 seats per area, so past 70 from 34 areas on (a reader, 3 + 1 per area, from 68
 on); `setStepLead` and `removeStep` unseat one lead. Taking someone's access away is not refused
 for its size, by design: where one account's or group's unseats pass the bound, or would run past
-4 s from the start of the hook's call (`ORDER_SEAT_TIME_MS`), the unseats at the project's rooms
+3.5 s from the start of the hook's call (`ORDER_SEAT_TIME_MS`), the unseats at the project's rooms
 (they come first, and always go, a few at most) and as many area unseats as fit go in this order,
 and the same order puts the project into the repair queue (below). The time is measured from the
 start of the hook's call: the reads of the project's rooms count, and so does a wait for a hold
 the hook takes itself; each further unseat is estimated at 80 ms plus 1 ms per three area rooms of
 the project (93 ms at 40 areas, 116 ms at 110), each seat of the same order at 30 ms. So a person
-removed from a project of 110 areas loses some 20 area seats at once at little load, at 40 areas
-some 35; the rest goes with the queue.
+removed from a project of 110 areas loses some 15 to 20 area seats at once at little load, at 40
+areas some 30; the rest goes with the queue. The writes themselves follow the clock: they go in
+orders of ten, and before each further one the hook reads the clock and writes it only where it
+still ends within the 3.5 s by the time the orders before it took per change (at least the
+estimate); the rest goes to the queue. So the bound holds where the kernel takes longer than the
+estimate, under load or in an explicit transaction, whose pending state makes each write dearer.
+
+**Adding people is bounded the same way, after the unseats.** Seating someone at the project's
+rooms goes at once (a few seats), but a role with access read or write gives its people a seat in
+every area room without an entry of its own (areas lie beside the project room and inherit
+nothing, so each area room seats them: a reader 3 + 1 seats per area, a writer 4 + 2): one member
+added to a project of 111 areas meant 114 seats and took 5.23 s (14 953 statements) on a host of
+two cores, three members in one order ran into `module.timeout`. Every settle but the repair's
+(a party linked or relinked, its role changed, an area or an entry changed, a hand-over) now
+seats in the area rooms only as many as end within the 3.5 s beside the unseats it keeps,
+at 30 ms each: taking access away goes first, seating gets the time that is left. The rest goes
+to the repair queue (the same order attaches `NeedsRepair`, `core>.`), whose next runs seat them
+as they take seats off (about 20 to 28 changes a run, one a minute): the person reads the
+project at once and reaches the remaining area rooms within a few minutes (114 seats: some 60 to 70 at
+once on a host of two cores, the rest in one or two runs). Where the queue still has seats of the project to settle
+when a person is linked to a party (`who`) or a filled party to the project, which only adds to
+that person's access, the settle does not even read the area rooms and leaves all of that
+person's area seats to the queue: so in an order that adds several people to a project of many
+areas, the first spends the time on area seats and the others seat the project's rooms only
+(some 0.3 s each). A new project seats all its people at its own rooms at once; it has no areas
+yet.
 
 The kernel counts the wait for a lock against the same 10 s of the order as the hooks, and it
 takes the locks of the changed object and its wholes (a party's project) before the hooks run, so
 a hook does not see that wait. The other side bounds it instead: a run of the queue or a call of
 `repairAccess` holds the project about 3 s at most (below). The worst case of a change that meets
-such a hold is then about 3 s of waiting, 4 to 4.5 s of its own seats and the rest of its order
-and the kernel's work, below the 10 s also under moderate load. With the earlier budgets (6 s for
+such a hold is then about 3 s of waiting, 3.5 s of its own seats and the rest of its order
+and the kernel's work, below the 10 s also under moderate load. Measured on a host of two cores
+with the earlier 4 s (kernel 0.13.0-beta.5, little load, 111 areas): a person removed 0.3 s after
+a run began waited 2.2 to 2.5 s for the run's hold and took 4.5 to 6.0 s for the rest, 6.7 to
+8.5 s in all, four times of four accepted, only 1.5 to 3.3 s below the limit (a faster host: 2.10 to
+2.14 s in all). 3.5 s and the writes that follow the clock keep about 1 to 2 s more there. With the earlier budgets (6 s for
 a change, 6 s for a run's seats from the run's start) a person removed while a run held the
 project waited about 4.5 s, spent its 6 s and ended in `module.timeout` (400) after 10.1 s, in
 three tries of three. Hooks that ran before this one in the same order are not seen by its clock
@@ -871,10 +899,13 @@ partial part being progress, not a failure; the next run (the minute after) goes
 bound (6 s from the run's start) took 55 to 57 unseats a run at 110 areas in 6.0 to 6.3 s, and a
 change that met such a run timed out (above); now a run takes about 20 to 28 unseats, fewer where
 it reads many settled areas first (late runs in a large project) or under load, and holds the
-project about 2.5 to 3 s. So a person removed from A areas loses the last area seat after about
-`ceil(S / 22)` work runs for S seats left, one a minute after the run that marks the project: 110
-areas, 181 seats left, about nine work runs, about ten minutes; 40 areas, 45 seats left, two work
-runs, about three minutes. Other projects with seats open share the queue in rounds (above). The queue gives a project up only after five failed attempts, each taking a
+project about 2.5 to 3 s. How many depends on the host: on kernel 0.13.0-beta.5 a host of two
+cores took 20 to 22 a run and held 2.5 to 2.8 s, a faster host 25 to 26 and held 0.9 to 1.0 s. So
+a person removed from A areas loses the last area seat after about `ceil(S / 22)` work runs on the
+slower host (`ceil(S / 25)` on the faster) for S seats left, one a minute after the run that marks
+the project: 110 areas, 181 seats left, about nine work runs, about ten minutes; 40 areas, 45
+seats left, two work runs, about three minutes. Seats left by a person added go the same way
+(a run takes up to about 54 of them). Other projects with seats open share the queue in rounds (above). The queue gives a project up only after five failed attempts, each taking a
 smaller share; an attempt that ends well halves the count (so the share grows back step by step,
 not at once); the next change that leaves seats over puts a given-up project back, as does
 `retryRepair` or `repairAccess`. `repairAccess` holds the project as a run does, call by call
@@ -912,24 +943,26 @@ each seat), 90 per item that moves to "General" or leaves the area and per folde
 its default (measured 86 per document moved), and 400 per party named for the area (measured
 about 380 besides its party and its seat). The estimate lies 6 to 12 % above every removal
 measured (10 to 131 parties, with and without a write entry, 50 documents, 10 named parties).
-The budget is 6 000; the removals took 0.46 to 0.87 ms per statement at little load (the most where
-seats end); the delete of 131 parties with a write entry in one call (9 698 statements) took
-7.24 s, about 0.75 ms each, and the last call of a removal in parts 7.2 s at moderate load. At
-0.75 ms an accepted removal (about 5 500 statements
-measured at the budget) runs about 4.1 s, at most about 4.5 s, near the 4 s every other seat
-change of a caller keeps to, so that a wait of up to about 3 s for a run of the repair queue before
-the hooks still leaves it within the kernel's 10 s. In one order that removes an area without
-entries for up to 148 parties (the manager's included; 5 982), an area whose entry gives all of
-them write for up to 77 (6 000; 78: 6 066), and in a project of 11 parties an area with up to 51
-items to move (5 914) or 10 parties named for it (5 664).
+The budget is 4 800; the removals took 0.46 to 0.87 ms per statement at little load on a host of
+several cores (the most where seats end), and on a host of two cores the last call of a removal in
+parts took 5.64 s for 5 465 statements (about 1.03 ms each; 1.24 s for about as many on a faster
+host). At about 0.95 ms an accepted removal (at most about 4 700 statements measured at the
+budget) runs at most about 4.5 s, near the 3.5 s every other seat change of a caller keeps to, so
+that a wait of up to about 3 s for a run of the repair queue before the hooks still leaves it
+within the kernel's 10 s. In one order that removes an area without entries for up to 113
+parties (the manager's included; 4 792), an area whose entry gives all of them write for up to 58
+(4 746; 59: 4 812), and in a project of 11 parties an area with up to 38 items to move (4 744) or
+8 parties named for it (4 796).
 
 **A larger area is removed in parts.** Where only the seats are too many, `removeArea` does not
 refuse: the call marks the area `removing` (an attribute only the module sets, `guardArea`) and
 unseats as many holders of the room as must go before the rest fits (against the same budget of
-6 000), at most 60 per call (about
+4 800), at most 60 per call (about
 4.7 s at 78 ms each, besides the call's reads; 750 + 60 × 160 = 10 350 by the weights of an area
-change), and only as many as end within 4 s of the call's start by the estimate of the time per
-unseat (above; at least one, so that every part gets on): about 40 at little load, so that a part
+change), and only as many as end within 3.5 s of the call's start by the estimate of the time per
+unseat (above; at least one, so that every part gets on): the number depends on the host and its
+load, about 36 to 40 on a host of two cores and 46 to 47 on a faster one with the earlier 4 s, so
+some 30 to 40 now, so that a part
 that waited for the hold of a run of the queue still ends in time (parts took 7.0 to 7.2 s at
 moderate load with the earlier 6 s), writers before readers, in one order,
 and answers `done: false` with `unseated` and `seats` (what the room still seats). From the mark on
@@ -970,13 +1003,13 @@ attaches `NeedsRepair` to the project, and the repair queue's next run gives bac
 further call with `cancel: true` gives back the next 132 at once). Until they are back, a change of
 the area's entries settles them all and may meet `projects.too_large`. It answers `{area, project,
 cancelled, seated, pending}`; on an area without the mark it only gives back missing seats. An area whose write entry covers 131 people (263 seats, 9 630)
-loses 114 seats in parts first: 60 and 54 where no clock bounds the part, then the area with its
-149 seats (5 982), three calls; with about 40 a part at little load, four. Every state
+loses 151 seats in parts first: 60, 60 and 31 where no clock bounds the part, then the area with
+its 112 seats (4 798), four calls; with some 30 to 40 a part, five or six. Every state
 between two calls is a valid one: the area exists, marked, with fewer seats; its content stays in
 its room until the last call moves it. What a part does not take away is refused at once with
 `projects.too_large`, before anything is written: content to move and parties named for the area
 that are too many even with the room's seats gone but the manager's (in a project of 11 parties:
-56 items, 6 044 that way, or 13 parties named for the area; up to 55 items or 12 named parties go
+43 items, 4 874 that way, or 10 parties named for the area; up to 42 items or 9 named parties go
 once the parts have taken readers off). Move the content out and unname those parties first, a few
 at a time, then call `removeArea` again.
 

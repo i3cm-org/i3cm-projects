@@ -1437,41 +1437,47 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   link at `partyProject` that the kernel would refuse with `partOf.kernel_object` is not reached;
   record which answer comes.
 - C182. `removeArea` at size (0.8.0-alpha.3): estimate and parts. Weights (refitted to
-  the removals measured on the kernel image of 0.13.0-beta.5): 950, 2 per party, 32 per seat, 90 per item, 400 per named party, budget 6 000 (the final delete at most about 4.5 s at 0.75 ms a statement).
-  1. A project with 77 member parties, an area for all of them and an entry giving the member role
-     write (in an order of its own; with the manager 78 parties and 155 seats: 6 066) → `removeArea` answers `done: false` (`unseated` 3); with 76 members (77
-     parties, 153 seats: 6 000) → `done: true` at once. Time the removal at 76: expected about 3 to
-     4.5 s at little load. Without entries: 147 members (148 parties and seats: 5 982) → `done: true`
-     at once; 148 members (6 016) → `done: false` (`unseated` 1), then `done: true`. Each part and each refusal: nothing deleted that the answer does not name.
+  the removals measured on the kernel image of 0.13.0-beta.5): 950, 2 per party, 32 per seat, 90 per item, 400 per named party, budget 4 800 (the final delete at most about 4.5 s at about 0.95 ms a
+  statement, as on a host of two cores; 6 000 before, whose last delete took 5.64 s for 5 465
+  statements there).
+  1. A project with 58 member parties, an area for all of them and an entry giving the member role
+     write (in an order of its own; with the manager 59 parties and 117 seats: 4 812) → `removeArea` answers `done: false` (`unseated` 1); with 57 members (58
+     parties, 115 seats: 4 746) → `done: true` at once. Time the removal at 57: expected at most
+     about 4.5 s at little load, also on a host of two cores. Without entries: 112 members (113
+     parties and seats: 4 792) → `done: true` at once; 113 members (4 826) → `done: false`
+     (`unseated` 1), then `done: true`. Each part and each refusal: nothing deleted that the answer does not name.
   2. Without entries, 131 members (132 seats, estimate 5 438; measured 4 889 and 4 936 statements
-     in 3.8 to 4.2 s) → `done: true` at once.
-  3. Weights: in a project of 10 members, an area with 50 documents and `moveContent` (estimate
-     5 824, measured before 5 495) and one with 10 parties named for it (estimate 5 664, measured
-     before 5 323): record the statements; expected 5 to 15 % below the estimate. 51 documents →
-     `done: true` at once (5 914); 55 → `done: false` first (9 readers unseated), then `done: true`;
-     56 → `projects.too_large` (`params.items` 56, `params.cost` 6 364, `params.max` 6 000),
-     nothing moved or unseated; 10 parties named for the area → `done: true` at once (5 664); 12
-     → `done: false` first, then `done: true`; 13 → `projects.too_large` (`params.cost` 6 966).
-  Expected: no accepted call takes more than about 4.5 s at little load; record the time and the
-  statements of each call.
+     in 3.8 to 4.2 s) → `done: false` (`unseated` 20), then `done: true` (112 seats, 4 798).
+  3. Weights: in a project of 10 members, an area with 38 documents and `moveContent` (estimate
+     4 744; with 50 measured before 5 495 against 5 824) and one with 8 parties named for it
+     (estimate 4 796; with 10 measured before 5 323 against 5 664): record the statements;
+     expected 5 to 15 % below the estimate. 38 documents → `done: true` at once; 42 →
+     `done: false` first (10 readers unseated), then `done: true`; 43 → `projects.too_large`
+     (`params.items` 43, `params.cost` 5 194, `params.max` 4 800), nothing moved or unseated; 8
+     parties named for the area → `done: true` at once; 9 → `done: false` first, then `done:
+     true`; 10 → `projects.too_large` (`params.cost` 5 664).
+  Expected: no accepted call takes more than about 4.5 s at little load, also on a host of two
+  cores; record the time and the statements of each call.
 - C183. `removeArea` in parts (0.8.0-alpha.3): a project with 131 member parties, an
   area for all of them and an entry giving the member role write (263 seats: estimate 9 630) →
-  114 seats must end before the delete fits (to 149 seats: 5 982). First `removeArea` by `owner`
-  → `done: false`, `unseated` as many as end within 4 s of the call (about 40, at most 60),
+  151 seats must end before the delete fits (to 112 seats: 4 798). First `removeArea` by `owner`
+  → `done: false`, `unseated` as many as end within 3.5 s of the call (at most 60; the number
+  depends on the host and its load: with the earlier 4 s a host of two cores took 40, 38 and 36,
+  a faster one 47 and 47, so some 30 to 40 now; record it),
   `seats` 263 less that; the area carries `removing: true`, the unseated taken off `writers`, 131
   on `readers`, nothing deleted; record its time (expected at most about 4 s). Between the calls:
   `owner` creates a second area in the project (132 seats) → accepted, and the first area's room
   seats nobody new (`writers` unchanged); `tadmin` updates the first area with `removing: false`
-  → `projects.use_operation`. Further calls → `done: false` until 114 are off (`seats` 149), so
-  two or three parts; the next → `done: true`, the area, its entry and its room gone (5 982
-  estimated, expected about 4 to 4.5 s, where all 263 seats in one call took 7.24 s
-  before the parts). Then a project with 200 members whose area seats
+  → `projects.use_operation`. Further calls → `done: false` until 151 are off (`seats` 112), so
+  four or five parts; the next → `done: true`, the area, its entry and its room gone (4 798
+  estimated, expected at most about 4.5 s also on a host of two cores, where the delete at 5 982
+  estimated took 5.64 s there and all 263 seats in one call 7.24 s before the parts). Then a project with 200 members whose area seats
   them all on `readers` and `writers` (the last 69 members added after the entry, as parties one
   order of ten at a time): `removeArea` until `done: true` → a part takes as many as end within
-  4 s of its start (about 40; measured with the earlier 6 s: 57 to 60, 7.0 to 7.2 s at moderate
-  load); 256 seats must end (401 seats: 14 184, to 145: 5 992), so seven or eight parts, each at
-  most about 4.5 s at little load, then the delete (at most about 4.5 s; measured 7.2 s at moderate
-  load with the earlier budget of 8 000), no seat left (`GET /v1/rooms/{id}/seats` of the room
+  3.5 s of its start (some 30 to 40, depending on the host; measured with the earlier 6 s: 57 to
+  60, 7.0 to 7.2 s at moderate load); 294 seats must end (401 seats: 14 184, to 107: 4 776), so
+  eight to ten parts, each at most about 4.5 s at little load, then the delete (at most about
+  4.5 s; measured 7.2 s at moderate load with the earlier budget of 8 000), no seat left (`GET /v1/rooms/{id}/seats` of the room
   answers `object.not_found`). Record each call's time and statements.
   Obstacles first and the way back (same build): in a fresh project of 131 members with the
   write entry, the area made the template of a series: `owner` attaches `tasks:Task` to the area
@@ -1499,30 +1505,38 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   about 3.6 s).
 - C185. One person out of many areas (0.8.0-alpha.3): a project with a contributor and 40 areas
   (84 seats of that person) → unlink `who` of the contributor's party → accepted in about 4 to
-  4.5 s at little load, under 5 s (measured with the earlier 6 s bound: 6.03 s, 24 seats left);
-  the project room, "General" and the read room no longer seat that person at once, about 40 to
-  48 area seats remain (the time bound takes those that end within 4 s of the hook's start at
-  93 ms each, the reads included; record the number) and the project carries `NeedsRepair`
+  4.5 s at little load, under 5 s (measured with the 4 s bound: 1.39 s on a fast host, 4.89 s on a
+  host of two cores; with the earlier 6 s: 6.03 s, 24 seats left);
+  the project room, "General" and the read room no longer seat that person at once, about 45 to
+  55 area seats remain (the time bound takes those that end within 3.5 s of the hook's start at
+  93 ms each, the reads included, and the writes stop where they take longer; record the number;
+  with 4 s: 43 on a fast host, 46 on a host of two cores) and the project carries `NeedsRepair`
   (`position` `core>.`); the repair queue takes them off in two work runs of about 20 to 28 seats
   (about three minutes after the unlink), and the run that takes the last one off takes
   `NeedsRepair` off as well. The same at 50 areas inside an explicit transaction (an update of
-  the project, then the unlink, then the end) → accepted, the unlink under 5.5 s (measured with
-  the earlier bound: 7.22 s, 46 seats left). A project of 50 areas → `handOverProject` → `pending:
+  the project, then the unlink, then the end) → accepted, the unlink under 5.5 s also on a host
+  of two cores (measured with the 4 s bound: 1.65 s on a fast host, 6.65 s on a host of two cores
+  at avg60 3.2, 70 seats left; with the earlier 6 s: 7.22 s, 46 seats left). Record the seats left
+  and the load. A project of 50 areas → `handOverProject` → `pending:
   true` (the next manager's 53 seats count toward the order: from 43 areas on), the earlier
   manager's last area `manager` seat goes with the queue's next run; one of 10 areas → no
   `pending`. Record each time.
 - C186. Seats left over always finish (0.8.0-alpha.3): a contributor in 110 areas (224 seats) →
   unlink `who` → accepted at once (record the time; expected about 4 to 4.5 s, under 5 s;
-  measured with the earlier 6 s bound: 6.0 to 6.2 s, 181 seats left), about 200 area seats remain
-  (the time bound takes some 20 at 116 ms each; record the number), `NeedsRepair`
+  measured with the 4 s bound: 1.58 s on a fast host, 4.56 s on a host of two cores; with the
+  earlier 6 s: 6.0 to 6.2 s, 181 seats left), about 200 area seats remain
+  (the time bound takes some 15 to 20 at 116 ms each; record the number), `NeedsRepair`
   reason "seats left for the queue", `position` `core>.`. Watch the queue's runs (`GET
   /v1/generators`, the project's `NeedsRepair`): one run marks, then one work run a minute, each
   with `phase: section` and `position: core>.` while seats remain, each taking the seats that end
   within 2.3 s of its hold (about 20 to 28 a run, fewer in the late runs, which read the settled
-  areas again; measured with the earlier 6 s from the run's start: 55 to 57 a run in 6.0 to
-  6.3 s); record each run's seats taken and its time (expected about 2.5 to 3.5 s; under load up
-  to about 4 s), until `phase: done` and no seat of that person left (expected about `ceil(S /
-  22)` work runs for S seats left, about nine to ten for 200, about ten minutes); `phase: done`
+  areas again; the number depends on the host: measured 20 to 22 a run on a host of two cores
+  with holds of 2.5 to 2.8 s, 25 to 26 on a faster one with holds of 0.9 to 1.0 s; with the
+  earlier 6 s from the run's start: 55 to 57 a run in 6.0 to 6.3 s); record each run's seats
+  taken and its time (expected about 2.5 to 3.5 s on a host of two cores, less on a faster one;
+  under load up to about 4 s), until `phase: done` and no seat of that person left (expected
+  about `ceil(S / 22)` work runs for S seats left on a host of two cores, `ceil(S / 25)` on a
+  faster one, about nine to ten for 200, about ten minutes); `phase: done`
   comes with the run that takes the last seat off, not later. While seats
   remain, `owner` creates an area in the project → accepted (the person's leftovers are the
   queue's). Then the same with the project carrying `NeedsRepair` from before: (a) `position`
@@ -1543,10 +1557,13 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   the rest of the queue after each round. A race: while a work run of the seats project is under way (watch for the
   minute's run), a second client unlinks another person of the project who holds seats in many
   areas → the unlink waits for the run's hold (at most about 3 s, record its time), then unseats
-  only what ends within 4 s of its hook's start and leaves the rest to the queue (expected
-  accepted in about 6 to 8 s, below 10 s, never `module.timeout`; measured with the earlier
-  budgets (6 s for both sides): `module.timeout` after 10.1 s in three tries of three, as the wait
-  of about 4.5 s for the run came on top of the hook's 6 s), or after 5 s of waiting is refused
+  only what ends within 3.5 s of its hook's start and leaves the rest to the queue (expected
+  accepted in about 6 to 7.5 s on a host of two cores, below 10 s, never `module.timeout`;
+  measured with the 4 s bound: 2.10 to 2.14 s on a fast host, 6.73 to 8.51 s on a host of two
+  cores at avg60 below 2 (waiting 2.2 to 2.5 s, its own work 4.5 to 6.0 s), only 1.5 to 3.3 s
+  below the limit; with the earlier budgets (6 s for both sides): `module.timeout` after 10.1 s
+  in three tries of three, as the wait of about 4.5 s for the run came on top of the hook's 6 s;
+  record the margin to 10 s and the load, also at avg60 3 to 5), or after 5 s of waiting is refused
   with `order.retry` (409); no `version.changed`; repeat a refused unlink until accepted (record how
   often); the run is not refused and counts no failure (`failures` stays empty); the run after
   takes both people's seats off, none is left behind. Record the share of refused unlinks. While
@@ -1569,6 +1586,32 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   4.92 s for the removal). Replacing the entry's role in one order (unlink `accessRole`, link another role) at 40
   members → works, settled once.
   Record each time with the server's load.
+- C187. Adding people to a large project (0.8.0-alpha.3): a project with 110 areas (no entries)
+  and a few members. A member or contributor sits in every area room (a member: `members`,
+  `participants`, the read room's `readers` and `readers` in each area room, 3 + 110 seats; a
+  contributor 4 + 220). Before, one member took 5.23 s (14 953 statements) on a host of two cores
+  and three members in one order ran into `module.timeout` after 10.08 s (`projects:checkParties`).
+  1. One member added (a party with role, project and `who` in one order) → accepted, under
+     about 4.5 s also on a host of two cores; the project room, "General" (for a contributor) and
+     the read room seat the person at once, the area rooms only as many as end within 3.5 s of the
+     hook's start at 30 ms each (record the number: some 60 to 70 on a host of two cores, more on
+     a faster one); where seats are left, the project carries `NeedsRepair` (reason "seats left
+     for the queue", `position` `core>.`), and the queue seats the rest within the next one or two
+     work runs (up to about 54 seats a run), then takes `NeedsRepair` off. Record the statements.
+  2. Three members in one order (three parties) → accepted, well below 10 s (expected about 4 to
+     5 s on a host of two cores); the first seated in as many area rooms as fit, the other two at
+     the project's rooms only, no area seat of theirs in that order; the queue seats all three in
+     the area rooms within a few minutes (about 113 + 2 × 110 seats left, some six to eight work
+     runs). Ten members in one order → the same, accepted.
+  3. While the project's seats are still open in the queue (after 2.), one more member → accepted
+     in about 1 s, project rooms only, the queue seats the areas.
+  4. A contributor's role changed to member (unlink the role, link the other one, one order) in
+     the same project → accepted below 10 s; what does not fit goes with the queue, and once the
+     queue is through the person holds exactly a member's seats (no `writers` seat left).
+  5. The race of C186 with an addition: while a work run of the project is under way, a second
+     client adds a member → waits for the run's hold, then accepted below 10 s, never
+     `module.timeout`.
+  Record each time with the server's load (avg60), on a host of two cores as well.
 
 ### Package and user interface
 

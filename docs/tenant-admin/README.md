@@ -355,16 +355,24 @@ to another role in smaller orders), or remove the area as a whole. Taking one pe
 away (a party removed, emptied or given another role, a hand-over) is not refused for its size:
 one person holds up to two seats per area, and where that is more than the server unseats in one
 go (a writer in 34 areas or more, the manager handing over in 43 or more, as the next manager's
-seats count as well), or more than fits into about 4 seconds from the start of the change (in a
-project with many areas: some 20 area seats go at once at 110 areas, some 35 at 40), the
+seats count as well), or more than fits into about 3.5 seconds from the start of the change (in
+a project with many areas: some 15 to 20 area seats go at once at 110 areas, some 30 at 40), the
 project's rooms and the first area seats go at once and the rest with the repair queue
-(`handOverProject` says `pending: true`). The server counts the time a change waits for a lock
+(`handOverProject` says `pending: true`). Adding people works the same way, after any seats taken
+away: a member or contributor gets a seat in every area room their role reaches (areas inherit
+nothing from the project), so adding one to a project of 110 areas means some 110 to 220 seats.
+The project's own rooms are seated at once, the area rooms as far as the same 3.5 seconds go, and
+the queue seats the rest within the next few minutes; where the queue already has seats of the
+project to settle, a newly added person's area seats are all left to it. So adding several
+people in one order to a large project no longer runs out of time (three members at 111 areas
+did before). The server counts the time a change waits for a lock
 against the same 10 seconds it allows the change; as a run of the queue holds a project about 3
 seconds at most, a change that waits for one still ends in time. A change that runs out of time
 all the same (`module.timeout`, 400; several large changes in one order, or a heavily loaded
 server) wrote nothing: make it again. The queue takes such a project before any other work and
-takes the rest off in parts, one a minute, each about 20 to 28 seats (fewer late in a large
-project, whose reads take part of the run's time): a writer in 110 areas loses the last of about
+takes the rest off in parts, one a minute, each about 20 to 28 seats (it depends on the
+server: some 20 to 22 on a server of two cores, 25 to 26 on a faster one, and fewer late in a
+large project, whose reads take part of the run's time): a writer in 110 areas loses the last of about
 180 remaining seats after about ten minutes, in 40 areas the last of 45 after about three, and
 where the project was in the queue for these seats alone, it leaves the queue with the run that
 takes the last seat off. Where several projects wait with seats, they take turns: three runs
@@ -388,14 +396,15 @@ seconds for 100 people and 6.7 seconds for 131 people on a server with little lo
 busier server could push past the limit. Do not create an area and its entries for more than
 about 60 people in one order; add the entries in an order of their own. Removing an area ends its
 seats with its room, which is the cheap way (about a third of unseating). In one order it removes
-an area without entries for up to 148 people, an area whose entry lets all of them write for up
-to 77 (at most about 4.5 seconds). A larger area is removed in parts: call `removeArea`
+an area without entries for up to 113 people, an area whose entry lets all of them write for up
+to 58 (at most about 4.5 seconds, also on a server of two cores). A larger area is removed in parts: call `removeArea`
 again while it answers `done: false`. Each such call marks the area for removal and takes up to 60
-seats of its room off (about 5 seconds, fewer seats where the call is slow; whoever writes there loses that first), and from then on
+seats of its room off (as many as fit into about 3.5 seconds: some 30 to 40, depending on the
+server and its load; whoever writes there loses that first), and from then on
 nobody new is seated there and nothing new is linked into it (`projects.area_removing`: no new
 entry, party, default folder or filed item); the call that fits deletes the area. Each call needs
 the right to name people (the project's manager or an administrator of projects). An area with a
-write entry for 131 people goes in three or four calls. What would stop the removal at its end (a protecting
+write entry for 131 people goes in four to six calls. What would stop the removal at its end (a protecting
 link of another module to the area, a task on it with subtasks) is refused before anything is
 taken apart; a link to the area's room or groups only shows at the last call. To stop a removal
 begun, call `removeArea` with `cancel: true`: the mark goes and the seats come back, up to 132 at
