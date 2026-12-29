@@ -16204,7 +16204,7 @@ fn remove_area_takes_a_large_area_apart_in_parts() {
     assert_eq!(out["done"], json!(false), "{out}");
     assert_eq!(out["unseated"], json!(51));
     assert_eq!(out["seats"], json!(212));
-    assert!(51 <= REMOVE_AREA_PART);
+    assert!(out["unseated"].as_u64().unwrap() as usize <= REMOVE_AREA_PART);
     // one order of the module: the mark and the unseats, nothing deleted
     let written: Vec<Value> = f.orders()[n..].iter().map(|(_, o)| o.clone()).collect();
     assert_eq!(written.len(), 1, "{written:?}");
