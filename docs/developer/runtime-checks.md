@@ -1483,8 +1483,27 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   (84 seats of that person) → unlink `who` of the contributor's party → accepted; the project
   room, "General" and the read room no longer seat that person at once, 14 area seats remain and
   the project carries `NeedsRepair`; within two minutes the repair queue takes them off. A
-  project of 68 areas → `handOverProject` → `pending: true`, the earlier manager's last area
-  `manager` seat goes with the queue's next run. Record each time.
+  project of 50 areas → `handOverProject` → `pending: true` (the next manager's 53 seats count
+  toward the order: from 43 areas on), the earlier manager's last area `manager` seat goes with
+  the queue's next run; one of 10 areas → no `pending`. Record each time.
+- C186. Seats left over always finish (0.8.0-alpha.3): a contributor in 110 areas (224 seats) →
+  unlink `who` → accepted at once (record the time; expected about 6 s), 154 area seats remain,
+  `NeedsRepair` reason "seats left for the queue". Watch the queue's runs (`GET /v1/generators`,
+  the project's `NeedsRepair`): one run marks, then one work run a minute, each with `phase:
+  section` and `position: core` while seats remain, each taking up to 70 seats off; record each
+  run's seats taken and its time (expected under 8 s; the kernel's 10 s hold for the whole run),
+  until `phase: done` and no seat of that person left (expected three work runs). While seats
+  remain, `owner` creates an area in the project → accepted (the person's leftovers are the
+  queue's). Then the same with the project carrying `NeedsRepair` from before: (a) `position`
+  set past the core (`s:`) by `tadmin`; (b) `failures` 5 and `findingState` `raised` (given up) →
+  after the unlink, reason "seats left for the queue", `position`, `failures`, `lastError`,
+  `attemptAt` and `findingState` empty, and the queue finishes as above. Priority: five projects
+  with `NeedsRepair` (reason `upgrade`, lower IDs), one of them in progress (a section written),
+  then the unlink in the 110-area project → at most one more run of the project in progress
+  (`yielded: true`), then only the seats project until its seats are off; the `@projects:
+  repairSeats` filter lists it alone. A `removeArea` part while the area's version changed
+  (`cancel` between the read and the part, by a second client) → `projects.seats_changed`, no
+  seat taken. Record each time with the server's load.
 - C184. Taking access away at size (0.8.0-alpha.3): a project with 131 member parties,
   an area for all of them and an entry giving the member role write (in an order of its own) →
   `owner` updates the entry's access from write to read → `projects.too_large` (`params.unseats`

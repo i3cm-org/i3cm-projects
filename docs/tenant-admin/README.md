@@ -353,10 +353,17 @@ about 70 people at once is refused; change fewer people at a time (move some of 
 to another role in smaller orders), or remove the area as a whole. Taking one person's access
 away (a party removed, emptied or given another role, a hand-over) is never refused: one person
 holds up to two seats per area, and where that is more than the server unseats in one go (a
-writer in 34 areas or more, the manager in 68 or more), the project's rooms and the first area
-seats go at once and the rest within the next run of the repair queue, a minute or two later
-(`handOverProject` says `pending: true`). Until then that person can still reach the remaining
-areas; where that cannot wait, deactivate the account in the kernel. An order that creates
+writer in 34 areas or more, the manager handing over in 43 or more, as the next manager's seats
+count as well), the project's rooms and the first area seats go at once and the rest with the
+repair queue (`handOverProject` says `pending: true`). The queue takes such a project before any
+other work and gives the rest back in parts, one a minute, each up to 70 seats (fewer in a large
+project, whose reads take part of the run's time): a writer in 110 areas loses the last of 154
+remaining seats after about four minutes; where several projects wait with seats, one after
+another. This also holds where the project was in the queue already (after an update of the
+module) or the queue had given up on it: the project starts there again. Until then that person
+can still reach the remaining areas; where that cannot wait, deactivate the account in the
+kernel. Meanwhile a change of an area of the project may still be refused for its size where it
+also changes someone who keeps some access in the project; wait until the queue is through. An order that creates
 an area together with an entry counts as two such changes, each checked on its own, but the
 kernel's limit of 10 seconds holds for the whole order: an area and a write entry took 5.1
 seconds for 100 people and 6.7 seconds for 131 people on a server with little load, which a
@@ -374,7 +381,8 @@ write entry for 131 people goes in two calls. What would stop the removal at its
 link of another module to the area, a task on it with subtasks) is refused before anything is
 taken apart; a link to the area's room or groups only shows at the last call. To stop a removal
 begun, call `removeArea` with `cancel: true`: the mark goes and the seats come back, up to 132 at
-once and the rest within the next run of the repair queue. Content and parties named for the area are not taken off in parts:
+once and the rest with the repair queue, in parts, one a minute (or at once with a further
+`cancel: true`). Content and parties named for the area are not taken off in parts:
 where it holds much content (more than about 75 items) or many people named for it (more than
 about 17), move the content out and unname them first, a few at a time. Folders: a folder hung into a project or moved takes at most 200 sub-folders
 along (`projects.too_many_folders`, `moveFolder` as well; 200 took about 4 seconds), `removeFolder`

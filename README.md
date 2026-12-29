@@ -189,7 +189,8 @@ that converts existing projects.
   of an area seats at most 132 people at once (budget 12 000, an area for 107 parties took 2.9 s)
   and unseats at most 70 (unseating takes about 78 ms a person, three times as long as seating);
   any other change that unseats many people is bounded the same way, while one person's access
-  always goes (from 34 areas on the rest of their area seats with the repair queue's next run); an area and its entries for more than
+  always goes (from 34 areas on the rest of their area seats with the repair queue, which takes
+  such projects first, in parts of up to 70 seats a minute); an area and its entries for more than
   about 60 people go in orders of their own. `moveFolder`, and a folder hung in or moved, take at most 200 sub-folders
   along (`projects.too_many_folders`; 200 in about 4 s); `removeFolder` deletes at most 150
   (`projects.too_large`; 200 took about 8 s). `removeArea` removes an area in one call

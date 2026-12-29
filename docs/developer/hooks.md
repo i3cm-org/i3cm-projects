@@ -767,18 +767,48 @@ only (seating in the project's rooms is cheap, and a new project seats all its p
 change at one party (`who`, its role, its project, its area) unseats one account or group, from at
 most the project room's three seats, "General", the read room and two seats per area room: a
 writer holds 4 + 2 seats per area, so past 70 from 34 areas on (a reader, 3 + 1 per area, from 68
-on); a hand-over unseats the earlier manager from the project room's `manager` and
-`participants`, the read room and each area room's `manager`, 3 + 1 per area, which fits up to 67
-areas; `setStepLead` and `removeStep` unseat one lead. Taking someone's access away is never
-refused, by design: where one account's or group's unseats pass the bound, the seats of the
-project's rooms (they come first) and as many area seats as fit (70 in all) go in this order, and
-the same order attaches `NeedsRepair` to the project (reason "seats left for the queue"; nothing
-where it carries one already). The repair queue's next run, a minute or two later, settles every
-seat of the project and is not bounded, so it takes the remaining area seats off; `handOverProject`
-answers `pending: true` then. Until that run the person still reads and writes in the area rooms
-left; where that cannot wait, deactivate the account in the kernel (it then reaches nothing). A
-change of many people at once (an entry, a role's access) is still refused as above.
-`repairAccess` is not bounded either: it heals what drifted, outside the budget of its call. Archiving unseats nobody (it adds members to the group `archived`); reopening
+on); `setStepLead` and `removeStep` unseat one lead. Taking someone's access away is never
+refused, by design: where one account's or group's unseats pass the bound, the unseats at the
+project's rooms (they come first) and as many area unseats as fit go in this order, and the same
+order puts the project into the repair queue (below). What fits counts the seats of the same
+order as well (`area_cost`): a hand-over unseats the earlier manager from the project room's
+`manager` and `participants`, the read room and each area room's `manager`, 3 + 1 per area, and
+the same order seats the next manager on as many; the unseat counts them (an unlink with
+`replace`), so from 43 areas on area unseats are left to the queue, and `handOverProject` answers
+`pending: true` where the project's seats are open in the queue after its order.
+
+The order that leaves seats over attaches `NeedsRepair` (reason "seats left for the queue"). Where
+the project carries `NeedsRepair` already, the order updates it instead: reason "seats left for
+the queue" ("…, upgrade from before 0.5.0" where the upgrade queued it with linking), `position`,
+`failures`, `lastError`, `attemptAt` and `findingState` cleared, as `retryRepair` clears them. So
+a repair past its core, or one the queue gave up on, starts at its core again, where the seats
+are settled; nothing changes where the project's seats are open in the queue already and no
+attempt failed. The queue takes such a project (filter `repairSeats`) before the rest of the
+queue, and a project of the rest that is in progress gives way after its current section.
+
+The repair settles the seats in parts (`settle_project_repair`, bounded by `RepairLimit`): the
+kernel's 10 s hold for the whole run of a schedule, its reads and every order of it included, as
+for an operation (the kernel sets the same deadline for both). The seat changes of a run may take
+it up to 6 s from its start (`REPAIR_SEAT_TIME`), weighed as above: a run that begins its seats at
+once writes up to 12 000, 70 unseats or 132 seats; one whose reads took 3 s half of that; after
+failed attempts a share of `1 / (1 + failures)`; always at least one change. The project's rooms
+come first, then the area rooms. Where seats are left, the run keeps `position` at `core` and
+marks the next attempt (`phase: section`), a partial part being progress, not a failure; the next
+run (the minute after) goes on. So a person removed from A areas loses the last area seat after
+about `ceil((2 × A − 66) / 70)` work runs, one a minute after the run that marks the project: 110
+areas, 154 seats left, three work runs, about four minutes; fewer seats a run where the project is
+large enough that its reads take seconds. Other projects with seats open in the queue before it,
+by ID, come first. The queue gives a project up only after five failed attempts in a row, each
+taking a smaller share; the next change that leaves seats over puts it back, as does
+`retryRepair` or `repairAccess`. Until the last part the person still reads and writes in the area
+rooms left; where that cannot wait, deactivate the account in the kernel (it then reaches
+nothing). A change of many people at once (an entry, a role's access) is still refused as above.
+While the queue has a project's seats open, a change of an area or an entry and a full settle
+leave the unseats of holders whom no party of the project seats anywhere any more to the queue,
+so that they count their own seats only; a person who keeps some access (a role changed) is not
+told apart, and such a change may still meet `projects.too_large` until the queue is through (its
+hint says so). `repairAccess` settles the seats the same way, in parts: its answer says
+`done: false` with the cursor `core` while seats are left. Archiving unseats nobody (it adds members to the group `archived`); reopening
 deletes that group, which ends its memberships as the room's delete ends seats (about 30 statements
 each, bounded with the block, see above).
 
@@ -822,8 +852,9 @@ A part takes people's seats away, so every part needs the right to appoint at th
 (`check_appoint`), whoever the area seats. What would stop the last call is refused before the
 first part writes anything: a task on the area that other tasks link to (`projects.task_linked`),
 and a live reference that protects the area (`projects.referenced`): the kernel's `blockers`
-deletes the area with its entries on trial for the caller (the parties named for the area point
-at it and are passed over: the last call deletes them). That trial costs about what deleting the
+deletes the area with its entries on trial for the caller (the project's parties named for the
+area point at it and are passed over: the last call deletes them; a party of another project that
+points at the area stops the part). That trial costs about what deleting the
 area and its entries takes, without the room (not measured on its own; well below a part). The
 room is not tried: its trial would end every seat of the room, 32 per seat (263 seats: about
 8 400 statements), as costly as the removal the parts are there to avoid. A reference at the room
@@ -831,7 +862,12 @@ or its seat groups, or at a party named for the area, therefore still stops the 
 asks about the whole order after its deletes; the way back below takes the removal back then. A
 part reads the seats before its order: a holder who left meanwhile (another order's settle, a
 second call at the same time) makes the kernel refuse the unseat (`seat.not_holder`); the call
-answers `projects.seats_changed` (409), nothing was written, and the next call reads anew.
+answers `projects.seats_changed` (409), nothing was written, and the next call reads anew. Each
+part also writes the mark again and expects the area's version as it read it before the seats
+(`expectVersions`, beside the caller's; the kernel compares an expected version only for an
+object the order writes): a `cancel` that took the mark back and gave seats back meanwhile makes
+the kernel refuse the part (`version.changed`), which the call answers as `projects.seats_changed`
+as well, unless the caller gave that version itself.
 
 **The way back.** `removeArea` with `cancel: true` (the rights of `removeArea` and always the
 right to appoint) clears the mark as the module's account (with `expectVersions`, the area) and
@@ -1102,8 +1138,12 @@ out. A run that starts over ends in the same state.
 **`repairQueue`** (schedule, `FREQ=MINUTELY`, as the module's account `projects:system`) does the
 work, one project per run, in one order. It takes, by ID, first a project with an attempt marked
 (filter `repairInProgress`), so that its mark does not grow old while another project is worked
-on; then a project whose finding is still to be written (`repairFindings`); then the queue
-(`repairQueue`: `NeedsRepair` attached, fewer than 5 `failures`). A refused order takes back
+on; then a project whose finding is still to be written (`repairFindings`); then a project
+whose seats are open (`repairSeats`: reason "seats left for the queue", `position` empty or
+`core`, fewer than 5 `failures`, no `findingState`); then the queue (`repairQueue`: `NeedsRepair`
+attached, fewer than 5 `failures`). A project past its core that ends a section while a project
+with seats open waits gives way: it keeps its `position` without a mark (`yielded: true`), and the
+queue comes back to it once no seats are open. A refused order takes back
 everything a run wrote (the kernel aborts the whole order at its end, also when the code goes
 on), so an attempt takes two runs. The kernel counts a run that ends in an error (also one whose
 code answered success after a refused order) as a failure of the schedule's generator, and lets
@@ -1127,7 +1167,9 @@ so the failed runs never come three in a row.
    from `position`, within the budget. The project's core (rooms, its own placement) reads a
    bounded amount and has no position of its own; as long as the call wrote nothing, neither
    budget nor time stops it, so that every call gets past it. The seats of the project and its
-   steps are brought in step as the hooks do, outside the budget. A party naming something that
+   steps are brought in step as the hooks do, outside the budget; the project's seats in parts
+   bounded by the time of the run (see the seats above): while some are left, the run ends at the
+   core with `position` `core`. A party naming something that
    is no account or group takes no seat; `checkParties` refuses it in a role with access. A party
    naming an account is found through the project's `parties` and the account's `partyIn`, so
    neither a large project nor an account in many projects is read
