@@ -1141,7 +1141,12 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   checked on its own, the kernel's limit holds for the order; record the time and the statements
   (measured on the kernel image of 0.13.0-beta.5 at little load: 100 parties 16 116 statements in
   5.1 s, 131 parties 20 381 in 6.7 s, both accepted; a moderately loaded server could take 8 to
-  12 s for 131, so the documented advice stays at most about 60 people in one such order).
+  12 s for 131, so the documented advice stays at most about 60 people in one such order). Now a
+  change that unseats weighs 160 per person (unseating took about 78 ms, seating 26 ms):
+  removing the write entry at N = 20 and 60 works (measured 1.81 s and 4.92 s), at N = 99 or 131 it
+  is refused before any seat (`params.unseats` 99 / 131, `params.cost` 16 590 / 21 710); at 70 it
+  works, timed (expected about 5.7 s). `removeArea` at N = 20, 40, 60 with the entry goes in one
+  call (estimates 2 304, 3 624, 4 944).
 - C156. Repair of a drifted project, timed: a project of 60 member parties and 100 steps, each
   with a lead (as in C153), not archived; `tadmin` unseats 30 holders
   across the project room, "General", the read room and 20 step rooms → `repairAccess` for the
@@ -1431,18 +1436,46 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `tadmin`, attach `projects:Party` to a group → `projects.foreign_type` (`guardTypes`), so the
   link at `partyProject` that the kernel would refuse with `partOf.kernel_object` is not reached;
   record which answer comes.
-- C182. `removeArea` at size (0.8.0-alpha.3): a project with 131 member parties, an area for all of
-  them and an entry giving the member role write (in an order of its own; 263 seats in the area
-  room) → `removeArea` by `owner` → `projects.too_large` (`params.seats` 263, `params.parties`
-  132, `params.cost` 10 210, `params.max` 8 000), nothing removed, every seat as before; record
-  the time and the statements of the refusal. Then the stepwise route, each step timed with its
-  statements: unlink `accessArea` of the entry and delete it, in one order → works (131 unseated
-  from `writers`, an area change of its own, within 12 000); `removeArea` → works (132 seats,
-  estimate 6 280; measured before the bound 5 927 statements in 4.24 s). The same with 99 parties
-  and the entry → `removeArea` works at once (estimate 7 970), with 100 → refused (8 040). Expected:
-  no accepted step takes more than about 6 s at little load. Where possible, also time
-  `removeArea` with `moveContent` and 50 documents in the area, and with 10 parties named for the
-  area, to check the weights not measured yet (60 per item, 150 per named party).
+- C182. `removeArea` at size (0.8.0-alpha.3): estimate and parts. Weights (refitted to
+  the removals measured on the kernel image of 0.13.0-beta.5): 950, 2 per party, 32 per seat, 90 per item, 400 per named party, budget 8 000.
+  1. A project with 107 member parties, an area for all of them and an entry giving the member role
+     write (in an order of its own; with the manager 108 parties and 215 seats: 8 046) → `removeArea` answers `done: false` (`unseated` 2); with 106 members (107
+     parties, 213 seats: 7 980) → `done: true` at once. Time the removal at 106: expected 5 to 6 s at
+     little load. Each part and each refusal: nothing deleted that the answer does not name.
+  2. Without entries, 131 members (132 seats, estimate 5 438; measured 4 889 and 4 936 statements
+     in 3.8 to 4.2 s) → `done: true` at once.
+  3. Weights: in a project of 10 members, an area with 50 documents and `moveContent` (estimate
+     5 824, measured before 5 495) and one with 10 parties named for it (estimate 5 664, measured
+     before 5 323): record the statements; expected 5 to 15 % below the estimate. 74 documents →
+     `done: true` at once (7 984); 77 → `done: false` first (8 readers unseated), then `done: true`;
+     78 → `projects.too_large` (`params.items` 78, `params.cost` 8 344), nothing moved or
+     unseated; 18 parties named for the area → `projects.too_large` (`params.cost` 9 136).
+  Expected: no accepted call takes more than about 6 s at little load; record the time and the
+  statements of each call.
+- C183. `removeArea` in parts (0.8.0-alpha.3): a project with 131 member parties, an
+  area for all of them and an entry giving the member role write (263 seats: estimate 9 630) →
+  first `removeArea` by `owner` → `done: false`, `unseated` 51, `seats` 212; the area carries
+  `removing: true`, 80 holders left on `writers`, 131 on `readers`, nothing deleted; record its
+  time (expected about 4.5 s: 51 × 78 ms and the reads). Between the calls: `owner` creates a
+  second area in the project (132 seats) → accepted, and the first area's room seats nobody new
+  (still 80 writers); `tadmin` updates the first area with `removing: false` →
+  `projects.use_operation`. Second `removeArea` → `done: true`, the area, its entry and its room
+  gone (7 998 estimated, expected 5 to 6 s). Then a project with 200 members whose area seats
+  them all on `readers` and `writers` (the last 69 members added after the entry, as parties one
+  order of ten at a time): `removeArea` until `done: true` → five calls (60, 60, 60, 14 unseated,
+  then the delete), each at most about 6 s, no seat left (`GET /v1/rooms/{id}/seats` of the room
+  answers `object.not_found`). Record each call's time and statements.
+- C184. Taking access away at size (0.8.0-alpha.3): a project with 131 member parties,
+  an area for all of them and an entry giving the member role write (in an order of its own) →
+  `owner` updates the entry's access from write to read → `projects.too_large` (`params.unseats`
+  131, `params.cost` 21 710, `params.max` 12 000), every seat as before, the refusal under 1 s;
+  the same for removing the entry (unlink `accessArea`, delete). Unlinking only `accessRole` of
+  the entry → `integrity.violated` (`accessRole` min 1) at once, no seat work (measured before:
+  9.68 s). The same project with 70 members: write → read → works, 70 unseated from `writers`;
+  record the time (expected about 5.7 s at little load; 60 members measured 4.92 s for the
+  removal). Replacing the entry's role in one order (unlink `accessRole`, link another role) at 40
+  members → works, settled once.
+  Record each time with the server's load.
 
 ### Package and user interface
 

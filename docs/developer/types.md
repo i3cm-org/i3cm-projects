@@ -277,6 +277,7 @@ the access ([Room kinds and seats](#room-kinds-and-seats)).
 | `areaProject` | reference to `projects:Project`, end `areas`, `@partOf` | the project; whoever reads the project sees the area's name, whatever access they have inside it. An area stays in its project (`projects.area_moves`) |
 | `name` | string, indexed | |
 | `room` | reference to `base:Room`, end `roomArea` | set by the module: a room of its own below `projects/folders`. The area lies in it, and documents, mails and tasks are filed into the area by placing them there; they never become parts of the area or the project |
+| `removing` | boolean, optional | set by `removeArea` only (`guardArea` refuses it to anyone else, at a create or an update, `projects.use_operation`): the area is being removed in parts, and the hooks seat nobody new in its room until the last call deletes it |
 
 ### `projects:AreaAccess`
 

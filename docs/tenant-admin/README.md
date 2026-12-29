@@ -340,22 +340,33 @@ Reopening ends the block in one step: the group is deleted with its memberships,
 still checks one by one, so reopening also takes longer with more people; it takes about half as
 long as archiving. Archiving, a change of a project's areas and `repairAccess` write the seats of
 all the project's rooms at once; the time they take grows with the number of steps, areas and
-people taking part. A change of an area or of an area's entry that would seat or unseat more than
-132 people at once (an area for 131 parties and the manager; about 3.6 seconds) is refused with
-`projects.too_large` before anything is written (in an archived project fewer, as the block
-follows: with 55 people up to 14 areas, with 66 people 12). It uses the archive's budget of
-12 000; measured, an area for 107 parties took 2.9 seconds. An order that creates an area together
-with an entry counts as two such changes, each checked on its own, but the kernel's limit of 10
-seconds holds for the whole order: an area and a write entry took 5.1 seconds for 100 people and
-6.7 seconds for 131 people on a server with little load, which a busier server could push past
-the limit. Do not create an area and its entries for more than about 60 people in one order; add
-the entries in an order of their own. Removing an area is one order too, and it is refused with
-`projects.too_large` before anything is written where it would take too long (about 6 seconds):
-an area without entries goes in one step for up to 174 people, an area whose entry lets all of
-them write for up to 99 (with 131 people it took 7.2 seconds). For a larger area, remove its
-entries first, one at a time, each in an order of its own (each unseats the people of one role,
-and is bounded like any change of an area), then remove the area; where it holds much content or
-many people named for it, move the content out and unname them first, one at a time. Folders: a folder hung into a project or moved takes at most 200 sub-folders
+people taking part. Taking a seat away costs the server about three times as long as giving one
+(about 78 against 26 milliseconds per person). A change of an area or of an area's entry is
+refused with `projects.too_large` before anything is written where it would take too long: it may
+seat up to 132 people at once (an area for 131 parties and the manager; about 3.6 seconds), but
+unseat only up to 70 (about 5.7 seconds), and less where it does both (in an archived project
+fewer, as the block follows: with 55 people up to 14 areas, with 66 people 12). It uses the
+archive's budget of 12 000; measured, an area for 107 parties took 2.9 seconds, and removing an
+entry that let 99 people write took 7.9 seconds, for 131 people longer than the server allows.
+So an entry, or a change of its access or its role, that takes the access away from more than
+about 70 people at once is refused; change fewer people at a time (move some of the role's people
+to another role in smaller orders), or remove the area as a whole. The same bound holds for any
+other change that takes seats away (a party removed or given another role, a hand-over): it
+counts the people it unseats; one person loses at most two seats per area. An order that creates
+an area together with an entry counts as two such changes, each checked on its own, but the
+kernel's limit of 10 seconds holds for the whole order: an area and a write entry took 5.1
+seconds for 100 people and 6.7 seconds for 131 people on a server with little load, which a
+busier server could push past the limit. Do not create an area and its entries for more than
+about 60 people in one order; add the entries in an order of their own. Removing an area ends its
+seats with its room, which is the cheap way (about a third of unseating). In one order it removes
+an area without entries for up to 207 people, an area whose entry lets all of them write for up
+to 107 (with 99 people it took 4.8 seconds). A larger area is removed in parts: call `removeArea`
+again while it answers `done: false`. Each such call marks the area for removal and takes up to 60
+seats of its room off (about 5 seconds; whoever writes there loses that first), and from then on
+nobody new is seated there; the call that fits deletes the area. An area with a write entry for
+131 people goes in two calls. Content and parties named for the area are not taken off in parts:
+where it holds much content (more than about 75 items) or many people named for it (more than
+about 17), move the content out and unname them first, a few at a time. Folders: a folder hung into a project or moved takes at most 200 sub-folders
 along (`projects.too_many_folders`, `moveFolder` as well; 200 took about 4 seconds), `removeFolder`
 deletes at most 150 with a folder (`projects.too_large`: remove some of them first; 200 took about 8
 seconds, too near the limit); a folder with many more sub-folders deleted

@@ -45,7 +45,7 @@ writes outside an explicit transaction.
 | `projects:ProjectFolder` or `projects:Folder` created (a project folder also by the module when a project is created; a clone moved into the copy's project room) | after | `settleAccess` | built (0.8.0-alpha.1) |
 | any `base:Folder` (the module's folder types included) about to be linked at `parent`; `projects:ProjectFolder` about to be created or attached (also each object of a clone), linked or unlinked at `project` or `of`, unlinked at `parent`, updated or deleted; `projects:Folder` about to be unlinked at `parent`, updated, linked or unlinked at `defaultArea` or `of`, deleted or detached | before | `guardFolder` | built (0.8.0-alpha.1; `of`: 0.8.0-alpha.3) |
 | `projects:ProjectFolder` or `projects:Folder` with a part changed (`part`: a sub-folder created into it with `sameWholeAs`) | transaction | `checkFolders` (every sub-folder is a `projects:Folder`) | built (0.8.0-alpha.3) |
-| `projects:Area` about to be linked or unlinked at `areaProject` or deleted; `projects:AreaAccess` about to be linked at `accessArea` or `accessRole`, or deleted | before | `guardArea` | built (`accessRole`: 0.8.0-alpha.3) |
+| `projects:Area` about to be created, updated, linked or unlinked at `areaProject` or deleted; `projects:AreaAccess` about to be linked at `accessArea` or `accessRole`, or deleted | before | `guardArea` | built (`accessRole`: 0.8.0-alpha.3) |
 | any of the module's main types (`projects:Project`, `Step`, `Dependency`, `Party`, `RoleKind`, `ProjectFolder`, `Folder`, `Area`, `AreaAccess`) about to be created, or a type about to be attached to an object that carries one or gets one; `tasks:Task` about to be linked at `parent`; `base:Folder` about to be linked at `of` | before | `guardTypes` ([parts and wholes](#parts-and-wholes)) | built (0.8.0-alpha.3) |
 | `projects:Folder` unlinked (`unlink`: a move unlinks its old parent) | transaction | `checkFolders` (a folder ends the order below a parent) | built (0.8.0-alpha.3) |
 | the module is activated in a tenant | lifecycle | `setupRoles` | built |
@@ -730,23 +730,52 @@ giving it an entry. Removing an area that is someone's only access (a filled par
 an entry) needs the right to appoint as well (`removeArea`).
 
 An entry linked to its area before its role (as one order that creates both does) seats nobody
-until its role is linked, so that link settles the area rooms once. A change of an area or an
-entry writes all its seat changes in one order of the module; the cost of each seat change is the
-kernel's (about 85 statements: a membership of the seat's group with its checks). The change is
-refused with `projects.too_large` (409; `params.seats`, `params.cost`, `params.max`) before any
-seat is written where its estimate passes the budget of one change, 12 000 statements: 750 plus 85
-per seat change, and in an archived project 1 700 plus 320 per area room for the block that
-follows (fitted to the measurements: an area with 40 parties 4 132 statements, one with 131
-parties 11 610, an area of an archived project with 55 parties 7 263 to 9 174, with 66 parties
-8 495 to 12 443). The budget is that of the archive block. Measured on the kernel image of
-0.13.0-beta.5, an area took about 0.30 ms per statement, as the archive does, since the module
-reads each person as the object alone (not by type): an area for 107 parties took 2.9 s (9 614
-statements, estimate 3 % above), areas of an archived project with 66 people 2.4 to 2.9 s
-(7 391 to 8 409, estimate 13 to 19 % above; each further area room took about 201 to 215
-statements, not 320: that weight is kept on purpose and errs on the safe side). The budget allows 132 seat changes at once, about 3.6 s by that rate: an area for 131
-parties and the manager, or, in an archived project with 55 people, 14 areas, with 66 people 12.
-An order that creates an area together with an entry that gives its role write makes two
-changes, and several changes of areas or entries in one order are each checked on their own
+until its role is linked, so that link settles the area rooms once. Unlinking an entry's role
+settles nothing: an entry needs a role (`accessRole`, at least one), so the order either links
+another role, whose link settles the area rooms once for the old role and the new, or unlinks the
+entry from its area, which settles, or the kernel refuses it at its end before any seat was
+written (an entry for 131 people whose role alone was unlinked ran 9.7 s into that refusal
+before; now the refusal costs no seat work). A change of an area or an
+entry writes all its seat changes in one order of the module; the cost of each is the kernel's: a
+membership of the seat's group with its checks, about 85 statements and 26 ms to seat someone,
+about 95 statements but 78 ms to unseat someone (most of that time lies outside PostgreSQL; an
+entry that gave 20, 60 and 99 people write took 1.8, 4.9 and 7.9 s to remove, for 131 people it
+ran into the kernel's limit of 10 seconds after 11 499 statements). The change is refused with
+`projects.too_large` (409; `params.seats` the seat changes, `params.unseats` those that unseat,
+`params.cost`, `params.max`) before any seat is written where its estimate passes the budget of
+one change, 12 000: 750, plus 85 per person seated and 160 per person unseated (that weight
+follows the time, not the statements), and in an archived project 1 700 plus 320 per area room for
+the block that follows (fitted to the measurements: an area with 40 parties 4 132 statements, one
+with 131 parties 11 610, an area of an archived project with 55 parties 7 263 to 9 174, with 66
+parties 8 495 to 12 443). The budget is that of the archive block. Measured on the kernel image of
+0.13.0-beta.5, seating in an area took about 0.30 ms per statement, as the archive does, since
+the module reads each person as the object alone (not by type): an area for 107 parties took
+2.9 s (9 614 statements, estimate 3 % above), areas of an archived project with 66 people 2.4 to
+2.9 s (7 391 to 8 409, estimate 13 to 19 % above; each further area room took about 201 to 215
+statements, not 320: that weight is kept on purpose and errs on the safe side). The budget allows
+132 people seated at once, about 3.6 s by that rate (an area for 131 parties and the manager, or,
+in an archived project with 55 people, 14 areas, with 66 people 12), and 70 people unseated at
+once, about 5.7 s (11 950; 71: 12 110). Removing an entry, changing its access from write to read
+or to none, or giving it another role therefore takes the access of at most 70 people away in one
+order; for an entry that gives 131 people write it is refused with `params.cost` 21 710. Such a
+change goes in smaller steps through the parties: move some of the role's people to another role
+in orders of their own, then change the entry; or remove the area as a whole, which ends its seats
+the cheap way (below).
+
+The same bound holds for every other change the hooks settle, counted on the people they unseat
+only (seating in the project's rooms is cheap, and a new project seats all its people at once): a
+change at one party (`who`, its role, its project, its area) unseats one account or group, from at
+most the project room's three seats, "General", the read room and two seats per area room, so it
+reaches 70 only in a project where that person writes in more than 32 areas; a hand-over unseats
+the earlier manager from the project room, the read room and each area room's `manager`, past 70
+only with more than about 66 areas; `setStepLead` and `removeStep` unseat one lead. Such a change
+is refused with `projects.too_large` rather than running into the kernel's limit: remove areas the
+project no longer needs first. `repairAccess` is not bounded so: it heals what drifted, outside the
+budget of its call. Archiving unseats nobody (it adds members to the group `archived`); reopening
+deletes that group, which ends its memberships as the room's delete ends seats (about 30 statements
+each, bounded with the block, see above).
+
+Several changes of areas or entries in one order are each checked on their own
 against the budget, while the kernel's limit of 10 seconds holds for the whole order: an area and
 a write entry for 60 parties took 10 888 statements, about 4 to 5 s on an idle server; for 100
 parties 16 116 statements in 5.1 s, for 131 parties 20 381 statements in 6.7 s (about 0.33 ms per
@@ -754,33 +783,47 @@ statement, at little load), each accepted. At the 0.4 to 0.6 ms per statement of
 loaded server 131 parties would take 8 to 12 s, near or past the limit. Do not create an area and
 its entries for more than about 60 people in one order; link the entries in an order of their own.
 
-Removing an area (`removeArea`) is one order as well: the kernel ends every seat of its room
-with it, and the deletes took more time per statement than seating (an area with a write entry
-for 131 parties: 9 698 statements in 7.24 s at little load, about 0.75 ms each; without the
-entry 5 927 in 4.24 s). It is refused with `projects.too_large` (409; `params.parties`,
-`params.seats`, `params.items`, `params.named`, `params.cost`, `params.max`) before anything is
-written where its estimate passes 8 000 statements, about 6 s at that rate: 1 000, plus 10 per
-party of the project, 30 per seat of the area room (each holder of each seat), 60 per item that
-moves to "General" or leaves the area and per folder that loses it as its default, and 150 per
-party named for the area (the last two not measured yet). The estimate lies 5 to 7 % above
-every removal measured (20 to 131 parties). That removes an area without entries for up to 174
-parties, and an area whose entry gives all of them write for up to 99 (100: `params.cost`
-8 040; 131: 10 210). A larger area is removed in steps, each bounded on its own: remove its
-entries one at a time, each in an order of its own (unlink `accessArea` and delete the entry):
-each is a change of the area, within the budget of 12 000 above, and unseats the people of one
-role (131 writers at once is within it); then `removeArea`. Where content or parties named for
-the area are many, move the content out and unname those parties first, one at a time. An area
-whose room seats more than 174 people even without entries exists only where people were added
-to the project one by one after the area was made; there add an entry `none` for one role at a
-time (each again an area change, at most about 131 people of that role), and for a role with
-more people than that change or unname its parties one at a time first.
+Removing an area (`removeArea`) is one order as well: the kernel ends every seat of its room with
+it, at about 23 to 30 ms per seat, a third of unseating. It is estimated before anything is
+written (`params.parties`, `params.seats`, `params.items`, `params.named`, `params.cost`,
+`params.max`): 950, plus 2 per party of the project, 32 per seat of the area room (each holder of
+each seat), 90 per item that moves to "General" or leaves the area and per folder that loses it as
+its default (measured 86 per document moved), and 400 per party named for the area (measured
+about 380 besides its party and its seat). The estimate lies 6 to 12 % above every removal
+measured (10 to 131 parties, with and without a write entry, 50 documents, 10 named parties).
+The budget is 8 000; the removals took 0.46 to 0.87 ms per statement at little load (the most where
+seats end), so an accepted removal runs about 4 to 6 s. In one order that removes an area without
+entries for up to 207 parties (the manager's included; 7 988), an area whose entry gives all of
+them write for up to 107 (7 980; 108: 8 046), and in a project of 11 parties an area with up to 74
+items to move (7 984) or 15 parties named for it (7 834).
+
+**A larger area is removed in parts.** Where only the seats are too many, `removeArea` does not
+refuse: the call marks the area `removing` (an attribute only the module sets, `guardArea`) and
+unseats as many holders of the room as must go before the rest fits, at most 60 per call (about
+4.7 s at 78 ms each, besides the call's reads: a part stays at about 5.3 s at little load;
+750 + 60 × 160 = 10 350 by the weights of an area change), writers before readers, in one order,
+and answers `done: false` with `unseated` and `seats` (what the room still seats). From the mark on
+the hooks seat nobody new in that room: whoever still sits keeps the seat while the data justifies
+it, whoever loses the justification is unseated as usual, and no settle undoes a part. The caller
+calls `removeArea` again, with the same parameters, until it answers `done: true`; the call that
+fits deletes the area as above. An area whose write entry covers 131 people (263 seats, 9 630)
+goes in two calls: 51 writers unseated, then the area with its 212 seats (7 998). Every state
+between two calls is a valid one: the area exists, marked, with fewer seats; its content stays in
+its room until the last call moves it. What a part does not take away is refused at once with
+`projects.too_large`, before anything is written: content to move and parties named for the area
+that are too many even with the room's seats gone but the manager's (in a project of 11 parties:
+78 items, 8 024 that way, or 18 parties named for the area; up to 77 items or 17 named parties go
+once the parts have taken readers off). Move the content out and unname those parties first, a few
+at a time, then call `removeArea` again.
 
 **`guardArea`** (phase `before`) keeps an area in its project and an entry at its area
 (`projects.area_moves`, 409), refuses every plain delete of an area by anyone but the module's
 account, also of one without its room (`projects.use_operation`, 409: use `removeArea`; the
-manager and administrators hold `delete` on areas only for the operation's check), and a delete of an entry still linked to its
+manager and administrators hold `delete` on areas only for the operation's check), a create or
+update of an area that sets or clears `removing` (`projects.use_operation`, 409: the mark of an
+area `removeArea` takes apart in parts), and a delete of an entry still linked to its
 area (`projects.entry_linked`, 409: unlink `accessArea` first, in the same order, so that the
-change reaches the rooms; a delete runs no unlink hook). The module's account passes the last two.
+change reaches the rooms; a delete runs no unlink hook). The module's account passes the last three.
 
 **`checkParties`** runs on areas and entries as well, and checks per project: every area party
 names an area of the same project (`projects.area_foreign`, 409), no area party is in the manager role
