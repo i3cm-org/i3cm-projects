@@ -632,8 +632,14 @@ pub(crate) fn settle_party(
     if end == "who" {
         let follows = on == "unlink" && who.as_deref().is_some_and(|w| w != other);
         for p in &projects {
-            let before = if follows { None } else { Some(0) };
-            seats::settle_project_after(sys, p, Some(other), before)?;
+            if on == "link" {
+                // the one linked only gains access: where the queue still has seats of the
+                // project to settle, it seats this one's areas as well
+                seats::settle_project_grow(sys, p, other)?;
+            } else {
+                let before = if follows { None } else { Some(0) };
+                seats::settle_project_after(sys, p, Some(other), before)?;
+            }
             if on == "link"
                 && let Some(w) = &who
                 && w != other
@@ -643,9 +649,14 @@ pub(crate) fn settle_party(
         }
         return Ok(());
     }
-    // a change at `role` or `partyProject`: whom the party names, in every project involved
+    // a change at `role` or `partyProject`: whom the party names, in every project involved. A
+    // party linked to its project only adds to the access of whom it names (a role linked may
+    // replace another and take access away: settled in full)
     for p in &projects {
         match &who {
+            Some(w) if on == "link" && end == "partyProject" => {
+                seats::settle_project_grow(sys, p, w)?
+            }
             Some(w) => seats::settle_project(sys, p, Some(w))?,
             None => seats::settle_project(sys, p, None)?,
         }

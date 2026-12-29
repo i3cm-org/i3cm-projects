@@ -498,7 +498,7 @@ fn takes_people_out(
 /// the area). Where only the seats are too many, the call takes some of them off instead, a part:
 /// it marks the area `removing` (from then on the hooks seat nobody new in its room, and nothing
 /// links into the area: `projects.area_removing`) and unseats as many holders as must go before
-/// the rest fits, at most `seats::REMOVE_AREA_PART` and as many as end within 4 s of the call
+/// the rest fits, at most `seats::REMOVE_AREA_PART` and as many as end within 3.5 s of the call
 /// (`seats::unseats_in_time`; at least one), writers first, in one order, and answers
 /// `{area, project, done: false, unseated, seats}`; the caller calls again (`expectVersions`
 /// belongs to the call that marks: the mark changes the area's version). A part takes people's

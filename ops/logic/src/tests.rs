@@ -16209,25 +16209,25 @@ fn remove_area_cost_counts_parties_seats_items_and_named_parties() {
         seats,
         ..RemoveAreaCost::default()
     };
-    // the budget: the final delete within about 4.5 s at 0.75 ms a statement
-    assert_eq!(REMOVE_AREA_BUDGET, 6_000);
-    // an area without entries: 950 + 2 per party + 32 per seat; 148 parties with the manager fit
-    // in one order (5 982), 149 do not (6 016): one seat must end first
-    assert_eq!(work(148, 148).cost(), 5_982);
-    assert_eq!(work(148, 148).seats_over(1), Some(0));
-    assert_eq!(work(149, 149).cost(), 6_016);
-    assert_eq!(work(149, 149).seats_over(1), Some(1));
-    // a write entry for all of them seats each twice: 77 fit, 78 do not
-    assert_eq!(work(77, 153).cost(), 6_000);
-    assert_eq!(work(77, 153).seats_over(1), Some(0));
-    assert_eq!(work(78, 155).cost(), 6_066);
-    assert_eq!(work(78, 155).seats_over(1), Some(3));
+    // the budget: the final delete within about 4.5 s at 0.95 ms a statement (a host of two cores)
+    assert_eq!(REMOVE_AREA_BUDGET, 4_800);
+    // an area without entries: 950 + 2 per party + 32 per seat; 113 parties with the manager fit
+    // in one order (4 792), 114 do not (4 826): one seat must end first
+    assert_eq!(work(113, 113).cost(), 4_792);
+    assert_eq!(work(113, 113).seats_over(1), Some(0));
+    assert_eq!(work(114, 114).cost(), 4_826);
+    assert_eq!(work(114, 114).seats_over(1), Some(1));
+    // a write entry for all of them seats each twice: 58 fit, 59 do not
+    assert_eq!(work(58, 115).cost(), 4_746);
+    assert_eq!(work(58, 115).seats_over(1), Some(0));
+    assert_eq!(work(59, 117).cost(), 4_812);
+    assert_eq!(work(59, 117).seats_over(1), Some(1));
     // 131 parties with a write entry (measured 9 698 statements in 7.24 s before the bound):
-    // 9 630, so 114 seats must end first (to 149: 5 982)
+    // 9 630, so 151 seats must end first (to 112: 4 798)
     assert_eq!(work(132, 263).cost(), 9_630);
-    assert_eq!(work(132, 263).seats_over(1), Some(114));
-    assert!(work(132, 149).cost() <= REMOVE_AREA_BUDGET);
-    assert!(work(132, 150).cost() > REMOVE_AREA_BUDGET);
+    assert_eq!(work(132, 263).seats_over(1), Some(151));
+    assert!(work(132, 112).cost() <= REMOVE_AREA_BUDGET);
+    assert!(work(132, 113).cost() > REMOVE_AREA_BUDGET);
     // the measurements: each estimate 6 to 12 % above
     for (w, measured) in [
         (work(11, 11), 1_180),
@@ -16259,41 +16259,41 @@ fn remove_area_cost_counts_parties_seats_items_and_named_parties() {
     check_remove_area_cost("a", "p", &work(132, 263), 1).unwrap();
     check_remove_area_cost("a", "p", &work(400, 800), 1).unwrap();
     // content and the parties named for the area count, and no part takes them away: in a
-    // project of 11 parties 51 items fit in one order (5 914); 52 to 55 go once seats are off
-    // (the parts take readers off until the rest fits), 56 are refused (950 + 22 + 32 + 5 040 =
-    // 6 044 with the manager's seat alone)
+    // project of 11 parties 38 items fit in one order (4 744); 39 to 42 go once seats are off
+    // (the parts take readers off until the rest fits), 43 are refused (950 + 22 + 32 + 3 870 =
+    // 4 874 with the manager's seat alone)
     let items = |n| RemoveAreaCost {
         items: n,
         ..work(11, 11)
     };
-    assert_eq!(items(51).cost(), 5_914);
-    assert_eq!(items(51).seats_over(1), Some(0));
-    assert_eq!(items(52).seats_over(1), Some(1));
-    assert_eq!(items(55).seats_over(1), Some(9));
-    check_remove_area_cost("a", "p", &items(55), 1).unwrap();
-    let e = check_remove_area_cost("a", "p", &items(56), 1).unwrap_err();
+    assert_eq!(items(38).cost(), 4_744);
+    assert_eq!(items(38).seats_over(1), Some(0));
+    assert_eq!(items(39).seats_over(1), Some(2));
+    assert_eq!(items(42).seats_over(1), Some(10));
+    check_remove_area_cost("a", "p", &items(42), 1).unwrap();
+    let e = check_remove_area_cost("a", "p", &items(43), 1).unwrap_err();
     assert_eq!(error_id(&e), "projects.too_large");
     let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
-    assert_eq!(params["cost"], json!(6_364));
+    assert_eq!(params["cost"], json!(5_194));
     assert_eq!(params["max"], json!(REMOVE_AREA_BUDGET));
-    assert_eq!(params["items"], json!(56));
+    assert_eq!(params["items"], json!(43));
     assert_eq!(params["id"], json!("a"));
-    // named parties with 10 members: 10 fit in one order (5 664), 11 and 12 once their seats are
-    // off, 13 are refused (6 966)
+    // named parties with 10 members: 8 fit in one order (4 796), 9 once their seats are off,
+    // 10 are refused (5 664)
     let named = |n| RemoveAreaCost {
         named: n,
         ..work(11 + n, 11 + n)
     };
-    assert_eq!(named(10).cost(), 5_664);
-    assert_eq!(named(10).seats_over(1), Some(0));
-    assert_eq!(named(11).cost(), 6_098);
-    check_remove_area_cost("a", "p", &named(12), 1).unwrap();
-    let e = check_remove_area_cost("a", "p", &named(13), 1).unwrap_err();
-    assert_eq!(cost_param(&e), json!(6_966));
-    // with seats to take off as well, only what no part takes away counts: 50 items and 300
-    // seats go in parts (950 + 22 + 4 500 + 32 = 5 504 without the seats but the manager's)
+    assert_eq!(named(8).cost(), 4_796);
+    assert_eq!(named(8).seats_over(1), Some(0));
+    assert_eq!(named(9).cost(), 5_230);
+    check_remove_area_cost("a", "p", &named(9), 1).unwrap();
+    let e = check_remove_area_cost("a", "p", &named(10), 1).unwrap_err();
+    assert_eq!(cost_param(&e), json!(5_664));
+    // with seats to take off as well, only what no part takes away counts: 40 items and 300
+    // seats go in parts (950 + 22 + 3 600 + 32 = 4 604 without the seats but the manager's)
     let both = RemoveAreaCost {
-        items: 50,
+        items: 40,
         ..work(11, 300)
     };
     check_remove_area_cost("a", "p", &both, 1).unwrap();
@@ -16353,7 +16353,7 @@ fn remove_area_takes_a_large_area_apart_in_parts() {
             .unwrap_err();
         assert_eq!(error_id(&e), "projects.too_large", "{e}");
     }
-    // removeArea: 263 seats, 9 630 estimated, 114 must end; the first call takes 60 writers off
+    // removeArea: 263 seats, 9 630 estimated, 151 must end; the first call takes 60 writers off
     // (to 7 710)
     let n = f.orders().len();
     let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
@@ -16372,13 +16372,20 @@ fn remove_area_takes_a_large_area_apart_in_parts() {
     let other = area(&f, &p, "Other");
     assert_eq!(f.refs(&other, "room").len(), 1);
     assert_eq!(f.seat_holders_of(&r, "writers").len(), 71);
-    // the second call takes the 54 that still must end (to 149 seats: 5 982)
+    // the second call takes 60 more writers off (to 143 seats: 5 790), the third the 31 that
+    // still must end, the last 11 writers and 20 readers (to 112 seats: 4 798)
     let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
     assert_eq!(out["done"], json!(false), "{out}");
-    assert_eq!(out["unseated"], json!(54));
-    assert_eq!(out["seats"], json!(149));
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 17);
-    // the third call fits: the area and its room go, with every seat
+    assert_eq!(out["unseated"], json!(60));
+    assert_eq!(out["seats"], json!(143));
+    assert_eq!(f.seat_holders_of(&r, "writers").len(), 11);
+    let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
+    assert_eq!(out["done"], json!(false), "{out}");
+    assert_eq!(out["unseated"], json!(31));
+    assert_eq!(out["seats"], json!(112));
+    assert_eq!(f.seat_holders_of(&r, "writers").len(), 0);
+    assert_eq!(f.seat_holders_of(&r, "readers").len(), 111);
+    // the fourth call fits: the area and its room go, with every seat
     let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
     assert_eq!(out["done"], json!(true), "{out}");
     assert!(!f.exists(&a) && !f.exists(&r) && !f.exists(&x));
@@ -16428,7 +16435,7 @@ fn remove_area_in_parts_unseats_at_most_a_part_per_call() {
         assert_eq!(before - after, n);
         assert!(calls < 10);
     }
-    // 401 seats, 14 184 estimated: 256 must end first, in five parts (60, 60, 60, 60, 16), then
+    // 401 seats, 14 184 estimated: 294 must end first, in five parts (60, 60, 60, 60, 54), then
     // the call that deletes
     assert_eq!(calls, 6);
     assert!(!f.exists(&a) && !f.exists(&r));
@@ -19603,7 +19610,7 @@ fn removing_a_person_bounds_its_area_unseats_by_the_time_of_the_call() {
     use super::seats::{CALL_ELAPSED_MS, unseat_ms};
     assert_eq!(unseat_ms(40), 93);
     assert_eq!(unseat_ms(110), 116);
-    for (ms, left) in [(0, 41), (2_000, 63), (5_000, 80)] {
+    for (ms, left) in [(0, 47), (2_000, 68), (5_000, 80)] {
         let f = Fake::new();
         let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
         CALL_ELAPSED_MS.with(|c| c.set(Some(ms)));
@@ -19624,6 +19631,142 @@ fn removing_a_person_bounds_its_area_unseats_by_the_time_of_the_call() {
         assert_eq!(kim_seats(&f, &rooms), 0);
         assert!(!f.obj(&p).has(NEEDS_REPAIR));
     }
+}
+
+/// `who`'s seats in the area rooms `rooms`.
+fn area_seats_of(f: &Fake, rooms: &[String], who: &str) -> usize {
+    rooms
+        .iter()
+        .map(|r| {
+            ["readers", "writers"]
+                .iter()
+                .filter(|s| f.seat_holders_of(r, s).contains(&who.to_string()))
+                .count()
+        })
+        .sum()
+}
+
+/// Adding a person bounds the area seats by the time of the hook's call as well: the project's
+/// rooms at once, then as many area seats as end within `ORDER_SEAT_TIME_MS` of the call's start
+/// at 30 ms each; the repair queue seats the rest. lee, a contributor, gets 4 seats at the
+/// project's rooms and 80 in 40 area rooms.
+#[test]
+fn adding_a_person_bounds_its_area_seats_by_the_time_of_the_call() {
+    use super::seats::CALL_ELAPSED_MS;
+    // 3 500 - 2 000 - 4 x 30 = 1 380 ms: 46 area seats
+    for (ms, seated) in [(0, 80), (2_000, 46), (5_000, 0)] {
+        let f = Fake::new();
+        let (p, rooms, _) = kim_in_areas(&f, "Crowd", 40);
+        person(&f, "lee");
+        let contributor = role_of(&f, KEY_CONTRIBUTOR);
+        CALL_ELAPSED_MS.with(|c| c.set(Some(ms)));
+        let out = f.caller().order(&party(&f, &p, &contributor, Some("lee")));
+        CALL_ELAPSED_MS.with(|c| c.set(None));
+        out.unwrap();
+        assert_eq!(area_seats_of(&f, &rooms, "lee"), seated, "{ms} ms");
+        let general = f.refs(&p, "generalRoom")[0].clone();
+        assert!(
+            f.seat_holders_of(&general, "writers")
+                .contains(&"lee".to_string()),
+            "{ms} ms: the project's rooms at once"
+        );
+        if seated == 80 {
+            assert!(!f.obj(&p).has(NEEDS_REPAIR), "{ms} ms");
+            continue;
+        }
+        assert_eq!(
+            f.attr(&p, NEEDS_REPAIR, "position"),
+            json!(super::repair::SEATS_ONLY),
+            "{ms} ms"
+        );
+        drain_until(&f, |_| false);
+        assert_eq!(area_seats_of(&f, &rooms, "lee"), 80, "{ms} ms");
+        assert_eq!(kim_seats(&f, &rooms), 80, "{ms} ms: kim keeps hers");
+        assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    }
+}
+
+/// Several people added in one order to a project of many areas: the first one's settle spends
+/// the time on area seats and leaves the rest to the queue; the settles after it see the project
+/// queued and leave every area seat of theirs to the queue as well, seating the project's rooms
+/// only. The queue seats everyone.
+#[test]
+fn people_added_together_leave_their_area_seats_to_the_queue() {
+    use super::seats::CALL_ELAPSED_MS;
+    let f = Fake::new();
+    let (p, rooms, _) = kim_in_areas(&f, "Crowd", 40);
+    let contributor = role_of(&f, KEY_CONTRIBUTOR);
+    let mut ops = vec![];
+    for w in ["lee", "max", "ned"] {
+        person(&f, w);
+        ops.extend(
+            party(&f, &p, &contributor, Some(w))
+                .as_array()
+                .unwrap()
+                .clone(),
+        );
+    }
+    let n = f.orders().len();
+    CALL_ELAPSED_MS.with(|c| c.set(Some(2_000)));
+    let out = f.caller().order(&Value::Array(ops));
+    CALL_ELAPSED_MS.with(|c| c.set(None));
+    out.unwrap();
+    assert_eq!(area_seats_of(&f, &rooms, "lee"), 46);
+    assert_eq!(area_seats_of(&f, &rooms, "max"), 0);
+    assert_eq!(area_seats_of(&f, &rooms, "ned"), 0);
+    // no seat at an area room besides lee's in the order
+    let at_areas = f.orders()[n..]
+        .iter()
+        .flat_map(|(_, o)| o.as_array().cloned().unwrap_or_default())
+        .filter(|o| o["op"] == "seat" && rooms.iter().any(|r| o["room"] == json!(r)))
+        .count();
+    assert_eq!(at_areas, 46);
+    let general = f.refs(&p, "generalRoom")[0].clone();
+    for w in ["lee", "max", "ned"] {
+        assert!(
+            f.seat_holders_of(&general, "writers")
+                .contains(&w.to_string()),
+            "{w}"
+        );
+    }
+    assert_eq!(
+        f.attr(&p, NEEDS_REPAIR, "position"),
+        json!(super::repair::SEATS_ONLY)
+    );
+    drain_until(&f, |_| false);
+    for w in ["lee", "max", "ned"] {
+        assert_eq!(area_seats_of(&f, &rooms, w), 80, "{w}");
+    }
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// The writes of a settle follow the clock: where the kernel takes longer than the estimate (200
+/// ms an unseat here against 93), the chunk that would end past `ORDER_SEAT_TIME_MS` and the rest
+/// go to the queue. kim's 4 seats at the project's rooms and 10 area unseats go in the first
+/// chunk (2.8 s); the next 10 would end at about 4.8 s.
+#[test]
+fn the_writes_of_a_settle_stop_when_the_time_is_up() {
+    use super::seats::{CALL_ELAPSED_MS, WRITE_MS_PER_OP};
+    let f = Fake::new();
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    CALL_ELAPSED_MS.with(|c| c.set(Some(0)));
+    WRITE_MS_PER_OP.with(|c| c.set(Some(200)));
+    remove_kim(&f, &x);
+    WRITE_MS_PER_OP.with(|c| c.set(None));
+    CALL_ELAPSED_MS.with(|c| c.set(None));
+    assert_eq!(kim_seats(&f, &rooms), 70);
+    let general = f.refs(&p, "generalRoom")[0].clone();
+    assert!(
+        !f.seat_holders_of(&general, "writers")
+            .contains(&"kim".to_string())
+    );
+    assert_eq!(
+        f.attr(&p, NEEDS_REPAIR, "position"),
+        json!(super::repair::SEATS_ONLY)
+    );
+    drain_until(&f, |_| false);
+    assert_eq!(kim_seats(&f, &rooms), 0);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
 /// A project queued for its seats alone leaves the queue with the run that takes the last seat
@@ -19685,37 +19828,37 @@ fn a_part_and_a_cancel_follow_the_time_of_the_call() {
     use super::seats::CALL_ELAPSED_MS;
     let f = Fake::new();
     let (p, a, r) = crowded_area(&f, 27);
-    // 1 area room: 80 ms per unseat, 1 000 ms left
+    // 1 area room: 80 ms per unseat, 500 ms left
     CALL_ELAPSED_MS.with(|c| c.set(Some(3_000)));
     let out = op(&f, "removeArea", json!({ "id": a }));
     CALL_ELAPSED_MS.with(|c| c.set(None));
     let out = out.unwrap();
     assert_eq!(out["done"], json!(false), "{out}");
-    assert_eq!(out["unseated"], json!(12), "{out}");
+    assert_eq!(out["unseated"], json!(6), "{out}");
     CALL_ELAPSED_MS.with(|c| c.set(Some(9_000)));
     let out = op(&f, "removeArea", json!({ "id": a }));
     CALL_ELAPSED_MS.with(|c| c.set(None));
     assert_eq!(out.unwrap()["unseated"], json!(1));
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 131 - 13);
-    // the cancel gives back what fits by 30 ms a seat: 33 within 1 000 ms
+    assert_eq!(f.seat_holders_of(&r, "writers").len(), 131 - 7);
+    // the cancel gives back what fits by 30 ms a seat: 16 within 500 ms
     CALL_ELAPSED_MS.with(|c| c.set(Some(3_000)));
     let out = op(&f, "removeArea", json!({ "id": a, "cancel": true }));
     CALL_ELAPSED_MS.with(|c| c.set(None));
     let out = out.unwrap();
     assert_eq!(out["cancelled"], json!(true), "{out}");
-    assert_eq!(out["seated"], json!(13), "{out}");
+    assert_eq!(out["seated"], json!(7), "{out}");
     assert_eq!(out["pending"], json!(0), "{out}");
     // more to give back than fits: one part of 60
     let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
     assert_eq!(out["done"], json!(false), "{out}");
     let gone = 131 - f.seat_holders_of(&r, "writers").len();
-    assert!(gone > 33, "{gone}");
+    assert!(gone > 16, "{gone}");
     CALL_ELAPSED_MS.with(|c| c.set(Some(3_000)));
     let out = op(&f, "removeArea", json!({ "id": a, "cancel": true }));
     CALL_ELAPSED_MS.with(|c| c.set(None));
     let out = out.unwrap();
-    assert_eq!(out["seated"], json!(33), "{out}");
-    assert_eq!(out["pending"], json!(gone - 33), "{out}");
+    assert_eq!(out["seated"], json!(16), "{out}");
+    assert_eq!(out["pending"], json!(gone - 16), "{out}");
     assert!(f.obj(&p).has(NEEDS_REPAIR));
     drain_until(&f, |_| false);
     assert_eq!(f.seat_holders_of(&r, "writers").len(), 131);
