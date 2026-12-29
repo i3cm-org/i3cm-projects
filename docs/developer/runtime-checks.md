@@ -1507,9 +1507,16 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   section), and so on until its seats are off; the `@projects:repairSeats` filter lists it while
   its seats are open. A race: while a work run of the seats project is under way (watch for the
   minute's run), a second client unlinks another person of the project who holds seats in many
-  areas → either that order or the run is refused with `version.changed` or `order.retry` (409);
-  repeat the refused unlink until accepted (record how often); the run after takes both people's
-  seats off, none is left behind. Record the share of refused unlinks. A `removeArea` part while the area's version changed
+  areas → the unlink waits for the run's section (record its time), or after 5 s is refused with
+  `order.retry` (409); no `version.changed`; repeat a refused unlink until accepted (record how
+  often); the run is not refused and counts no failure (`failures` stays empty); the run after
+  takes both people's seats off, none is left behind. Record the share of refused unlinks. While
+  a seat section runs, a second client moves a step of the project in the Gantt (its dates):
+  record whether it waits (and how long) or gets `order.retry` after 5 s; repeated, it goes
+  through. The same unlink inside an explicit transaction (`POST /v1/transactions`, an update of
+  the project first, then the unlink, then the end) → accepted, no `version.changed` at the end.
+  During a `repairAccess` call on the project (no `NeedsRepair`), the unlink waits or gets
+  `order.retry`; `NeedsRepair` stays on the project afterwards when the unlink left seats over. A `removeArea` part while the area's version changed
   (`cancel` between the read and the part, by a second client) → `projects.seats_changed`, no
   seat taken. Record each time with the server's load.
 - C184. Taking access away at size (0.8.0-alpha.3): a project with 131 member parties,

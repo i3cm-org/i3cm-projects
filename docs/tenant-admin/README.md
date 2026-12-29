@@ -362,8 +362,9 @@ remaining seats after about four minutes; where several projects wait with seats
 another. This also holds where the project was in the queue already (after an update of the
 module) or the queue had given up on it: the project's seats go first, and its other repair
 work goes on where it stood afterwards; about one run in four goes to other projects waiting in
-the queue. A change made while the queue works on the project's seats may be refused with
-`version.changed`; make it again. Until then that person
+the queue. While the queue (or `repairAccess`) works on a project, changes to that project wait
+until its section is through, up to a few seconds; a change that waits longer than 5 s is refused
+with `order.retry` (409); make it again. Until then that person
 can still reach the remaining areas; where that cannot wait, deactivate the account in the
 kernel. Meanwhile a change of an area of the project may still be refused for its size where it
 also changes someone who keeps some access in the project; wait until the queue is through. An order that creates

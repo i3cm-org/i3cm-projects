@@ -787,13 +787,20 @@ into the queue: `failures`, `lastError`, `attemptAt` and `findingState` cleared,
 clears them. Any other keeps its failures and its mark, so that a change that leaves seats over
 again and again does not reset a project that fails. The order always writes `NeedsRepair`, also
 where the project's seats are open in the queue already and nothing changes: the project gets a
-new version. The order expects the project's version as the hook read it (`expectVersions`), and
-each work run of the queue holds the project (`hold`, no new version) with the version it read
-before it computes any seat. So a run and such a change never write over each other: the change
-that comes first wins, and the other is refused with `version.changed` (409; the run is taken
-back and the next one starts from what the change wrote; the change's caller calls again; a
-second change that meets the held project may also get `order.retry`, 409, and is called again
-as well). The same holds where a change of an area leaves a removed person's unseats to the queue.
+new version. Hold first, then read: every change that may leave seats over (a settle of the
+project or of its areas, giving an area's seats back) holds the project (`hold`: a row lock until
+the request commits, no new version, no expected version) before it reads the project and its
+seats; every work run of the queue and every call of `repairAccess` that writes holds it before
+it reads anything of it. All orders of a request share one database transaction, so a hold the
+hook sends as an order of its own lasts until the request commits. So a run and such a change
+never write over each other: the one that comes second waits for the first and reads what it
+committed. No expected version is involved, so this holds inside an explicit transaction as well
+(where the kernel checks expected versions only at its end, against the version before the
+transaction's first write). While a run's section is under way (up to some 6 s, see below), a
+change of the project waits; the kernel waits for a lock up to 5 s, then refuses the change with
+`order.retry` (409), and the caller repeats it. A run that waits for a change loses nothing and
+counts no failure. The same holds where a change of an area leaves a removed person's unseats to
+the queue.
 The queue takes such a project (filter `repairSeats`) before the rest of the queue, and a project
 of the rest that is in progress gives way after its current section. A project with seats open
 counts its sections in a row in `turns`: after 3 (`SEAT_TURNS`) it gives way after its section
@@ -817,9 +824,13 @@ large enough that its reads take seconds. Other projects with seats open in the 
 by ID, come first. The queue gives a project up only after five failed attempts, each taking a
 smaller share; an attempt that ends well halves the count (so the share grows back step by step,
 not at once); the next change that leaves seats over puts a given-up project back, as does
-`retryRepair` or `repairAccess`. `repairAccess` holds the project as a run does, call by call; a
-change that leaves seats over after the call that settled the core keeps `NeedsRepair` on the
-project at the end of the run, and the queue takes those seats off. Until the last part the person still reads and writes in the area
+`retryRepair` or `repairAccess`. `repairAccess` holds the project as a run does, call by call
+(also where the project carries no `NeedsRepair`), and takes `NeedsRepair` off only under that
+hold; a change that leaves seats over between two calls, after the call that settled the core,
+keeps `NeedsRepair` on the project at the end of the run, and the queue takes those seats off. A
+call that settled the core of a project whose seats the queue has open, and left nothing out,
+moves the queue's `position` to where the queue goes on after its core (`core>s:…` becomes
+`s:…`, a bare `core` becomes `a:`), never to the call's own cursor. Until the last part the person still reads and writes in the area
 rooms left; where that cannot wait, deactivate the account in the kernel (it then reaches
 nothing). A change of many people at once (an entry, a role's access) is still refused as above.
 While the queue has a project's seats open, a change of an area or an entry and a full settle
