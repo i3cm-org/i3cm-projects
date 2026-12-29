@@ -451,16 +451,15 @@ const AREA_COST_BASE: usize = 750;
 const AREA_COST_SEAT: usize = 85;
 const AREA_COST_ARCHIVED: usize = 1_700;
 const AREA_COST_ARCHIVED_AREA: usize = 320;
-/// Most statements the estimate of one change of an area may reach: 10 000, below the budget of
-/// the block (`BLOCK_BUDGET`), since an area's statements took longer. The module read each person
-/// once more by type for the area's seats; the kernel answered that read in about 18 ms over the
-/// accounts and groups of a tenant of 3 000, about 2 s for 56 people. That read is gone (`peek`
-/// reads the object alone now), and the largest areas measured come to about 4 to 7 seconds
-/// without it at little load (131 parties: 9.4 s measured, 4.6 s of it that read; an area of an
-/// archived project of 66 people with 5 area rooms: 8.7 s, about 2.5 s of it). The budget allows
-/// about 100 people seated or unseated at once, and in an archived project of 66 people about 6
-/// area rooms.
-const AREA_BUDGET: usize = 10_000;
+/// Most statements the estimate of one change of an area may reach: 12 000, as for the block
+/// (`BLOCK_BUDGET`). The module no longer reads persons by type for the area's seats (`peek`
+/// reads the object alone), and the kernel image of 0.13.0-beta.5 took about 0.30 ms per
+/// statement for an area: 107 parties (108 seat changes, 9 614 statements) in 2.9 s, areas of an
+/// archived project of 66 people in 2.4 to 2.9 s, the estimate 3 % (an area alone) to 19 % (an
+/// area of an archived project) above the measurement. The budget allows 132 people seated or
+/// unseated at once (131 parties and the manager; about 3.6 s measured by that rate), and in an
+/// archived project of 66 people 12 area rooms, of 55 people 14.
+const AREA_BUDGET: usize = 12_000;
 
 /// Refuses a change of an area or of an area's entry with `projects.too_large`, before any seat
 /// is written, where its estimate passes the budget of one change (`AREA_BUDGET`): it would run
@@ -805,11 +804,12 @@ fn all_blocked(
     Ok(out)
 }
 
-/// What the kernel takes, in statements, for the block of an archived project. Fitted to the
-/// measurements of archiveProject and reopenProject on the kernel of the seats with its bundled
-/// reads (`pg_stat_statements`, every step led by an account of its own; holders = members, leads
-/// and the manager; rooms = the rooms looked at), taken while the module still found the direct
-/// holders by listing everything in the project's rooms and reading each assignment there:
+/// What the kernel takes, in statements, for the block of an archived project. First fitted to
+/// the measurements of archiveProject and reopenProject on the kernel of the seats with its
+/// bundled reads (`pg_stat_statements`, every step led by an account of its own; holders =
+/// members, leads and the manager; rooms = the rooms looked at), taken while the module still
+/// found the direct holders by listing everything in the project's rooms and reading each
+/// assignment there (estimates with the weights of then, 80 per holder and 35 per room):
 ///
 /// | members × steps | holders | rooms | archive measured | estimate | reopen measured | estimate |
 /// |---|---|---|---|---|---|---|
@@ -820,47 +820,65 @@ fn all_blocked(
 /// | 55 × 0, 7 parties more | 63 | | | | 2 851 | 2 990 |
 /// | 55 × 0, 7 areas more | 56 (8 assignments) | | | | 3 682 | 3 830 |
 ///
-/// The archive grows by about 80 statements per holder (50 × 0 to 55 × 0: 397 for 5) and 35 per
-/// room (the step rooms of 10 × 10 and 20 × 20 once the holders are taken off). Without the
-/// objects listed then the estimate lies 2 to 3 % above every archive measured on the kernel of
-/// rooms and seats (60 × 20: 8 427 measured; 30 × 25: 6 838; 10 × 50: 8 914; 30 × 50: 10 456;
-/// 120 × 0: 10 204). The module now reads the assignments at each room with the kernel's query by
-/// room (`query-room`), one page with their holders, instead of listing every object there and
-/// reading each assignment on its own: the objects of the rooms no longer count, and each room
-/// costs less than the 35 measured. The weight of a room is kept and a small one per assignment
-/// found added, as estimates to be measured on the new scan; until then they keep the estimate
-/// above what the new scan reads.
+/// The archive grew by about 80 statements per holder (50 × 0 to 55 × 0: 397 for 5) and 35 per
+/// room (the step rooms of 10 × 10 and 20 × 20 once the holders are taken off). The module now
+/// reads the assignments at each room with the kernel's query by room (`query-room`), one SQL
+/// statement per room with their holders, instead of listing every object there and reading each
+/// assignment on its own: the objects of the rooms no longer count. Measured on the kernel image
+/// of 0.13.0-beta.5 (every step led by an account of its own; found = the rows of the query by
+/// room; estimate with the weights below):
+///
+/// | members × steps | holders | rooms | found | archive measured | estimate |
+/// |---|---|---|---|---|---|
+/// | 60 × 0 | 61 | 3 | 4 | 5 069 | 5 320 (+5.0 %) |
+/// | 120 × 0 | 121 | 3 | 4 | 9 329 | 9 820 (+5.3 %) |
+/// | 139 × 0 | 140 | 3 | 4 | 10 696 | 11 245 (+5.1 %) |
+/// | 60 × 20 | 81 | 43 | 44 | 7 534 | 8 020 (+6.5 %) |
+/// | 30 × 25 | 56 | 53 | 54 | 6 022 | 6 445 (+7.0 %) |
+/// | 60 × 35 | 96 | 73 | 74 | 9 398 | 10 045 (+6.9 %) |
+/// | 30 × 50 | 81 | 103 | 104 | 9 123 | 9 820 (+7.6 %) |
+/// | 10 × 50 | 61 | 103 | 104 | 7 699 | 8 320 (+8.1 %) |
+/// | 10 × 60 | 71 | 123 | 124 | 8 946 | 9 670 (+8.1 %) |
+///
+/// That is about 70 to 72 statements per holder and about 27 per room with the assignment found
+/// there, the base about 650 as estimated. The weights keep the estimate 5 to 8 % above every
+/// archive measured:
 /// - the rest of the order that archives a project (its state, the project room's move, the
 ///   hooks): 500, counted only where the group is made;
-/// - one new member of the group (a membership and its two links): 80;
+/// - one new member of the group (a membership and its two links): 75, measured;
 /// - one assignment of the block at a room (alone in its order): 150;
-/// - one room looked at (its seats, its step's room end and the query of its assignments): 35,
-///   an estimate; a room lying directly in the project room or its read room that is no step's
-///   (made there by hand, or left by a step that is gone) counts the same, and the pages of the
-///   query for those rooms are part of it;
+/// - one room looked at (its seats, its step's room end and the query of its assignments, one
+///   SQL statement): 25, measured; a room lying directly in the project room or its read room
+///   that is no step's (made there by hand, or left by a step that is gone) counts the same, and
+///   the pages of the query for those rooms are part of it;
 /// - one assignment found at those rooms (its row and holder in the query's page, a direct
-///   holder's type): 5, an estimate (a room holds one to three assignments of its seat groups
-///   besides the direct ones).
+///   holder's type): 5, measured with the room (a room holds one to three assignments of its seat
+///   groups besides the direct ones).
+///
+/// The query by room takes longer the more objects lie in the room (about 0.6 ms in an empty
+/// room, about 23 ms at 5 000 objects): that is the kernel's, it adds time, not statements.
 const BLOCK_COST_BASE: usize = 500;
-const BLOCK_COST_MEMBER: usize = 80;
+const BLOCK_COST_MEMBER: usize = 75;
 const BLOCK_COST_ASSIGNMENT: usize = 150;
-const BLOCK_COST_ROOM: usize = 35;
+const BLOCK_COST_ROOM: usize = 25;
 const BLOCK_COST_FOUND: usize = 5;
 /// Reopening deletes the group as one, and the kernel ends each of its memberships (about 30
 /// statements each) and each assignment it holds (about 150, the area rooms' included), after a
-/// base of about 950 (55 × 0: 2 365–2 627 measured, 2 780 estimated).
+/// base of about 950 (55 × 0: 2 365–2 627 measured, 2 780 estimated). Measured on the kernel
+/// image of 0.13.0-beta.5, reopening took 29 to 54 % of the archive (139 × 0: 4 337 to 5 126), so
+/// these weights stay.
 const REOPEN_COST_BASE: usize = 950;
 const REOPEN_COST_MEMBER: usize = 30;
 const REOPEN_COST_HELD: usize = 150;
-/// Most statements the estimate of one order may reach: 12 000. With the estimate 2 to 3 % above
-/// the archives measured, and the new scan reading less than the one measured, a block that passes
-/// takes at most about 11 000 to 11 500 statements (the most where nearly all of it is new members:
-/// 140 people on a project with few steps), 5 to 7 seconds measured on a loaded server (30 × 50:
-/// 10 456 in 6.6 to 6.9 s), which leaves the kernel's limit of 10 seconds for one call some room.
-/// It allows about 140 people (the manager included) on the seats of a project with few steps, 60
-/// people with 35 steps, 30 with 50 or 10 with 60 (every step led by a person of its own); not 60
-/// people with 40 steps, 10 with 65 or 141 people. Reopening stays far below it: its group would
-/// need about 350 members to reach it.
+/// Most statements the estimate of one order may reach: 12 000. With the estimate 5 to 8 % above
+/// the archives measured, a block that passes takes at most about 11 100 to 11 400 statements (the
+/// most where nearly all of it is new members: 150 people on a project with few steps), about 4.5
+/// to 7 seconds at 0.4 to 0.6 ms per statement measured on a moderately loaded server (139 × 0:
+/// 10 696 in 4.3 to 4.5 s; 120 × 0: 9 329 in 5.4 to 5.7 s), which leaves the kernel's limit of 10
+/// seconds for one call some room. It allows 150 people (the manager included) on the seats of a
+/// project with few steps, 60 people with 49 steps, 30 with 66 or 10 with 77 (every step led by a
+/// person of its own); not 151 people, 60 people with 50 steps, 30 with 67 or 10 with 78.
+/// Reopening stays far below it: its group would need about 350 members to reach it.
 pub(crate) const BLOCK_BUDGET: usize = 12_000;
 
 /// The work besides the new members that the block in hand will do (`check_block_cost`).

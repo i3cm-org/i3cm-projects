@@ -26,11 +26,16 @@ pub(crate) const BASE_FOLDER: &str = "base:Folder";
 /// Most levels the module walks up a chain of folders to find its project folder.
 const MAX_LEVELS: usize = 256;
 /// Most sub-folders (at every level below it) a folder may bring along when it is hung into a
-/// project or moved within one, and that `removeFolder` deletes with it: the walk reads each one
-/// and its ends, and the kernel moves the placements of each (a move of 200 took 4.3 s and 6 881
-/// statements) or deletes it with the delete hook of each, which passes after one read when its
-/// folder is deleted with it.
+/// project or moved within one or into another (`moveFolder`): the walk reads each one and its
+/// ends, and the kernel moves the placements of each (a move of 200 took 4 to 5.7 s and 6 900 to
+/// 8 400 statements).
 pub(crate) const MAX_SUB_FOLDERS: usize = 200;
+/// Most sub-folders (at every level below it) `removeFolder` deletes with a folder: the kernel
+/// deletes each with its checks and the delete hook of each, which passes after one read when its
+/// folder is deleted with it. That took about 69 statements and 0.04 s per sub-folder (200 in 8.0
+/// to 8.3 s at moderate load, too near the kernel's limit of 10 s for one call), so the bound is
+/// lower than that of a move: 150, about 6 s.
+pub(crate) const MAX_REMOVED_FOLDERS: usize = 150;
 
 /// The live project folder of `project`, if it has one.
 pub(crate) fn project_folder(sys: &dyn Host, project: &str) -> Result<Option<String>, String> {
@@ -692,7 +697,7 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// with its sub-folders as the caller, who needs `delete` on it (the project's manager, an
 /// administrator of projects); what they file stays where it lies, only the filing ends. The
 /// project folder goes only with its project (`projects.wrong_type`: it is no `projects:Folder`).
-/// A folder with more than [`MAX_SUB_FOLDERS`] sub-folders is refused (`projects.too_large`).
+/// A folder with more than [`MAX_REMOVED_FOLDERS`] sub-folders is refused (`projects.too_large`).
 /// Returns `{folder, project}`.
 pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id =
@@ -710,12 +715,12 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     // the kernel deletes the sub-folders with it, each with its checks, within the time of one
-    // call: as many as a move takes along, no more
-    if more_below(host, id, MAX_SUB_FOLDERS)? {
+    // call: fewer than a move takes along, as a delete costs more per sub-folder
+    if more_below(host, id, MAX_REMOVED_FOLDERS)? {
         return Err(error(
             "projects.too_large",
             "the folder has more sub-folders than one call deletes",
-            json!({ "id": id, "max": MAX_SUB_FOLDERS }),
+            json!({ "id": id, "max": MAX_REMOVED_FOLDERS }),
             "remove some of its sub-folders first (removeFolder on each), then the folder",
         ));
     }
