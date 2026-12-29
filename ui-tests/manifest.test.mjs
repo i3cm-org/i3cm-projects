@@ -103,10 +103,22 @@ test("exactly the operations that act through the clerk declare it", () => {
   assert.deepEqual(viaClerk, ["cancelProject", "closeProject", "fileItem", "handOverProject", "moveStep", "reopenProject", "resumeProject"]);
 });
 
-test("no user profile places or removes; the clerk places only documents, tasks and steps", () => {
+test("no user profile removes; manager and admin place only folders and dependencies; the clerk places only documents, tasks and steps", () => {
+  // a folder or dependency moved to another whole follows it into its rooms, which the kernel
+  // asks `place` for; nothing else of people's profiles places, so no item is shared past the module
+  const movable = ["projects:Folder", "projects:Dependency"];
   for (const p of profiles) {
     if (["system", "clerk"].includes(p.name)) continue;
-    for (const r of grants(p)) for (const a of ["place", "remove", "*"]) assert.ok(!r.art.includes(a), `${p.name} has ${a}`);
+    for (const r of grants(p)) {
+      for (const a of ["remove", "*"]) assert.ok(!r.art.includes(a), `${p.name} has ${a}`);
+      if (!r.art.includes("place")) continue;
+      assert.ok(["manager", "admin"].includes(p.name), `${p.name} has place`);
+      assert.deepEqual(r.art, ["place"], `${p.name}: place in a right of its own`);
+      for (const t of r.types) assert.ok(movable.includes(t), `${p.name} places ${t}`);
+    }
+  }
+  for (const n of ["manager", "admin"]) {
+    for (const t of movable) assert.ok(grants(byName[n]).some((r) => r.art.includes("place") && r.types.includes(t)), `${n} places ${t}`);
   }
   const placeable = ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline", "projects:Step"];
   for (const r of grants(byName.clerk)) {

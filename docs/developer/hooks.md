@@ -772,7 +772,11 @@ no other module's folders beyond hanging one below another.
   (another project's room, an area's room), for which the kernel asks `place` on
   `projects:Folder` in each of those rooms: the manager holds it at the rooms of its projects, an
   administrator of projects below `projects` (from 0.8.0-alpha.3; before, such a move was refused
-  with `rights.denied`, `art: "place"`). A folder left without a parent at the end of an order is refused
+  with `rights.denied`, `art: "place"`). The right also lets them place a folder or a dependency
+  they read directly in those rooms, which no hook sees; that shares the folder (with its
+  sub-folders) or the dependency alone, not what a folder files (filing is `@weak`), and the
+  module still takes a folder's project from the chain of its parents. No other profile of
+  people holds `place` or `remove`. A folder left without a parent at the end of an order is refused
   (`projects.folder_moves`, `checkFolders`). On a kernel without `replace`, a folder that lies in
   a room of its own as well may be unlinked first and then hung in anew, under the same rules
   (0.8.0-alpha.3; before, every unlink at `parent` was refused). Hanging a
