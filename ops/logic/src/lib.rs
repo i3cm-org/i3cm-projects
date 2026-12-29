@@ -349,6 +349,7 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "removeArea" => remove_area(host, params),
         "guardArea" => guard_area(host, params),
         "guardEnds" => ends::guard_ends(host, params),
+        "guardTypes" => ends::guard_types(host, params),
         "checkFolders" => folders::check_folders(host, params),
         "setupRoles" => setup_roles(host, params),
         other => Err(error(

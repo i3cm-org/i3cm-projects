@@ -45,6 +45,8 @@ writes outside an explicit transaction.
 | any `base:Folder` (the module's folder types included) about to be linked at `parent`; `projects:ProjectFolder` about to be created or attached (also each object of a clone), linked or unlinked at `project` or `of`, unlinked at `parent`, updated or deleted; `projects:Folder` about to be unlinked at `parent`, updated, linked or unlinked at `defaultArea` or `of`, deleted or detached | before | `guardFolder` | built (0.8.0-alpha.1; `of`: 0.8.0-alpha.3) |
 | `projects:ProjectFolder` or `projects:Folder` with a part changed (`part`: a sub-folder created into it with `sameWholeAs`) | transaction | `checkFolders` (every sub-folder is a `projects:Folder`) | built (0.8.0-alpha.3) |
 | `projects:Area` about to be linked or unlinked at `areaProject` or deleted; `projects:AreaAccess` about to be linked at `accessArea` or `accessRole`, or deleted | before | `guardArea` | built (`accessRole`: 0.8.0-alpha.3) |
+| any of the module's main types (`projects:Project`, `Step`, `Dependency`, `Party`, `RoleKind`, `ProjectFolder`, `Folder`, `Area`, `AreaAccess`) about to be created, or a type about to be attached to an object that carries one or gets one; `tasks:Task` about to be linked at `parent`; `base:Folder` about to be linked at `of` | before | `guardTypes` ([parts and wholes](#parts-and-wholes)) | built (0.8.0-alpha.3) |
+| `projects:Folder` unlinked (`unlink`: a move unlinks its old parent) | transaction | `checkFolders` (a folder ends the order below a parent) | built (0.8.0-alpha.3) |
 | the module is activated in a tenant | lifecycle | `setupRoles` | built |
 | the module is upgraded | lifecycle | `upgradeAccess` (puts the module's roles into the catalog first, then queues every project that is not closed with `NeedsRepair`) | built |
 | every minute | schedule | `repairQueue` (converts and reconciles one queued project per run) | built |
@@ -110,7 +112,9 @@ target whatever else the object names:
   an appointment as well, then the module's account unlinks the earlier `who` before anything
   reads the party again.
 - **within**: a folder's `parent`: every target lies below the project folder of the same
-  project, and only the module's account unlinks it.
+  project. Who manages the project moves the folder: links the new parent and unlinks the old one
+  in one order; a folder unlinked from its parent ends the order below one
+  (`projects.folder_moves`, `checkFolders`).
 - **free**: changes no access (the reason is in the table).
 - **derived**: written by the kernel from a seat; nobody links it (`attribute.derived`).
 
@@ -155,7 +159,7 @@ checked as a link there.
 | `projects:ProjectFolder.parent` | module | `guardFolder` | | the project folder hangs below no folder |
 | `projects:ProjectFolder.of` | module | `guardFolder` | | the project folder belongs to its project over `project` |
 | `projects:ProjectFolder.items` | free | | | filing gives no rights; the kernel asks write on the folder and read on the item |
-| `projects:Folder.parent` | within | `guardFolder` | `sameWholeAs`, clone | the manager hangs folders in and moves them within the project; a second parent in the same project changes no access |
+| `projects:Folder.parent` | within | `guardFolder` | `sameWholeAs`, clone | the manager hangs folders in and moves them within the project (link the new parent, then unlink the old one, in one order; `checkFolders` refuses a folder left without one); a second parent in the same project changes no access |
 | `projects:Folder.of` | module | `guardFolder` | `sameWholeAs` | a folder of a project hangs below its project folder only |
 | `projects:Folder.items` | free | | | as at the project folder |
 | `projects:Folder.defaultArea` | replace | `guardFolder` | | places the folder in an area's room; the manager links it, one area of the same project |
@@ -163,6 +167,56 @@ checked as a link there.
 | `projects:Area.room` | module | `guardEnds` | | the area room, seated by the module |
 | `projects:AreaAccess.accessArea` | once (detach to delete) | `guardArea` | `sameWholeAs` | an entry stays at its area (`projects.area_moves`); unlinked before its delete, an appointment |
 | `projects:AreaAccess.accessRole` | replace | `guardArea` | | a change is an appointment (`settleAccess`) |
+
+### Parts and wholes
+
+The kernel deletes the parts of an object (`@partOf`) with it and runs no delete hook of their
+own, and it does not ask a second whole of a part. A guard on deleting a party, a step or an area
+(`guardDelete`, `guardArea`) therefore holds only while each of the module's objects is a part of
+the module's own wholes, whose deletion the module controls. Every part end of the module's
+types, against the guard of its whole:
+
+| Part end | Whole | How the whole is deleted | Parts that go with it |
+|---|---|---|---|
+| `projects:Party.partyProject` | project | never (`guardDelete`, `projects.not_deletable`, for everyone) | none |
+| `projects:Step.stepProject` | project | never | none |
+| `projects:Area.areaProject` | project | never | none |
+| `projects:ProjectFolder.project` | project | never | none |
+| `projects:Dependency.successor` | step | only by `removeStep` (`guardDelete`), which checks the step | its dependencies, by design |
+| `projects:AreaAccess.accessArea` | area | only by `removeArea` (`guardArea`), which unlinks the entries first and seats again | none left |
+| `projects:Folder.parent` (`base:Folder.parent`, `within`) | the project folder or a folder of the same project | the project folder never; a folder by its project's manager (`removeFolder`, a plain delete) | its sub-folders, by design |
+| `projects:Folder.of`, `projects:ProjectFolder.of`, `projects:ProjectFolder.parent` | | never linked (`module`) | |
+
+A project has no part end of its own, so every chain of wholes ends at a project, which is never
+deleted. What keeps the chain inside the module is `guardTypes` (phase `before`, for everyone):
+
+- An object of the module carries one of the module's main types (project, step, dependency,
+  party, role, project folder, folder, area, entry), with the state types and `NeedsRepair` on a
+  project and `base:Folder` and `base:Structure` on a folder. Of other modules' types it carries
+  only a task: `tasks:Task`, `tasks:Deadline`, `tasks:Open`, `tasks:Escalation` (a task attached
+  to a step, a party, a folder or an area, and the module's finding on a project). Anything else
+  is refused at its attach and at a create (`projects.foreign_type`, 409): a document
+  (`dms:Document.container`), a second type of the module (an entry's `accessArea` at a party), a
+  plain `base:Folder` at a step. The kernel runs hooks on `attach` for every type the object
+  carries and for the type attached, so the hook sees a foreign type attached to the module's
+  objects and the module's type attached to a foreign object alike.
+- The part ends of the types allowed beside them are never linked at an object of the module:
+
+| End at a module object | Policy | Guard | Why |
+|---|---|---|---|
+| `tasks:Task.parent` | never | `guardTypes` (link; attach of a module type to a subtask; create with `sameWholeAs`) | the module object would be a part of another task, deleted with it past the module's delete guards; a subtask of the module object's task is that task's part and is allowed |
+| `base:Folder.of` | never at a module object (`module` at the module's folders, `guardFolder`); linked to a module object by the module's account only | `guardTypes` (link) | the folder would make the module object a part of another object; a plain folder `of` a module object would lie in that object's rooms as its part |
+| `base:Folder.parent` | only at the module's folders (`within`, `guardFolder`) | `guardTypes` (attach of a module type to a folder hanging below another) | no other module object carries `base:Folder` |
+
+  A module object created with `sameWholeAs` while it carries a task is refused as well
+  (`projects.foreign_part`, 409): such a create links the part end inside the create, without a
+  link event up to kernel 0.13.0-beta.4. The link of a part end of an object that a create has
+  not made yet (kernels from 0.13.0-beta.5 run the link hooks of a create before the object
+  exists) is judged by that create's hook.
+
+A project whose manager party names nobody lets anyone appoint only while the project room's seat
+`manager` is empty as well ([below](#who-may-appoint)): a manager party gone without its seat
+being emptied, as a part deleted with a whole would be, opens nothing.
 
 ## Schedule rules
 
@@ -572,8 +626,10 @@ nest: an entry or a party counts in its own area only. While the project is arch
 area, at `accessArea` or `accessRole` of an entry, an update of an entry, and a link or unlink
 at `area` of a party: an area linked to its first project gets its room below
 `projects/folders` and is placed there; then every area room's seats are brought in step as the
-table above says. An entry, and naming someone for an area, needs the right to appoint
-([below](#who-may-appoint)). Archiving and reopening bring the area rooms in step as well.
+table above says. An entry, naming someone for an area, and an area coming to its project (a
+link at `areaProject`, or a create into the project's areas with `sameWholeAs`) need the right to
+appoint ([below](#who-may-appoint)): an area made outside any project brings the entries made
+there along, unchecked until then (0.8.0-alpha.3). Archiving and reopening bring the area rooms in step as well.
 Because the entry is the appointment, a filled party of a role without access anywhere can be
 added by whoever may add a party to the project (who writes the project, or may appoint there,
 `guardParty`), without a separate appointment of the person; when the
@@ -628,9 +684,20 @@ no other module's folders beyond hanging one below another.
   that object undeletable, as a project folder is never deleted on its own. A link or unlink at
   `project`, a link at `parent` and a delete are refused (`projects.folder_fixed`, 409); an update (its name) needs the project's manager or `write` on
   projects of an administrator (`projects.not_permitted`);
-- on a folder: a link at `parent` to a folder outside the project folder of its project, and every
-  unlink at `parent`, are refused (`projects.folder_moves`, 409); hanging a new folder in, a move
-  within the project and an update need the project's manager or an administrator of projects
+- on a folder: a link at `parent` to a folder outside the project folder of its project is
+  refused (`projects.folder_moves`, 409). A move links the new parent and then unlinks the old
+  one, in one order, by the project's manager or an administrator of projects (0.8.0-alpha.3;
+  before, every unlink at `parent` was refused, so a folder could not be moved at all). The kernel
+  counts the second parent at the end of the order up to 0.13.0-beta.4; it refuses unlinking the
+  only parent of a folder that lies nowhere else (`object.last_room`). From kernel 0.13.0-beta.5,
+  which refuses a second parent at its link (`cardinality.violated`), such a folder cannot be
+  moved within one order until the kernel replaces a part's whole in one step. A folder that lies
+  in a room of its own as well (its default area's) may be unlinked first; it is then hung in
+  anew, so a move into another project needs whoever manages both (as `moveStep` for a step), and
+  the folder and its sub-folders name no default area of the first (`projects.area_foreign`); a
+  folder left without a parent at the end of the order is refused (`projects.folder_moves`,
+  `checkFolders`). Hanging a
+  new folder in, a move and an update need the project's manager or an administrator of projects
   (`projects.not_permitted`); a folder hung in lies of its own only in rooms its new parent lies
   in, of any origin (`projects.folder_room`, 409). The kernel ends those own placements when
   `parent` is linked, since the folder lies there through its parent then (placements in other
@@ -667,9 +734,13 @@ counts as `false`; `createProject` takes it as a parameter. Whoever sets a step'
 step, as linking `stepLead` asked before the seats: a member whose role only reads the plan names
 no lead, and neither does anyone the block of an archived project stops.
 
-While no party of the project in the manager role names anyone, anyone who may write the project
-may appoint. This covers the order that creates a project; the manager rule then checks the
-creator at the end of the order. For a step's lead, the module asks for write on the project
+While no party of the project in the manager role names anyone and the seat `manager` of the
+project room is empty as well, anyone who may write the project may appoint. This covers the order
+that creates a project, where the manager rule then checks the creator at the end of the order,
+and a handover, which unlinks the earlier `who` first and so empties the seat. While no manager
+party names anyone but someone still holds the seat `manager` (a manager party gone without its
+hooks, as a part deleted with a whole), only that holder (also through groups), an administrator
+of projects and the module's account appoint (0.8.0-alpha.3). For a step's lead, the module asks for write on the project
 explicitly in that case, besides the write on the step. Neither an empty seat `manager` nor a
 missing project room opens a project (0.8.0-alpha.3): the rooms are the module's
 ([reference policies](#reference-policies)), and a manager who takes itself off the seat (the
@@ -679,7 +750,9 @@ empties the manager party on the way: unlinking the manager's `who` or the manag
 itself checked as an appointment, on the parties as they were (step 1 above); its project is set
 once and a filled party is not deleted; adding a manager party that replaces the default party is
 checked before the default party goes (step 2), and marking a party `byDefault` needs the right to
-appoint (`guardParty`). A party in an ambiguous state (two projects, two roles, an area) gives
+appoint (`guardParty` at an update, `settleAccess` at its create); and no party of the module
+becomes a part of another module's object, deleted with it past `guardDelete`
+([parts and wholes](#parts-and-wholes)). A party in an ambiguous state (two projects, two roles, an area) gives
 nobody the right, and still keeps the project from counting as without a manager.
 
 An agent a person invited holds the person's profiles only as a copy of their assignments; it

@@ -152,6 +152,15 @@ that converts existing projects.
   role or account through a query without its references where they need no reference, which
   makes `createProject`, `cloneProject` and the hooks on parties cheaper for people and roles
   with many references.
+- 0.8.0-alpha.3: an object of the module carries no type of another module but a task (with its
+  deadline, marker and escalation record), and no second type of the module
+  (`projects.foreign_type`); it never becomes a part of another object, through a task's `parent`
+  or a folder's `of` (`projects.foreign_part`): parts deleted with their whole run no delete hooks
+  of their own, so a manager party, a step or an area deleted that way would go past the module's
+  guards. A project whose manager party names nobody lets anyone appoint only while its seat
+  `manager` is empty as well. An area coming to its project, and a party created marked
+  `byDefault`, need the right to appoint. A folder moves within its project: link the new parent,
+  then unlink the old one, in one order.
 - Not yet: an upload operation for folders (the kernel carries the declaration but has no upload
   route yet); a conversion of projects of earlier builds to seats.
 

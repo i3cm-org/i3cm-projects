@@ -998,11 +998,17 @@ pub fn guard_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
     let sys = sys.as_ref();
-    let Some(v) = get_live(sys, id)? else {
-        return Ok(json!({}));
-    };
     let on = params["on"].as_str().unwrap_or("");
     let end = params["end"].as_str().unwrap_or("");
+    // an object a create links before it exists (kernels from 0.13.0-beta.5 run the link hooks of
+    // a create with `sameWholeAs` and of a clone before the object is made), or one the module's
+    // account does not read: judged as a party without links, from the other end (`may_join`
+    // for its project); anything else on a gone object passes
+    let v = match get_live(sys, id)? {
+        Some(v) => v,
+        None if on == "link" => json!({}),
+        None => return Ok(json!({})),
+    };
     if on == "update" {
         let marks = params["op"]["types"][PARTY]["byDefault"] == json!(true)
             && attr(&v, PARTY, "byDefault").and_then(Value::as_bool) != Some(true);
@@ -1076,6 +1082,30 @@ pub(crate) fn may_join(host: &dyn Host, sys: &dyn Host, project: &str) -> Result
         json!({ "id": project, "art": "write", "end": "partyProject" }),
         "ask the project's manager to add the party",
     ))
+}
+
+/// A party created marked `byDefault` (other than as a copy): as for an update that marks it
+/// (`guardParty`), only the module's account or whoever may appoint at the party's project; a
+/// party of no project is not created marked (`projects.not_permitted`).
+pub(crate) fn check_new_default(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<(), String> {
+    if host.me() == sys.me() {
+        return Ok(());
+    }
+    let Some(v) = get_live(sys, id)? else {
+        return Ok(());
+    };
+    if attr(&v, PARTY, "byDefault").and_then(Value::as_bool) != Some(true) {
+        return Ok(());
+    }
+    match sole_ref(&v, "partyProject")? {
+        Some(p) => check_appoint(host, sys, &p, None, "byDefault"),
+        None => Err(error(
+            "projects.not_permitted",
+            "only the module marks a party as the default manager",
+            json!({ "id": id, "art": "appoint", "end": "byDefault" }),
+            "leave byDefault out; the module sets it on the creator's manager party",
+        )),
+    }
 }
 
 /// `settleAccess` for a party created other than as a copy. A plain create links nothing, but a

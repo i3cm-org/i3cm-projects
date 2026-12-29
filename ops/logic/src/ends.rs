@@ -15,8 +15,10 @@
 //!   unlink and a link, each checked by the guard or `settleAccess` named in the table.
 //! - `Handover`: `Party.who`. A link while someone is named is checked as an appointment and then
 //!   the module's account unlinks the earlier `who`, before anything reads the party again.
-//! - `Within`: a folder's parent: every target lies in the same project, and only the module's
-//!   account unlinks it; a second parent in the same project changes no access.
+//! - `Within`: a folder's parent: every target lies in the same project; who manages the project
+//!   moves the folder, linking the new parent and unlinking the old one in one order (the folder
+//!   ends the order below a folder of projects); a second parent in the same project changes no
+//!   access.
 //! - `Free`: changes no access, with the reason in the table (`docs/developer/hooks.md`).
 //! - `Derived`: written by the kernel from a seat; nobody links it.
 
@@ -242,4 +244,246 @@ pub fn guard_ends(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let end = params["end"].as_str().unwrap_or("");
     check(host, sys.as_ref(), t, on, end, id)?;
     Ok(json!({}))
+}
+
+// ---------- types and part ends of other modules on the module's objects ----------
+
+/// The module's types an object carries alone: at most one of them per object. Another of them,
+/// attached beside it, would make the object a part of a second whole (an entry's `accessArea` at
+/// a party) or let one guard judge what another type keeps.
+pub(crate) const OWN_MAIN: [&str; 9] = [
+    PROJECT,
+    STEP,
+    DEPENDENCY,
+    parties::PARTY,
+    parties::ROLE_KIND,
+    folders::PROJECT_FOLDER,
+    folders::FOLDER,
+    areas::AREA,
+    areas::AREA_ACCESS,
+];
+
+/// The module's types attached to a project only (its state and the repair mark).
+const PROJECT_ONLY: [&str; 4] = [
+    state::ON_HOLD,
+    state::CANCELLED,
+    state::ARCHIVED,
+    state::NEEDS_REPAIR,
+];
+
+/// The supertypes of the module's folder types, which a folder carries along.
+const FOLDER_SUPERTYPES: [&str; 2] = [folders::BASE_FOLDER, "base:Structure"];
+
+/// Types of other modules a module object may carry: a task attached to a step, a party, a
+/// folder, an area or a dependency (and the module's own finding on a project), with the types
+/// `tasks` attaches to a task (its deadline, its marker of an open task, its escalation record).
+/// Every other type of another module is refused: many of them bring an end `@partOf`, which would
+/// make the module object a part of another module's object, deleted with it without the
+/// module's delete guards.
+pub(crate) const FOREIGN_ALLOWED: [&str; 4] = [
+    "tasks:Task",
+    "tasks:Deadline",
+    "tasks:Open",
+    "tasks:Escalation",
+];
+
+/// The ends `@partOf` that types of other modules (and the kernel's folder) bring to an object of
+/// the module, with their policy: none of them is linked while the object carries one of the
+/// module's types, for everyone, the module's account included. Linking one would make the module
+/// object a part of another object, deleted with it; parts deleted with their whole run no delete
+/// hook of their own, so a filled manager party, a step or an area would go past `guardDelete` and
+/// `guardArea`. Each row is guarded by `guardTypes` on the link (phase `before`), and the object
+/// gets no module type while one of them is linked (`guardTypes` on `attach`).
+pub(crate) const FOREIGN_PART_ENDS: [(&str, &str); 3] = [
+    ("tasks:Task", "parent"),
+    (folders::BASE_FOLDER, "parent"),
+    (folders::BASE_FOLDER, "of"),
+];
+
+fn foreign_type(id: &str, t: &str, types: &[String]) -> String {
+    error(
+        "projects.foreign_type",
+        "an object of the module carries one type of the module, with the types of other modules the module allows beside it",
+        json!({ "id": id, "type": t, "types": types }),
+        "attach a task (tasks:Task) where you need one; keep other content in an object of its own and attach it to the project or step (attachments)",
+    )
+}
+
+fn foreign_part(id: &str, end: &str) -> String {
+    error(
+        "projects.foreign_part",
+        "an object of the module is a part of its own whole only",
+        json!({ "id": id, "end": end }),
+        "link the task or folder to the module object the other way round (as a subtask, a sub-folder), or keep it in an object of its own",
+    )
+}
+
+/// The type of `types` that may not stand beside the others, if any: with one of the module's
+/// main types (`OWN_MAIN`), only the module's state types on a project, the supertypes of its
+/// folder types on a folder and the types of `FOREIGN_ALLOWED`. Objects without a main type of the
+/// module are not judged.
+pub(crate) fn misfit(types: &[String]) -> Option<String> {
+    let mains: Vec<&String> = types
+        .iter()
+        .filter(|t| OWN_MAIN.contains(&t.as_str()))
+        .collect();
+    let main = mains.first()?.as_str();
+    if let Some(second) = mains.get(1) {
+        return Some((*second).clone());
+    }
+    let folder = main == folders::PROJECT_FOLDER || main == folders::FOLDER;
+    types
+        .iter()
+        .find(|t| {
+            let t = t.as_str();
+            !(t == main
+                || (main == PROJECT && PROJECT_ONLY.contains(&t))
+                || (folder && FOLDER_SUPERTYPES.contains(&t))
+                || FOREIGN_ALLOWED.contains(&t))
+        })
+        .cloned()
+}
+
+/// The types of `id` as the writer and the module's account see them (each may be kept from a
+/// type the other reads), implied supertypes included; empty for an object neither reads (one an
+/// open create has not made yet, from kernel 0.13.0-beta.5 on in a link hook of that create).
+fn types_seen(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = vec![];
+    for h in [host, sys] {
+        let v = match h.get(id) {
+            Ok(v) => v,
+            Err(e) if is_not_found(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        let listed = v["types"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["type"].as_str().or_else(|| t.as_str()));
+        let parts = v["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["type"].as_str());
+        for t in listed.chain(parts) {
+            if !out.iter().any(|x| x == t) {
+                out.push(t.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Hook `guardTypes` (phase `before`), for everyone, the module's account included:
+/// - on `attach` (on every type of the module; the kernel runs it for every type the object
+///   carries and the type attached): the object's types after the attach fit (`misfit`,
+///   `projects.foreign_type`), and an object that gets one of the module's main types has none of
+///   the foreign part ends (`FOREIGN_PART_ENDS`) linked (`projects.foreign_part`);
+/// - on `create` (of every type of the module; an attach comes as `create` as well and is judged
+///   by the hook on `attach`): the types created fit; a module object created into the whole of
+///   another object (`sameWholeAs`) carries no foreign type, whose part end that create could
+///   link without a link event (`projects.foreign_part`);
+/// - on `link` of a foreign part end (`tasks:Task.parent`, `base:Folder.of`): refused while the
+///   object at that end carries a main type of the module (the ends of a folder of projects are
+///   `guardFolder`'s, which this leaves to it); and
+///   `base:Folder.of` is not linked to an object of the module (`projects.end_fixed`) but by the
+///   module's account: the folder would lie in the module object's rooms as its part.
+///   An object an open create has not made yet (from kernel 0.13.0-beta.5 on, in a link hook of
+///   that create) is judged by its create hook.
+pub fn guard_types(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let sys = host.system()?;
+    let sys = sys.as_ref();
+    let on = params["on"].as_str().unwrap_or("");
+    match on {
+        "attach" => {
+            let id = hook_id(params)?;
+            let named = params["typeName"].as_str().unwrap_or("");
+            let mut types = types_seen(host, sys, id)?;
+            if !named.is_empty() && !types.iter().any(|t| t == named) {
+                types.push(named.to_string());
+            }
+            if let Some(t) = misfit(&types) {
+                return Err(foreign_type(id, &t, &types));
+            }
+            if OWN_MAIN.contains(&named) {
+                for (t, end) in FOREIGN_PART_ENDS {
+                    if types.iter().any(|x| x == t) && !linked_ends(host, sys, id, end)?.is_empty()
+                    {
+                        return Err(foreign_part(id, end));
+                    }
+                }
+            }
+            Ok(json!({}))
+        }
+        "create" => {
+            let op = &params["op"];
+            if op["op"] == "attach" {
+                return Ok(json!({}));
+            }
+            let types: Vec<String> = op["types"]
+                .as_object()
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            let id = params["id"].as_str().or(op["ref"].as_str()).unwrap_or("");
+            if let Some(t) = misfit(&types) {
+                return Err(foreign_type(id, &t, &types));
+            }
+            let own = types.iter().any(|t| OWN_MAIN.contains(&t.as_str()));
+            let foreign = types.iter().find(|t| FOREIGN_ALLOWED.contains(&t.as_str()));
+            if own
+                && let Some(t) = foreign
+                && !op["sameWholeAs"].is_null()
+            {
+                return Err(foreign_part(id, &format!("{t} (sameWholeAs)")));
+            }
+            Ok(json!({}))
+        }
+        "link" => {
+            let id = hook_id(params)?;
+            let end = params["end"].as_str().unwrap_or("");
+            let t = params["type"].as_str().unwrap_or("");
+            let types = types_seen(host, sys, id)?;
+            // the ends of `base:Folder` at a folder of projects are `guardFolder`'s (`within`,
+            // `module`)
+            let own_folder = t == folders::BASE_FOLDER
+                && types
+                    .iter()
+                    .any(|x| x == folders::FOLDER || x == folders::PROJECT_FOLDER);
+            if own_folder {
+                return Ok(json!({}));
+            }
+            if types.iter().any(|x| OWN_MAIN.contains(&x.as_str())) {
+                return Err(foreign_part(id, end));
+            }
+            if (t, end) == (folders::BASE_FOLDER, "of") && host.me() != sys.me() {
+                let other = param_str(params, "other").unwrap_or("");
+                if !other.is_empty()
+                    && types_seen(host, sys, other)?
+                        .iter()
+                        .any(|x| x.starts_with("projects:"))
+                {
+                    return Err(fixed(folders::BASE_FOLDER, id, end));
+                }
+            }
+            Ok(json!({}))
+        }
+        _ => Ok(json!({})),
+    }
+}
+
+/// The targets at `end` of `id`, as the module's account reads them, else as the writer does.
+fn linked_ends(
+    host: &dyn Host,
+    sys: &dyn Host,
+    id: &str,
+    end: &str,
+) -> Result<Vec<String>, String> {
+    for h in [sys, host] {
+        match all_ends(h, id, end) {
+            Ok(x) => return Ok(x),
+            Err(e) if is_not_found(&e) || e.contains("\"reference.unknown_end\"") => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(vec![])
 }

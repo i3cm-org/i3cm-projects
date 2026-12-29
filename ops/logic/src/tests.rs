@@ -2462,6 +2462,58 @@ impl Handle<'_> {
         self.fake.state.borrow().hooks
     }
 
+    /// `guardTypes` as `module.ts` wires it (phase `before`): on `attach` when the object carries
+    /// one of the module's main types or gets one (the kernel runs hooks on `attach` for every type
+    /// of the object and the type attached), on `create` of a main type, and on linking
+    /// `tasks:Task.parent` or `base:Folder.of` at an object carrying that type.
+    fn types_hook(&self, op: &Value, created: &Map<String, Value>) -> Option<Value> {
+        if !self.hooks_on() {
+            return None;
+        }
+        let local = |x: &str| {
+            created
+                .get(x)
+                .and_then(Value::as_str)
+                .unwrap_or(x)
+                .to_string()
+        };
+        let main = |t: &str| ends::OWN_MAIN.contains(&t);
+        match op["op"].as_str()? {
+            "attach" => {
+                let id = local(op["id"].as_str()?);
+                let t = op["type"].as_str()?;
+                let o = self.fake.state.borrow().objects.get(&id)?.clone();
+                let hooked = if main(t) {
+                    t.to_string()
+                } else {
+                    o.types.iter().find(|(x, _)| main(x))?.0.clone()
+                };
+                Some(
+                    json!({ "phase": "before", "on": "attach", "type": hooked, "id": id,
+                    "typeName": t, "op": op }),
+                )
+            }
+            "create" => {
+                let t = op["types"].as_object()?.keys().find(|t| main(t))?.clone();
+                Some(json!({ "phase": "before", "on": "create", "type": t, "op": op }))
+            }
+            "link" => {
+                let r = op["reference"].as_str()?;
+                if r != "tasks:Task.parent" && r != "base:Folder.of" {
+                    return None;
+                }
+                let (t, end) = r.split_once('.')?;
+                let (from, to) = (local(op["from"].as_str()?), local(op["to"].as_str()?));
+                let holds = self.fake.state.borrow().objects.get(&from)?.has(t);
+                holds.then(|| {
+                    json!({ "phase": "before", "on": "link", "type": t, "end": end, "id": from,
+                        "other": to })
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// `guardDelete` before deleting a project or step; `guardState` before attaching or taking
     /// off a state type or `NeedsRepair`, and before creating an object with one; `guardPlan`
     /// before linking or unlinking a step's project and before changing a dependency.
@@ -3308,6 +3360,9 @@ impl Host for Handle<'_> {
                 }
                 if let Some((hook, p)) = self.before_hook(op, &created) {
                     self.run_hook(hook, p)?;
+                }
+                if let Some(p) = self.types_hook(op, &created) {
+                    self.run_hook("guardTypes", p)?;
                 }
                 self.apply(op, &mut created)?;
                 if let Some(p) = self.after_hook(op, &created) {
@@ -11338,7 +11393,9 @@ fn folders_hang_below_the_project_folder_of_their_project() {
         .caller()
         .order(&json!([{ "op": "unlink", "id": offers, "end": "parent", "target": costs }]))
         .unwrap_err();
-    assert_eq!(error_id(&e), "projects.folder_moves");
+    // a move links the new parent before the old one goes: the only parent unlinked leaves the
+    // folder in no room, which the kernel refuses
+    assert_eq!(error_id(&e), "object.last_room");
     // the manager renames them; a member neither renames nor moves them
     f.caller()
         .order(&json!([{ "op": "update", "id": costs, "types": { "base:Structure": { "name": "Kosten" } } }]))
@@ -15769,4 +15826,442 @@ fn a_party_with_two_projects_counts_for_neither() {
     );
     let e = one_end(sys.as_ref(), &q, "partyProject").unwrap_err();
     assert_eq!(error_id(&e), "projects.ambiguous");
+}
+
+// ---------- parts of other modules' objects, and the free pass of a project without manager ----------
+
+/// The manager party of `p`.
+fn manager_party(f: &Fake, p: &str) -> String {
+    f.refs(p, "parties")
+        .into_iter()
+        .find(|x| f.refs(x, "role") == vec![role_of(f, KEY_MANAGER)])
+        .unwrap()
+}
+
+/// An outsider (no party, no seat) makes the manager party a part of a task of its own, to delete
+/// it with that task past `guardDelete` (parts deleted with their whole run no delete hooks of
+/// their own): attaching a task to the party is allowed, linking that task's `parent` is not, and
+/// neither is a party created into a task's whole with a task type of its own.
+#[test]
+fn a_manager_party_never_becomes_a_part_of_a_task_and_so_never_goes_with_one() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let mgr = manager_party(&f, &p);
+    person(&f, "bob");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    f.caller()
+        .order(&json!([{ "op": "attach", "id": mgr, "type": TASK, "values": { "title": "x" } }]))
+        .unwrap();
+    let e = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "w", "room": room, "types": { TASK: { "title": "w" } } },
+            { "op": "link", "reference": "tasks:Task.parent", "from": mgr, "to": "w" },
+        ]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.foreign_part", "{e}");
+    assert!(f.refs(&mgr, "parent").is_empty());
+    // a party created into the whole of a task, carrying a task itself
+    let w = f
+        .caller()
+        .order(&json!([{ "op": "create", "ref": "w2", "room": room, "types": { TASK: { "title": "w2" } } }]))
+        .unwrap()["w2"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.put("sub", obj(TASK, &room, json!({ "title": "sub" })));
+    f.link("tasks:Task.parent", "sub", &w);
+    let e = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "q", "room": room, "sameWholeAs": "sub", "types": { PARTY: {}, TASK: { "title": "q" } } },
+        ]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.foreign_part", "{e}");
+    // a subtask of the party's task is the task's part, not the other way round: allowed
+    f.state.borrow_mut().caller_as = None;
+    f.caller()
+        .order(&json!([
+            { "op": "create", "ref": "s", "room": room, "types": { TASK: { "title": "s" } } },
+            { "op": "link", "reference": "tasks:Task.parent", "from": "s", "to": mgr },
+        ]))
+        .unwrap();
+    assert!(f.exists(&mgr));
+}
+
+/// Types of other modules beside the module's own: a document (whose `container` is a part end)
+/// is refused on a party, at an attach and at a create; a second type of the module (an area
+/// entry, whose `accessArea` is a part end) as well; and a type of the module is not attached to
+/// an object of another module that is a part already.
+#[test]
+fn a_module_object_carries_no_document_and_no_second_type_of_the_module() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let mgr = manager_party(&f, &p);
+    person(&f, "bob");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    for (id, t) in [
+        (&mgr, DOCUMENT),
+        (&mgr, AREA_ACCESS),
+        (&s, "base:Folder"),
+        (&p, "other:Record"),
+    ] {
+        let e = f
+            .caller()
+            .order(&json!([{ "op": "attach", "id": id, "type": t, "values": {} }]))
+            .unwrap_err();
+        assert_eq!(error_id(&e), "projects.foreign_type", "{t}: {e}");
+        assert!(!f.obj(id).has(t), "{t}");
+    }
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "create", "ref": "q", "room": room, "types": { PARTY: {}, DOCUMENT: { "title": "q" } } }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.foreign_type", "{e}");
+    // a document gets no party type; a subtask gets none while it is a part of its task
+    f.put("d", obj(DOCUMENT, &room, json!({ "title": "d" })));
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "attach", "id": "d", "type": PARTY, "values": {} }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.foreign_type", "{e}");
+    f.put("w", obj(TASK, &room, json!({ "title": "w" })));
+    f.put("sub", obj(TASK, &room, json!({ "title": "sub" })));
+    f.link("tasks:Task.parent", "sub", "w");
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "attach", "id": "sub", "type": PARTY, "values": {} }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.foreign_part", "{e}");
+    // a task with its deadline on a step, and the state types on a project, stay allowed
+    f.state.borrow_mut().caller_as = None;
+    f.caller()
+        .order(&json!([
+            { "op": "attach", "id": s, "type": TASK, "values": { "title": "t" } },
+            { "op": "attach", "id": s, "type": DEADLINE, "values": {} },
+        ]))
+        .unwrap();
+    assert!(f.obj(&s).has(TASK) && f.obj(&s).has(DEADLINE));
+}
+
+/// A plain folder is not made a part of an object of the module (`of`): it would lie in the
+/// object's rooms as its part.
+#[test]
+fn a_plain_folder_is_not_linked_as_the_folder_of_a_module_object() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    person(&f, "bob");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    for (i, target) in [&p, &s].into_iter().enumerate() {
+        let x = format!("pf{i}");
+        let e = f
+            .caller()
+            .order(&json!([
+                { "op": "create", "ref": x, "room": "room-root", "types": { "base:Folder": { "name": "Mine" } } },
+                { "op": "link", "reference": "base:Folder.of", "from": x, "to": target },
+            ]))
+            .unwrap_err();
+        assert_eq!(error_id(&e), "projects.end_fixed", "{e}");
+    }
+    // of an object of another module it stays free
+    f.put("d", obj(DOCUMENT, &room, json!({ "title": "d" })));
+    f.caller()
+        .order(&json!([
+            { "op": "create", "ref": "pf2", "room": "room-root", "types": { "base:Folder": { "name": "Doc" } } },
+            { "op": "link", "reference": "base:Folder.of", "from": "pf2", "to": "d" },
+        ]))
+        .unwrap();
+}
+
+/// The free pass of a project whose manager party names nobody holds only while the seat
+/// `manager` is empty as well. A manager party gone without its seat being emptied (as a part
+/// deleted with a whole, which runs no hooks of its own) opens nothing: an outsider does not name
+/// itself manager, the one still seated may appoint.
+#[test]
+fn a_manager_party_gone_past_its_hooks_leaves_the_seat_and_opens_nothing() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let mgr = manager_party(&f, &p);
+    // as the kernel deletes a part with its whole: no hook
+    f.delete(&mgr);
+    assert_eq!(f.seat_holders_of(&room, "manager"), vec!["me"]);
+    person(&f, "bob");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let manager = role_of(&f, KEY_MANAGER);
+    let e = f
+        .caller()
+        .order(&party(&f, &p, &manager, Some("bob")))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert!(e.contains("appoint"), "{e}");
+    assert_eq!(f.seat_holders_of(&room, "manager"), vec!["me"]);
+    // the one still seated names the next manager
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    f.delete(&manager_party(&f, &p));
+    person(&f, "bob");
+    let manager = role_of(&f, KEY_MANAGER);
+    f.caller()
+        .order(&party(&f, &p, &manager, Some("bob")))
+        .unwrap();
+    assert!(
+        f.seat_holders_of(&room, "manager")
+            .contains(&"bob".to_string())
+    );
+}
+
+/// An area made outside any project, with an entry giving a role without access in the project
+/// write access in the area, joins the project: an appointment, refused to an outsider who named
+/// itself in that role; the manager may.
+#[test]
+fn an_area_joining_its_project_is_an_appointment() {
+    for manager_does in [false, true] {
+        let f = Fake::new();
+        let (p, _) = built(&f);
+        let room = f.refs(&p, "room")[0].clone();
+        let n = tenant_role(&f, "tenant:visitor", "none", json!({}));
+        person(&f, "bob");
+        // a party of a role without access, naming the outsider: free, it seats nobody
+        f.caller().order(&party(&f, &p, &n, Some("bob"))).unwrap();
+        if !manager_does {
+            f.state.borrow_mut().caller_as = Some("bob".into());
+        }
+        let out = f
+            .caller()
+            .order(&json!([
+                { "op": "create", "ref": "a3", "room": room, "types": { AREA: { "name": "Side" } } },
+                { "op": "create", "ref": "e", "room": room, "types": { AREA_ACCESS: { "access": "write" } } },
+                { "op": "link", "reference": "projects:AreaAccess.accessArea", "from": "e", "to": "a3" },
+                { "op": "link", "reference": "projects:AreaAccess.accessRole", "from": "e", "to": n },
+            ]))
+            .unwrap();
+        let a3 = out["a3"].as_str().unwrap().to_string();
+        let join = json!([{ "op": "link", "reference": "projects:Area.areaProject", "from": a3, "to": p }]);
+        if manager_does {
+            f.caller().order(&join).unwrap();
+            let area_room = f.refs(&a3, "room")[0].clone();
+            assert_eq!(f.seat_holders_of(&area_room, "writers"), vec!["bob"]);
+            continue;
+        }
+        let e = f.caller().order(&join).unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+        assert!(e.contains("appoint"), "{e}");
+        // created into the project's areas (`sameWholeAs`, no link event): the same
+        f.state.borrow_mut().caller_as = None;
+        let model = area(&f, &p, "Costs");
+        f.state.borrow_mut().caller_as = Some("bob".into());
+        let e = f
+            .caller()
+            .order(&json!([
+                { "op": "create", "ref": "a4", "room": room, "sameWholeAs": model, "types": { AREA: { "name": "Side" } } },
+            ]))
+            .unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    }
+}
+
+/// A party created marked `byDefault`: only who may appoint at its project, never without one.
+#[test]
+fn a_party_created_marked_default_needs_the_right_to_appoint() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let n = tenant_role(&f, "tenant:visitor", "none", json!({}));
+    person(&f, "bob");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let e = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "q", "room": room, "types": { PARTY: { "byDefault": true } } },
+        ]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    let model = party_id(&f, &p, KEY_MEMBER, "ann");
+    let e = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "q2", "room": room, "sameWholeAs": model, "types": { PARTY: { "byDefault": true } } },
+        ]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    // the manager may
+    f.state.borrow_mut().caller_as = None;
+    let out = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "q3", "room": room, "sameWholeAs": model, "types": { PARTY: { "byDefault": true } } },
+            { "op": "link", "reference": "projects:Party.role", "from": "q3", "to": n },
+        ]))
+        .unwrap();
+    assert!(out["q3"].is_string());
+}
+
+/// A folder moves within its project by the project's manager: the new parent is linked, then the
+/// old one unlinked, in one order (up to kernel 0.13.0-beta.4 the kernel counts a second parent at
+/// the end of the order only); a member may not unlink. The kernel refuses unlinking the only
+/// parent of a folder that lies nowhere else (`object.last_room`); a folder that lies in a room of
+/// its own as well and is left without a parent at the end of the order is refused
+/// (`checkFolders`). Moved into another project that way (by who manages both) it brings no area
+/// of the first along.
+#[test]
+fn a_folder_moves_within_its_project_by_linking_then_unlinking_its_parent() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = folder_in(&f, &p, "Costs", None);
+    let offers = folder_in(&f, &p, "Offers", Some(&costs));
+    let top = f.refs(&p, "projectFolder")[0].clone();
+    // a member may not
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "unlink", "id": offers, "end": "parent", "target": costs }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    f.state.borrow_mut().caller_as = None;
+    f.caller()
+        .order(&json!([
+            { "op": "link", "reference": "base:Folder.parent", "from": offers, "to": top },
+            { "op": "unlink", "id": offers, "end": "parent", "target": costs },
+        ]))
+        .unwrap();
+    assert_eq!(f.refs(&offers, "parent"), vec![top.clone()]);
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    dispatch(
+        sys.as_ref(),
+        "checkFolders",
+        &tx(FOLDER, &offers, &["unlink", "link"]),
+    )
+    .unwrap();
+    // the only parent unlinked: the kernel refuses a part left in no room
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "unlink", "id": offers, "end": "parent", "target": top }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "object.last_room", "{e}");
+    // a folder left without a parent at the end of an order: refused
+    let room = f.refs(&p, "room")[0].clone();
+    f.put("loose", obj(FOLDER, &room, json!({ "name": "Loose" })));
+    let e = dispatch(
+        sys.as_ref(),
+        "checkFolders",
+        &tx(FOLDER, "loose", &["unlink"]),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_moves", "{e}");
+    // a folder in an area of P (it lies in the area room as well) unlinked and hung into Q:
+    // refused, its default area is one of P
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let (q, _) = built(&f);
+    let costs = folder_in(&f, &p, "Costs", None);
+    let side = area(&f, &p, "Side");
+    f.caller()
+        .order(&json!([{ "op": "link", "reference": "projects:Folder.defaultArea", "from": costs, "to": side }]))
+        .unwrap();
+    let top = f.refs(&p, "projectFolder")[0].clone();
+    let foreign = f.refs(&q, "projectFolder")[0].clone();
+    let e = f
+        .caller()
+        .order(&json!([
+            { "op": "unlink", "id": costs, "end": "parent", "target": top },
+            { "op": "link", "reference": "base:Folder.parent", "from": costs, "to": foreign },
+        ]))
+        .unwrap_err();
+    assert!(
+        ["projects.area_foreign", "object.last_room"].contains(&error_id(&e).as_str()),
+        "{e}"
+    );
+}
+
+/// From kernel 0.13.0-beta.5 a create with `sameWholeAs` and a clone run the link hooks of the
+/// links they make, in phase `before` before the object exists: the guards judge such an object as
+/// new, from the other end, rather than letting it pass.
+#[test]
+fn link_guards_judge_an_object_not_made_yet_from_the_other_end() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let b = foreign_project(&f);
+    // a party linked to a project the caller only reads, before the party exists
+    let e = dispatch(
+        &f.caller(),
+        "guardParty",
+        &json!({ "phase": "before", "on": "link", "type": PARTY, "end": "partyProject",
+            "id": "not-yet", "other": b }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    dispatch(
+        &f.caller(),
+        "guardParty",
+        &json!({ "phase": "before", "on": "link", "type": PARTY, "end": "partyProject",
+            "id": "not-yet", "other": p }),
+    )
+    .unwrap();
+    // an area or entry not made yet links its whole once
+    for (t, end, other) in [
+        (AREA, "areaProject", p.clone()),
+        (AREA_ACCESS, "accessArea", area(&f, &p, "Costs")),
+    ] {
+        dispatch(
+            &f.caller(),
+            "guardArea",
+            &json!({ "phase": "before", "on": "link", "type": t, "end": end, "id": "not-yet", "other": other }),
+        )
+        .unwrap();
+    }
+    // a folder not made yet hangs below a folder of a project only by who manages it
+    let top = f.refs(&b, "projectFolder")[0].clone();
+    let e = dispatch(
+        &f.caller(),
+        "guardFolder",
+        &json!({ "phase": "before", "on": "link", "type": "base:Folder", "end": "parent", "id": "not-yet", "other": top }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    // a part end of another module at an object not made yet: judged by its create hook
+    dispatch(
+        &f.caller(),
+        "guardTypes",
+        &json!({ "phase": "before", "on": "link", "type": TASK, "end": "parent", "id": "not-yet", "other": "w" }),
+    )
+    .unwrap();
+}
+
+/// `guardTypes` is wired as `ends.rs` says: on `attach` and `create` of every main type of the
+/// module, on linking the part ends of other types it allows; each foreign part end has its row in
+/// `docs/developer/hooks.md`.
+#[test]
+fn every_main_type_and_foreign_part_end_has_its_guard_and_its_row() {
+    let manifest = include_str!("../../../i3cm/module.ts");
+    let wired = |t: &str, on: &str, end: Option<&str>| {
+        manifest.lines().any(|l| {
+            let l = l.trim();
+            l.contains(&format!("type: \"{t}\""))
+                && l.contains(&format!("on: \"{on}\""))
+                && end.is_none_or(|e| l.contains(&format!("end: \"{e}\"")))
+                && l.contains("phase: \"before\"")
+                && l.contains("op: \"guardTypes\"")
+        })
+    };
+    for t in ends::OWN_MAIN {
+        assert!(wired(t, "attach", None), "{t}: no guardTypes on attach");
+        assert!(wired(t, "create", None), "{t}: no guardTypes on create");
+    }
+    for (t, end) in [("tasks:Task", "parent"), ("base:Folder", "of")] {
+        assert!(
+            wired(t, "link", Some(end)),
+            "{t}.{end}: no guardTypes on link"
+        );
+    }
+    let docs = include_str!("../../../docs/developer/hooks.md");
+    for (t, end) in ends::FOREIGN_PART_ENDS {
+        let row = format!("| `{t}.{end}` |");
+        assert!(docs.contains(&row), "hooks.md lacks the row {row}");
+    }
 }

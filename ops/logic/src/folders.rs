@@ -198,6 +198,25 @@ pub fn check_folders(host: &dyn Host, params: &Value) -> Result<Value, String> {
         let Some(id) = c["id"].as_str() else {
             continue;
         };
+        // a folder of projects unlinked from its parent (moved within its project) ends the order
+        // below a new one. A folder that hung nowhere before (created, not hung in yet) has an
+        // `unlink` here only when an item is unfiled from it in the same order; such an order
+        // hangs it in first
+        let unlinked = c["kinds"]
+            .as_array()
+            .is_some_and(|k| k.iter().any(|x| x == "unlink"));
+        if unlinked
+            && let Some(v) = get_live(host, id)?
+            && carries(&v, FOLDER)
+            && refs_of(&v, "parent").is_empty()
+        {
+            return Err(error(
+                "projects.folder_moves",
+                "a folder stays below the folder of its project",
+                json!({ "id": id, "end": "parent" }),
+                "link the new parent in the same order, after unlinking the old one",
+            ));
+        }
         for child in all_ends(host, id, "children")? {
             if let Some(v) = get_live(host, &child)?
                 && !carries(&v, FOLDER)
@@ -311,8 +330,11 @@ fn rooms_any(view: &Value) -> Vec<String> {
 /// Refused (`projects.folder_plain`) if a folder below `id`, at any depth, is not a
 /// `projects:Folder`: a folder hung into a project brings only folders of projects along, also
 /// one that got its type after its sub-folders hung below it. A folder with more than
-/// [`MAX_SUB_FOLDERS`] sub-folders is refused (`projects.too_many_folders`).
-fn only_folders_below(sys: &dyn Host, id: &str) -> Result<(), String> {
+/// [`MAX_SUB_FOLDERS`] sub-folders is refused (`projects.too_many_folders`). A folder below it
+/// that names a default area names one of `project` (`projects.area_foreign`): a folder moved out
+/// of one project and into another (`unlink parent`, then `link parent`) brings no area of the
+/// first along.
+fn only_folders_below(sys: &dyn Host, id: &str, project: &str) -> Result<(), String> {
     let mut seen: BTreeSet<String> = BTreeSet::from([id.to_string()]);
     let mut subs = 0usize;
     let mut level = vec![id.to_string()];
@@ -329,6 +351,7 @@ fn only_folders_below(sys: &dyn Host, id: &str) -> Result<(), String> {
                 if !carries(&cv, FOLDER) {
                     return Err(plain(&c, x));
                 }
+                area_fits(sys, &c, &cv, project)?;
                 seen.insert(c.clone());
                 subs += 1;
                 if subs > MAX_SUB_FOLDERS {
@@ -345,6 +368,23 @@ fn only_folders_below(sys: &dyn Host, id: &str) -> Result<(), String> {
         level = next;
     }
     Ok(())
+}
+
+/// Refused (`projects.area_foreign`) when the folder viewed as `v` names a default area that is
+/// not one of `project`.
+fn area_fits(sys: &dyn Host, id: &str, v: &Value, project: &str) -> Result<(), String> {
+    let Some(area) = one_ref(v, "defaultArea") else {
+        return Ok(());
+    };
+    if areas::project_of_area(sys, &area)?.as_deref() == Some(project) {
+        return Ok(());
+    }
+    Err(error(
+        "projects.area_foreign",
+        "the area belongs to another project",
+        json!({ "project": project, "id": id, "area": area }),
+        "unlink the folder's defaultArea first, in the same order, or name an area of the same project",
+    ))
 }
 
 fn other_end(params: &Value) -> Result<&str, String> {
@@ -373,7 +413,10 @@ fn other_end(params: &Value) -> Result<&str, String> {
 ///   unlinks its `defaultArea` (`projects.not_permitted`), an area of the same project
 ///   (`projects.area_foreign`), one at a time (`projects.end_taken` while one is linked, for
 ///   everyone); `of` is linked and unlinked by the module's account only (`projects.end_fixed`);
-///   `parent` is not unlinked on its own (link the new parent instead);
+///   a move links the new parent, then unlinks the old one (`unlink parent` by who manages the
+///   folder's project), in one order (`checkFolders` refuses a folder left without a parent); a
+///   folder unlinked first and hung into another project, by who manages both, brings no default
+///   area of the first (`projects.area_foreign`);
 ///   the type is not detached (`projects.folder_type_fixed`); a plain delete passes.
 pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if params["on"] == "create" {
@@ -394,6 +437,16 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Ok(json!({}));
     }
     let Some(v) = get_live(sys, id)? else {
+        // an object a create links before it exists (kernels from 0.13.0-beta.5 run the link
+        // hooks of a create with `sameWholeAs` and of a clone before the object is made): hung
+        // below one of the module's folders only by who manages that folder's project; its type
+        // and what hangs below it are checked on the end state (`checkFolders`, `settleAccess`)
+        if (on, end) == ("link", "parent") {
+            let target = other_end(params)?;
+            if let Some(to) = project_of_folder(sys, target)? {
+                manages(host, sys, &to, id, "create")?;
+            }
+        }
         return Ok(json!({}));
     };
     let detach = params["op"]["op"] == "detach";
@@ -450,13 +503,20 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     // its parent then); one elsewhere would stay. The kernel's route for
                     // sub-folders creates it where the parent lies of its own, else through its
                     // whole (the project room)
+                    area_fits(sys, id, &v, &to)?;
                     in_parent_rooms(sys, id, &v, target)?;
-                    only_folders_below(sys, id)?;
+                    only_folders_below(sys, id, &to)?;
                     Ok(json!({}))
                 }
             }
         }
-        ("unlink", "parent") => Err(moves(id, "parent")),
+        // moved within its project: the new parent is linked before this unlink, in the same order
+        // (the kernel refuses unlinking the only parent of a folder that lies nowhere else); by who
+        // manages the project, and it ends the order below a folder of projects (`checkFolders`)
+        ("unlink", "parent") => match current {
+            Some(from) => manages(host, sys, &from, id, "move").map(|_| json!({})),
+            None => Err(moves(id, "parent")),
+        },
         ("link", "defaultArea") => {
             let area = other_end(params)?;
             let Some(project) = current else {

@@ -364,7 +364,8 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   the module's); its first project needs write on that project or the right to grant there; a
  *   party names one role and one area at a time (unlink the old one first); a party that names
  *   someone in a role with access (in the project or in one of its areas) does not leave its
- *   project; only the module or whoever may grant at the project marks a party byDefault.
+ *   project; only the module or whoever may grant at the project marks a party byDefault, at its
+ *   create as at an update.
  * - settleAccess on areas, entries and a party's area: an area gets its room below
  *   projects/folders; the seats of every area room of the project follow the roles, the
  *   entries and the parties named for an area (plus rights only, nothing inherited from another
@@ -374,15 +375,24 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  * - guardArea (phase before): an area stays in its project and an entry at its area; an entry
  *   names one role at a time; an area is deleted through removeArea; an entry is unlinked from
  *   its area before it is deleted.
- * - checkFolders (phase transaction, on the module's folder types for `part`): every sub-folder of
- *   a folder of projects is a projects:Folder, also one created with `sameWholeAs`, which hangs
- *   below its parent without a link event.
+ * - checkFolders (phase transaction, on the module's folder types for `part`, on projects:Folder
+ *   also for `unlink`): every sub-folder of a folder of projects is a projects:Folder, also one
+ *   created with `sameWholeAs`, which hangs below its parent without a link event; a folder whose
+ *   old parent was unlinked (moved) ends the order below a parent.
  * - guardEnds (phase before): the rooms of a project, a step and an area (`room`,
  *   `attachedRoom`, `generalRoom`) are linked and unlinked by the module's account only.
+ * - guardTypes (phase before, for everyone): an object of the module carries one of the module's
+ *   types (with the state types on a project, the supertypes on a folder) and of other modules'
+ *   types only a task with its deadline, marker and escalation record; such an object never
+ *   becomes a part of another object (a task's `parent`, a folder's `of`), and a plain folder is
+ *   not linked `of` an object of the module. Parts deleted with their whole run no delete hooks
+ *   of their own, so this keeps every part of the module inside the module's own wholes.
  * - guardFolder (phase before): a folder stays below the project folder of its project, and only
  *   the project's manager and administrators of projects create it there (lying of its own only
  *   in rooms its parent lies in, with only folders of projects below it), rename or move it, or
- *   link or unlink its `defaultArea` (an area of the same project); the type `projects:Folder` is
+ *   link or unlink its `defaultArea` (an area of the same project; a folder moved to another
+ *   project brings no area of the first along); a move links the new parent, then unlinks the old
+ *   one, in one order, by who manages the project; the type `projects:Folder` is
  *   not detached; the project folder is created or attached, linked to its project, deleted and
  *   hung below another folder by the module's account only (a clone of its project takes it along;
  *   settleAccess refuses a cloned project folder that is not the folder of the copied project). On `base:Folder`, only for hanging a folder below another
@@ -457,6 +467,7 @@ export const operations: OperationDef[] = [
   { name: "guardFolder", impersonates: ["system"], hookOnly: true },
   { name: "guardArea", impersonates: ["system"], hookOnly: true },
   { name: "guardEnds", impersonates: ["system"], hookOnly: true },
+  { name: "guardTypes", impersonates: ["system"], hookOnly: true },
   { name: "checkFolders", hookOnly: true },
   { name: "setupRoles", impersonates: ["system"], hookOnly: true },
   { name: "upgradeAccess", impersonates: ["system"], hookOnly: true },
@@ -560,13 +571,37 @@ export const hooks: HookDef[] = [
   { type: "projects:Step", on: "unlink", end: "attachedRoom", phase: "before", op: "guardEnds" },
   { type: "projects:Area", on: "link", end: "room", phase: "before", op: "guardEnds" },
   { type: "projects:Area", on: "unlink", end: "room", phase: "before", op: "guardEnds" },
+  // an object of the module carries one of its main types, besides only the types the module
+  // allows (a task); a part end of another module is never linked at it, so no module object
+  // becomes a part of another module's object and is deleted with it past the delete guards
+  // (parts deleted with their whole run no delete hooks of their own)
+  { type: "projects:Project", on: "attach", phase: "before", op: "guardTypes" },
+  { type: "projects:Step", on: "attach", phase: "before", op: "guardTypes" },
+  { type: "projects:Dependency", on: "attach", phase: "before", op: "guardTypes" },
+  { type: "projects:Party", on: "attach", phase: "before", op: "guardTypes" },
+  { type: "projects:RoleKind", on: "attach", phase: "before", op: "guardTypes" },
+  { type: "projects:ProjectFolder", on: "attach", phase: "before", op: "guardTypes" },
+  { type: "projects:Folder", on: "attach", phase: "before", op: "guardTypes" },
+  { type: "projects:Area", on: "attach", phase: "before", op: "guardTypes" },
+  { type: "projects:AreaAccess", on: "attach", phase: "before", op: "guardTypes" },
+  { type: "projects:Project", on: "create", phase: "before", op: "guardTypes" },
+  { type: "projects:Step", on: "create", phase: "before", op: "guardTypes" },
+  { type: "projects:Dependency", on: "create", phase: "before", op: "guardTypes" },
+  { type: "projects:Party", on: "create", phase: "before", op: "guardTypes" },
+  { type: "projects:RoleKind", on: "create", phase: "before", op: "guardTypes" },
+  { type: "projects:ProjectFolder", on: "create", phase: "before", op: "guardTypes" },
+  { type: "projects:Folder", on: "create", phase: "before", op: "guardTypes" },
+  { type: "projects:Area", on: "create", phase: "before", op: "guardTypes" },
+  { type: "projects:AreaAccess", on: "create", phase: "before", op: "guardTypes" },
+  { type: "tasks:Task", on: "link", end: "parent", phase: "before", op: "guardTypes" },
+  { type: "base:Folder", on: "link", end: "of", phase: "before", op: "guardTypes" },
   { type: "projects:Project", phase: "transaction", on: ["create", "attach", "detach", "update", "link", "unlink"], op: "checkPlan" },
   { type: "projects:Step", phase: "transaction", on: ["create", "attach", "update", "link", "unlink", "part"], op: "checkPlan" },
   { type: "projects:Dependency", phase: "transaction", on: ["create", "attach", "update", "link", "unlink"], op: "checkPlan" },
   // a folder created into the whole of a folder of projects (`sameWholeAs`) hangs below it without
   // a link event: on the end state, every sub-folder of the module's folders is a projects:Folder
   { type: "projects:ProjectFolder", phase: "transaction", on: ["part"], op: "checkFolders" },
-  { type: "projects:Folder", phase: "transaction", on: ["part"], op: "checkFolders" },
+  { type: "projects:Folder", phase: "transaction", on: ["part", "unlink"], op: "checkFolders" },
   { type: "projects:Project", phase: "transaction", on: ["create", "link", "unlink", "part"], op: "checkParties" },
   { type: "projects:Party", phase: "transaction", on: ["create", "update", "link", "unlink", "delete"], op: "checkParties" },
   { type: "projects:Area", phase: "transaction", on: ["create", "link", "unlink"], op: "checkParties" },

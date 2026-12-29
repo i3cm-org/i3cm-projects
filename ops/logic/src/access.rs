@@ -524,7 +524,10 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         // A part created into its whole with `sameWholeAs`: the kernel links the whole inside the
         // create, without a link event, so the rules of that link run here, as the writer. A
         // plain create links nothing, and nothing happens.
-        (Some(PARTY), "create", _, _) => parties::settle_new_party(host, sys, id)?,
+        (Some(PARTY), "create", _, _) => {
+            parties::check_new_default(host, sys, id)?;
+            parties::settle_new_party(host, sys, id)?
+        }
         (Some(STEP), "create", _, _) => {
             if crate::check_new_part_of_plan(host, sys, STEP, id)?.is_some() {
                 check_attached_before(host, sys, id)?;
@@ -652,11 +655,13 @@ fn settle_moved_step(sys: &dyn Host, id: &str, step: &Value, project: &str) -> R
 /// the project names (also through groups), a holder of `projects:admin` at the project, for a
 /// step's lead also a holder of the seat `members` and, while the project has `leadMayHandOver`
 /// set, the step's current lead (a holder of the step room's seat `lead`, also through groups),
-/// and anyone while no party of the project in the manager role names anyone (a project being
-/// created; the manager rule at the end of the order then checks its creator). Who manages is
-/// read from the parties, not from the seat `manager`: every holder may leave a seat, and a
-/// project's rooms are kept by the module, so neither an empty seat nor a missing room opens the
-/// project. Hooks run in the order's identity, right after each operation, so the check sees the
+/// and, while no party of the project in the manager role names anyone, anyone if the project
+/// room's seat `manager` is empty as well (a project being created, or handed over: unlinking the
+/// earlier `who` empties the seat; the manager rule at the end of the order then checks a creator),
+/// else whoever holds that seat. Who manages is read from the parties first: every holder may
+/// leave a seat, and a project's rooms are kept by the module, so neither an empty seat nor a
+/// missing room opens a project whose manager party names someone; and a manager party gone
+/// without its seat being emptied opens nothing either. Hooks run in the order's identity, right after each operation, so the check sees the
 /// parties as the earlier operations of the order left them, and as they were before the link or
 /// unlink at a party the hook runs for (`change`).
 pub(crate) fn check_appoint(
@@ -685,7 +690,22 @@ pub(crate) fn check_appoint_at(
     }
     let (filled, managers) = parties::manager_authority(sys, project, change)?;
     if !filled {
-        return Ok(());
+        // no manager party names anyone: a project being created or handed over (its `who` was
+        // unlinked first, which empties the seat). The seat `manager` must be empty as well: a
+        // manager party that went without its seat being emptied (a part deleted with a whole
+        // runs no hooks of its own) opens nothing; whoever still holds the seat may appoint.
+        let seated = match one_end(sys, project, "room")? {
+            Some(room) => seats::holders(sys, &room, SEAT_MANAGER)?,
+            None => vec![],
+        };
+        if seated.is_empty() {
+            return Ok(());
+        }
+        for h in &seated {
+            if member_of(sys, &me, h)? {
+                return Ok(());
+            }
+        }
     }
     for m in &managers {
         if member_of(sys, &me, m)? {

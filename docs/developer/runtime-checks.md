@@ -1207,6 +1207,50 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   kernel allows a test fixture to write past the module's hooks (a database fixture); otherwise
   skip. A party of P that also names Q → `repairAccess` for Q seats nobody for it, and
   `handOverProject` for Q by the party's `who` → `projects.not_permitted`.
+- C172. A manager party deleted with a whole (0.8.0-alpha.3; as C17, `tadmin` assigns the profile
+  `manager` to `outsider` at P's project room, no party, no seat). In one order `outsider`
+  attaches `tasks:Task` to the manager party of P (works on its own), creates a task W in P's
+  project room and links `tasks:Task.parent` from the party to W → `projects.foreign_part`,
+  nothing written. The same with a `dms:Document` attached to the party (→ `projects.foreign_type`
+  at the attach; it would bring `dms:Document.container`), with `projects:AreaAccess` attached to
+  the party (→ `projects.foreign_type`), and with a party created with `sameWholeAs` a subtask and
+  the types `projects:Party` and `tasks:Task` (→ `projects.foreign_part`). Then, only where a
+  database fixture can delete the manager party past the hooks: `outsider` creates a manager party
+  of P naming itself → `projects.not_permitted` (`params.art: "appoint"`), the seat `manager`
+  still holds `owner`; `owner` names a new manager party → works. Record whether the kernel ran
+  the hooks on `attach` of the party for each foreign type (it should: they run for every type of
+  the object).
+- C173. An area with an entry made outside the project (0.8.0-alpha.3): `outsider` (holding
+  write in P's project room as in C172) is named by `owner` in a party of a tenant role without
+  access (`tenant:visitor`, access `none`) → works, it seats nobody. In one order `outsider`
+  creates an area A3 without project and an entry (A3, `tenant:visitor`, `write`) → works; then
+  links `areaProject` of A3 to P → `projects.not_permitted` (`params.art: "appoint"`), no area
+  room, `outsider` sits on no seat. The same with A3 created with `sameWholeAs` an area of P.
+  `owner` does the same → A3 gets its room, `outsider` sits on its seat `writers`.
+- C174. Areas removed in an explicit transaction (0.8.0-alpha.3): in one transaction (`POST
+  /v1/transactions`, then the orders, then `POST /v1/transactions/{id}/end`) `outsider` attaches
+  `projects:AreaAccess` to the manager party of P → `projects.foreign_type` at that order. `owner` runs
+  `removeArea` for an area with entries in an explicit transaction → works; the entries go with
+  the area after being unlinked, every seat of P's rooms as before.
+- C175. A folder moved within its project (0.8.0-alpha.3): `owner` links `parent` of a folder F2
+  of P to another folder of P and unlinks the old parent, in one order → works, F2 below the new
+  parent, its items and sub-folders along. The unlink alone → `object.last_room` (the kernel), or
+  for a folder with a default area `projects.folder_moves` at the end of the order; nothing
+  written. `mem` unlinks `parent` of F2 → `projects.not_permitted`. A folder with a default area
+  of P, unlinked first and linked below the project folder of Q (by someone managing both) →
+  `projects.area_foreign`. Record whether the kernel answers the link of the new parent before the
+  unlink with `cardinality.violated` (from 0.13.0-beta.5 it should; then a folder lying only
+  through its parent cannot be moved in one order).
+- C176. A manager who left the seat, then an outsider (0.8.0-alpha.3): `owner` takes itself off
+  the seat `manager` of P (one order). In the next order `outsider` creates a manager party of P
+  naming itself, and in another links `who` of the manager party to itself → both
+  `projects.not_permitted`; `outsider` creates an area of P and links it → `projects.not_permitted`
+  (`params.end: "areaProject"`). `owner` hands over to `mem` with `handOverProject` → works.
+- C177. Folders and types of other modules at the module's objects (0.8.0-alpha.3): `outsider`
+  creates a plain `base:Folder` and links `of` to P or to a step of P → `projects.end_fixed`;
+  linked `of` a document → works. `owner` attaches `base:Folder` to a step → `projects.foreign_type`;
+  a task with a deadline to a step → works. `outsider` creates a party marked `byDefault` →
+  `projects.not_permitted`.
 
 ### Package and user interface
 

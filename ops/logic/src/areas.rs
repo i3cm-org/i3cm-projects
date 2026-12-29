@@ -187,7 +187,10 @@ fn foreign_area(project: &str, id: &str, area: &str) -> String {
 }
 
 /// `settleAccess` for an area, an entry, or a party's `area`: an area linked to its first
-/// project gets its room; then the seats of the project's rooms are brought in step. Changing an entry, like naming someone in a role, needs the right to grant at the project.
+/// project gets its room; then the seats of the project's rooms are brought in step. Changing an
+/// entry, like naming someone in a role, needs the right to grant at the project; so does an area
+/// coming to its project (a link at `areaProject`, or a create into the project's areas): the
+/// entries it brings along, made while it was in no project, seat people in its room.
 pub(crate) fn settle_area_change(
     host: &dyn Host,
     sys: &dyn Host,
@@ -200,6 +203,11 @@ pub(crate) fn settle_area_change(
     let project = match t {
         AREA => {
             if end == "areaProject" {
+                // the area joins its project: an appointment there (the module's account, the
+                // manager, an administrator of projects; anyone while the project is being created)
+                if let Some(p) = from_other("areaProject") {
+                    access::check_appoint(host, sys, &p, None, "areaProject")?;
+                }
                 build_area(sys, id)?;
             }
             project_of_area(sys, id)?.or_else(|| from_other("areaProject"))
@@ -258,10 +266,15 @@ pub fn guard_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
     let carrier = host.me() == sys.me();
-    let Some(v) = get_live(sys.as_ref(), id)? else {
-        return Ok(json!({}));
-    };
     let on = params["on"].as_str().unwrap_or("");
+    // an object a create links before it exists (kernels from 0.13.0-beta.5 run the link hooks of
+    // a create with `sameWholeAs` and of a clone before the object is made): judged as a new
+    // object without links, from the other end; anything else on a gone object passes
+    let v = match get_live(sys.as_ref(), id)? {
+        Some(v) => v,
+        None if on == "link" => json!({}),
+        None => return Ok(json!({})),
+    };
     let t = params["type"].as_str().unwrap_or("");
     let moves = |end: &str| {
         error(
