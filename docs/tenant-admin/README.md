@@ -344,21 +344,27 @@ people taking part. Taking a seat away costs the server about three times as lon
 (about 78 against 26 milliseconds per person). A change of an area or of an area's entry is
 refused with `projects.too_large` before anything is written where it would take too long: it may
 seat up to 132 people at once (an area for 131 parties and the manager; about 3.6 seconds), but
-unseat only up to 70 (about 5.7 seconds), and less where it does both (in an archived project
+unseat only up to 70 (5.6 seconds measured in a project with one area; the time of each unseat
+grows with the project's areas), and less where it does both (in an archived project
 fewer, as the block follows: with 55 people up to 14 areas, with 66 people 12). It uses the
 archive's budget of 12 000; measured, an area for 107 parties took 2.9 seconds, and removing an
 entry that let 99 people write took 7.9 seconds, for 131 people longer than the server allows.
 So an entry, or a change of its access or its role, that takes the access away from more than
 about 70 people at once is refused; change fewer people at a time (move some of the role's people
 to another role in smaller orders), or remove the area as a whole. Taking one person's access
-away (a party removed, emptied or given another role, a hand-over) is never refused: one person
-holds up to two seats per area, and where that is more than the server unseats in one go (a
-writer in 34 areas or more, the manager handing over in 43 or more, as the next manager's seats
-count as well), the project's rooms and the first area seats go at once and the rest with the
-repair queue (`handOverProject` says `pending: true`). The queue takes such a project before any
+away (a party removed, emptied or given another role, a hand-over) is not refused for its size:
+one person holds up to two seats per area, and where that is more than the server unseats in one
+go (a writer in 34 areas or more, the manager handing over in 43 or more, as the next manager's
+seats count as well), or more than fits into about 6 seconds from the start of the change (in a
+project with many areas, or when the change first waited for a run of the queue), the project's
+rooms and the first area seats go at once and the rest with the repair queue (`handOverProject`
+says `pending: true`). The server counts the time a change waits for a lock against the same 10
+seconds it allows the change; a change that still runs out of time (`module.timeout`, 400; several
+large changes in one order, or a heavily loaded server) wrote nothing: make it again. The queue takes such a project before any
 other work and takes the rest off in parts, one a minute, each up to 70 seats (fewer in a large
-project, whose reads take part of the run's time): a writer in 110 areas loses the last of 154
-remaining seats after about four minutes; where several projects wait with seats, one after
+project, whose reads take part of the run's time: 57 in a project of 110 areas): a writer in 110
+areas loses the last of 154 remaining seats after about four minutes, and where the project was
+in the queue for these seats alone, it leaves the queue with the run that takes the last seat off; where several projects wait with seats, one after
 another. This also holds where the project was in the queue already (after an update of the
 module) or the queue had given up on it: the project's seats go first, and its other repair
 work goes on where it stood afterwards; about one run in four goes to other projects waiting in
@@ -382,7 +388,7 @@ seats with its room, which is the cheap way (about a third of unseating). In one
 an area without entries for up to 207 people, an area whose entry lets all of them write for up
 to 107 (with 99 people it took 4.8 seconds). A larger area is removed in parts: call `removeArea`
 again while it answers `done: false`. Each such call marks the area for removal and takes up to 60
-seats of its room off (about 5 seconds; whoever writes there loses that first), and from then on
+seats of its room off (about 5 seconds, fewer seats where the call is slow; whoever writes there loses that first), and from then on
 nobody new is seated there and nothing new is linked into it (`projects.area_removing`: no new
 entry, party, default folder or filed item); the call that fits deletes the area. Each call needs
 the right to name people (the project's manager or an administrator of projects). An area with a

@@ -1466,33 +1466,51 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   then the delete), each at most about 6 s, no seat left (`GET /v1/rooms/{id}/seats` of the room
   answers `object.not_found`). Record each call's time and statements.
   Obstacles first and the way back (same build): in a fresh project of 131 members with the
-  write entry, a record of another module with a protecting reference to the area (or a task on
-  the area with a subtask) → the first `removeArea` → `projects.referenced` (or
-  `projects.task_linked`), nothing written: no `removing`, 131 writers; record the time of the
-  refusal (the area's trial delete; expected well under 1 s). Without it, a part by `tadmin`
+  write entry, the area made the template of a series: `owner` attaches `tasks:Task` to the area
+  with an assignee and a `recurrence` (`FREQ=DAILY`), then completes it (`tasks:complete`, or
+  `status` done), so that `tasks` creates the next occurrence, which points at the area with
+  `series` → the first `removeArea` → `projects.task_linked` (`params.ends` `occurrences`), nothing
+  written: no `removing`, 131 writers; record the time of the refusal (expected well under 1 s).
+  Where the bundled `tasks` refuses the series at an area as well, record its error and leave
+  this obstacle to the unit tests. A subtask is no way to it: `tasks` 0.8.0-alpha.8 refuses a
+  subtask under the task of another module's object (`tasks.subtask_not_allowed`). A protecting
+  reference (`projects.referenced`) cannot be made with the bundled modules: from `tasks`
+  0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 on, `concerns` and a task's assignees are weak; the
+  unit tests check it with a protecting reference of a made-up type. Without it, a part by `tadmin`
   holding no right to appoint at the project → `projects.not_permitted` (`params.art`
   `appoint`). After the first part (51 unseated): a new entry for another role, a party named for
   the area, a folder's `defaultArea` to it, `fileItem` with `area` → each `projects.area_removing`
   (409). `removeArea` with `cancel: true` by `owner` → `cancelled: true`, `seated` 51, `pending`
   0; the mark gone, 131 writers again; the entry for another role → accepted. In the 200-member
   project after three parts (180 unseated): `cancel: true` → `seated` 132, `pending` 48, the
-  project carries `NeedsRepair` (reason "seats left for the queue"); within two minutes the
-  repair queue gives back the rest (401 seats) and takes `NeedsRepair` off. Record the time of the
-  cancel call (expected about 3.6 s).
+  project carries `NeedsRepair` (reason "seats left for the queue", `position` `core>.`); within
+  two minutes the repair queue gives back the rest (401 seats) and takes `NeedsRepair` off in the
+  same run (the run that marks, then one work run). Record the time of the cancel call (expected
+  about 3.6 s).
 - C185. One person out of many areas (0.8.0-alpha.3): a project with a contributor and 40 areas
-  (84 seats of that person) → unlink `who` of the contributor's party → accepted; the project
-  room, "General" and the read room no longer seat that person at once, 14 area seats remain and
-  the project carries `NeedsRepair`; within two minutes the repair queue takes them off. A
-  project of 50 areas → `handOverProject` → `pending: true` (the next manager's 53 seats count
-  toward the order: from 43 areas on), the earlier manager's last area `manager` seat goes with
-  the queue's next run; one of 10 areas → no `pending`. Record each time.
+  (84 seats of that person) → unlink `who` of the contributor's party → accepted in under 6.5 s at
+  little load (measured before the time bound: 70 unseats, 6.7 s); the project room, "General"
+  and the read room no longer seat that person at once, about 20 to 25 area seats remain (the
+  weights alone would leave 14; the time bound takes those that end within 6 s of the hook's start at
+  93 ms each, the reads included; record the number) and the project carries `NeedsRepair`
+  (`position` `core>.`); within two minutes the repair queue takes them off, and the run that
+  takes the last one off takes `NeedsRepair` off as well. The same at 50 areas inside an explicit
+  transaction (an update of the project, then the unlink, then the end) → accepted, the unlink
+  under 6.5 s (measured before: 7.75 s). A project of 50 areas → `handOverProject` → `pending:
+  true` (the next manager's 53 seats count toward the order: from 43 areas on), the earlier
+  manager's last area `manager` seat goes with the queue's next run; one of 10 areas → no
+  `pending`. Record each time.
 - C186. Seats left over always finish (0.8.0-alpha.3): a contributor in 110 areas (224 seats) →
-  unlink `who` → accepted at once (record the time; expected about 6 s), 154 area seats remain,
-  `NeedsRepair` reason "seats left for the queue". Watch the queue's runs (`GET /v1/generators`,
-  the project's `NeedsRepair`): one run marks, then one work run a minute, each with `phase:
-  section` and `position: core` while seats remain, each taking up to 70 seats off; record each
-  run's seats taken and its time (expected under 8 s; the kernel's 10 s hold for the whole run),
-  until `phase: done` and no seat of that person left (expected three work runs). While seats
+  unlink `who` → accepted at once (record the time; expected about 6 s, under 7 s; measured
+  before the time bound: 70 unseats, 8.2 to 8.3 s), about 180 area seats remain (the weights
+  alone would leave 154; the time bound takes some 40 at 116 ms each; record the number), `NeedsRepair`
+  reason "seats left for the queue", `position` `core>.`. Watch the queue's runs (`GET
+  /v1/generators`, the project's `NeedsRepair`): one run marks, then one work run a minute, each
+  with `phase: section` and `position: core>.` while seats remain, each taking the seats that end
+  within 6 s of its start (measured 57 a run at 110 areas, at most 70); record each run's seats
+  taken and its time (expected under 8 s; the kernel's 10 s hold for the whole run), until
+  `phase: done` and no seat of that person left (expected `ceil(S / 57)` work runs for S seats
+  left, about four); `phase: done` comes with the run that takes the last seat off, not later. While seats
   remain, `owner` creates an area in the project → accepted (the person's leftovers are the
   queue's). Then the same with the project carrying `NeedsRepair` from before: (a) `position`
   set past the core (`s:`) and `failures` 2 by `tadmin` → after the unlink, reason "seats left for
@@ -1507,8 +1525,10 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   section), and so on until its seats are off; the `@projects:repairSeats` filter lists it while
   its seats are open. A race: while a work run of the seats project is under way (watch for the
   minute's run), a second client unlinks another person of the project who holds seats in many
-  areas → the unlink waits for the run's section (record its time), or after 5 s is refused with
-  `order.retry` (409); no `version.changed`; repeat a refused unlink until accepted (record how
+  areas → the unlink waits for the run's section (record its time), then unseats only what ends
+  within 6 s of its start and leaves the rest to the queue (expected accepted in about 6 to 7 s,
+  never `module.timeout`; measured before the time bound: 10.35 s `module.timeout` and 10.74 s
+  accepted), or after 5 s of waiting is refused with `order.retry` (409); no `version.changed`; repeat a refused unlink until accepted (record how
   often); the run is not refused and counts no failure (`failures` stays empty); the run after
   takes both people's seats off, none is left behind. Record the share of refused unlinks. While
   a seat section runs, a second client moves a step of the project in the Gantt (its dates):
@@ -1526,8 +1546,8 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   the same for removing the entry (unlink `accessArea`, delete). Unlinking only `accessRole` of
   the entry → `integrity.violated` (`accessRole` min 1) at once, no seat work (measured before:
   9.68 s). The same project with 70 members: write → read → works, 70 unseated from `writers`;
-  record the time (expected about 5.7 s at little load; 60 members measured 4.92 s for the
-  removal). Replacing the entry's role in one order (unlink `accessRole`, link another role) at 40
+  record the time (expected about 5.7 s at little load, measured 5.59 s; 60 members measured
+  4.92 s for the removal). Replacing the entry's role in one order (unlink `accessRole`, link another role) at 40
   members → works, settled once.
   Record each time with the server's load.
 
