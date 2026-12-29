@@ -2119,6 +2119,21 @@ impl Handle<'_> {
                 for old in &ended {
                     self.fake.refuse_frozen_link(&from, fe, old)?;
                 }
+                // as the kernel: an existing part linked to a whole that lies in rooms the part
+                // does not lie in yet follows it there, which needs `place` on the part's type in
+                // each of them, also with `replace`. No profile of people holds `place`; both
+                // carriers do here (the clerk's other limits are `clerk_may`)
+                let made_here = created.values().any(|v| v.as_str() == Some(from.as_str()));
+                if part && !self.carrier && !made_here && !self.fake.obj(&from).is_room() {
+                    let have = self.fake.placed(&from);
+                    let whole = self.fake.placed(&to);
+                    if let Some(room) = whole.iter().find(|r| !have.contains(r)) {
+                        return Err(kernel_error(
+                            "rights.denied",
+                            json!({ "id": from, "art": "place", "room": room }),
+                        ));
+                    }
+                }
                 self.fake.link(r, &from, &to);
                 for old in &ended {
                     if fe == "defaultArea" {
@@ -12444,7 +12459,8 @@ fn a_folder_hung_in_below_a_folder_in_an_area_room_keeps_no_own_placement_there(
             .unwrap();
         // an existing folder, made in the area room in an order of its own and hung in below the
         // folder that names the area later: the kernel ends its own placement there as well,
-        // since it lies there through its parent now
+        // since it lies there through its parent now. It follows its parent into the project
+        // room, which needs `place` there: no profile of people holds it, the module's account does
         let out = f
             .caller()
             .order(&json!([
@@ -12452,9 +12468,11 @@ fn a_folder_hung_in_below_a_folder_in_an_area_room_keeps_no_own_placement_there(
             ]))
             .unwrap();
         let old = out["old"].as_str().unwrap().to_string();
-        f.caller()
-            .order(&json!([{ "op": "link", "reference": "base:Folder.parent", "from": old, "to": offers }]))
-            .unwrap();
+        let hang =
+            json!([{ "op": "link", "reference": "base:Folder.parent", "from": old, "to": offers }]);
+        let e = f.caller().order(&hang).unwrap_err();
+        assert_eq!(error_id(&e), "rights.denied", "{e}");
+        f.caller().system().unwrap().order(&hang).unwrap();
         assert!(f.obj(&old).placements().is_empty());
         let deep = route_sub_folder(&f, &old, "Deep", None).unwrap();
         // a folder of its own in the area room, a part of nothing, stays content
@@ -16929,16 +16947,20 @@ fn a_folder_moves_with_a_link_of_its_new_parent_that_replaces_the_old_one() {
     assert_eq!(error_id(&e), "projects.folder_moves", "{e}");
 }
 
-/// With `replace`, a folder moves into another project in one step: by who manages both (the
-/// unlink of the old parent asks for the first, the link of the new one for the second), and
-/// judged as hanging a folder in there, so no default area of the first project comes along.
+/// A folder that follows its new parent into rooms it does not lie in yet (another project's
+/// room) needs `place` there, which no profile of people holds: a direct link of the new parent
+/// with `replace` passes `guardFolder` for who manages both projects, and the kernel refuses it
+/// (`rights.denied`, `art: "place"`). `moveFolder` checks the caller and links as the module's
+/// account: by who manages both, judged as hanging a folder in, so no default area of the first
+/// project comes along.
 #[test]
-fn a_folder_moves_into_another_project_only_for_who_manages_both() {
+fn a_folder_moves_into_another_project_only_through_move_folder_for_who_manages_both() {
     let f = Fake::new();
     let (p, _) = built(&f);
     let (q, _) = built(&f);
     let costs = folder_in(&f, &p, "Costs", None);
     let offers = folder_in(&f, &p, "Offers", Some(&costs));
+    let top_p = f.refs(&p, "projectFolder")[0].clone();
     let top_q = f.refs(&q, "projectFolder")[0].clone();
     let room_p = f.refs(&p, "room")[0].clone();
     let room_q = f.refs(&q, "room")[0].clone();
@@ -16948,23 +16970,77 @@ fn a_folder_moves_into_another_project_only_for_who_manages_both() {
         .order(&json!([{ "op": "link", "reference": "base:Folder.parent", "from": costs, "to": top_q }]))
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.folder_moves", "{e}");
-    // the manager of both moves it with its sub-folder
-    f.caller()
+    // with `replace`, directly: the kernel asks `place` in the other project's room
+    let e = f
+        .caller()
         .order(&json!([{ "op": "link", "reference": "base:Folder.parent", "from": costs, "to": top_q, "replace": true }]))
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(error_id(&e), "rights.denied", "{e}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&e).unwrap()["params"]["art"],
+        json!("place")
+    );
+    assert_eq!(f.refs(&costs, "parent"), vec![top_p.clone()]);
+    assert!(!f.placed(&costs).contains(&room_q));
+    // the manager of both moves it with its sub-folder through the operation, as `system`
+    let mark = f.state.borrow().writes.len();
+    let out = op(
+        &f,
+        "moveFolder",
+        json!({ "folder": costs, "parent": top_q }),
+    )
+    .unwrap();
+    assert_eq!(out["moved"], json!(true));
+    assert_eq!(out["project"], json!(q));
     assert_eq!(f.refs(&costs, "parent"), vec![top_q.clone()]);
     assert!(f.placed(&costs).contains(&room_q));
     assert!(!f.placed(&costs).contains(&room_p));
     assert!(f.placed(&offers).contains(&room_q));
-    // into a project the caller only reads: refused at the link
+    let writes: Vec<&'static str> = f.state.borrow().writes[mark..]
+        .iter()
+        .map(|(w, _, _)| *w)
+        .collect();
+    assert!(
+        !writes.is_empty() && writes.iter().all(|w| *w == "system"),
+        "{writes:?}"
+    );
+    // again: it hangs there already
+    let out = op(
+        &f,
+        "moveFolder",
+        json!({ "folder": costs, "parent": top_q }),
+    )
+    .unwrap();
+    assert_eq!(out["moved"], json!(false));
+    // into a project the caller only reads: refused before anything is written
     let b = foreign_project(&f);
     let top_b = f.refs(&b, "projectFolder")[0].clone();
-    let e = f
-        .caller()
-        .order(&json!([{ "op": "link", "reference": "base:Folder.parent", "from": costs, "to": top_b, "replace": true }]))
-        .unwrap_err();
+    let e = op(
+        &f,
+        "moveFolder",
+        json!({ "folder": costs, "parent": top_b }),
+    )
+    .unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
     assert_eq!(f.refs(&costs, "parent"), vec![top_q.clone()]);
+    // out of a project the caller only reads, into its own: refused as well
+    let mine = folder_in(&f, &q, "Mine", None);
+    let theirs = {
+        let room_b = f.refs(&b, "room")[0].clone();
+        let mut o = obj(FOLDER, &room_b, json!({ "name": "Theirs" }));
+        folder_shape(&mut o);
+        f.put("theirs", o);
+        f.link("base:Folder.parent", "theirs", &top_b);
+        "theirs".to_string()
+    };
+    let e = op(
+        &f,
+        "moveFolder",
+        json!({ "folder": theirs, "parent": mine }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert_eq!(f.refs(&theirs, "parent"), vec![top_b]);
     // a folder with a default area of its project: refused in the other one
     let f = Fake::new();
     let (p, _) = built(&f);
@@ -16976,12 +17052,224 @@ fn a_folder_moves_into_another_project_only_for_who_manages_both() {
         .unwrap();
     let top = f.refs(&p, "projectFolder")[0].clone();
     let foreign = f.refs(&q, "projectFolder")[0].clone();
-    let e = f
-        .caller()
-        .order(&json!([{ "op": "link", "reference": "base:Folder.parent", "from": costs, "to": foreign, "replace": true }]))
-        .unwrap_err();
+    let e = op(
+        &f,
+        "moveFolder",
+        json!({ "folder": costs, "parent": foreign }),
+    )
+    .unwrap_err();
     assert_eq!(error_id(&e), "projects.area_foreign", "{e}");
     assert_eq!(f.refs(&costs, "parent"), vec![top]);
+}
+
+/// `moveFolder` within a project: by its manager, also below a folder that lies in an area's
+/// room, which a direct link of the new parent cannot reach (`place` there). A member may not;
+/// the folder never comes below itself; at most 200 sub-folders come along; the project folder
+/// does not move; an archived project keeps its folders.
+#[test]
+fn move_folder_moves_within_a_project_and_refuses_cycles_and_large_trees() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let top = f.refs(&p, "projectFolder")[0].clone();
+    let costs = folder_in(&f, &p, "Costs", None);
+    let offers = folder_in(&f, &p, "Offers", Some(&costs));
+    let g = folder_in(&f, &p, "G", None);
+    // within the same rooms the direct link still works (guardFolder, as before)
+    f.caller()
+        .order(&json!([{ "op": "link", "reference": "base:Folder.parent", "from": offers, "to": g, "replace": true }]))
+        .unwrap();
+    assert_eq!(f.refs(&offers, "parent"), vec![g.clone()]);
+    // and through the operation
+    let out = op(
+        &f,
+        "moveFolder",
+        json!({ "folder": offers, "parent": costs }),
+    )
+    .unwrap();
+    assert_eq!(
+        (out["moved"].clone(), out["project"].clone()),
+        (json!(true), json!(p))
+    );
+    assert_eq!(f.refs(&offers, "parent"), vec![costs.clone()]);
+    // below a folder in an area: the area's room is one the folder does not lie in yet
+    let side = area(&f, &p, "Side");
+    let side_room = f.refs(&side, "room")[0].clone();
+    f.caller()
+        .order(&json!([{ "op": "link", "reference": "projects:Folder.defaultArea", "from": g, "to": side }]))
+        .unwrap();
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "link", "reference": "base:Folder.parent", "from": offers, "to": g, "replace": true }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "rights.denied", "{e}");
+    op(&f, "moveFolder", json!({ "folder": offers, "parent": g })).unwrap();
+    assert_eq!(f.refs(&offers, "parent"), vec![g.clone()]);
+    assert!(f.placed(&offers).contains(&side_room));
+    // a member may not
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = op(&f, "moveFolder", json!({ "folder": offers, "parent": top })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    f.state.borrow_mut().caller_as = None;
+    assert_eq!(f.refs(&offers, "parent"), vec![g.clone()]);
+    // no cycle: not below itself, not below one of its sub-folders
+    for to in [&g, &offers] {
+        let e = op(&f, "moveFolder", json!({ "folder": g, "parent": to })).unwrap_err();
+        assert_eq!(error_id(&e), "projects.folder_cycle", "{e}");
+        assert_eq!(status(&e), 409);
+    }
+    // the project folder is no projects:Folder; the new parent is a folder
+    let e = op(&f, "moveFolder", json!({ "folder": top, "parent": g })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.wrong_type", "{e}");
+    let e = op(&f, "moveFolder", json!({ "folder": g, "parent": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.wrong_type", "{e}");
+    // 200 sub-folders come along, 201 do not
+    let room = f.refs(&p, "room")[0].clone();
+    let max = folders::MAX_SUB_FOLDERS;
+    folder_tree(&f, &room, "big", max);
+    f.caller()
+        .order(
+            &json!([{ "op": "link", "reference": "base:Folder.parent", "from": "big", "to": top }]),
+        )
+        .unwrap();
+    op(
+        &f,
+        "moveFolder",
+        json!({ "folder": "big", "parent": costs }),
+    )
+    .unwrap();
+    assert_eq!(f.refs("big", "parent"), vec![costs.clone()]);
+    let mut o = obj(FOLDER, &room, json!({ "name": "extra" }));
+    folder_shape(&mut o);
+    f.put("extra", o);
+    f.link("base:Folder.parent", "extra", &format!("big-{max}"));
+    let e = op(&f, "moveFolder", json!({ "folder": "big", "parent": top })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.too_large", "{e}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&e).unwrap()["params"]["max"],
+        json!(max)
+    );
+    assert_eq!(f.refs("big", "parent"), vec![costs.clone()]);
+    // an archived project keeps its folders where they are
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    let e = op(&f, "moveFolder", json!({ "folder": offers, "parent": top })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert_eq!(f.refs(&offers, "parent"), vec![g]);
+}
+
+/// A dependency is a part of its successor and lies in its step room: hung at another successor
+/// it would follow that step into its step room, which needs `place` there, and no profile of
+/// people holds it. So a change of the successor is a remove and an add; the predecessor is no
+/// part end and is relinked as before.
+#[test]
+fn a_dependency_changes_its_successor_by_remove_and_add() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let add = |name: &str| {
+        op(
+            &f,
+            "addStep",
+            json!({ "project": p, "name": name, "start": "2026-12-06", "finish": "2026-12-08" }),
+        )
+        .unwrap()["step"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (s2, s3) = (add("Two"), add("Three"));
+    // the rule stepInRoom, which the stand-in does not apply: each step lies in its step room
+    for x in [&s, &s2, &s3] {
+        let r = f.refs(x, "room")[0].clone();
+        f.state
+            .borrow_mut()
+            .objects
+            .get_mut(x)
+            .unwrap()
+            .rule
+            .push(r);
+    }
+    let dep = op(
+        &f,
+        "addDependency",
+        json!({ "predecessor": s, "successor": s2 }),
+    )
+    .unwrap()["dependency"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let room3 = f.refs(&s3, "room")[0].clone();
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "link", "reference": "projects:Dependency.successor", "from": dep, "to": s3, "replace": true }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "rights.denied", "{e}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&e).unwrap()["params"]["art"],
+        json!("place")
+    );
+    assert_eq!(f.refs(&dep, "successor"), vec![s2.clone()]);
+    assert!(!f.placed(&dep).contains(&room3));
+    // remove and add
+    f.caller()
+        .order(&json!([{ "op": "delete", "id": dep }]))
+        .unwrap();
+    let dep = op(
+        &f,
+        "addDependency",
+        json!({ "predecessor": s, "successor": s3 }),
+    )
+    .unwrap()["dependency"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(f.placed(&dep).contains(&room3));
+}
+
+/// The manager writes area entries at the rooms of its own projects only, and every change of an
+/// entry asks the right to appoint at the entry's project: an entry of another project's area is
+/// refused, also where the kernel let the write through.
+#[test]
+fn a_manager_does_not_change_the_entries_of_another_projects_areas() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let b = foreign_project(&f);
+    let mine = area(&f, &p, "Mine");
+    let contributor = role_of(&f, KEY_CONTRIBUTOR);
+    let own = entry(&f, &mine, &contributor, "read").unwrap();
+    f.caller()
+        .order(&json!([{ "op": "update", "id": own, "types": { AREA_ACCESS: { "access": "write" } } }]))
+        .unwrap();
+    // an area and entry of B, made by the module's account
+    let room_b = f.refs(&b, "room")[0].clone();
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    let out = sys
+        .order(&json!([
+            { "op": "create", "ref": "theirs", "room": room_b, "types": { AREA: { "name": "Theirs" } } },
+            { "op": "link", "reference": "projects:Area.areaProject", "from": "theirs", "to": b },
+        ]))
+        .unwrap();
+    let theirs = out["theirs"].as_str().unwrap().to_string();
+    let theirs_room = f.refs(&theirs, "room")[0].clone();
+    let out = sys
+        .order(&json!([
+            { "op": "create", "ref": "e", "room": theirs_room, "types": { AREA_ACCESS: { "access": "read" } } },
+            { "op": "link", "reference": "projects:AreaAccess.accessArea", "from": "e", "to": theirs },
+            { "op": "link", "reference": "projects:AreaAccess.accessRole", "from": "e", "to": contributor },
+        ]))
+        .unwrap();
+    let e_b = out["e"].as_str().unwrap().to_string();
+    drop(sys);
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "update", "id": e_b, "types": { AREA_ACCESS: { "access": "write" } } }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    let member = role_of(&f, KEY_MEMBER);
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "link", "reference": "projects:AreaAccess.accessRole", "from": e_b, "to": member, "replace": true }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
 }
 
 /// Kernels after 0.13.0-beta.4.1 run the link hooks of the links a create with `sameWholeAs` and

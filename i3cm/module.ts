@@ -26,7 +26,7 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * `@weak`). Module code reads an object its order deleted as `"deleted": true` (from 0.13.0-beta.2
  * on, for a module naming such a `minKernel`), and moving an object needs the right on one type
  * it was created with (0.13.0-beta.3). Transaction hooks come with every such kernel.
- * `link-replace`: handOverProject and moveStep relink with `link` and `replace: true`, which a
+ * `link-replace`: handOverProject, moveStep and moveFolder relink with `link` and `replace: true`, which a
  * kernel that checks the maximum of an end at the link needs to move a part in one step. Such a
  * kernel also runs link hooks for the links of `sameWholeAs` and clones (the parameter `new`
  * names the object not made yet) and delete hooks for parts deleted with a whole of another module
@@ -69,10 +69,10 @@ export const profiles: ProfileDef[] = [
    * Writes the project, creates and writes steps, dependencies, documents and tasks in its rooms,
    * names the parties, puts the project on hold, cancels and archives it (attaches the state types;
    * takes off OnHold and Archived). Creates, renames, moves and deletes the folders of the project,
-   * files into every folder, and creates areas and changes and deletes their entries. Holds `place`
-   * on folders and dependencies: a folder moved below another (also into another project it
-   * manages, or below a folder in an area) and a dependency hung at another successor follow their
-   * new whole into its rooms, which the kernel asks `place` for there. Deletes steps and areas through
+   * files into every folder, and creates areas and changes and deletes their entries (at the rooms
+   * of its own projects only; the hooks ask the right to appoint at the entry's project). Holds no
+   * `place`: a folder that follows its new parent into rooms it does not lie in yet (another
+   * project's room, an area's room) moves through moveFolder. Deletes steps and areas through
    * removeStep and removeArea (the hooks guardDelete and guardArea refuse deleting them directly). Holds `freeze` on the
    * project and its state types, for closeProject: the hook guardFreeze lets only the module's
    * account `clerk` freeze a project, so the right counts only as the operation's check. The seat
@@ -87,7 +87,6 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["create", "delete"], types: ["projects:Area"] },
     { sign: "+", art: ["create", "write", "delete"], types: ["projects:AreaAccess"] },
     { sign: "+", art: ["create", "write"], types: ["projects:Step", "projects:Dependency"] },
-    { sign: "+", art: ["place"], types: ["projects:Folder", "projects:Dependency"] },
     { sign: "+", art: ["delete"], types: ["projects:Step", "projects:Dependency"] },
     { sign: "+", art: ["create"], types: ["projects:OnHold", "projects:Cancelled", "projects:Archived"] },
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived"] },
@@ -131,14 +130,13 @@ export const profiles: ProfileDef[] = [
    * also of an archived one, and keeps the tenant's roles in the catalog: `create` on RoleKind in
    * `projects/roles` is the right repairAccess asks for, since no other profile of people holds it.
    * Holds `freeze` on projects for closeProject, as the manager does. Creates project folders, as
-   * it creates projects, for a copy of a project (the kernel's clone). Holds `place` on folders and
-   * dependencies, as the manager does, to move them.
+   * it creates projects, for a copy of a project (the kernel's clone). Holds no `place`: folders
+   * move into other rooms through moveFolder, as the manager's do.
    */
   { name: "admin", includes: ["projects:directory"], rights: [
     { sign: "+", art: ["read", "write", "create"], types: ["projects:Project", "projects:Step", "projects:Dependency"], room: "projects" },
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["projects:Party"], room: "projects" },
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["projects:Folder", "projects:Area", "projects:AreaAccess"], room: "projects" },
-    { sign: "+", art: ["place"], types: ["projects:Folder", "projects:Dependency"], room: "projects" },
     { sign: "+", art: ["read", "write", "create"], types: ["projects:ProjectFolder"], room: "projects" },
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["projects:RoleKind"], room: "projects/roles" },
     { sign: "+", art: ["read", "create"], types: ["projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
@@ -149,10 +147,12 @@ export const profiles: ProfileDef[] = [
   /**
    * Only for the module's account `system`, which acts in hooks, in the schedule repairQueue and
    * in the operations that act on rooms, groups and content in ways no direct right covers
-   * (removeStep, removeArea, repairAccess, retryRepair, settleFinding, each after checking the caller's right):
+   * (removeStep, removeArea, repairAccess, retryRepair, settleFinding, moveFolder, each after
+   * checking the caller's right):
    * builds and removes rooms (with their kinds), fills the seats, keeps the group that carries the
    * block of an archived project and its assignments, creates the project folder,
-   * places items in read rooms and folders in their areas (the rule folderInArea),
+   * places items in read rooms and folders in their areas (the rule folderInArea), moves folders
+   * into the rooms of their new parent (moveFolder),
    * hangs the room of an archived project below `projects/archive`. Holds every right of the
    * profiles it assigns, except the block, so also `freeze` on projects (the manager's); the hook
    * guardFreeze refuses it all the same. Reads every type in the root room, so that it sees every
@@ -282,10 +282,11 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  * operation that needs it, and an agent a person invited holds it only through a copy of that
  * person's assignment. The operations are comfort: they write in the caller's identity what the
  * caller may write directly, bundled in one call. The account `system`, which grants, writes only
- * in hooks and in three operations that act through it on content and rooms in ways no direct
- * right covers yet, after checking the caller's right: removeStep (`delete` on the step),
+ * in hooks and in operations that act through it on content and rooms in ways no direct right
+ * covers yet, after checking the caller's right, among them: removeStep (`delete` on the step),
  * removeArea (`delete` on the area), repairAccess (`create` on RoleKind in `projects/roles`,
- * which only projects:admin holds). The kernel refuses module code acting for an invited agent to
+ * which only projects:admin holds), moveFolder (the caller manages both projects; the link of the
+ * new parent needs `place` in its rooms). The kernel refuses module code acting for an invited agent to
  * create or end assignments, groups, memberships or tokens and to move rooms (404 grant.reserved,
  * reason delegated), and the whole order goes back. So such an agent, whatever rights were copied
  * to it, does not create projects, add, move or remove steps, name a step's lead, create or remove
@@ -338,6 +339,11 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   in its own order; the hook settleAccess checks it and ends the earlier `who`.
  * - removeFolder (`delete` on the folder): deletes a folder of a project with its sub-folders, as
  *   the caller; what they file stays where it lies. The project folder goes only with its project.
+ * - moveFolder: the caller manages the folder's project and the new parent's project (seat
+ *   `manager` or an administrator of projects), neither archived; no cycle, at most 200 sub-folders,
+ *   and into another project the rules of hanging a folder in (rooms, folders below, no default
+ *   area of the old project). Then `system` links the new parent with `replace: true`: the folder
+ *   follows it into its rooms, for which the kernel asks `place`, which no profile of people holds.
  * - removeArea (`delete` on the area): the project's manager or an administrator of projects
  *   removes an area; its content is refused, or with moveContent moved to the project's
  *   room "General" in the same order, where more roles read it; its parties, seats and room go
@@ -408,7 +414,9 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   in rooms its parent lies in, with only folders of projects below it), rename or move it, or
  *   link or unlink its `defaultArea` (an area of the same project; a folder moved to another
  *   project brings no area of the first along); a move is a link of the new parent with
- *   `replace: true`, by who manages the project (into another project: who manages both); the
+ *   `replace: true`, by who manages the project (into another project: who manages both; where the
+ *   folder follows its new parent into rooms it does not lie in yet, the kernel asks `place`, which
+ *   no profile of people holds, so such a move goes through moveFolder); the
  *   type `projects:Folder` is
  *   not detached; the project folder is created or attached, linked to its project, deleted and
  *   hung below another folder by the module's account only (a clone of its project takes it along;
@@ -466,6 +474,7 @@ export const operations: OperationDef[] = [
   { name: "closeProject", impersonates: ["clerk"] },
   { name: "handOverProject", impersonates: ["clerk"] },
   { name: "removeFolder" },
+  { name: "moveFolder", impersonates: ["system"] },
   { name: "removeArea", impersonates: ["system"] },
   { name: "projectState", dataSource: true },
   { name: "repairAccess", impersonates: ["system"] },

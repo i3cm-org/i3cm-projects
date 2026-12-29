@@ -103,22 +103,13 @@ test("exactly the operations that act through the clerk declare it", () => {
   assert.deepEqual(viaClerk, ["cancelProject", "closeProject", "fileItem", "handOverProject", "moveStep", "reopenProject", "resumeProject"]);
 });
 
-test("no user profile removes; manager and admin place only folders and dependencies; the clerk places only documents, tasks and steps", () => {
-  // a folder or dependency moved to another whole follows it into its rooms, which the kernel
-  // asks `place` for; nothing else of people's profiles places, so no item is shared past the module
-  const movable = ["projects:Folder", "projects:Dependency"];
+test("no user profile places or removes; the clerk places only documents, tasks and steps", () => {
+  // a folder that follows its new parent into other rooms moves through moveFolder, as `system`:
+  // a `place` right of people would let them put any folder or dependency they read into the
+  // rooms of their projects, unseen by every hook
   for (const p of profiles) {
     if (["system", "clerk"].includes(p.name)) continue;
-    for (const r of grants(p)) {
-      for (const a of ["remove", "*"]) assert.ok(!r.art.includes(a), `${p.name} has ${a}`);
-      if (!r.art.includes("place")) continue;
-      assert.ok(["manager", "admin"].includes(p.name), `${p.name} has place`);
-      assert.deepEqual(r.art, ["place"], `${p.name}: place in a right of its own`);
-      for (const t of r.types) assert.ok(movable.includes(t), `${p.name} places ${t}`);
-    }
-  }
-  for (const n of ["manager", "admin"]) {
-    for (const t of movable) assert.ok(grants(byName[n]).some((r) => r.art.includes("place") && r.types.includes(t)), `${n} places ${t}`);
+    for (const r of grants(p)) for (const a of ["place", "remove", "*"]) assert.ok(!r.art.includes(a), `${p.name} has ${a}`);
   }
   const placeable = ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline", "projects:Step"];
   for (const r of grants(byName.clerk)) {
@@ -152,7 +143,7 @@ test("hook handlers are hook-only and each has a hook; requests reach only the o
   for (const h of hooks) assert.ok(operations.some((o) => o.name === h.op), `hook op ${h.op} is not an operation`);
 });
 
-test("the granting account acts in hooks and in nine operations; no operation asks for a person; the clerk never grants", () => {
+test("the granting account acts in hooks and in ten operations; no operation asks for a person; the clerk never grants", () => {
   // removeStep, removeArea and repairAccess act through `system` on rooms, groups, assignments
   // and content in ways no direct right covers yet, retryRepair on NeedsRepair, settleFinding on
   // the finding (tasks lets nobody close a task with a role), cloneProject on the copy's parts in
@@ -160,8 +151,9 @@ test("the granting account acts in hooks and in nine operations; no operation as
   // the caller's right; every other operation writes as the caller, or through the clerk where the
   // kernel offers the caller no right. Whoever holds the right of a profile runs the operation, a
   // person or an agent alike
-  // addStep and setStepLead seat a step's lead, which only the module's operations may
-  const viaSystem = ["addStep", "cloneProject", "createProject", "removeStep", "removeArea", "repairAccess", "retryRepair", "settleFinding", "setStepLead"];
+  // addStep and setStepLead seat a step's lead, which only the module's operations may;
+  // moveFolder links a folder's new parent, which asks `place` in its rooms
+  const viaSystem = ["addStep", "cloneProject", "createProject", "moveFolder", "removeStep", "removeArea", "repairAccess", "retryRepair", "settleFinding", "setStepLead"];
   for (const o of operations) {
     const imp = o.impersonates ?? [];
     if (!o.hookOnly) assert.equal(imp.includes("system"), viaSystem.includes(o.name), `${o.name}: impersonates system`);

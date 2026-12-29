@@ -714,6 +714,119 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({ "folder": id, "project": project }))
 }
 
+/// `moveFolder`: `folder` (a `projects:Folder`), `parent` (the project folder or a folder of a
+/// project, the new parent); optional `expectVersions` (the folder). Moves the folder with its
+/// sub-folders below `parent`, within its project or into another one. No profile of people holds
+/// `place`, which the kernel asks for in every room the new parent lies in that the folder does
+/// not lie in yet (another project's room, an area's room): the operation checks the caller and
+/// then links the new parent as the module's account `system` (a link with `replace: true`),
+/// which `guardFolder` lets through. Checked as the caller: it reads the folder and the new
+/// parent, manages the folder's project and the new parent's project (the seat `manager`, also
+/// through groups, or an administrator of projects; `projects.not_permitted`), neither project
+/// archived; the folder does not come below itself (`projects.folder_cycle`) and brings at most
+/// [`MAX_SUB_FOLDERS`] sub-folders along (`projects.too_large`). Into another project, as hanging
+/// a folder in: it lies of its own only in rooms its new parent lies in
+/// (`projects.folder_room`), has only `projects:Folder`s below it (`projects.folder_plain`), and
+/// neither it nor a folder below it names a default area of the old project
+/// (`projects.area_foreign`). Returns `{folder, parent, project, moved}`; `moved` is false where
+/// the folder hangs below `parent` already.
+pub fn move_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = param_str(params, "folder")
+        .ok_or_else(|| bad_params("folder", "give the ID of the folder to move"))?;
+    let parent = param_str(params, "parent").ok_or_else(|| {
+        bad_params(
+            "parent",
+            "give the ID of the new parent: the project folder or a folder of a project",
+        )
+    })?;
+    // the caller reads both; the project folder is no `projects:Folder` and never moves
+    get_kind(host, id, FOLDER, "folder")?;
+    let target = host.get(parent)?;
+    if !carries(&target, FOLDER) && !carries(&target, PROJECT_FOLDER) {
+        return Err(error(
+            "projects.wrong_type",
+            "the object is not of the expected type",
+            json!({ "param": "parent", "id": parent, "type": FOLDER }),
+            "pass the ID of the project folder or of a folder of a project",
+        ));
+    }
+    let expect = expected(params, &[id])?;
+    let boxed = host.system()?;
+    let memo = super::memo::Memo::new(boxed.as_ref());
+    let sys: &dyn Host = &memo;
+    let Some(from) = project_of_folder(sys, id)? else {
+        return Err(moves(id, "parent"));
+    };
+    let Some(to) = project_of_folder(sys, parent)? else {
+        return Err(moves(id, "parent"));
+    };
+    manages(host, sys, &from, id, "move")?;
+    if to != from {
+        manages(host, sys, &to, id, "move")?;
+    }
+    for p in [&from, &to] {
+        if bare(sys, p)?.is_some_and(|v| state::archived(&v)) {
+            return Err(moving_archived(p));
+        }
+    }
+    let Some(v) = live_with(sys, id, &["parent", "defaultArea"])? else {
+        return Err(moves(id, "parent"));
+    };
+    if refs_of(&v, "parent").iter().any(|x| x == parent) {
+        return Ok(json!({ "folder": id, "parent": parent, "project": to, "moved": false }));
+    }
+    if below_or_same(sys, parent, id)? {
+        return Err(error(
+            "projects.folder_cycle",
+            "a folder does not move below itself or one of its sub-folders",
+            json!({ "id": id, "parent": parent }),
+            "name a parent that is not the folder and does not hang below it",
+        ));
+    }
+    if more_below(sys, id, MAX_SUB_FOLDERS)? {
+        return Err(error(
+            "projects.too_large",
+            "the folder has more sub-folders than one call moves along",
+            json!({ "id": id, "max": MAX_SUB_FOLDERS }),
+            "move its sub-folders in smaller parts first, then the folder",
+        ));
+    }
+    if to != from {
+        area_fits(sys, id, &v, &to)?;
+        in_parent_rooms(sys, id, &v, parent)?;
+        only_folders_below(sys, id, &to)?;
+    }
+    // as the module's account, which holds `place` in the module's rooms; `guardFolder` lets it
+    // through, `checkFolders` still sees the folder below a parent at the end of the order
+    boxed.order(&with_versions(
+        json!([
+            { "op": "link", "reference": "base:Folder.parent", "from": id, "to": parent, "replace": true },
+        ]),
+        expect,
+    ))?;
+    Ok(json!({ "folder": id, "parent": parent, "project": to, "moved": true }))
+}
+
+/// Whether `x` is `id` or hangs below it, at any depth, as `sys` reads the chain above `x`.
+fn below_or_same(sys: &dyn Host, x: &str, id: &str) -> Result<bool, String> {
+    let mut seen: Vec<String> = vec![];
+    let mut next = Some(x.to_string());
+    while let Some(c) = next {
+        if c == id {
+            return Ok(true);
+        }
+        if seen.contains(&c) || seen.len() >= MAX_LEVELS {
+            return Ok(false);
+        }
+        let Some(v) = live_with(sys, &c, &["parent"])? else {
+            return Ok(false);
+        };
+        seen.push(c);
+        next = one_ref(&v, "parent");
+    }
+    Ok(false)
+}
+
 /// A folder `folder` that `fileItem` files into: a folder of `project` (`projects.folder_foreign`)
 /// that the caller may write (`projects.not_permitted`). Returns its `defaultArea`, if it names one.
 pub(crate) fn check_target_folder(

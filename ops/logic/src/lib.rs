@@ -49,7 +49,7 @@ use access::{ACCESS_TYPES, own_rooms};
 pub use access::{guard_delete, settle_access};
 pub use areas::{AREA, AREA_ACCESS, guard_area, remove_area};
 pub use copy::clone_project;
-pub use folders::{FOLDER, PROJECT_FOLDER, guard_folder, remove_folder};
+pub use folders::{FOLDER, PROJECT_FOLDER, guard_folder, move_folder, remove_folder};
 pub use parties::{
     KEY_CONTRIBUTOR, KEY_MANAGER, KEY_MEMBER, PARTY, ROLE_KIND, check_parties, guard_party,
     guard_role, hand_over_project, setup_roles,
@@ -212,6 +212,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.folder_fixed"
         | "projects.folder_plain"
         | "projects.folder_room"
+        | "projects.folder_cycle"
         | "projects.folder_type_fixed"
         | "projects.upgrade_unsupported"
         | "projects.area_room_missing"
@@ -354,6 +355,7 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "guardParty" => guard_party(host, params),
         "handOverProject" => hand_over_project(host, params),
         "removeFolder" => remove_folder(host, params),
+        "moveFolder" => move_folder(host, params),
         "guardFolder" => guard_folder(host, params),
         "removeArea" => remove_area(host, params),
         "guardArea" => guard_area(host, params),
