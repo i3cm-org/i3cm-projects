@@ -599,12 +599,13 @@ count as refused.
 - C103. Moving with archived projects. `padmin` calls `moveStep` S1 to Q with Q archived, and
   relinks S1's `stepProject` by plain order with P archived → `projects.not_permitted` both times.
   `padmin` adds a new step to an archived P → works.
-- C104. Handing over in one order. `owner` links `second` at `who` of P's manager party by a plain
-  order → `second` manages P, `owner` no longer, one order; the kernel takes the second `who`
-  within the order (cardinality counted at its end). `owner` unlinking itself first and then linking
-  `second` in the same order → works as well: the kernel fixes `owner`'s rights when the call
-  starts, so `owner` keeps write on the party until the order ends (C87); record it if the kernel
-  refuses. `owner` handing over
+- C104. Handing over in one order. `owner` unlinks itself at `who` of P's manager party and links
+  `second` there, in one plain order → `second` manages P, `owner` no longer: the kernel fixes
+  `owner`'s rights when the call starts, so `owner` keeps write on the party until the order ends
+  (C87), and the module reads who may appoint from the manager party as it was before the unlink
+  (from 0.8.0-alpha.3). `handOverProject` writes the same order. Linking `second` first, beside
+  `owner` → from kernel 0.13.0-beta.5 `cardinality.violated` at the link; on earlier kernels it
+  works, and `settleAccess` unlinks `owner`. `owner` handing over
   an archived P → `projects.not_permitted` from the operation (no write, the block); by plain order
   `rights.denied`; `padmin` → works.
 
@@ -725,7 +726,8 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
 
 - C125. The only manager party leaves P. `owner` unlinks it from P (`partyProject`) while it names
   `owner` → `projects.party_filled`. Unlinking `who` first and then `partyProject`, in one order →
-  `projects.manager_count` (P would have no manager); nothing written.
+  `projects.end_set` from 0.8.0-alpha.3 (a party's project is set once; before:
+  `projects.manager_count`); nothing written.
 - C126. The only filled party of a role with minimum 1 (`tadmin` adds such a role to the catalog,
   `owner` fills one party of it in P): `owner` unlinks its `who` → `projects.role_minimum`; naming
   the successor in the same order → works. A party does not move to another project: placing it

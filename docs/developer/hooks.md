@@ -104,8 +104,11 @@ target whatever else the object names:
 - **replace**: one target; a link while one is linked is refused for everyone
   (`projects.end_taken`, 409; a party's role `projects.one_role`). A change is an unlink and a
   link, each checked as the guard says.
-- **handover**: a party's `who`. A link while someone is named is checked as an appointment, then
-  the module's account unlinks the earlier `who` before anything reads the party again.
+- **handover**: a party's `who`. A change is an unlink and then a link in the same order, each
+  checked as an appointment (the kernel checks the maximum of an end at each link from 0.13.0-beta.5
+  on, `cardinality.violated`). For kernels before that, a link while someone is named is checked as
+  an appointment as well, then the module's account unlinks the earlier `who` before anything
+  reads the party again.
 - **within**: a folder's `parent`: every target lies below the project folder of the same
   project, and only the module's account unlinks it.
 - **free**: changes no access (the reason is in the table).
@@ -146,7 +149,7 @@ checked as a link there.
 | `projects:Archived.archivedBy` | free | | | as `heldBy` |
 | `projects:Party.partyProject` | once | `guardParty` | `sameWholeAs`, clone | the first project needs write on it or the right to appoint there |
 | `projects:Party.role` | replace | `guardParty` | clone | a change on a filled party is an appointment (`settleAccess`) |
-| `projects:Party.who` | handover | `settleAccess` | clone | naming and taking out are appointments; linking another `who` hands the party over: the newest counts, and `settleAccess` unlinks the earlier one in the same order |
+| `projects:Party.who` | handover | `settleAccess` | clone | naming and taking out are appointments; a handover unlinks the earlier `who`, then links the next one; a second `who` linked beside the first (kernels before 0.13.0-beta.5) counts as the newest, and `settleAccess` unlinks the earlier one in the same order |
 | `projects:Party.area` | replace | `guardParty` | clone (a copy named for an area is deleted) | naming someone for an area is an appointment |
 | `projects:ProjectFolder.project` | module | `guardFolder` | `sameWholeAs` | the module creates the project folder (its create is guarded as well) |
 | `projects:ProjectFolder.parent` | module | `guardFolder` | | the project folder hangs below no folder |
@@ -446,9 +449,10 @@ Parties named for an area (`area`) are not counted here: they sit in their area 
    themselves into the manager party. A party's project is set once (`guardParty`), so no party
    leaves its project on the way. An unfilled party, or one in a role without access in the
    project and in its areas, needs no such right. A
-   party names one `who`: a link at `who` while it names someone already replaces that one. The
-   check runs first, in the caller's identity; then the module's account unlinks the earlier `who`
-   (0.6.0).
+   party names one `who`: a change unlinks the earlier `who` and then links the next one, in one
+   order. Where the kernel lets a second `who` be linked beside the first (before 0.13.0-beta.5),
+   that link replaces the earlier one: the check runs first, in the caller's identity; then the
+   module's account unlinks the earlier `who` (0.6.0).
 2. A manager party that is not a default party replaces the project's default manager party: the
    hook unlinks its `who` and deletes it. That empties the seat `manager`, so where a default party
    is found the caller's right to appoint is checked first, whether or not the new party names
@@ -506,11 +510,15 @@ so neither the project's other parties nor the role's parties in other projects 
 deleted party can break only the manager or a minimum rule, which this covers.
 
 The manager hands the project over with `handOverProject`
-([operations.md](operations.md#overview)), or by the same plain order: link the next manager at
-`who` of the manager party. The link is checked while the caller still manages the project, and
-then the module's account unlinks the earlier `who`, which unseats the caller from `manager`
-(0.6.0). Unlinking oneself first does not work: it ends that seat, and with it the right to name
-the next one, at once. An administrator may also change the manager by any plain
+([operations.md](operations.md#overview)), or by the same plain order: unlink the earlier `who`
+of the manager party, then link the next manager there. The unlink is checked against the
+manager party as it was, so the caller still manages the project for it; the link that follows
+in the same order finds the manager party naming nobody and passes, and the end state must name
+a manager again (`checkParties`). Who may appoint is read from the manager parties, not from the
+seat, so the seat the unlink ends takes no right away within the order (0.8.0-alpha.3; before,
+unlinking oneself first did not work, and the next manager was linked first: kernels before
+0.13.0-beta.5 still accept that, and the module's account then unlinks the earlier `who`). An
+administrator may also change the manager by any plain
 order (unlink `who` of the old party, delete it, add a new one, or relink `who`). The state between,
 without a manager, does not count. On an archived project the block stops the manager; an
 administrator of projects hands it over.

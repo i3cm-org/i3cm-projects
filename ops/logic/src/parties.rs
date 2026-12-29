@@ -1173,10 +1173,10 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
     let role = known_role(sys, KEY_MANAGER)?;
     let mut ops = vec![];
     // The kernel fixes the caller's rights when the call starts: it writes as the manager it was
-    // until the call ends, also after its own `who` goes. The order keeps the new `who` last all
-    // the same, and `settleAccess` ends the old one as the module's account once it has checked
-    // that the caller may name the manager (a party names one `who`; linking another replaces
-    // it).
+    // until the call ends, also after its own `who` goes. A replacement is an unlink and then a
+    // link in the same order (the kernel checks the maximum of an end at each link): the unlink
+    // is checked as an appointment with the manager party as it was, and the link that follows
+    // names the next manager in the same order, before the end state's manager rule.
     let party = match parties(sys, project)?
         .into_iter()
         .find(|(_, r, _)| r.as_deref() == Some(role.as_str()))
@@ -1186,6 +1186,9 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
                 json!({ "op": "update", "id": id, "types": { PARTY: { "byDefault": null } } }),
             );
             if who.as_deref() != Some(to) {
+                for w in all_ends(sys, &id, "who")? {
+                    ops.push(json!({ "op": "unlink", "id": id, "end": "who", "target": w }));
+                }
                 ops.push(json!({ "op": "link", "reference": "projects:Party.who", "from": id, "to": to }));
             }
             id

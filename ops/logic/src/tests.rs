@@ -10258,9 +10258,10 @@ fn the_manager_hands_the_project_over_with_hand_over_project() {
     assert_eq!(error_id(&e), "projects.not_permitted");
     f.state.borrow_mut().caller_as = None;
     // the kernel rolls the refused order back; the stand-in does not
-    if f.refs(&x, "who").contains(&"ann".to_string()) {
-        f.unlink(&x, "who", "ann");
+    for w in f.refs(&x, "who") {
+        f.unlink(&x, "who", &w);
     }
+    f.link("projects:Party.who", &x, "me");
     // only to an account or group
     f.put("pat", obj("base:Person", "room-root", json!({})));
     let e = op(&f, "handOverProject", json!({ "project": p, "to": "pat" })).unwrap_err();
@@ -10268,6 +10269,28 @@ fn the_manager_hands_the_project_over_with_hand_over_project() {
     let out = op(&f, "handOverProject", json!({ "project": p, "to": "lee" })).unwrap();
     assert_eq!(out["party"], json!(x));
     assert_eq!(f.refs(&x, "who"), vec!["lee"]);
+    // one order, the earlier `who` unlinked before the next one is linked: the kernel checks the
+    // maximum of an end at each link
+    let order = f
+        .orders()
+        .into_iter()
+        .rev()
+        .map(|(_, ops)| ops)
+        .find(|ops| {
+            ops.as_array().is_some_and(|l| {
+                l.iter()
+                    .any(|o| o["op"] == "link" && o["from"] == json!(x) && o["to"] == "lee")
+            })
+        })
+        .unwrap();
+    let ops = order.as_array().unwrap();
+    let unlink = ops
+        .iter()
+        .position(|o| o["op"] == "unlink" && o["id"] == json!(x) && o["end"] == "who");
+    let link = ops
+        .iter()
+        .position(|o| o["op"] == "link" && o["from"] == json!(x) && o["to"] == "lee");
+    assert!(unlink.is_some() && unlink < link, "{order}");
     assert_eq!(f.attr(&x, PARTY, "byDefault"), Value::Null);
     assert_eq!(f.members(&f.find(&p, "manager").unwrap()), vec!["lee"]);
     check_parties_of(&f, &p).unwrap();
