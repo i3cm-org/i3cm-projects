@@ -796,11 +796,27 @@ hook sends as an order of its own lasts until the request commits. So a run and 
 never write over each other: the one that comes second waits for the first and reads what it
 committed. No expected version is involved, so this holds inside an explicit transaction as well
 (where the kernel checks expected versions only at its end, against the version before the
-transaction's first write). While a run's section is under way (up to some 6 s, see below), a
-change of the project waits; the kernel waits for a lock up to 5 s, then refuses the change with
-`order.retry` (409), and the caller repeats it. A run that waits for a change loses nothing and
-counts no failure. The same holds where a change of an area leaves a removed person's unseats to
-the queue.
+transaction's first write). The hold lasts until the request commits: for a run of the queue the
+whole run (up to the kernel's 10 s limit of an order; its seats take up to some 6 s of that, see
+below, its reads and the writes that end it the rest), for `repairAccess` the whole call. A change
+of the project waits meanwhile; the kernel waits for a lock up to 5 s, then refuses the change
+with `order.retry` (409), and the caller repeats it. `order.retry` may also come right after the
+wait: a request that wrote something before its hold meets a project that a newer request
+committed meanwhile; and two requests that hold the same objects in opposite order end in a
+deadlock, which the database breaks by ending one of them, answered with `order.retry` as well.
+Repeat the change in either case. A run that waits for a change loses nothing and counts no
+failure; where the other request was a `repairAccess` that took `NeedsRepair` off, the run finds
+nothing waiting and ends without writing (`project: null`). A project deleted while a run waits
+answers its hold with `object.not_found`; the kernel takes the run back (it wrote nothing), and
+the next run no longer finds the project. A project the module's account may not write (out of
+reach: its room hangs outside `projects`) is not held, neither by a change nor by `repairAccess`:
+the kernel lets only who may write one of an object's types hold it, and a refused hold would take
+back the whole change (the queue passes such a project over). Holding meets a lock of someone
+else as a write does: while another holds the project by a lock (of an explicit transaction, or a
+transaction still open that wrote it), a change that may leave seats over is refused with
+`lock.held` (409), also where it writes nothing of the project itself, such as a change of a
+step's lead or of a party's `who`. The same holds where a change of an area leaves a removed
+person's unseats to the queue.
 The queue takes such a project (filter `repairSeats`) before the rest of the queue, and a project
 of the rest that is in progress gives way after its current section. A project with seats open
 counts its sections in a row in `turns`: after 3 (`SEAT_TURNS`) it gives way after its section
@@ -1082,7 +1098,9 @@ people stays with the persons themselves, as granting rights does in the kernel.
 
 A seat change that alters a derived reference (`projectManager`, `projectMembers`, `stepLead`)
 writes the project or step; while another order holds a lock on it, the kernel refuses the change
-with `lock.held`.
+with `lock.held`. A change that may leave seats over holds the project first ([the repair
+queue](#areas)), so a change of a step's lead meets a lock on the project the
+same way, also where it writes only the step.
 
 Otherwise the order is refused with `projects.not_permitted` (404), `params.art: "appoint"` and
 `params.end` naming the end. The check runs in the identity of the order, right after the

@@ -363,8 +363,13 @@ another. This also holds where the project was in the queue already (after an up
 module) or the queue had given up on it: the project's seats go first, and its other repair
 work goes on where it stood afterwards; about one run in four goes to other projects waiting in
 the queue. While the queue (or `repairAccess`) works on a project, changes to that project wait
-until its section is through, up to a few seconds; a change that waits longer than 5 s is refused
-with `order.retry` (409); make it again. Until then that person
+until the run (or the `repairAccess` call) is through: a run of the queue takes up to 10 seconds,
+of which its seats take up to about 6. A change that waits longer than 5 s is refused with
+`order.retry` (409); so is, now and then, a change right after such a wait, or one the database
+ends in a deadlock with another; make it again. Projects whose room hangs outside `projects` are
+not held this way. While someone holds a lock on the project (an explicit transaction's lock, or a
+transaction still open that wrote it), a change of a step's lead or of who fills a party may be
+refused with `lock.held` (409); make it again once the transaction has ended. Until then that person
 can still reach the remaining areas; where that cannot wait, deactivate the account in the
 kernel. Meanwhile a change of an area of the project may still be refused for its size where it
 also changes someone who keeps some access in the project; wait until the queue is through. An order that creates
