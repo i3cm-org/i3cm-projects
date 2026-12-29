@@ -199,7 +199,7 @@ export class NeedsRepair {
   findingState?: Enum<"pending" | "raised" | "failed">;
   /** Sections in a row the schedule gave the project while its seats were open; at 3 it gives way to another project of the queue that waits. */
   turns?: Int;
-  /** When the project last gave way after its turns; of the projects with seats open that all had their turns, the one that gave way first goes next. */
+  /** When the project last gave way to another project of the queue (after its turns with seats open, or as one of the rest for a project with seats open); of the projects with seats open that all had their turns, the one that gave way first goes next, and the rest gets a run once each of them gave way since it last did. */
   yieldedAt?: DateTime;
 }
 

@@ -1789,6 +1789,19 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
                 None
             }
         };
+        // a project whose `NeedsRepair` the upgrade writes is held before the read its write
+        // follows (`lock_project`), as every other writer of `NeedsRepair` holds it: a change
+        // that leaves seats for the queue meanwhile either committed before (and the read sees
+        // its seats open) or waits for the upgrade's call. Read once before, so that only those
+        // it writes are held; one the module's account may not write is not held (a refused hold
+        // would take back the whole call) and is listed below
+        let view = match view {
+            Some(v) if upgrade_writes(&v) && sys.may(&project, &format!("write@{PROJECT}"))? => {
+                lock_project(sys, &project)?;
+                get_live(sys, &project)?
+            }
+            v => v,
+        };
         if let Some(v) = view {
             projects += 1;
             if state::closed(&v) {
@@ -1854,6 +1867,16 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
         "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "requeued": requeued, "failed": failed, "failedItems": failed_items,
         "roles": roles,
     }))
+}
+
+/// Whether `upgrade_access` may write `NeedsRepair` of the project (viewed as `view`): an open
+/// project without it, one the queue gave up on, or one queued for its seats alone.
+fn upgrade_writes(view: &Value) -> bool {
+    !state::closed(view)
+        && (!carries(view, NEEDS_REPAIR)
+            || given_up(view)
+            || attr(view, NEEDS_REPAIR, "findingState").is_some()
+            || seats_only(view))
 }
 
 // ---------- converting the form of an earlier build ----------
@@ -2549,6 +2572,8 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     // (that is a write to it as well); the answer lists it, and an administrator mends it
     let mut look = Look::default();
     let mut id = None;
+    // whether the project with seats open starts a new row of turns (`seats_turn`)
+    let mut new_row = false;
     for filter in [
         "repairInProgress",
         "repairFindings",
@@ -2556,7 +2581,9 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
         "repairQueue",
     ] {
         id = if filter == "repairSeats" {
-            seats_turn(sys, &mut look)?
+            let turn = seats_turn(sys, &mut look)?;
+            new_row = turn.as_ref().is_some_and(|t| t.1);
+            turn.map(|t| t.0)
         } else {
             first_reachable(sys, filter, &mut look, &|_| Ok(true))?
         };
@@ -2644,17 +2671,20 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
             // A project whose seats are settled gives way to one whose seats are open: it keeps
             // its position without a mark, and the queue comes back to it after them. A project
             // whose seats are still open counts its turns: after `SEAT_TURNS` sections in a row it
-            // gives way to the rest of the queue for one run (`repair_queue` takes that first)
+            // gives way to the rest of the queue for one run (`repair_queue` takes that first);
+            // chosen again after it had its turns (`seats_turn`), it starts a new row
             let seats_left = p == Pos::Core;
-            let turn = if seats_left { turns(&view) + 1 } else { 0 };
+            let turn = match (seats_left, new_row) {
+                (false, _) => 0,
+                (true, true) => 1,
+                (true, false) => turns(&view) + 1,
+            };
             let yields = if seats_left {
                 turn >= SEAT_TURNS && any_waiting(sys, &id)?
             } else {
                 seats_waiting(sys, &id)?
             };
             let at = if yields { Value::Null } else { json!(now) };
-            // the time a project with seats open gave way, for the order of the next round
-            // (`seats_turn`)
             let position = match (&p, &resume) {
                 (Pos::Core, _) if core_only => SEATS_ONLY.to_string(),
                 (Pos::Core, Some(r)) => format!("{CORE_THEN}{}", r.encode()),
@@ -2665,7 +2695,9 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
             let left = failures / 2;
             let mut values = json!({ "attemptAt": at, "position": position,
                 "turns": if turn > 0 { json!(turn) } else { Value::Null } });
-            if yields && seats_left {
+            // the time the project gave way, with seats open after its turns or as the rest's
+            // project for one with seats open: the order of the next turns (`seats_turn`)
+            if yields {
                 values["yieldedAt"] = json!(now);
             }
             if left == 0 {
@@ -2701,9 +2733,9 @@ fn seats_waiting(sys: &dyn Host, id: &str) -> Result<bool, String> {
 /// (with seats open or not); then it gives way (`repair_queue`, `seats_turn`).
 pub const SEAT_TURNS: i64 = 3;
 
-/// Most projects with seats open whose turns one run gives back (`seats_turn`); the others get
-/// them in a later round.
-const TURNS_RESET_MAX: usize = 20;
+/// Most projects with seats open `seats_turn` reads to find the one that gave way first, by ID:
+/// beyond that many at once, those after the first 200 by ID wait until fewer are open.
+const TIRED_READ_MAX: usize = 200;
 
 /// Whether a project other than `id` waits in the queue (with seats open or not) that the
 /// module's account writes.
@@ -2712,61 +2744,50 @@ fn any_waiting(sys: &dyn Host, id: &str) -> Result<bool, String> {
     Ok(first_reachable(sys, "repairQueue", &mut look, &|x| Ok(x != id))?.is_some())
 }
 
-/// The project with seats open whose turn it is, in rounds: first one that has not had its
-/// `SEAT_TURNS` sections yet (by ID; a project that gave way keeps its `turns` until the round
-/// ends). When every one had its turns, the round ends: the rest of the queue gets one run (the
-/// first project without seats open, `other_waiting`), and every project with seats open gets its
-/// turns again; with no rest waiting, the one that gave way first (`yieldedAt`) runs. So no project with seats open waits
-/// for more than a round, and the rest gets a run in each round. Those whose turns are given back
-/// and the rest's project are held before any of them is read for a write, in the order of their
-/// IDs (two orders that hold the same objects in opposite order end in a deadlock).
-fn seats_turn(sys: &dyn Host, look: &mut Look) -> Result<Option<String>, String> {
+/// The project with seats open whose turn it is, and whether it starts a new row of turns. First
+/// one that has not had its `SEAT_TURNS` sections in a row yet (by ID). Where every one had them,
+/// the one that gave way first (`yieldedAt`; never is first, then by ID) starts a new row, unless
+/// the first project of the rest of the queue (without seats open, `other_waiting`) gave way
+/// before all of them had theirs since: then the rest gets its run. So the projects with seats
+/// open take turns oldest first, every one of them however many there are (up to
+/// `TIRED_READ_MAX`), and the rest gets a run once each of them had a row. Nothing is written
+/// or held here: `turns` and `yieldedAt` only share the runs out, and the run holds the project it
+/// takes (`lock_project`) and writes its new row under that hold (`repair_queue`). Where a
+/// project has had its turns with nothing else waiting, it keeps its row.
+fn seats_turn(sys: &dyn Host, look: &mut Look) -> Result<Option<(String, bool)>, String> {
     let fresh = first_reachable(sys, "repairSeats", look, &|x| {
         Ok(get_live(sys, x)?.is_some_and(|v| turns(&v) < SEAT_TURNS))
     })?;
     if fresh.is_some() || look.more {
-        return Ok(fresh);
+        return Ok(fresh.map(|f| (f, false)));
     }
-    let tired = reachable(sys, "repairSeats", look, &|_| Ok(true), TURNS_RESET_MAX)?;
-    let Some(first) = tired.first().cloned() else {
+    let tired = reachable(sys, "repairSeats", look, &|_| Ok(true), TIRED_READ_MAX)?;
+    let mut by_age = vec![];
+    for t in tired {
+        if let Some(v) = get_live(sys, &t)?.filter(|v| carries(v, NEEDS_REPAIR)) {
+            by_age.push((yielded_at(&v), t));
+        }
+    }
+    by_age.sort();
+    let Some((oldest, first)) = by_age.first().cloned() else {
         return Ok(None);
     };
     let rest = other_waiting(sys, &first, look)?;
-    let mut held: Vec<&String> = tired.iter().chain(rest.iter()).collect();
-    held.sort_unstable();
-    held.dedup();
-    for h in held {
-        lock_project(sys, h)?;
-    }
-    // under the holds: only where the project still waits and still had its turns. The one that
-    // gave way first (`yieldedAt`; never is first, then by ID) goes next where no rest waits
-    let mut ops = vec![];
-    let mut next: Option<(String, String)> = None;
-    for t in &tired {
-        let Some(v) = get_live(sys, t)?.filter(|v| carries(v, NEEDS_REPAIR)) else {
-            continue;
-        };
-        if turns(&v) >= SEAT_TURNS {
-            ops.push(
-                json!({ "op": "update", "id": t, "types": { NEEDS_REPAIR: { "turns": null } } }),
-            );
-        }
-        let since = needs(&v, "yieldedAt")
-            .and_then(|x| x.as_str().map(String::from))
-            .unwrap_or_default();
-        if next.as_ref().is_none_or(|(s, _)| since < *s) {
-            next = Some((since, t.clone()));
-        }
-    }
-    if !ops.is_empty() {
-        sys.order(&Value::Array(ops))?;
-    }
-    if let Some(y) = rest
-        && get_live(sys, &y)?.is_some_and(|v| carries(&v, NEEDS_REPAIR))
+    if let Some(r) = &rest
+        && let Some(v) = get_live(sys, r)?.filter(|v| carries(v, NEEDS_REPAIR))
+        && yielded_at(&v) < oldest
     {
-        return Ok(Some(y));
+        return Ok(Some((r.clone(), false)));
     }
-    Ok(Some(next.map_or(first, |(_, t)| t)))
+    Ok(Some((first, by_age.len() > 1 || rest.is_some())))
+}
+
+/// When the project (viewed as `view`) last gave way (`yieldedAt`); empty for never, which sorts
+/// first.
+fn yielded_at(view: &Value) -> String {
+    needs(view, "yieldedAt")
+        .and_then(|x| x.as_str().map(String::from))
+        .unwrap_or_default()
 }
 
 /// The sections in a row the project (viewed as `view`) had with seats open (`turns`).

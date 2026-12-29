@@ -627,18 +627,16 @@ pub(crate) fn settle_party(
     // a change at `who` alone: only that account's or group's seats change, and the one the party
     // named before a relink. An unlink where the party names another already (a link with
     // `replace`, as a hand-over makes) is followed in the same order by the seats of whom it names
-    // now (its link event): they count toward what the order takes, as many as the one who leaves
-    // gives up, so that this one keeps fewer area unseats and leaves the rest to the repair queue
+    // now (its link event): that settle bounds its area seats by its own clock and leaves the rest
+    // to the repair queue, so this one keeps no time back for it
     if end == "who" {
-        let follows = on == "unlink" && who.as_deref().is_some_and(|w| w != other);
         for p in &projects {
             if on == "link" {
                 // the one linked only gains access: where the queue still has seats of the
                 // project to settle, it seats this one's areas as well
                 seats::settle_project_grow(sys, p, other)?;
             } else {
-                let before = if follows { None } else { Some(0) };
-                seats::settle_project_after(sys, p, Some(other), before)?;
+                seats::settle_project_after(sys, p, Some(other))?;
             }
             if on == "link"
                 && let Some(w) = &who

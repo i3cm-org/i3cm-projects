@@ -19420,6 +19420,56 @@ fn projects_with_seats_open_take_turns() {
     assert_eq!(kim_seats(&f, &rb), 0);
 }
 
+/// More projects with seats open than one run used to give their turns back (20): every one of
+/// them gets its next row of turns, oldest first, before any of them is through.
+#[test]
+fn many_projects_with_seats_open_all_get_their_turns_again() {
+    use super::seats::{CALL_ELAPSED_MS, REPAIR_ELAPSED_MS};
+    let f = Fake::new();
+    let (first, _, x) = kim_in_areas(&f, "P00", 6);
+    let mut parties = vec![(first.clone(), x)];
+    let contributor = role_of(&f, KEY_CONTRIBUTOR);
+    for k in 1..22 {
+        let p = project_with(&f, &format!("P{k:02}"), &[]);
+        f.caller()
+            .order(&party(&f, &p, &contributor, Some("kim")))
+            .unwrap();
+        for i in 0..6 {
+            area(&f, &p, &format!("P{k:02}-{i}"));
+        }
+        let x = party_id(&f, &p, KEY_CONTRIBUTOR, "kim");
+        parties.push((p, x));
+    }
+    // removed late in the call: one area unseat at once, 11 left for the queue in each project
+    CALL_ELAPSED_MS.with(|c| c.set(Some(3_400)));
+    for (_, x) in &parties {
+        remove_kim(&f, x);
+    }
+    CALL_ELAPSED_MS.with(|c| c.set(None));
+    // one unseat a run: 11 sections each
+    REPAIR_ELAPSED_MS.with(|c| c.set(Some(6_000)));
+    let order = std::cell::RefCell::new(vec![]);
+    drain_until(&f, |out| {
+        let Ok(o) = out else { return false };
+        if o["phase"] == "section" || o["phase"] == "done" {
+            order.borrow_mut().push((
+                o["project"].as_str().unwrap_or("").to_string(),
+                o["phase"] == "done",
+            ));
+        }
+        o["phase"] == "done"
+    });
+    REPAIR_ELAPSED_MS.with(|c| c.set(None));
+    let order = order.into_inner();
+    for (p, _) in &parties {
+        let n = order.iter().filter(|(id, _)| id == p).count();
+        assert!(
+            n > 3,
+            "{p}: {n} sections before the first project was through"
+        );
+    }
+}
+
 /// A run of the queue reads the areas only as far as its seats go: with time for one change, it
 /// stops reading at the first area with seats open (here behind the 33 settled at once), and the
 /// next runs go on from there; the last one, which finds nothing more, takes `NeedsRepair` off.
@@ -19446,6 +19496,83 @@ fn a_run_reads_the_areas_only_as_far_as_its_seats_go() {
     // a full read of 110 areas reads each area, its entries and its room's seats
     let first = reads.into_inner()[0];
     assert!(first < 2 * 110, "{first} reads");
+    drain_until(&f, |_| false);
+    assert_eq!(kim_seats(&f, &rooms), 0);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// A run of the queue takes access away before it seats: with seats open in the first areas (as
+/// people added to a large project leave them to the queue) and a holder nobody names any more in
+/// the last area, the unseat goes in the first run, although the seats before it fill the run.
+#[test]
+fn a_run_takes_an_unseat_behind_open_seats_first() {
+    use super::seats::REPAIR_ELAPSED_MS;
+    let f = Fake::new();
+    let (p, rooms, _) = kim_in_areas(&f, "Crowd", 30);
+    person(&f, "lee");
+    // kim's seats in the first 29 area rooms open (58 seats, more than one run writes), and lee,
+    // whom no party names, seated in the last one
+    let mut ops: Vec<Value> = rooms[..29]
+        .iter()
+        .flat_map(|r| {
+            ["readers", "writers"]
+                .map(|s| json!({ "op": "unseat", "room": r, "seat": s, "holder": "kim" }))
+        })
+        .collect();
+    ops.push(json!({ "op": "seat", "room": rooms[29], "seat": "readers", "holder": "lee" }));
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&Value::Array(ops))
+        .unwrap();
+    assert_eq!(kim_seats(&f, &rooms), 2);
+    set_needs_repair(
+        &f,
+        &p,
+        json!({ "repairReason": super::repair::REASON_SEATS,
+            "position": super::repair::SEATS_ONLY }),
+    );
+    REPAIR_ELAPSED_MS.with(|c| c.set(Some(0)));
+    drain_until(&f, |out| {
+        out.as_ref()
+            .is_ok_and(|o| o["phase"] == "section" || o["phase"] == "done")
+    });
+    REPAIR_ELAPSED_MS.with(|c| c.set(None));
+    // the first work run: lee is out, and kim's seats are back as far as the run's time went
+    assert!(
+        !f.seat_holders_of(&rooms[29], "readers")
+            .contains(&"lee".to_string())
+    );
+    let seated = kim_seats(&f, &rooms);
+    assert!(seated > 2 && seated < 60, "{seated}");
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    drain_until(&f, |_| false);
+    assert_eq!(kim_seats(&f, &rooms), 60);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// While the queue has seats of a project open already, a person removed takes the unseats at the
+/// project's rooms and a share of 1 s of area unseats at once (10 at 40 areas, 93 ms each), and
+/// leaves the rest to the queue: several people removed in one order then fit into the kernel's
+/// 10 s for the whole order, which each hook's own clock does not see.
+#[test]
+fn a_removal_while_seats_are_queued_takes_a_share_of_area_unseats() {
+    let f = Fake::new();
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    let room = f.refs(&p, "room")[0].clone();
+    set_needs_repair(
+        &f,
+        &p,
+        json!({ "repairReason": super::repair::REASON_SEATS,
+            "position": super::repair::SEATS_ONLY }),
+    );
+    assert_eq!(kim_seats(&f, &rooms), 80);
+    remove_kim(&f, &x);
+    assert!(
+        !f.seat_holders_of(&room, "members")
+            .contains(&"kim".to_string())
+    );
+    assert_eq!(kim_seats(&f, &rooms), 70);
     drain_until(&f, |_| false);
     assert_eq!(kim_seats(&f, &rooms), 0);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
@@ -19889,32 +20016,44 @@ fn the_seats_of_a_repair_call_follow_the_time_left() {
     assert_eq!(at(9_000, 0), 160);
 }
 
-/// A hand-over in a large project counts the next manager's seats: in 50 areas the earlier
-/// manager's 53 unseats and as many seats pass one change, so area unseats are left to the queue,
-/// and the answer says so; the queue ends them.
+/// A hand-over keeps no time back for the next manager's seats (their settle bounds them by its
+/// own clock): in 50 areas the earlier manager's 53 unseats go at once beside the next manager's
+/// 53 seats; in 80 areas the earlier manager's 83 pass what one change unseats (70), the rest goes
+/// with the queue, and the answer says so; the queue ends them.
 #[test]
-fn a_hand_over_counts_the_next_managers_seats() {
+fn a_hand_over_bounds_the_earlier_managers_unseats_on_their_own() {
     let f = Fake::new();
-    let p = project_with(&f, "Crowd", &[]);
-    let rooms: Vec<String> = (0..50)
-        .map(|i| {
-            let a = area(&f, &p, &format!("A{i}"));
-            f.refs(&a, "room")[0].clone()
-        })
-        .collect();
     person(&f, "zoe");
-    let out = op(&f, "handOverProject", json!({ "project": p, "to": "zoe" })).unwrap();
-    assert_eq!(out["pending"], json!(true), "{out}");
     let me = f.caller().me();
-    let mine = |f: &Fake| {
+    let mine = |f: &Fake, rooms: &[String]| {
         rooms
             .iter()
             .filter(|r| f.seat_holders_of(r, "manager").contains(&me))
             .count()
     };
-    assert!(mine(&f) > 0);
+    let crowd = |name: &str, n: usize| {
+        let p = project_with(&f, name, &[]);
+        let rooms: Vec<String> = (0..n)
+            .map(|i| {
+                let a = area(&f, &p, &format!("{name}{i}"));
+                f.refs(&a, "room")[0].clone()
+            })
+            .collect();
+        (p, rooms)
+    };
+    let (p, rooms) = crowd("Fifty", 50);
+    let out = op(&f, "handOverProject", json!({ "project": p, "to": "zoe" })).unwrap();
+    assert_eq!(out.get("pending"), None, "{out}");
+    assert_eq!(mine(&f, &rooms), 0);
+    for r in &rooms {
+        assert_eq!(f.seat_holders_of(r, "manager"), vec!["zoe".to_string()]);
+    }
+    let (p, rooms) = crowd("Eighty", 80);
+    let out = op(&f, "handOverProject", json!({ "project": p, "to": "zoe" })).unwrap();
+    assert_eq!(out["pending"], json!(true), "{out}");
+    assert!(mine(&f, &rooms) > 0);
     drain_until(&f, |_| false);
-    assert_eq!(mine(&f), 0);
+    assert_eq!(mine(&f, &rooms), 0);
     for r in &rooms {
         assert_eq!(f.seat_holders_of(r, "manager"), vec!["zoe".to_string()]);
     }
