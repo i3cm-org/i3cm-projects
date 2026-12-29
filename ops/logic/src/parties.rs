@@ -1,25 +1,14 @@
 //! Who takes part in a project, and in which role: the parties of a project (`projects:Party`, part
 //! of the project) and the catalog of roles (`projects:RoleKind`, in the room `projects/roles`).
 //!
-//! A role with access has one group in the project room; its members are the filled parties of
-//! that role without an area. The module's roles map to the groups of earlier builds:
-//! `projects:manager` to `manager`, `projects:member` to `members`; `projects:contributor` has
-//! `contributors`, every other role `role-<id>`. Each such group gets its profile at the project
-//! room (`manager` for the manager, `member` for every other role), `contributor` at the room
-//! "General" for access write, `attachedReader` at the read room, and is a member of
-//! `participants`, so the block of an archived project reaches it. A person in two roles is in both
-//! groups: the widest access wins. A role without access that an area entry opens has a group as
-//! well, with assignments at area rooms only (`areas`). Parties named for an area count in
-//! their area only (`areas`).
-//!
-//! The deprecated ends `projectManager` and `projectMembers` count as parties of the manager and the
-//! member role while a project still has them.
+//! The filled parties of a role with access sit on the seats of the project's rooms (`seats`): the
+//! manager party on `manager`, every other role with access read or write on `members` (and with
+//! access write on `writers` of the room "General"), all of them on `participants` and on the read
+//! room's `readers`. A person in two roles sits for both: the widest access wins. A role without
+//! access sits nowhere in the project; an area entry may open an area to it (`areas`). Parties
+//! named for an area sit in their area only.
 
-use super::access::{
-    GROUP, MANAGER, MEMBERS, PARTICIPANTS, PROFILE_ATTACHED_READER, PROFILE_CONTRIBUTOR,
-    PROFILE_MANAGER, PROFILE_MEMBER, check_appoint, end_member, ensure_group, ensure_member,
-    find_group, membership_ops, memberships, missing_assignments,
-};
+use super::access::{GROUP, check_appoint};
 use super::areas;
 use super::*;
 
@@ -37,8 +26,6 @@ const MODULE_ROLES: [(&str, &str, &str, &str, i64); 3] = [
     (KEY_MEMBER, "Member", "read", "many", 0),
     (KEY_CONTRIBUTOR, "Contributor", "write", "many", 0),
 ];
-
-const CONTRIBUTORS: &str = "contributors";
 
 /// Most roles with a minimum `checkParties` looks at.
 const MAX_REQUIRED_ROLES: u32 = 100;
@@ -169,30 +156,6 @@ pub fn setup_roles(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     Ok(json!({ "created": created }))
 }
 
-/// The name part of the group of `role` in a project.
-pub(crate) fn role_group(role: &Role) -> String {
-    match role.key.as_str() {
-        KEY_MANAGER => MANAGER.to_string(),
-        KEY_MEMBER => MEMBERS.to_string(),
-        KEY_CONTRIBUTOR => CONTRIBUTORS.to_string(),
-        _ => format!("role-{}", role.id),
-    }
-}
-
-/// The profile of a role's group at the project room: content is written in "General", not here.
-fn role_profile(role: &Role) -> &'static str {
-    match role.key.as_str() {
-        KEY_MANAGER => PROFILE_MANAGER,
-        _ => PROFILE_MEMBER,
-    }
-}
-
-/// The profile of a role's group at the room "General", beyond what reaches it from the project
-/// room: `contributor` for access write. The manager writes there through the project room.
-fn general_profile(role: &Role) -> Option<&'static str> {
-    (role.key != KEY_MANAGER && role.access == "write").then_some(PROFILE_CONTRIBUTOR)
-}
-
 /// A party as `(id, role, who)`.
 pub(crate) type PartyRow = (String, Option<String>, Option<String>);
 
@@ -219,28 +182,13 @@ pub(crate) fn split_parties(
     Ok((own, named))
 }
 
-/// The deprecated end that counts as parties of the role, if any.
-fn legacy_end(role: &Role) -> Option<&'static str> {
-    match role.key.as_str() {
-        KEY_MANAGER => Some("projectManager"),
-        KEY_MEMBER => Some("projectMembers"),
-        _ => None,
-    }
-}
-
-/// Who fills `role` in the project: the `who` of its filled parties of that role and, for the
-/// manager and member roles, what the deprecated ends still name. Each once.
+/// Who fills `role` in the project: the `who` of its filled parties of that role, each once.
 pub(crate) fn whos(sys: &dyn Host, project: &str, role: &Role) -> Result<Vec<String>, String> {
-    whos_of(sys, project, role, &parties(sys, project)?)
+    Ok(whos_of(role, &parties(sys, project)?))
 }
 
 /// `whos` from the parties of the project read already.
-fn whos_of(
-    sys: &dyn Host,
-    project: &str,
-    role: &Role,
-    rows: &[PartyRow],
-) -> Result<Vec<String>, String> {
+fn whos_of(role: &Role, rows: &[PartyRow]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for (_, r, who) in rows {
         if r.as_deref() == Some(role.id.as_str())
@@ -250,17 +198,10 @@ fn whos_of(
             out.push(w.clone());
         }
     }
-    if let Some(end) = legacy_end(role) {
-        for w in all_ends(sys, project, end)? {
-            if !out.contains(&w) {
-                out.push(w);
-            }
-        }
-    }
-    Ok(out)
+    out
 }
 
-/// Who manages the project: the manager parties and the deprecated `projectManager`.
+/// Who manages the project: the manager parties.
 pub(crate) fn manager_whos(sys: &dyn Host, project: &str) -> Result<Vec<String>, String> {
     match find_role(sys, KEY_MANAGER)?
         .map(|id| read_role(sys, &id))
@@ -268,259 +209,8 @@ pub(crate) fn manager_whos(sys: &dyn Host, project: &str) -> Result<Vec<String>,
         .flatten()
     {
         Some(role) => whos(sys, project, &role),
-        None => all_ends(sys, project, "projectManager"),
+        None => Ok(vec![]),
     }
-}
-
-/// Brings the group of `role` in the project in step with who fills the role: adds the missing
-/// members and ends the memberships of those no longer named. A role without access has no group;
-/// one that has a group from earlier keeps it empty. Nothing while the project has no rooms yet
-/// (building it does the rest).
-/// `settle_role` for a change at one account or group `who` only: whether `who` belongs in the
-/// group of a role with access is read from `who`'s side (the parties naming it, the deprecated
-/// ends it is named at), and only its membership is made or ended. This keeps a change of one
-/// party from reading every party and membership of a large project (each hook of each party of
-/// a conversion would otherwise). Falls back to `settle_role` where the group does not exist yet
-/// or the role gives no access (its group then depends on the areas).
-pub(crate) fn settle_role_for(
-    sys: &dyn Host,
-    project: &str,
-    role: &Role,
-    who: &str,
-    linked: bool,
-) -> Result<(), String> {
-    if !role.gives_access() {
-        return settle_role(sys, project, role);
-    }
-    let Some(p) = get_live(sys, project)? else {
-        return Ok(());
-    };
-    let (Some(room), Some(read)) = (one_ref(&p, "room"), one_ref(&p, "attachedRoom")) else {
-        return Ok(());
-    };
-    let Some(group) = find_group(sys, project, &role_group(role))? else {
-        return settle_role(sys, project, role);
-    };
-    // an account or group the module does not read (gone, or in a park room): read from the
-    // group's side instead. Its own membership is not settled from its side then; that changes
-    // nothing, since the module could not link a membership to it anyway
-    match get_live(sys, who)? {
-        None => return settle_role(sys, project, role),
-        // not an account or a group: it holds no membership, and `checkParties` refuses a role
-        // with access filled so (`projects.party_needs_account`) at the end of the order
-        Some(v) if !is_carrier(&v) => return Ok(()),
-        Some(_) => {}
-    }
-    // the group's profiles follow its role, kept in step for a person's change (the module's own
-    // repair sets them in the core of the project); an unlink changes none of them
-    if linked {
-        settle_profile(
-            sys,
-            &group,
-            role,
-            &room,
-            &read,
-            one_ref(&p, "generalRoom").as_deref(),
-        )?;
-    }
-    if names(sys, project, role, who)? {
-        access::ensure_member(sys, &group, who, &room, true)?;
-    } else {
-        end_member(sys, &group, who, true)?;
-    }
-    Ok(())
-}
-
-/// Whether a party of the project with the role `role` (an ID) names `who`, not one of an area;
-/// only the parties both sides name are read (`linking`: two reads of IDs), so neither a large
-/// project nor an account in many projects is read party by party.
-pub(crate) fn party_of(
-    sys: &dyn Host,
-    project: &str,
-    role: &str,
-    who: &str,
-) -> Result<bool, String> {
-    for x in access::linking(sys, project, "parties", who, "partyIn")? {
-        if let Some(v) = get_live(sys, &x)?
-            && one_ref(&v, "partyProject").as_deref() == Some(project)
-            && one_ref(&v, "role").as_deref() == Some(role)
-            && one_ref(&v, "area").is_none()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Whether `who` fills `role` in the project, read from `who`'s side: a party of the project and
-/// role naming it (not one of an area), or for the manager and member roles a deprecated end.
-fn names(sys: &dyn Host, project: &str, role: &Role, who: &str) -> Result<bool, String> {
-    if party_of(sys, project, &role.id, who)? {
-        return Ok(true);
-    }
-    let legacy = match role.key.as_str() {
-        KEY_MANAGER => Some("managedProjects"),
-        KEY_MEMBER => Some("projectMemberships"),
-        _ => None,
-    };
-    if let Some(end) = legacy {
-        return Ok(all_ends(sys, who, end)?.iter().any(|x| x == project));
-    }
-    Ok(false)
-}
-
-pub(crate) fn settle_role(sys: &dyn Host, project: &str, role: &Role) -> Result<(), String> {
-    let Some(p) = get_live(sys, project)? else {
-        return Ok(());
-    };
-    let (Some(room), Some(read)) = (one_ref(&p, "room"), one_ref(&p, "attachedRoom")) else {
-        return Ok(());
-    };
-    let general = one_ref(&p, "generalRoom");
-    let name = role_group(role);
-    let in_project = role.gives_access();
-    // a role without access that an area entry opens has a group for the area rooms only
-    let want = if in_project || areas::reaches_area(&areas::areas(sys, project)?, &role.id) {
-        whos(sys, project, role)?
-    } else {
-        vec![]
-    };
-    let group = match find_group(sys, project, &name)? {
-        Some(g) => {
-            if in_project {
-                settle_profile(sys, &g, role, &room, &read, general.as_deref())?;
-            }
-            g
-        }
-        None if want.is_empty() => return Ok(()),
-        None => {
-            let (g, fresh) = ensure_group(sys, project, &name, &room)?;
-            if in_project {
-                let mut wanted = vec![
-                    (role_profile(role), room.as_str(), g.as_str(), fresh),
-                    (PROFILE_ATTACHED_READER, read.as_str(), g.as_str(), fresh),
-                ];
-                if let (Some(gp), Some(gr)) = (general_profile(role), general.as_deref()) {
-                    wanted.push((gp, gr, g.as_str(), fresh));
-                }
-                for o in missing_assignments(sys, &wanted)? {
-                    sys.order(&o)?;
-                }
-                // the block of an archived project reaches the group through `participants`
-                let participants = find_group(sys, project, PARTICIPANTS)?
-                    .ok_or_else(|| access::group_missing(project))?;
-                ensure_member(sys, &participants, &g, &room, true)?;
-            }
-            g
-        }
-    };
-    let current = memberships(sys, &group)?;
-    let gone: Vec<Value> = current
-        .iter()
-        .filter(|(_, m)| !want.contains(m))
-        .map(|(id, _)| json!({ "op": "delete", "id": id }))
-        .collect();
-    if !gone.is_empty() {
-        sys.order(&Value::Array(gone))?;
-    }
-    for w in &want {
-        if !current.iter().any(|(_, m)| m == w) {
-            sys.order(&Value::Array(membership_ops(&group, w, &room)))?;
-        }
-    }
-    Ok(())
-}
-
-/// The profiles of an existing role group: the one of its role (`role_profile`) at the project
-/// room, `contributor` at "General" for access write and `attachedReader` at the read room are
-/// there; another of the role profiles at the project room or at "General" ends (a group of an
-/// earlier build held `contributor` at the project room).
-fn settle_profile(
-    sys: &dyn Host,
-    group: &str,
-    role: &Role,
-    room: &str,
-    read: &str,
-    general: Option<&str>,
-) -> Result<(), String> {
-    let want = role_profile(role);
-    let want_general = general_profile(role);
-    let mut wanted = vec![
-        (want, room, group, false),
-        (PROFILE_ATTACHED_READER, read, group, false),
-    ];
-    if let (Some(gp), Some(gr)) = (want_general, general) {
-        wanted.push((gp, gr, group, false));
-    }
-    for o in missing_assignments(sys, &wanted)? {
-        sys.order(&o)?;
-    }
-    let roles = [PROFILE_MANAGER, PROFILE_MEMBER, PROFILE_CONTRIBUTOR];
-    let wrong: Vec<Value> = access::assignments(sys, group)?
-        .into_iter()
-        .filter(|(_, p, r)| {
-            let p = p.as_str();
-            roles.contains(&p)
-                && ((r == room && p != want)
-                    || (Some(r.as_str()) == general && Some(p) != want_general))
-        })
-        .map(|(a, _, _)| json!({ "op": "delete", "id": a }))
-        .collect();
-    if !wrong.is_empty() {
-        sys.order(&Value::Array(wrong))?;
-    }
-    Ok(())
-}
-
-/// The roles whose groups a project has or should have: the manager and member roles, the role of
-/// every party, and the role of every group of the project that is a member of its
-/// `participants` (`manager`, `members`, `contributors`, `role-<id>`).
-fn project_roles(sys: &dyn Host, project: &str) -> Result<Vec<Role>, String> {
-    let mut ids: Vec<String> = vec![];
-    let mut push = |id: Option<String>| {
-        if let Some(id) = id
-            && !ids.contains(&id)
-        {
-            ids.push(id);
-        }
-    };
-    push(find_role(sys, KEY_MANAGER)?);
-    push(find_role(sys, KEY_MEMBER)?);
-    for (_, r, _) in parties(sys, project)? {
-        push(r);
-    }
-    if let Some(participants) = find_group(sys, project, PARTICIPANTS)? {
-        let prefix = format!("projects:{project}:");
-        for (_, g) in memberships(sys, &participants)? {
-            let Some(name) =
-                get_live(sys, &g)?.and_then(|v| attr_str(&v, GROUP, "name").map(String::from))
-            else {
-                continue;
-            };
-            let Some(part) = name.strip_prefix(&prefix) else {
-                continue;
-            };
-            match part {
-                CONTRIBUTORS => push(find_role(sys, KEY_CONTRIBUTOR)?),
-                _ => push(part.strip_prefix("role-").map(String::from)),
-            }
-        }
-    }
-    let mut out = vec![];
-    for id in ids {
-        if let Some(role) = read_role(sys, &id)? {
-            out.push(role);
-        }
-    }
-    Ok(out)
-}
-
-/// The groups of every role of the project (`project_roles`) brought in step.
-pub(crate) fn settle_project_roles(sys: &dyn Host, project: &str) -> Result<(), String> {
-    for role in project_roles(sys, project)? {
-        settle_role(sys, project, &role)?;
-    }
-    Ok(())
 }
 
 /// A project created by a person who names no manager: the creator becomes its manager, as a party
@@ -546,8 +236,8 @@ pub(crate) fn give_creator(host: &dyn Host, sys: &dyn Host, project: &str) -> Re
     Ok(())
 }
 
-/// A manager named at the project other than through a default party (`keep`, or the deprecated
-/// `projectManager`) replaces the default party: its `who` is unlinked first, then it is deleted.
+/// A manager named at the project other than through a default party (`keep`) replaces the default
+/// party: its `who` is unlinked first, then it is deleted.
 pub(crate) fn replace_default(
     sys: &dyn Host,
     project: &str,
@@ -577,7 +267,7 @@ pub(crate) fn replace_default(
 
 /// `settleAccess` for a cloned party (`clonedFrom`), created after its project in the rooms of the
 /// clone (`projects`): it moves into its project room, where every party of the project lies, and
-/// gives its `who` the membership of its role, as linking `who` does. A party named for an area is
+/// seats its `who` as its role gives, as linking `who` does. A party named for an area is
 /// not copied (areas are not cloned, so it would name the source's area): it is emptied and
 /// deleted in the same order.
 pub(crate) fn settle_cloned_party(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<(), String> {
@@ -608,9 +298,9 @@ pub(crate) fn settle_cloned_party(host: &dyn Host, sys: &dyn Host, id: &str) -> 
     }
 }
 
-/// `settleAccess` for a link or unlink at `partyProject`, `role` or `who` of a party: the groups of
-/// the roles and projects involved (the party's current ones and, on unlink or relink, the one
-/// named at `other`). Naming someone in a role with access, or giving a filled party such a role or
+/// `settleAccess` for a link or unlink at `partyProject`, `role` or `who` of a party: the seats of
+/// the projects involved (the party's current one and, on unlink or relink, the one named at
+/// `other`). Naming someone in a role with access, or giving a filled party such a role or
 /// project, needs the right to grant at the project (`check_appoint`). A party names one `who`:
 /// linking another one replaces it, the module's account unlinking the earlier one once the check
 /// passed (so a manager hands over in its own order, `handOverProject`). A manager party that is
@@ -667,94 +357,38 @@ pub(crate) fn settle_party(
             replace_default(sys, project, &role.id, Some(id))?;
         }
     }
-    // what was named before the change, where it differs from now
-    let mut touched: Vec<(String, String)> = vec![];
-    let mut add = |p: Option<&String>, r: Option<&String>| {
-        if let (Some(p), Some(r)) = (p, r) {
-            let pair = (p.clone(), r.clone());
-            if !touched.contains(&pair) {
-                touched.push(pair);
-            }
-        }
-    };
-    add(project.as_ref(), role_id.as_ref());
-    let other = other.to_string();
-    match end {
-        "partyProject" => add(Some(&other), role_id.as_ref()),
-        "role" => add(project.as_ref(), Some(&other)),
-        _ => {}
+    // the projects whose seats change: the party's and, on unlink or relink, the earlier one
+    let mut projects: Vec<String> = project.iter().cloned().collect();
+    if end == "partyProject" && !projects.contains(&other.to_string()) {
+        projects.push(other.to_string());
     }
-    // a party that names nobody gives nobody access: linking it to a project or a role changes
-    // no group (its `who`, linked later, settles it)
+    // a party that names nobody seats nobody: linking it to a project or a role changes no seat
+    // (its `who`, linked later, settles it)
     if on == "link" && end != "who" && who.is_none() && !for_area {
         return Ok(());
     }
-    // a link at `role` may replace the old role without an unlink: every role group of the
-    // project is brought in step, so the old one loses whom the party named
-    if end == "role"
-        && on == "link"
-        && let Some(p) = &project
-    {
-        settle_project_roles(sys, p)?;
-        return areas::settle_areas(sys, p);
-    }
-    // a change at `who` alone: only that account's or group's membership changes
-    if end == "who"
-        && !for_area
-        && let (Some(p), Some(role)) = (&project, &role)
-    {
-        let by_person = host.me() != sys.me();
-        settle_role_for(sys, p, role, &other, on == "link" && by_person)?;
-        if on == "link"
-            && let Some(w) = &who
-            && *w != other
-        {
-            settle_role_for(sys, p, role, w, by_person)?;
+    // a change at `who` alone: only that account's or group's seats change, and the one the party
+    // named before a relink
+    if end == "who" {
+        for p in &projects {
+            seats::settle_project(sys, p, Some(other))?;
+            if on == "link"
+                && let Some(w) = &who
+                && w != other
+            {
+                seats::settle_project(sys, p, Some(w))?;
+            }
         }
-        return areas::settle_areas(sys, p);
+        return Ok(());
     }
-    let mut projects: Vec<String> = vec![];
-    for (p, r) in touched {
-        if let Some(role) = read_role(sys, &r)? {
-            settle_role(sys, &p, &role)?;
+    // a change at `role` or `partyProject`: whom the party names, in every project involved
+    for p in &projects {
+        match &who {
+            Some(w) => seats::settle_project(sys, p, Some(w))?,
+            None => seats::settle_project(sys, p, None)?,
         }
-        if !projects.contains(&p) {
-            projects.push(p);
-        }
-    }
-    for p in projects {
-        areas::settle_areas(sys, &p)?;
     }
     Ok(())
-}
-
-/// `settleAccess` for a link or unlink at a deprecated end: the group of the manager or member role.
-/// A manager linked there replaces the default party.
-pub(crate) fn settle_legacy(
-    sys: &dyn Host,
-    project: &str,
-    end: &str,
-    on: &str,
-    who: Option<&str>,
-) -> Result<(), String> {
-    let key = if end == "projectManager" {
-        KEY_MANAGER
-    } else {
-        KEY_MEMBER
-    };
-    let id = module_role(sys, key)?;
-    if key == KEY_MANAGER && on == "link" {
-        replace_default(sys, project, &id, None)?;
-    }
-    if let Some(role) = read_role(sys, &id)? {
-        match who {
-            // only the module's account changes the deprecated end (converting): the repair sets
-            // the group's profiles in the core of the project
-            Some(w) if key == KEY_MEMBER => settle_role_for(sys, project, &role, w, false)?,
-            _ => settle_role(sys, project, &role)?,
-        }
-    }
-    areas::settle_areas(sys, project)
 }
 
 /// Whether the object is an account or a group: only these hold rights.
@@ -802,12 +436,8 @@ pub(crate) fn check_project_parties(
     };
     areas::check_area_parties(sys, project, &all_areas, named)?;
     // a transaction hook only reads: without the role in the catalog (a tenant that has not run
-    // the module's setup since), only the deprecated end names the manager
+    // the module's setup since) no project has a manager party, and none is checked
     let Some(manager) = find_role(sys, KEY_MANAGER)? else {
-        let named = all_ends(sys, project, "projectManager")?;
-        if named.len() != 1 {
-            return Err(manager_count(project, named.len(), named.len()));
-        }
         return Ok(());
     };
     let mut roles: Vec<String> = vec![manager.clone()];
@@ -830,13 +460,8 @@ pub(crate) fn check_project_parties(
             .filter(|(_, pr, _)| pr.as_deref() == Some(r.as_str()))
             .collect();
         // from the parties read above: a large project's parties are read once per check
-        let filled = whos_of(sys, project, &role, &rows)?;
-        // the deprecated ends count as a party each, where no party names the same
-        let legacy = filled
-            .iter()
-            .filter(|w| !mine.iter().any(|(_, _, pw)| pw.as_ref() == Some(*w)))
-            .count();
-        let count = mine.len() + legacy;
+        let filled = whos_of(&role, &rows);
+        let count = mine.len();
         if role.gives_access() || areas::reaches_area(&all_areas, &r) {
             for (pid, _, who) in &mine {
                 if only.is_some_and(|o| !o.contains(pid)) {
@@ -1116,10 +741,9 @@ pub(crate) fn guard_party_delete(sys: &dyn Host, id: &str) -> Result<(), String>
 /// `expectVersions` (the project only). The project's manager or an administrator of projects
 /// hands the project over, in one order and in its own identity, as it may directly: the manager
 /// party names `to` instead (its `who` unlinked and linked again, so the party and its history
-/// stay), or gets created where the project has none; the deprecated `projectManager` is
-/// unlinked. The default mark of the party ends. The hooks check it as any such write (who may name
-/// the manager, `settleAccess`; exactly one manager, `checkParties`) and move the membership of
-/// the group `manager`. The module's carrier `projects:clerk` only reads (the catalog of roles and
+/// stay), or gets created where the project has none. The default mark of the party ends. The hooks
+/// check it as any such write (who may name the manager, `settleAccess`; exactly one manager,
+/// `checkParties`) and hand the seat `manager` on. The module's carrier `projects:clerk` only reads (the catalog of roles and
 /// the parties, which the caller may not read in full). On an archived project the block stops the
 /// manager: there an administrator of projects hands it over. Returns `{project, manager, party}`.
 pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
@@ -1162,18 +786,7 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
     // until the call ends, also after its own `who` goes. The order keeps the new `who` last all
     // the same, and `settleAccess` ends the old one as the module's account once it has checked
     // that the caller may name the manager (a party names one `who`; linking another replaces
-    // it). The deprecated `projectManager`: entries that name someone else go before the new
-    // `who` is linked; an entry naming the caller goes last.
-    let me = host.me();
-    let (mine, others): (Vec<String>, Vec<String>) = all_ends(sys, project, "projectManager")?
-        .into_iter()
-        .partition(|w| *w == me);
-    let unlink_legacy = |ws: Vec<String>| -> Vec<Value> {
-        ws.into_iter()
-            .map(|w| json!({ "op": "unlink", "id": project, "end": "projectManager", "target": w }))
-            .collect()
-    };
-    let (legacy_first, legacy_last) = (unlink_legacy(others), unlink_legacy(mine));
+    // it).
     let party = match parties(sys, project)?
         .into_iter()
         .find(|(_, r, _)| r.as_deref() == Some(role.as_str()))
@@ -1182,11 +795,9 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
             ops.push(
                 json!({ "op": "update", "id": id, "types": { PARTY: { "byDefault": null } } }),
             );
-            ops.extend(legacy_first);
             if who.as_deref() != Some(to) {
                 ops.push(json!({ "op": "link", "reference": "projects:Party.who", "from": id, "to": to }));
             }
-            ops.extend(legacy_last);
             id
         }
         None => {
@@ -1199,11 +810,9 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
             ops.push(
                 json!({ "op": "link", "reference": "projects:Party.role", "from": x, "to": role }),
             );
-            ops.extend(legacy_first);
             ops.push(
                 json!({ "op": "link", "reference": "projects:Party.who", "from": x, "to": to }),
             );
-            ops.extend(legacy_last);
             x
         }
     };

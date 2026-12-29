@@ -1,4 +1,4 @@
-import { ns, indexed, unique, partOf, noFreeze, noClone, notClonable, requires, weak, Ref, Text, LocalDate, DateTime, Int, Enum, AnyObject } from "@i3cm/lib";
+import { ns, indexed, unique, partOf, noFreeze, noClone, notClonable, requires, weak, seat, Ref, Text, LocalDate, DateTime, Int, Enum, AnyObject } from "@i3cm/lib";
 import { Carrier, Room, Folder as BaseFolder } from "@i3cm/base";
 
 /**
@@ -6,8 +6,8 @@ import { Carrier, Room, Folder as BaseFolder } from "@i3cm/base";
  * (below `projects/archive` while archived), where the project, its steps and dependencies and the
  * project's own documents and tasks lie, and a read room below `projects/attached`, where items
  * attached to the project lie for reading. Who takes part, and in which role, are its parties
- * (`Party`); access comes from groups in the project room, one per role with access, that the
- * module keeps in step with the parties.
+ * (`Party`); access comes from the seats of the project's rooms (room kinds `project`, `general`,
+ * `attached`), which the module fills from the parties.
  * Its state is a set of types attached to it: `OnHold`, `Cancelled`, `Archived`.
  * Frozen only when it is closed (closeProject): an archived project frozen for good with its
  * parties, steps, dependencies and folders. Its links then show the state of that moment; nothing
@@ -17,9 +17,9 @@ import { Carrier, Room, Folder as BaseFolder } from "@i3cm/base";
  * than the project's, in rooms beside the project room.
  * Copied through `cloneProject` (the kernel's `clone`): the copy takes the project's values, steps,
  * dependencies and parties, and its project folder with the folders in it but without what they
- * file; the module builds its rooms, groups and access in the create hooks (`clonedFrom`), so the
- * references to the source's rooms, its attachments and the deprecated manager and members are
- * `@noClone`. The state types and `NeedsRepair` are `@noClone` too: a copy is active. Areas and
+ * file; the module builds its rooms and seats in the create hooks (`clonedFrom`), so the
+ * references to the source's rooms and its attachments are `@noClone`, and the manager and
+ * members derive from the copy's seats. The state types and `NeedsRepair` are `@noClone` too: a copy is active. Areas and
  * their entries are not copied (`@notClonable`), nor the parties named for an area.
  */
 @ns("projects")
@@ -48,15 +48,17 @@ export class Project {
    */
   @noClone generalRoom?: Ref<Room, "generalOfProject", "0..1">;
   /**
-   * Deprecated: the manager is the party in the role `projects:manager`. Projects of earlier builds
-   * keep the link until they are converted; until then it counts as a manager party.
+   * Who holds the seat `manager` of the project room: the account or group of the manager party.
+   * Derived by the kernel from the seat, read only; the manager is named through the parties
+   * (`handOverProject`).
    */
-  @noClone projectManager?: Ref<Carrier, "managedProjects">;
+  @noClone @seat("project", "manager") projectManager?: Ref<Carrier, "managedProjects">[];
   /**
-   * Deprecated: members are parties in the role `projects:member`. Projects of earlier builds keep
-   * the links until they are converted; until then each counts as a member party.
+   * Who holds the seat `members` of the project room: everyone who reads the project through a
+   * role, other than the manager's (the filled parties of the roles with access read or write).
+   * Derived by the kernel from the seat, read only.
    */
-  @noClone projectMembers?: Ref<Carrier, "projectMemberships">[];
+  @noClone @seat("project", "members") projectMembers?: Ref<Carrier, "projectMemberships">[];
   /**
    * Whether a step's current lead may hand the step over, changing `stepLead` itself. Missing means
    * no: then only the manager, a member and an administrator of projects name a step's lead.
@@ -78,9 +80,9 @@ export class Project {
 /**
  * A step of a project, with dates. `start` and `finish` are calendar days, both inclusive; a
  * milestone is a step with `milestone` set and `start` equal to `finish`. The person or group
- * leading the step (`stepLead`) writes the step and what lies in its room. The step room is a
- * child of the project room, its read room a child of the project's read room. Part of its
- * project: deleted with it, frozen with it when the project is closed.
+ * leading the step (the seat `lead` of the step room, `stepLead`) writes the step and what lies in
+ * its room. The step room is a child of the project room, its read room a child of the project's
+ * read room. Part of its project: deleted with it, frozen with it when the project is closed.
  */
 @ns("projects")
 export class Step {
@@ -93,7 +95,11 @@ export class Step {
   @indexed status!: Enum<"planned" | "active" | "done" | "cancelled">;
   /** Progress in percent, 0 to 100. Set to 100 by the module when the step becomes done. */
   progress?: Int;
-  stepLead?: Ref<Carrier, "ledSteps">;
+  /**
+   * Who leads the step: the holder of the seat `lead` of the step room, derived by the kernel, read
+   * only. Set with the operation setStepLead (and `stepLead` of addStep).
+   */
+  @noClone @seat("step", "lead") stepLead?: Ref<Carrier, "ledSteps">[];
   /** The step room; set by the module only. */
   @noClone room!: Ref<Room, "roomStep", "0..1">;
   /** The read room of the step; set by the module only, optional as at the project. */
@@ -276,8 +282,8 @@ export class Folder extends BaseFolder {
 }
 
 /**
- * An area of a project ("Costs", "Board"): a room of its own below `projects/folders`, beside the
- * project room, where roles get other access than in the project. Part of the project. Access in
+ * An area of a project ("Costs", "Board"): a room of its own below `projects/folders` (room kind
+ * `area`), beside the project room, where roles get other access than in the project. Part of the project. Access in
  * an area follows the roles of the project unless an entry (`AreaAccess`) gives a role other
  * access there; parties named for the area (`Party.area`) take their role there only; the manager
  * reaches every area. Areas lie side by side and inherit nothing from each other. Documents and

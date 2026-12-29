@@ -1,22 +1,25 @@
-import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, ScheduleDef, FolderTypeDef } from "@i3cm/lib";
+import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, ScheduleDef, FolderTypeDef, RoomKindDef } from "@i3cm/lib";
 
 /**
- * Project management with graphical planning. Rights come from room assignments, which the module
- * keeps in step with the data: every project has a project room below `projects`, a room "General"
- * below that for content without an area, every step a step room below the project room, and
- * every area a room below `projects/folders`; groups in these rooms (one per role with access, among them `manager` and
- * `members`; `participants`; and `lead` per step) follow the project's parties (`Party`, in a role of
- * the catalog `RoleKind` in `projects/roles`) and `stepLead`, and the module's account assigns the
- * profiles below at these rooms (hook settleAccess). Items attached to a project or step lie,
- * readable only, in a separate read room below `projects/attached`. A project's state is a set of
- * types attached to it (`OnHold`, `Cancelled`, `Archived`); while `Archived` is attached its room
- * lies below `projects/archive` and carries a block on writing for everyone taking part. An
- * archived project can be closed: frozen for good with its parts, through closeProject only.
- * Every project has a project folder (`ProjectFolder`, a folder type of the kernel's `base:Folder`)
- * with folders in it (`Folder`): they order documents, mails and tasks without giving rights.
+ * Project management with graphical planning. Rights come from the seats of rooms (the kernel's
+ * room kinds), which the module fills from the data: every project has a project room below
+ * `projects` (kind `project`), a room "General" below that for content without an area
+ * (`general`), every step a step room below the project room (`step`), and every area a room
+ * below `projects/folders` (`area`). The module seats the project's parties (`Party`, in a role of
+ * the catalog `RoleKind` in `projects/roles`) by the access of their role, and the step's lead,
+ * which the operation setStepLead sets (hook settleAccess). Items attached to a project or step
+ * lie, readable only, in a separate read room below `projects/attached` (`attached`,
+ * `stepAttached`). A project's state is a set of types attached to it (`OnHold`, `Cancelled`,
+ * `Archived`); while `Archived` is attached its room lies below `projects/archive` and a group of
+ * the module carries a block on writing for everyone taking part. An archived project can be
+ * closed: frozen for good with its parts, through closeProject only. Every project has a project
+ * folder (`ProjectFolder`, a folder type of the kernel's `base:Folder`) with folders in it
+ * (`Folder`): they order documents, mails and tasks without giving rights.
  */
 /*
  * The kernel: from 0.13.0-beta.3 on, with the features `folders` (`base:Folder`, folder types),
+ * `room-kinds` and `seats` (rooms with a kind and its seats, `@seat`, `seat-holders` in module
+ * code),
  * `blockers` (a delete keeps links, live
  * references protect their target, `blockers` in module code, i3cm:module 0.13.0), `clone` and
  * `weak-references` (the records of who put a project on hold, cancelled or archived it are
@@ -24,23 +27,26 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * on, for a module naming such a `minKernel`), and moving an object needs the right on one type
  * it was created with (0.13.0-beta.3). Transaction hooks come with every such kernel.
  */
-export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.8.0-alpha.1",
-  minKernel: "0.13.0-beta.3", kernelFeatures: ["folders", "blockers", "clone", "weak-references"] };
+export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.8.0-alpha.2",
+  minKernel: "0.13.0-beta.3", kernelFeatures: ["folders", "room-kinds", "seats", "blockers", "clone", "weak-references"] };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
 
 /*
- * The profiles member, contributor, manager, lead, planReader, attachedReader and archived name no room and are
- * assigned only by the module's account (hook settleAccess), at a project room, step room or read
- * room, where their rights act. The others are assigned by the tenant administrator.
+ * The profiles member, contributor, manager, lead, planReader and attachedReader are the profiles
+ * of the seats (roomKinds below): they name no room and act at the room of the seat and below it.
+ * Only the module seats (`fill: "operation"`); they stay ordinary profiles, so a tenant
+ * administrator with `grant` may also assign one directly at a room, which gives its rights but
+ * no seat. archived names no room and is assigned only by the module's account, to the group that
+ * carries the block of an archived project. The others are assigned by the tenant administrator.
  */
 export const profiles: ProfileDef[] = [
-  /** Reads everything in the project room, the step rooms below it included. Assigned to the group of a role with access read (`members`). */
-  { name: "member", assign: "data", rights: [
+  /** Reads everything in the project room, the step rooms below it included. The seat `members` of a project room, `readers` of an area room. */
+  { name: "member", rights: [
     { sign: "+", art: ["read"], types: ["*"] } ] },
   /**
-   * Reads everything in its room and creates and writes documents and tasks there. Assigned to the
-   * group of a role with access write other than the manager's at the project's room "General"
-   * (the project room itself they read through `member`), and at an area room where the role has
+   * Reads everything in its room and creates and writes documents and tasks there. The seat
+   * `writers` of the project's room "General" (roles with access write other than the manager's;
+   * the project room itself they read through `member`) and of an area room where the role has
    * access write. There it also files into the folders that lie in the area (`defaultArea`): the
    * right on the module's folder type covers their `base:Folder` part, at every level, since every
    * folder of a project carries `projects:Folder`, as the hook guardFolder keeps it (the kernel
@@ -48,7 +54,7 @@ export const profiles: ProfileDef[] = [
    * folders). Renaming and moving folders, and their `defaultArea`, guardFolder keeps to the
    * manager and administrators.
    */
-  { name: "contributor", assign: "data", rights: [
+  { name: "contributor", rights: [
     { sign: "+", art: ["read"], types: ["*"] },
     { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"] },
     { sign: "+", art: ["write"], types: ["projects:Folder"] } ] },
@@ -59,10 +65,10 @@ export const profiles: ProfileDef[] = [
    * files into every folder, and creates areas and their entries. Deletes steps and areas through
    * removeStep and removeArea (the hooks guardDelete and guardArea refuse deleting them directly). Holds `freeze` on the
    * project and its state types, for closeProject: the hook guardFreeze lets only the module's
-   * account `clerk` freeze a project, so the right counts only as the operation's check. Assigned
-   * to the group `manager`.
+   * account `clerk` freeze a project, so the right counts only as the operation's check. The seat
+   * `manager` of the project room and of every area room of the project.
    */
-  { name: "manager", assign: "data", rights: [
+  { name: "manager", rights: [
     { sign: "+", art: ["read"], types: ["*"] },
     { sign: "+", art: ["write"], types: ["projects:Project"] },
     { sign: "+", art: ["create", "write", "delete"], types: ["projects:Party"] },
@@ -75,18 +81,23 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived"] },
     { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived"] },
     { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"] } ] },
-  /** Writes the step and creates and writes documents and tasks in its room. Assigned to the group `lead` at the step room. */
-  { name: "lead", assign: "data", rights: [
+  /** Writes the step and creates and writes documents and tasks in its room. The seat `lead` of the step room. */
+  { name: "lead", rights: [
     { sign: "+", art: ["read"], types: ["*"] },
     { sign: "+", art: ["write"], types: ["projects:Step"] },
     { sign: "+", art: ["create", "write"], types: ["dms:Document", "tasks:Task", "tasks:Deadline"] } ] },
-  /** Reads the plan of the project, nothing else. Assigned to the group `participants`. */
-  { name: "planReader", assign: "data", rights: [
+  /** Reads the plan of the project, nothing else. The seat `participants` of the project room. */
+  { name: "planReader", rights: [
     { sign: "+", art: ["read"], types: ["projects:Project", "projects:Step", "projects:Dependency", "projects:OnHold", "projects:Cancelled", "projects:Archived"] } ] },
-  /** Reads the documents and tasks attached to a project or step. Assigned at its read rooms. */
-  { name: "attachedReader", assign: "data", rights: [
+  /** Reads the documents and tasks attached to a project or step. The seat `readers` of its read rooms. */
+  { name: "attachedReader", rights: [
     { sign: "+", art: ["read"], types: ["dms:Document", "dms:Rendition", "dms:Image", "tasks:Task", "tasks:Deadline"] } ] },
-  /** Nobody taking part writes, creates or deletes in an archived project. Assigned to `participants` while archived. */
+  /**
+   * Nobody taking part writes, creates or deletes in an archived project. Assigned, while the
+   * project is archived, at its project room and every area room to the module's group `archived`
+   * of the project: the holders of every seat of its rooms and whoever holds one of the seat
+   * profiles directly at one of them.
+   */
   { name: "archived", assign: "data", rights: [
     { sign: "block", art: ["write", "create", "delete"], types: ["*"] } ] },
   /** Reads the accounts and groups of the tenant and the catalog of roles, to name parties or a lead. */
@@ -122,7 +133,8 @@ export const profiles: ProfileDef[] = [
    * Only for the module's account `system`, which acts in hooks, in the schedule repairQueue and
    * in the operations that act on rooms, groups and content in ways no direct right covers
    * (removeStep, removeArea, repairAccess, retryRepair, settleFinding, each after checking the caller's right):
-   * builds and removes rooms, groups, memberships and assignments, creates the project folder,
+   * builds and removes rooms (with their kinds), fills the seats, keeps the group that carries the
+   * block of an archived project and its assignments, creates the project folder,
    * places items in read rooms and folders in their areas (the rule folderInArea),
    * hangs the room of an archived project below `projects/archive`. Holds every right of the
    * profiles it assigns, except the block, so also `freeze` on projects (the manager's); the hook
@@ -171,6 +183,56 @@ export const profiles: ProfileDef[] = [
  * operations. `system` comes first: the kernel applies the placement rules as the first carrier.
  */
 export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] }, { name: "clerk", profiles: ["clerk"] } ];
+
+/**
+ * The kinds of the module's rooms, each with its seats. Every seat is filled by the module only
+ * (`fill: "operation"`), from the project's parties and the step's lead, in the hook settleAccess:
+ * - project (the project room, serving the project at `room`): `manager` the filled manager party,
+ *   `members` the filled parties of every other role with access read or write, `participants`
+ *   the holders of `manager` and `members` and every step's lead (it reads the plan);
+ * - general (the project's room "General"): `writers` the filled parties of the roles with access
+ *   write other than the manager's;
+ * - step (a step room, serving the step at `room`): `lead`, set by the operation setStepLead;
+ * - attached (the project's read room, serving it at `attachedRoom`): `readers` the holders of
+ *   the project room's `manager` and `members`;
+ * - stepAttached (a step's read room): `readers` the step's lead (the project's readers reach it
+ *   from the room above);
+ * - area (an area room, serving the area at `room`): `manager` the project's manager, `readers`
+ *   and `writers` by the access of the roles in the area (its entries, else the role's own), for
+ *   the project's parties and the parties named for the area.
+ * Seats are summed: whoever is in two roles holds both seats. Parties named for an area sit in that
+ * area only. No seat is `single`: a group may hold the manager's seat; checkParties keeps one
+ * manager party. The references `projectManager`, `projectMembers` and `stepLead` derive from the
+ * seats (`@seat`).
+ */
+export const roomKinds: RoomKindDef[] = [
+  { name: "project", title: { en: "Project", de: "Projekt" }, serves: { type: "Project", via: "room" }, seats: [
+    { name: "manager", title: { en: "Manager", de: "Projektleitung" }, profiles: ["manager"], fill: "operation",
+      operation: "handOverProject", operationTitle: { en: "Hand the project over", de: "Projekt übergeben" } },
+    { name: "members", title: { en: "Members", de: "Mitglieder" }, profiles: ["member"], fill: "operation",
+      description: { en: "Everyone in a role with access, other than the manager's", de: "Alle in einer Rolle mit Zugriff außer der Leitung" } },
+    { name: "participants", title: { en: "Participants", de: "Beteiligte" }, profiles: ["planReader"], fill: "operation",
+      description: { en: "The manager, the members and every step's lead: they read the plan", de: "Leitung, Mitglieder und die Schrittleitungen: sie lesen den Plan" } },
+  ] },
+  { name: "general", title: { en: "General", de: "Allgemein" }, seats: [
+    { name: "writers", title: { en: "Writers", de: "Schreibende" }, profiles: ["contributor"], fill: "operation" },
+  ] },
+  { name: "step", title: { en: "Step", de: "Schritt" }, serves: { type: "Step", via: "room" }, seats: [
+    { name: "lead", title: { en: "Lead", de: "Verantwortlich" }, profiles: ["lead"], fill: "operation",
+      operation: "setStepLead", operationTitle: { en: "Set the step's lead", de: "Verantwortung festlegen" } },
+  ] },
+  { name: "attached", title: { en: "Attached to the project", de: "Am Projekt geteilt" }, serves: { type: "Project", via: "attachedRoom" }, seats: [
+    { name: "readers", title: { en: "Readers", de: "Lesende" }, profiles: ["attachedReader"], fill: "operation" },
+  ] },
+  { name: "stepAttached", title: { en: "Attached to the step", de: "Am Schritt geteilt" }, serves: { type: "Step", via: "attachedRoom" }, seats: [
+    { name: "readers", title: { en: "Readers", de: "Lesende" }, profiles: ["attachedReader"], fill: "operation" },
+  ] },
+  { name: "area", title: { en: "Area", de: "Bereich" }, serves: { type: "Area", via: "room" }, seats: [
+    { name: "manager", title: { en: "Manager", de: "Projektleitung" }, profiles: ["manager"], fill: "operation" },
+    { name: "readers", title: { en: "Readers", de: "Lesende" }, profiles: ["member"], fill: "operation" },
+    { name: "writers", title: { en: "Writers", de: "Schreibende" }, profiles: ["contributor"], fill: "operation" },
+  ] },
+];
 
 /**
  * Placement rules, applied by the kernel as the module's account at the end of every order:
@@ -344,7 +406,8 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
 export const operations: OperationDef[] = [
   { name: "createProject", impersonates: ["system"] },
   { name: "cloneProject", impersonates: ["system"] },
-  { name: "addStep" },
+  { name: "addStep", impersonates: ["system"] },
+  { name: "setStepLead", impersonates: ["system"] },
   { name: "addDependency" },
   { name: "moveStep", impersonates: ["clerk"] },
   { name: "removeStep", impersonates: ["system"] },
@@ -383,10 +446,6 @@ export const schedules: ScheduleDef[] = [ { op: "repairQueue", rrule: "FREQ=MINU
 export const hooks: HookDef[] = [
   { type: "projects:Project", on: "create", phase: "after", op: "settleAccess" },
   { type: "projects:Project", on: "update", phase: "after", op: "settleAccess" },
-  { type: "projects:Project", on: "link", end: "projectMembers", phase: "after", op: "settleAccess" },
-  { type: "projects:Project", on: "unlink", end: "projectMembers", phase: "after", op: "settleAccess" },
-  { type: "projects:Project", on: "link", end: "projectManager", phase: "after", op: "settleAccess" },
-  { type: "projects:Project", on: "unlink", end: "projectManager", phase: "after", op: "settleAccess" },
   { type: "projects:Party", on: "link", end: "partyProject", phase: "after", op: "settleAccess" },
   { type: "projects:Party", on: "unlink", end: "partyProject", phase: "after", op: "settleAccess" },
   { type: "projects:Party", on: "link", end: "role", phase: "after", op: "settleAccess" },
@@ -412,8 +471,6 @@ export const hooks: HookDef[] = [
   { type: "projects:Folder", on: "create", phase: "after", op: "settleAccess" },
   { type: "projects:Party", on: "create", phase: "after", op: "settleAccess" },
   { type: "projects:Dependency", on: "create", phase: "after", op: "settleAccess" },
-  { type: "projects:Step", on: "link", end: "stepLead", phase: "after", op: "settleAccess" },
-  { type: "projects:Step", on: "unlink", end: "stepLead", phase: "after", op: "settleAccess" },
   { type: "projects:Step", on: "link", end: "stepProject", phase: "after", op: "settleAccess" },
   { type: "projects:Step", on: "unlink", end: "stepProject", phase: "after", op: "settleAccess" },
   { type: "projects:Project", on: "link", end: "attachments", phase: "after", op: "settleAttachments" },

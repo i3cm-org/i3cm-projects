@@ -159,7 +159,7 @@ fn begin(host: &dyn Host, params: &Value) -> Result<(String, Value), String> {
 /// The module's carrier `projects:clerk` (no `grant`), for a change the block of an archived
 /// project stops its manager from writing directly (taking `Archived` or `OnHold` off), once the
 /// caller holds `delete` on Archived and OnHold through its profiles: projects:manager (through the
-/// group `manager`) or projects:admin, the only profiles of people that hold it
+/// seat `manager`) or projects:admin, the only profiles of people that hold it
 /// (`manager_or_admin`, read as the clerk, from the assignments). `may` cannot ask it: the block
 /// of the archived project names `delete` and stops everyone taking part, the manager too, and
 /// ending that block is what the clerk is for. An agent a person invited passes with a copy of
@@ -511,9 +511,7 @@ pub fn close_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     let legacy = attr_str(&p, PROJECT, "status").is_some_and(|v| !v.is_empty())
-        || attr(&p, PROJECT, "removal").is_some()
-        || !all_ends(clerk.as_ref(), &id, "projectManager")?.is_empty()
-        || !all_ends(clerk.as_ref(), &id, "projectMembers")?.is_empty();
+        || attr(&p, PROJECT, "removal").is_some();
     // a finding still at the project: frozen with it, it could never be settled
     if repair::is_finding(&p) {
         return Err(error(

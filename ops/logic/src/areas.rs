@@ -9,38 +9,24 @@
 //! "General" below the project room. Folders order content and give no rights (`folders`); a
 //! folder that names an area at `defaultArea` lies in that area's room as well.
 //!
-//! The module assigns at every area room, from scratch on each change (`settle_areas`):
-//! - the project's group `manager` the profile `manager` (the manager reaches every area);
-//! - the group of every role of the project its access there (`member` for read, `contributor`
-//!   for write, nothing for none): the area's entry for the role, else the role's own access;
-//! - the group of the parties named for an area in a role (`projects:<area id>:role-<role id>`,
-//!   in that area's room) the same access, in that area only;
-//! - while the project is archived, the block `archived` to every group that gets access there.
+//! An area room has the kind `projects:area` with the seats `manager`, `readers` and `writers`,
+//! which the module fills on each change (`seats::settle_project`):
+//! - `manager`: whoever holds the project room's `manager` (the manager reaches every area);
+//! - `readers` and `writers`: whoever fills a role of the project with access read or write there:
+//!   the area's entry for the role, else the role's own access; nothing for none;
+//! - the parties named for an area in a role the same, in that area only.
 //!
-//! Next step: with the kernel's room kinds and seats, an area room gets the kind `projects:area`
-//! with the seats `manager`, `readers` and `writers`, and the module fills seats instead of
-//! keeping groups and assignments.
+//! While the project is archived, the module's group `archived` holds the block at every area
+//! room as well (`seats`).
 
-use super::access::{
-    ACCESS_SUPERTYPES, GROUP, MANAGER, PROFILE_ARCHIVED, PROFILE_CONTRIBUTOR, PROFILE_MANAGER,
-    PROFILE_MEMBER, assignment_ops, assignments, ensure_group, find_group, membership_ops,
-    memberships, new_room,
-};
+use super::access::{ACCESS_SUPERTYPES, GROUP, new_room};
 use super::folders;
-use super::parties::{self, KEY_MANAGER, Role, is_carrier, read_role, role_group};
+use super::parties::{self, KEY_MANAGER, Role, is_carrier, read_role};
 use super::*;
 
 pub const AREA: &str = "projects:Area";
 pub const AREA_ACCESS: &str = "projects:AreaAccess";
 pub(crate) const ROOM_AREAS: &str = "projects/folders";
-
-/// The profiles the module assigns at area rooms.
-const AREA_PROFILES: [&str; 4] = [
-    PROFILE_MANAGER,
-    PROFILE_MEMBER,
-    PROFILE_CONTRIBUTOR,
-    PROFILE_ARCHIVED,
-];
 
 /// Most areas of one project the module keeps in step in one go.
 const MAX_AREAS: usize = 200;
@@ -117,14 +103,6 @@ pub(crate) fn area_parties(sys: &dyn Host, project: &str) -> Result<Vec<AreaPart
     Ok(parties::split_parties(sys, project)?.1)
 }
 
-fn profile_for(access: &str) -> Option<&'static str> {
-    match access {
-        "read" => Some(PROFILE_MEMBER),
-        "write" => Some(PROFILE_CONTRIBUTOR),
-        _ => None,
-    }
-}
-
 /// The room of a new area below `projects/folders`, the area placed in it. Nothing while the
 /// area has a room or no project.
 pub(crate) fn build_area(sys: &dyn Host, id: &str) -> Result<(), String> {
@@ -136,192 +114,15 @@ pub(crate) fn build_area(sys: &dyn Host, id: &str) -> Result<(), String> {
     }
     let parent = need_module_room(sys, ROOM_AREAS)?;
     let name = attr_str(&f, AREA, "name").unwrap_or(id).to_string();
-    let room = new_room(sys, &name, &parent, "projects:Area.room", id)?;
+    let room = new_room(
+        sys,
+        &name,
+        seats::KIND_AREA,
+        &parent,
+        "projects:Area.room",
+        id,
+    )?;
     sys.order(&json!([{ "op": "place", "id": id, "room": room }]))?;
-    Ok(())
-}
-
-/// Brings every area room of the project in step (see the module comment): the groups of the
-/// area parties and their members, and the module's assignments at each area room. What is
-/// not wanted any more ends; assignments of other profiles stay. At a closed project nothing that
-/// gives access is created again (no group, membership or assignment but the block): access there
-/// ends through the groups the administrator keeps, and what was ended by hand stays ended.
-pub(crate) fn settle_areas(sys: &dyn Host, project: &str) -> Result<(), String> {
-    let Some(p) = get_live(sys, project)? else {
-        return Ok(());
-    };
-    let grow = !state::closed(&p);
-    let all = areas(sys, project)?;
-    // without areas there is no area room to keep in step (every write below is per area
-    // room); this keeps a change of one party from reading all parties of a large project
-    if all.is_empty() {
-        return Ok(());
-    }
-    let named = area_parties(sys, project)?;
-    let is_archived = archived(&p);
-    // the groups of the project's roles
-    let mut role_groups: Vec<(Role, String)> = vec![];
-    let mut role_ids: Vec<String> = vec![];
-    for (_, r, _) in parties::parties(sys, project)? {
-        if let Some(r) = r
-            && !role_ids.contains(&r)
-        {
-            role_ids.push(r);
-        }
-    }
-    for key in [parties::KEY_MANAGER, parties::KEY_MEMBER] {
-        if let Some(r) = parties::find_role(sys, key)?
-            && !role_ids.contains(&r)
-        {
-            role_ids.push(r);
-        }
-    }
-    for r in &role_ids {
-        if let Some(role) = read_role(sys, r)?
-            && let Some(g) = find_group(sys, project, &role_group(&role))?
-        {
-            role_groups.push((role, g));
-        }
-    }
-    let manager = find_group(sys, project, MANAGER)?;
-    // the groups of the area parties, one per area and role, with their members: those the
-    // parties name and those already in the area room (a party unlinked from the area, moved
-    // to another area or given another role leaves its old group behind, which ends empty)
-    let mut party_groups: Vec<(String, Option<Role>, String)> = vec![];
-    for f in &all {
-        let Some(room) = &f.room else {
-            continue;
-        };
-        let mut roles: Vec<String> = vec![];
-        let prefix = format!("projects:{}:role-", f.id);
-        for (oid, types) in room_objects(sys, room)? {
-            if types.iter().any(|t| t == GROUP)
-                && let Some(v) = get_live(sys, &oid)?
-                && let Some(r) = attr_str(&v, GROUP, "name").and_then(|n| n.strip_prefix(&prefix))
-                && !roles.contains(&r.to_string())
-            {
-                roles.push(r.to_string());
-            }
-        }
-        for (_, r, _, pf) in &named {
-            if *pf == f.id
-                && let Some(r) = r
-                && !roles.contains(r)
-            {
-                roles.push(r.clone());
-            }
-        }
-        for r in roles {
-            let role = read_role(sys, &r)?;
-            let want: Vec<String> = named
-                .iter()
-                .filter(|(_, pr, _, pf)| *pf == f.id && pr.as_deref() == Some(r.as_str()))
-                .filter_map(|(_, _, w, _)| w.clone())
-                .collect();
-            let name = format!("role-{r}");
-            let group = match find_group(sys, &f.id, &name)? {
-                Some(g) => g,
-                None if want.is_empty() || !grow => continue,
-                None => ensure_group(sys, &f.id, &name, room)?.0,
-            };
-            let current = memberships(sys, &group)?;
-            let gone: Vec<Value> = current
-                .iter()
-                .filter(|(_, m)| !want.contains(m))
-                .map(|(id, _)| json!({ "op": "delete", "id": id }))
-                .collect();
-            if !gone.is_empty() {
-                sys.order(&Value::Array(gone))?;
-            }
-            for w in want.iter().filter(|_| grow) {
-                if !current.iter().any(|(_, m)| m == w) {
-                    sys.order(&Value::Array(membership_ops(&group, w, room)))?;
-                }
-            }
-            party_groups.push((f.id.clone(), role, group));
-        }
-    }
-    // every holder that may hold an assignment at an area room
-    let mut holders: Vec<String> = vec![];
-    for g in manager
-        .iter()
-        .chain(role_groups.iter().map(|(_, g)| g))
-        .chain(party_groups.iter().map(|(_, _, g)| g))
-    {
-        if !holders.contains(g) {
-            holders.push(g.clone());
-        }
-    }
-    let rooms: Vec<String> = all.iter().filter_map(|f| f.room.clone()).collect();
-    let mut current: Vec<(String, String, String, String)> = vec![];
-    for h in &holders {
-        for (a, profile, room) in assignments(sys, h)? {
-            if rooms.contains(&room) && AREA_PROFILES.contains(&profile.as_str()) {
-                current.push((a, h.clone(), profile, room));
-            }
-        }
-    }
-    let mut wanted: Vec<(String, &'static str, String)> = vec![];
-    for f in &all {
-        let Some(room) = &f.room else {
-            continue;
-        };
-        let mut here: Vec<(String, &'static str)> = vec![];
-        if let Some(m) = &manager {
-            here.push((m.clone(), PROFILE_MANAGER));
-        }
-        for (role, g) in &role_groups {
-            if Some(g) == manager.as_ref() {
-                continue;
-            }
-            if let Some(profile) = profile_for(&access_in(&all, &f.id, role)) {
-                here.push((g.clone(), profile));
-            }
-        }
-        for (pf, role, g) in &party_groups {
-            if *pf == f.id
-                && let Some(role) = role
-                && let Some(profile) = profile_for(&access_in(&all, &f.id, role))
-            {
-                here.push((g.clone(), profile));
-            }
-        }
-        if is_archived {
-            let reached: Vec<String> = here.iter().map(|(g, _)| g.clone()).collect();
-            for g in reached {
-                here.push((g, PROFILE_ARCHIVED));
-            }
-        }
-        for (g, profile) in here {
-            if !wanted
-                .iter()
-                .any(|(wg, wp, wr)| *wg == g && *wp == profile && wr == room)
-            {
-                wanted.push((g, profile, room.clone()));
-            }
-        }
-    }
-    let gone: Vec<Value> = current
-        .iter()
-        .filter(|(_, h, p, r)| {
-            !wanted
-                .iter()
-                .any(|(wg, wp, wr)| wg == h && wp == p && wr == r)
-        })
-        .map(|(a, _, _, _)| json!({ "op": "delete", "id": a }))
-        .collect();
-    if !gone.is_empty() {
-        sys.order(&Value::Array(gone))?;
-    }
-    for (g, profile, room) in &wanted {
-        if (grow || *profile == PROFILE_ARCHIVED)
-            && !current
-                .iter()
-                .any(|(_, h, p, r)| h == g && p == profile && r == room)
-        {
-            sys.order(&Value::Array(assignment_ops(profile, room, g)))?;
-        }
-    }
     Ok(())
 }
 
@@ -381,8 +182,7 @@ fn foreign_area(project: &str, id: &str, area: &str) -> String {
 }
 
 /// `settleAccess` for an area, an entry, or a party's `area`: an area linked to its first
-/// project gets its room; then the role groups and every area room of the project are brought in
-/// step. Changing an entry, like naming someone in a role, needs the right to grant at the project.
+/// project gets its room; then the seats of the project's rooms are brought in step. Changing an entry, like naming someone in a role, needs the right to grant at the project.
 pub(crate) fn settle_area_change(
     host: &dyn Host,
     sys: &dyn Host,
@@ -418,10 +218,7 @@ pub(crate) fn settle_area_change(
     if t == AREA_ACCESS || named {
         access::check_appoint(host, sys, &project, None, end)?;
     }
-    if t != AREA {
-        parties::settle_project_roles(sys, &project)?;
-    }
-    settle_areas(sys, &project)
+    seats::settle_project(sys, &project, None)
 }
 
 /// Hook `guardArea` (phase `before`): an area stays in its project and an entry at its area
@@ -497,7 +294,7 @@ fn room_objects(sys: &dyn Host, room: &str) -> Result<Vec<(String, Vec<String>)>
 
 /// Whether an object of these types, not a group, is the module's structure (memberships,
 /// assignments, the module's own types) rather than content. An account (`base:PersonAccount`
-/// beside `base:Carrier`) is content. Groups are told apart by name (`own_group`).
+/// beside `base:Carrier`) is content. Groups are told apart by their seat (`seat_group`).
 fn structure(types: &[String]) -> bool {
     let own = |t: &String| ACCESS_TYPES.contains(&t.as_str()) || t.starts_with("projects:");
     types.iter().any(own)
@@ -506,12 +303,11 @@ fn structure(types: &[String]) -> bool {
             .all(|t| own(t) || ACCESS_SUPERTYPES.contains(&t.as_str()))
 }
 
-/// Whether `group` in the room of `area` is one the module made for it: its name starts with
-/// `projects:<area>:` (group names are unique in a tenant).
-fn own_group(sys: &dyn Host, area: &str, group: &str) -> Result<bool, String> {
-    let prefix = format!("projects:{area}:");
+/// Whether `group` is a seat group of the kernel (`base:Group.seat`): the seats of the area's room
+/// end with the room.
+fn seat_group(sys: &dyn Host, group: &str) -> Result<bool, String> {
     Ok(get_live(sys, group)?
-        .is_some_and(|v| attr_str(&v, GROUP, "name").is_some_and(|n| n.starts_with(&prefix))))
+        .is_some_and(|v| attr_str(&v, GROUP, "seat").is_some_and(|n| !n.is_empty())))
 }
 
 /// `removeArea`: `id`, optional `moveContent` (boolean), `expectVersions` (the area). Whoever
@@ -521,16 +317,15 @@ fn own_group(sys: &dyn Host, area: &str, group: &str) -> Result<bool, String> {
 /// "General" in the same order, where more roles may see it. Folders that lie there only because
 /// they name the area at `defaultArea` (or are parts of such a folder) are no content: they lose
 /// the link and stay in the project room. A folder placed there of its own is content.
-/// The parties named for the area are emptied and deleted, the groups and assignments in its room
-/// end, then the area (with its entries) and its room are deleted, all in one order (memberships
-/// end with their groups, assignments with the room). Not in an archived project. Refused with
+/// The parties named for the area are emptied and deleted, then the area (with its entries) and its
+/// room are deleted, all in one order (the room's seats end with it, as the kernel ends them). Not in an archived project. Refused with
 /// `projects.referenced` (the order goes back) while a live reference from outside that protects
 /// its target points at what it deletes, as `blockers` names it to the caller right after the
 /// deletes; weak references (from `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 on an item's
 /// `concerns` and a task's assignees, and a folder's `defaultArea`) end with it instead. Tasks
 /// assigned to one of the area's groups lose that assignee: counted first, as far as the module's
 /// account reads them (as in removeStep: capped, `null` when the read fails). A group in the
-/// area's room that the module did not make (not named for the area) is refused as
+/// area's room other than a seat of the room is refused as
 /// `projects.area_not_empty` with `params.groups`, also with `moveContent`: the kernel keeps a
 /// group in its room. Returns `{area, project, moved, unassignedTasks}`.
 pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
@@ -576,14 +371,14 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
         Some(r) => room_objects(sys, r)?,
         None => vec![],
     };
-    // groups in the area room: the module's own (named for the area) are its structure,
-    // whatever other modules attach to them (`tasks:Tray`); a group someone else made there is
-    // content that cannot move (the kernel keeps a group in its room)
+    // groups in the area room: the room's seats are its structure, whatever other modules attach
+    // to them (`tasks:Tray`); a group someone else made there is content that cannot move (the
+    // kernel keeps a group in its room)
     let mut own_groups: Vec<String> = vec![];
     let mut foreign_groups: Vec<String> = vec![];
     for (oid, types) in &inside {
         if types.iter().any(|t| t == GROUP) {
-            if own_group(sys, id, oid)? {
+            if seat_group(sys, oid)? {
                 own_groups.push(oid.clone());
             } else {
                 foreign_groups.push(oid.clone());
@@ -666,13 +461,11 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
             ops.push(json!({ "op": "delete", "id": pid }));
         }
     }
-    // the groups of the area's parties, their memberships with them; the assignments at the
-    // room end with the room. Tasks assigned to a group lose that assignee with it (a weak
-    // reference): counted for the answer
+    // the seats of the room end with it, as the kernel ends them. Tasks assigned to a seat group
+    // lose that assignee with it (a weak reference): counted for the answer
     let mut unassigned = Unassigned::default();
     for g in &own_groups {
         unassigned.count(sys, g);
-        ops.push(json!({ "op": "delete", "id": g }));
     }
     ops.extend(super::repair::task_off(sys, id)?);
     ops.push(json!({ "op": "delete", "id": id }));
@@ -690,7 +483,7 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
         &[],
         &[id],
         &[],
-        "live references point at the area, its parties, groups or room: objects whose references protect them",
+        "live references point at the area, its parties, seats or room: objects whose references protect them",
         "release or delete what points at the area or its groups first (the blockers name it)",
     )?;
     let mut out = json!({ "area": id, "project": project, "moved": moved });

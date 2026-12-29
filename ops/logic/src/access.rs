@@ -1,15 +1,20 @@
-//! Who reaches a project: its rooms, the groups in them, their memberships and the assignments of
-//! the module's profiles (hook `settleAccess`); who counts as the manager of a project or as an
-//! administrator of the module; and the guard against deleting a project or step past the module's
-//! operations (hook `guardDelete`).
+//! Who reaches a project: its rooms, each with its kind, and the seats of those rooms (hook
+//! `settleAccess`, filling the seats through `seats`); who counts as the manager of a project or as
+//! an administrator of the module; and the guard against deleting a project or step past the
+//! module's operations (hook `guardDelete`).
 //!
 //! Everything here is written by the module's carrier. The hooks write only the difference their
-//! trigger asks for (one membership, the rooms of one step) and leave alone what exists already, so
-//! that two orders running side by side take nothing from each other. Groups are found by name: the
-//! kernel keeps group names unique in the tenant, so each name carries the ID of the project or
-//! step the group belongs to (`projects:<id>:members`).
+//! trigger asks for (the seats of one account, the rooms of one step) and leave alone what exists
+//! already, so that two orders running side by side take nothing from each other. The one group
+//! the module keeps itself, the group `archived` of an archived project (`seats`), is found by
+//! name: the kernel keeps group names unique in the tenant, so its name carries the ID of the
+//! project (`projects:<id>:archived`).
 
 use super::memo::Memo;
+use super::seats::{
+    self, KIND_ATTACHED, KIND_GENERAL, KIND_PROJECT, KIND_STEP, KIND_STEP_ATTACHED, SEAT_LEAD,
+    SEAT_MANAGER, SEAT_MEMBERS,
+};
 use super::*;
 
 pub(crate) const GROUP: &str = "base:Group";
@@ -21,10 +26,6 @@ pub(crate) const ACCESS_TYPES: [&str; 3] = [GROUP, MEMBERSHIP, ASSIGNMENT];
 /// no object content.
 pub(crate) const ACCESS_SUPERTYPES: [&str; 1] = ["base:Carrier"];
 
-pub(crate) const MEMBERS: &str = "members";
-pub(crate) const MANAGER: &str = "manager";
-pub(crate) const PARTICIPANTS: &str = "participants";
-pub(crate) const LEAD: &str = "lead";
 /// The name of a project's room for content without an area.
 pub(crate) const GENERAL: &str = "General";
 
@@ -36,26 +37,16 @@ pub(crate) const PROFILE_PLAN_READER: &str = "projects:planReader";
 pub(crate) const PROFILE_ATTACHED_READER: &str = "projects:attachedReader";
 pub(crate) const PROFILE_ARCHIVED: &str = "projects:archived";
 pub(crate) const PROFILE_ADMIN: &str = "projects:admin";
-/// The profiles the module assigns to its groups.
-pub(crate) const MODULE_PROFILES: [&str; 7] = [
-    PROFILE_MEMBER,
-    PROFILE_CONTRIBUTOR,
-    PROFILE_MANAGER,
-    PROFILE_LEAD,
-    PROFILE_PLAN_READER,
-    PROFILE_ATTACHED_READER,
-    PROFILE_ARCHIVED,
-];
 
 /// Most groups a search through an account's memberships visits.
 const MAX_GROUPS: usize = 500;
 
-/// The name of the group `role` of the project or step `owner`.
+/// The name of the group `role` of the project `owner` (the module keeps one: `archived`).
 pub(crate) fn group_name(owner: &str, role: &str) -> String {
     format!("projects:{owner}:{role}")
 }
 
-/// The group `role` of the project or step `owner`, if there is one.
+/// The group `role` of the project `owner`, if there is one.
 pub(crate) fn find_group(
     sys: &dyn Host,
     owner: &str,
@@ -160,40 +151,6 @@ pub(crate) fn direct_member(sys: &dyn Host, account: &str, group: &str) -> Resul
     Ok(!memberships_of(sys, group, account, true)?.is_empty())
 }
 
-/// Make `member` a member of `group` unless it is one; the membership lies in the group's room.
-/// `by_member` as for `memberships_of`. Returns whether it wrote.
-pub(crate) fn ensure_member(
-    sys: &dyn Host,
-    group: &str,
-    member: &str,
-    room: &str,
-    by_member: bool,
-) -> Result<bool, String> {
-    if !memberships_of(sys, group, member, by_member)?.is_empty() {
-        return Ok(false);
-    }
-    sys.order(&Value::Array(membership_ops(group, member, room)))?;
-    Ok(true)
-}
-
-/// End every membership of `member` in `group`; none is no error. Returns how many it ended.
-pub(crate) fn end_member(
-    sys: &dyn Host,
-    group: &str,
-    member: &str,
-    by_member: bool,
-) -> Result<usize, String> {
-    let ops: Vec<Value> = memberships_of(sys, group, member, by_member)?
-        .into_iter()
-        .map(|id| json!({ "op": "delete", "id": id }))
-        .collect();
-    let n = ops.len();
-    if n > 0 {
-        sys.order(&Value::Array(ops))?;
-    }
-    Ok(n)
-}
-
 /// The assignments of `holder` as `(assignment, profile, room)`.
 pub(crate) fn assignments(
     sys: &dyn Host,
@@ -219,38 +176,19 @@ pub(crate) fn assignment_ops(profile: &str, room: &str, holder: &str) -> Vec<Val
     ]
 }
 
-/// One order each for the assignments `(profile, room, holder)` the holder lacks; a holder that is
-/// new in this run (`fresh`) has none yet, so it is not read.
-pub(crate) fn missing_assignments(
-    sys: &dyn Host,
-    wanted: &[(&str, &str, &str, bool)],
-) -> Result<Vec<Value>, String> {
-    // the kernel takes an assignment only alone in its order, with its holder link
-    let mut orders = vec![];
-    for (profile, room, holder, fresh) in wanted {
-        let has = !fresh
-            && assignments(sys, holder)?
-                .iter()
-                .any(|(_, p, r)| p == profile && r == room);
-        if !has {
-            orders.push(Value::Array(assignment_ops(profile, room, holder)));
-        }
-    }
-    Ok(orders)
-}
-
-/// A room below `parent` named `name`, linked from `holder` at `reference` (a room end only the
-/// carrier links).
+/// A room of the kind `kind` below `parent` named `name`, linked from `holder` at `reference` (a
+/// room end only the carrier links).
 pub(crate) fn new_room(
     sys: &dyn Host,
     name: &str,
+    kind: &str,
     parent: &str,
     reference: &str,
     holder: &str,
 ) -> Result<String, String> {
     let r = local("room", holder);
     let out = sys.order(&json!([
-        { "op": "create", "ref": r, "room": parent, "types": { "base:Room": { "name": name } } },
+        { "op": "create", "ref": r, "room": parent, "types": { "base:Room": { "name": name, "kind": kind } } },
         { "op": "link", "reference": "base:Room.parent", "from": r, "to": parent },
         { "op": "link", "reference": reference, "from": holder, "to": r },
     ]))?;
@@ -273,12 +211,11 @@ pub(crate) fn own_rooms(view: &Value) -> Vec<String> {
     }
 }
 
-/// Everything a project needs to be reached: its project room below `projects`, its room "General"
-/// below that, and its read room below `projects/attached`, the groups `members`, `manager` and `participants` in the project
-/// room (the first two members of the third), the memberships of what is linked at
-/// `projectMembers` and `projectManager`, the assignments of `member`, `manager`, `planReader` and
-/// `attachedReader`, and the block `archived` while the project is archived. The project ends up
-/// lying in its project room only. What exists already stays as it is. Returns how many objects it
+/// Everything a project needs to be reached: its project room below `projects` (kind `project`),
+/// its room "General" below that (`general`) and its read room below `projects/attached`
+/// (`attached`), the seats of these rooms and of its area rooms filled from its parties, and the
+/// group `archived` while the project is archived (`seats::settle_project`). The project ends up
+/// lying in its project room only. What exists already stays as it is. Returns how many rooms it
 /// created.
 pub(crate) fn build_project(sys: &dyn Host, id: &str) -> Result<usize, String> {
     let Some(p) = get_live(sys, id)? else {
@@ -291,75 +228,40 @@ pub(crate) fn build_project(sys: &dyn Host, id: &str) -> Result<usize, String> {
         None => {
             created += 1;
             let parent = need_module_room(sys, ROOM_PROJECTS)?;
-            new_room(sys, &name, &parent, "projects:Project.room", id)?
+            new_room(
+                sys,
+                &name,
+                KIND_PROJECT,
+                &parent,
+                "projects:Project.room",
+                id,
+            )?
         }
     };
-    let read = match one_ref(&p, "attachedRoom") {
-        Some(r) => r,
-        None => {
-            created += 1;
-            let parent = need_module_room(sys, ROOM_ATTACHED)?;
-            new_room(sys, &name, &parent, "projects:Project.attachedRoom", id)?
-        }
-    };
+    if one_ref(&p, "attachedRoom").is_none() {
+        created += 1;
+        let parent = need_module_room(sys, ROOM_ATTACHED)?;
+        new_room(
+            sys,
+            &name,
+            KIND_ATTACHED,
+            &parent,
+            "projects:Project.attachedRoom",
+            id,
+        )?;
+    }
     if one_ref(&p, "generalRoom").is_none() {
         created += 1;
-        new_room(sys, GENERAL, &room, "projects:Project.generalRoom", id)?;
+        new_room(
+            sys,
+            GENERAL,
+            KIND_GENERAL,
+            &room,
+            "projects:Project.generalRoom",
+            id,
+        )?;
     }
-    let (members, m_new) = ensure_group(sys, id, MEMBERS, &room)?;
-    let (manager, g_new) = ensure_group(sys, id, MANAGER, &room)?;
-    let (participants, p_new) = ensure_group(sys, id, PARTICIPANTS, &room)?;
-    created += [m_new, g_new, p_new].iter().filter(|x| **x).count();
-    for g in [&members, &manager] {
-        if p_new {
-            sys.order(&Value::Array(membership_ops(&participants, g, &room)))?;
-            created += 1;
-        } else if ensure_member(sys, &participants, g, &room, true)? {
-            created += 1;
-        }
-    }
-    let mut wanted = vec![
-        (PROFILE_MEMBER, room.as_str(), members.as_str(), m_new),
-        (PROFILE_MANAGER, room.as_str(), manager.as_str(), g_new),
-        (
-            PROFILE_PLAN_READER,
-            room.as_str(),
-            participants.as_str(),
-            p_new,
-        ),
-        (
-            PROFILE_ATTACHED_READER,
-            read.as_str(),
-            members.as_str(),
-            m_new,
-        ),
-        (
-            PROFILE_ATTACHED_READER,
-            read.as_str(),
-            manager.as_str(),
-            g_new,
-        ),
-    ];
-    if archived(&p) {
-        wanted.push((
-            PROFILE_ARCHIVED,
-            room.as_str(),
-            participants.as_str(),
-            p_new,
-        ));
-    }
-    let ops = missing_assignments(sys, &wanted)?;
-    created += ops.len();
-    for o in &ops {
-        sys.order(o)?;
-    }
-    for (end, group) in [("projectMembers", &members), ("projectManager", &manager)] {
-        for who in all_ends(sys, id, end)? {
-            if ensure_member(sys, group, &who, &room, false)? {
-                created += 1;
-            }
-        }
-    }
+    seats::settle_project(sys, id, None)?;
     // the project lies in its project room, and only there of its own
     lie_only_in(sys, id, &room)?;
     Ok(created)
@@ -390,12 +292,10 @@ fn project_room(sys: &dyn Host, project: &str) -> Result<Option<String>, String>
     one_end(sys, project, "room")
 }
 
-/// Everything a step needs: its step room below its project's room and its read room below the
-/// project's read room, the group `lead` in the step room with the assignments of `lead` and
-/// `attachedReader`, `lead` as a member of the project's `participants`, and the membership of what
-/// is linked at `stepLead`. Nothing while the step has no project or its project no rooms; refused
-/// with `projects.group_missing` while the project lacks its group `participants`. Returns how many
-/// objects it created.
+/// Everything a step needs: its step room below its project's room (kind `step`) and its read room
+/// below the project's read room (`stepAttached`), and the seats that follow its lead
+/// (`seats::settle_step`). Nothing while the step has no project or its project no rooms. Returns
+/// how many rooms it created.
 pub(crate) fn build_step(sys: &dyn Host, id: &str) -> Result<usize, String> {
     let Some(s) = get_live(sys, id)? else {
         return Ok(0);
@@ -411,107 +311,32 @@ pub(crate) fn build_step(sys: &dyn Host, id: &str) -> Result<usize, String> {
     else {
         return Ok(0);
     };
-    // the lead joins the project's participants; without that group the step would be built
-    // half, so the order is refused instead
-    let participants =
-        find_group(sys, &project, PARTICIPANTS)?.ok_or_else(|| group_missing(&project))?;
     let name = attr_str(&s, STEP, "name").unwrap_or(id).to_string();
     let mut created = 0;
-    let room = match one_ref(&s, "room") {
-        Some(r) => r,
-        None => {
-            created += 1;
-            new_room(sys, &name, &project_room, "projects:Step.room", id)?
-        }
-    };
-    let read = match one_ref(&s, "attachedRoom") {
-        Some(r) => r,
-        None => {
-            created += 1;
-            new_room(sys, &name, &project_read, "projects:Step.attachedRoom", id)?
-        }
-    };
-    let (lead, fresh) = ensure_group(sys, id, LEAD, &room)?;
-    if fresh {
+    if one_ref(&s, "room").is_none() {
         created += 1;
-    }
-    let ops = missing_assignments(
-        sys,
-        &[
-            (PROFILE_LEAD, room.as_str(), lead.as_str(), fresh),
-            (PROFILE_ATTACHED_READER, read.as_str(), lead.as_str(), fresh),
-        ],
-    )?;
-    created += ops.len();
-    for o in &ops {
-        sys.order(o)?;
-    }
-    // the lead group is new, or a member of few groups: read from its side, not from the side of
-    // `participants`, which holds one membership per step
-    let joined = if fresh {
-        sys.order(&Value::Array(membership_ops(
-            &participants,
-            &lead,
+        new_room(
+            sys,
+            &name,
+            KIND_STEP,
             &project_room,
-        )))?;
-        true
-    } else {
-        ensure_member(sys, &participants, &lead, &project_room, true)?
-    };
-    if joined {
+            "projects:Step.room",
+            id,
+        )?;
+    }
+    if one_ref(&s, "attachedRoom").is_none() {
         created += 1;
+        new_room(
+            sys,
+            &name,
+            KIND_STEP_ATTACHED,
+            &project_read,
+            "projects:Step.attachedRoom",
+            id,
+        )?;
     }
-    for who in all_ends(sys, id, "stepLead")? {
-        if ensure_member(sys, &lead, &who, &room, false)? {
-            created += 1;
-        }
-    }
+    seats::settle_step(sys, id)?;
     Ok(created)
-}
-
-/// The project's group `participants` is missing: a step would be built or moved there half.
-pub(crate) fn group_missing(project: &str) -> String {
-    error(
-        "projects.group_missing",
-        "the project's group participants is missing",
-        json!({ "project": project, "group": group_name(project, PARTICIPANTS) }),
-        "ask an administrator of projects to run repairAccess for the project; if it reports a \
-         decoy group (a group of the same name elsewhere), the tenant administrator removes or \
-         renames that group first, which repairAccess cannot do",
-    )
-}
-
-/// The block `archived` at the project room for `participants` while the project is archived, and
-/// none otherwise.
-fn settle_archive_block(sys: &dyn Host, id: &str) -> Result<(), String> {
-    let Some(p) = get_live(sys, id)? else {
-        return Ok(());
-    };
-    let (Some(room), Some(participants)) =
-        (one_ref(&p, "room"), find_group(sys, id, PARTICIPANTS)?)
-    else {
-        return Ok(());
-    };
-    let blocks: Vec<String> = assignments(sys, &participants)?
-        .into_iter()
-        .filter(|(_, profile, r)| profile == PROFILE_ARCHIVED && *r == room)
-        .map(|(a, _, _)| a)
-        .collect();
-    if archived(&p) && blocks.is_empty() {
-        sys.order(&Value::Array(assignment_ops(
-            PROFILE_ARCHIVED,
-            &room,
-            &participants,
-        )))?;
-    } else if !archived(&p) && !blocks.is_empty() {
-        sys.order(&Value::Array(
-            blocks
-                .iter()
-                .map(|a| json!({ "op": "delete", "id": a }))
-                .collect(),
-        ))?;
-    }
-    Ok(())
 }
 
 /// The project room hangs directly below `projects/archive` while the project is archived and
@@ -552,62 +377,22 @@ fn end_removal(sys: &dyn Host, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The membership of `other` in the group `role` of `owner` after a link (`true`) or an unlink at
-/// the end that feeds the group. Nothing while the group does not exist (yet).
-fn settle_member(
-    sys: &dyn Host,
-    owner: &str,
-    role: &str,
-    other: &str,
-    linked: bool,
-) -> Result<(), String> {
-    let Some(group) = find_group(sys, owner, role)? else {
-        return Ok(());
-    };
-    let by_member = role == PARTICIPANTS;
-    if linked {
-        // hooks run right after each operation: an unlink later in the same order ends it again
-        let room = get_live(sys, &group)?
-            .and_then(|g| room_of(&g))
-            .ok_or("group has no room")?;
-        ensure_member(sys, &group, other, &room, by_member)?;
-        // a link may replace the target of a single end (`stepLead`) without an unlink of its
-        // own: whoever the end no longer names leaves the group
-        let end = match role {
-            LEAD => "stepLead",
-            _ => return Ok(()),
-        };
-        let named = all_ends(sys, owner, end)?;
-        let gone: Vec<Value> = memberships(sys, &group)?
-            .into_iter()
-            .filter(|(_, m)| !named.contains(m))
-            .map(|(id, _)| json!({ "op": "delete", "id": id }))
-            .collect();
-        if !gone.is_empty() {
-            sys.order(&Value::Array(gone))?;
-        }
-    } else {
-        end_member(sys, &group, other, by_member)?;
-    }
-    Ok(())
-}
-
 /// Hook `settleAccess` (phase `after`, as the carrier), by trigger:
-/// - a project created: it must be created directly in `projects`; then its rooms, groups and
-///   assignments (`build_project`);
-/// - a project updated, or `Archived` attached to or taken off it: the block `archived` and the
+/// - a project created: it must be created directly in `projects`; then its rooms with their kinds
+///   and seats (`build_project`);
+/// - a project updated, or `Archived` attached to or taken off it: the group `archived` and the
 ///   place of the project room (below `projects/archive` or `projects`) follow whether it is
 ///   archived, and a project out of the archive loses its `removal`;
 /// - a project created by a person who names no manager: its creator becomes the manager (a
 ///   default party);
-/// - a link or unlink at `partyProject`, `role` or `who` of a party: the groups of the roles
-///   involved follow the parties (`parties::settle_party`);
-/// - a link or unlink at the deprecated `projectMembers` or `projectManager`: the group of the
-///   member or manager role;
-/// - a link or unlink at `stepLead`: one membership in the step's `lead`;
-/// - a step linked to a project: on its first project the step's rooms, group and assignments
-///   (`build_step`), on a later one `lead` joins the new project's `participants`;
-/// - a step unlinked from a project: `lead` leaves that project's `participants`.
+/// - a link or unlink at `partyProject`, `role` or `who` of a party: the seats follow the parties
+///   (`parties::settle_party`);
+/// - a step linked to a project: on its first project the step's rooms (`build_step`), on a later
+///   one its lead sits on the new project's `participants`;
+/// - a step unlinked from a project: its lead leaves that project's `participants` unless it sits
+///   there for another reason.
+///
+/// Nothing that gives access is written at a closed project.
 pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     // reads through a memo, which forgets with every write
@@ -644,7 +429,8 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         // operation (`projects`), the whole before its parts: here the copy of the project has its
         // rooms already, and the part moves where a part of its type lies.
         // A cloned step: in its project room (its step room through the rule `stepInRoom`), its
-        // rooms and group `lead`, as for a step linked to its first project.
+        // rooms, as for a step linked to its first project, and the lead of its source: seats are
+        // not cloned, so the copy seats whoever leads the source step, as the one who copies may.
         (Some(STEP), "create", _, _) if params["clonedFrom"].is_string() => {
             let Some(s) = get_live(sys, id)? else {
                 return Ok(json!({}));
@@ -654,10 +440,16 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             {
                 lie_only_in(sys, id, &room)?;
                 if one_ref(&s, "room").is_none() {
-                    if !all_ends(sys, id, "stepLead")?.is_empty() {
-                        check_appoint(host, sys, &project, Some(id), "stepLead")?;
-                    }
                     build_step(sys, id)?;
+                    let source = params["clonedFrom"].as_str().unwrap_or("");
+                    let leads = match one_end(sys, source, "room") {
+                        Ok(Some(r)) => seats::holders(sys, &r, SEAT_LEAD)?,
+                        _ => vec![],
+                    };
+                    if let Some(lead) = leads.first() {
+                        check_appoint(host, sys, &project, Some(id), "stepLead")?;
+                        seats::set_lead(sys, id, Some(lead))?;
+                    }
                 }
             }
         }
@@ -685,12 +477,19 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             if on == "create" {
                 state::settle_by(host, sys, ARCHIVED, id)?;
             }
-            settle_archive_block(sys, id)?;
             settle_archive_room(sys, id)?;
             end_removal(sys, id)?;
-            // the block reaches the area rooms, which lie outside the project room; an update
-            // too, since a project of an earlier build is archived by its status
-            areas::settle_areas(sys, id)?;
+            // the group `archived` with the block at the project room and every area room. An
+            // update settles it only where it does not match whether the project is archived (a
+            // project of an earlier build is archived by its status): its members follow the
+            // seats in the hooks that change them
+            let settle = on != "update" || {
+                let is = get_live(sys, id)?.is_some_and(|p| archived(&p));
+                is != find_group(sys, id, seats::ARCHIVED_GROUP)?.is_some()
+            };
+            if settle {
+                seats::settle_archive(sys, id, None)?;
+            }
         }
         (Some(areas::AREA), "link" | "unlink", "areaProject", _)
         | (Some(areas::AREA_ACCESS), "link" | "unlink", "accessArea" | "accessRole", _)
@@ -705,45 +504,30 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         {
             folders::settle_cloned_folder(sys, id)?;
         }
-        (Some(PROJECT), "link" | "unlink", "projectMembers" | "projectManager", Some(_)) => {
-            check_appoint(host, sys, id, None, end)?;
-            parties::settle_legacy(sys, id, end, on, other)?;
-        }
         (Some(PARTY), "link" | "unlink", "partyProject" | "role" | "who", Some(other)) => {
             parties::settle_party(host, sys, id, on, end, other)?;
-        }
-        (Some(STEP), "link" | "unlink", "stepLead", Some(other)) => {
-            // a step without a project has no group yet; its first project checks the lead
-            if let Some(project) = get_live(sys, id)?.and_then(|s| one_ref(&s, "stepProject")) {
-                check_appoint(host, sys, &project, Some(id), end)?;
-            }
-            settle_member(sys, id, LEAD, other, on == "link")?;
         }
         (Some(STEP), "link", "stepProject", Some(project)) => {
             let Some(s) = get_live(sys, id)? else {
                 return Ok(json!({}));
             };
             if one_ref(&s, "room").is_none() {
-                if !all_ends(sys, id, "stepLead")?.is_empty() {
-                    // the step has no group `lead` yet, so no current lead may hand over here
-                    check_appoint(host, sys, project, Some(id), "stepLead")?;
-                }
                 check_attached_before(host, sys, id)?;
                 build_step(sys, id)?;
             } else {
-                // a step moved here: its lead joins this project's participants, which must exist
-                if find_group(sys, project, PARTICIPANTS)?.is_none() {
-                    return Err(group_missing(project));
-                }
-                if let Some(lead) = find_group(sys, id, LEAD)? {
-                    settle_member(sys, project, PARTICIPANTS, &lead, true)?;
-                }
+                // a step moved here: its rooms hang below this project's rooms, and its lead sits
+                // on this project's participants
                 settle_moved_step(sys, id, &s, project)?;
+                seats::settle_step(sys, id)?;
             }
         }
         (Some(STEP), "unlink", "stepProject", Some(project)) => {
-            if let Some(lead) = find_group(sys, id, LEAD)? {
-                settle_member(sys, project, PARTICIPANTS, &lead, false)?;
+            // the lead leaves the participants of the project the step left, unless it sits there
+            // for another reason
+            if let Some(room) = get_live(sys, id)?.and_then(|s| one_ref(&s, "room")) {
+                for lead in seats::holders(sys, &room, SEAT_LEAD)? {
+                    seats::settle_project(sys, project, Some(&lead))?;
+                }
             }
         }
         _ => {}
@@ -757,7 +541,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// a whole needs it there); a room that hangs in its place already stays.
 fn settle_moved_step(sys: &dyn Host, id: &str, step: &Value, project: &str) -> Result<(), String> {
     let p = sys.get(project)?;
-    let new_room = one_ref(&p, "room").ok_or_else(|| group_missing(project))?;
+    let new_room = one_ref(&p, "room").ok_or("project has no project room")?;
     let new_read = one_ref(&p, "attachedRoom");
     let mut ops = vec![];
     for r in own_rooms(step) {
@@ -796,20 +580,17 @@ fn settle_moved_step(sys: &dyn Host, id: &str, step: &Value, project: &str) -> R
     Ok(())
 }
 
-/// Whether the caller may change who is named at `end` of the project (or, with `step`, at
-/// `stepLead` of that step): linking there grants through the module account, so plain `write` is
-/// not enough. Allowed are the module account itself, a member of the project's `manager` group, a
-/// holder of `projects:admin` at the project, for a step's lead also a member of `members` and,
-/// while the project has `leadMayHandOver` set, the step's current lead (a member of its group
-/// `lead`, also through groups), and anyone while the project has no `manager` group or an empty
-/// one (a project being created; the manager rule at the end of the order then checks its creator). Hooks run in
-/// the order's identity, right after each operation, so the check sees the groups as the earlier
+/// Whether the caller may change who sits for the project: name someone in a party of a role with
+/// access, or change an area entry (`end` names what changes), or, with `step`, set that step's
+/// lead (`setStepLead`, a copied step's lead). Seating grants through the module's account, so
+/// plain `write` is not enough. Allowed are the module account itself, a holder of the project
+/// room's seat `manager` (also through groups), a holder of `projects:admin` at the project, for a
+/// step's lead also a holder of the seat `members` and, while the project has `leadMayHandOver`
+/// set, the step's current lead (a holder of the step room's seat `lead`, also through groups),
+/// and anyone while the project has no project room or an empty seat `manager` (a project being
+/// created; the manager rule at the end of the order then checks its creator). Hooks run in the
+/// order's identity, right after each operation, so the check sees the seats as the earlier
 /// operations of the order left them.
-///
-/// A handover by the current lead takes one order: the lead links the next one first and then
-/// unlinks itself (the kernel counts the cardinality of `stepLead` on the end state of the order).
-/// While it links, the lead still belongs to `lead`. Unlinking itself first ends that membership
-/// at once, so a link that follows in the same order is refused.
 pub(crate) fn check_appoint(
     host: &dyn Host,
     sys: &dyn Host,
@@ -822,34 +603,41 @@ pub(crate) fn check_appoint(
     if me == sys.me() {
         return Ok(());
     }
-    // the cheap answers first: a project being built, a manager group without members
-    match find_group(sys, project, MANAGER)? {
-        // a project that is gone or not built yet has no group to grant through; a built one
-        // without its manager group (moved or deleted by hand) does not open the door
-        None if get_live(sys, project)?.is_none_or(|p| one_ref(&p, "room").is_none()) => {
+    // the cheap answers first: a project being built, a seat `manager` without holders
+    let Some(room) = get_live(sys, project)?.and_then(|p| one_ref(&p, "room")) else {
+        return Ok(());
+    };
+    let managers = seats::holders(sys, &room, SEAT_MANAGER)?;
+    if managers.is_empty() {
+        return Ok(());
+    }
+    for m in &managers {
+        if member_of(sys, &me, m)? {
             return Ok(());
         }
-        Some(g) if sys.ends(&g, "memberships", 0, 1)?.is_empty() => return Ok(()),
-        _ => {}
     }
-    if manager_or_admin(sys, &me, project)? {
+    if administers(sys, &me, project)? {
         return Ok(());
     }
-    if step
-        && let Some(members) = find_group(sys, project, MEMBERS)?
-        && member_of(sys, &me, &members)?
-    {
-        return Ok(());
+    if step {
+        for m in seats::holders(sys, &room, SEAT_MEMBERS)? {
+            if member_of(sys, &me, &m)? {
+                return Ok(());
+            }
+        }
     }
     // the current lead hands the step over, where the project allows it
     if let Some(s) = step_id
         && get_live(sys, project)?.is_some_and(|p| {
             attr(&p, PROJECT, "leadMayHandOver").and_then(Value::as_bool) == Some(true)
         })
-        && let Some(lead) = find_group(sys, s, LEAD)?
-        && member_of(sys, &me, &lead)?
+        && let Some(step_room) = one_end(sys, s, "room")?
     {
-        return Ok(());
+        for l in seats::holders(sys, &step_room, SEAT_LEAD)? {
+            if member_of(sys, &me, &l)? {
+                return Ok(());
+            }
+        }
     }
     Err(error(
         "projects.not_permitted",
@@ -870,11 +658,9 @@ pub(crate) fn check_appoint(
 /// Hook `guardDelete` (phase `before`, delete of a project or step). A project is never deleted:
 /// it is archived instead, and the delete is refused for everyone, an administrator of projects and
 /// the module's own account included (`projects.not_deletable`). A step is deleted only by the
-/// module's account (in `removeStep`), and only once its group `lead` is gone: `removeStep` deletes
-/// that group first. Anyone else deleting a step directly, also one that has no group (a project of
-/// an earlier build, one that needs repair, a step between two calls of `removeStep`), would leave
-/// rooms, groups, assignments and dependencies without their step; the manager and administrators
-/// of projects hold `delete` on steps only for the operation's check.
+/// module's account (in `removeStep`). Anyone else deleting a step directly would leave rooms and
+/// dependencies without their step; the manager and administrators of projects hold `delete` on
+/// steps only for the operation's check.
 ///
 /// The kernel runs the `delete` hooks of every type an object carries (and of their supertypes) when
 /// the object is deleted, whichever type gave the right: a manager who holds `delete` on `OnHold`
@@ -897,12 +683,12 @@ pub fn guard_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         Some(STEP) => {
             let sys = host.system()?;
-            if host.me() != sys.me() || find_group(sys.as_ref(), id, LEAD)?.is_some() {
+            if host.me() != sys.me() {
                 return Err(error(
                     "projects.use_operation",
                     "steps are deleted through the module's operation",
                     json!({ "id": id, "operation": "projects:removeStep" }),
-                    "call removeStep; it removes the rooms, groups and assignments as well",
+                    "call removeStep; it removes the rooms as well",
                 ));
             }
             Ok(json!({}))
@@ -1078,8 +864,8 @@ pub(crate) fn holds_at(
     Ok(false)
 }
 
-/// Whether `account` is the project's manager (a manager party or the deprecated `projectManager`),
-/// belongs to a group named there (also through groups), or holds `projects:admin`. Read as the carrier on the state of the open
+/// Whether `account` is the project's manager (a manager party), belongs to a group named there
+/// (also through groups), or holds `projects:admin`. Read as the carrier on the state of the open
 /// order: rights the order itself grants do not count for the caller until it ends.
 pub(crate) fn manages(sys: &dyn Host, account: &str, project: &str) -> Result<bool, String> {
     for m in parties::manager_whos(sys, project)? {
@@ -1123,7 +909,7 @@ pub(crate) fn administers(sys: &dyn Host, account: &str, project: &str) -> Resul
     holds_profile(sys, account, PROFILE_ADMIN, room)
 }
 
-/// Whether `account` belongs to the project's group `manager` (also through groups), or holds
+/// Whether `account` holds the project room's seat `manager` (itself or through groups), or holds
 /// `projects:admin`. Unlike `may`, this holds in an archived project as well, where the block
 /// stops every participant from writing.
 pub(crate) fn manager_or_admin(
@@ -1131,12 +917,13 @@ pub(crate) fn manager_or_admin(
     account: &str,
     project: &str,
 ) -> Result<bool, String> {
-    // read from the group's and the profile's side: the account's groups (one or more per
-    // project it takes part in) are not read
-    if let Some(g) = find_group(sys, project, MANAGER)?
-        && member_of(sys, account, &g)?
-    {
-        return Ok(true);
+    // read from the seat's and the profile's side: the account's groups are not read
+    if let Some(room) = get_live(sys, project)?.and_then(|p| one_ref(&p, "room")) {
+        for m in seats::holders(sys, &room, SEAT_MANAGER)? {
+            if member_of(sys, account, &m)? {
+                return Ok(true);
+            }
+        }
     }
     administers(sys, account, project)
 }

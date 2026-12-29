@@ -19,8 +19,8 @@ use super::*;
 /// folders in it, without what they file (`items` is `@noClone`) and without their `defaultArea`;
 /// it is active, without state types, `NeedsRepair`, attachments, areas and the parties named for
 /// an area. The hook
-/// `settleAccess` builds its rooms and groups when the copy is created, and each cloned step's
-/// rooms and group `lead` and each cloned party's memberships when that part is created (the
+/// `settleAccess` builds its rooms and seats when the copy is created, and each cloned step's
+/// rooms and seat `lead` and each cloned party's seats when that part is created (the
 /// kernel creates the whole before its parts). Refused for a project an earlier build left in its
 /// old form (`projects.not_converted`), while it carries its finding (`projects.open_finding`;
 /// `settleFinding` takes it off) and while a step has subtasks (`projects.clone_has_subtasks`:
@@ -77,9 +77,7 @@ pub fn clone_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     let legacy = attr_str(&p, PROJECT, "status").is_some_and(|v| !v.is_empty())
-        || attr(&p, PROJECT, "removal").is_some()
-        || !all_ends(sys, id, "projectManager")?.is_empty()
-        || !all_ends(sys, id, "projectMembers")?.is_empty();
+        || attr(&p, PROJECT, "removal").is_some();
     if legacy {
         return Err(error(
             "projects.not_converted",

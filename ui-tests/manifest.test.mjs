@@ -1,11 +1,11 @@
 // Invariants of the module manifest (i3cm/module.ts) that the rights design rests on.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { profiles, operations, hooks, rooms, placements, carriers, schedules, folderTypes } from "../i3cm/module.ts";
+import { profiles, operations, hooks, rooms, placements, carriers, schedules, folderTypes, roomKinds } from "../i3cm/module.ts";
 
 const byName = Object.fromEntries(profiles.map((p) => [p.name, p]));
 const assigned = ["member", "contributor", "manager", "lead", "planReader", "attachedReader"];
-const data = [...assigned, "archived"];
+const data = ["archived"];
 const within = (room, outer) => outer === "root" || room === outer || room.startsWith(`${outer}/`);
 const grants = (p) => p.rights.filter((r) => r.sign === "+");
 
@@ -16,12 +16,27 @@ test("profiles carry no conditions and no minus rights", () => {
   }
 });
 
-test("profiles the module assigns name no room and are meant for data; the others name one", () => {
+test("seat profiles and the block name no room; only the block is meant for data; the others name one", () => {
   for (const p of profiles) {
     const isData = data.includes(p.name);
+    const roomless = isData || assigned.includes(p.name);
     assert.equal(p.assign, isData ? "data" : undefined, `${p.name}: assign`);
-    for (const r of p.rights) assert.equal(r.room === undefined, isData, `${p.name}: room ${r.room}`);
+    for (const r of p.rights) assert.equal(r.room === undefined, roomless, `${p.name}: room ${r.room}`);
   }
+});
+
+test("every seat is filled by the module's operations and holds seat profiles only", () => {
+  const seatProfiles = new Set();
+  for (const k of roomKinds) for (const s of k.seats) {
+    assert.equal(s.fill, "operation", `${k.name}/${s.name}: fill`);
+    for (const p of s.profiles) {
+      assert.ok(assigned.includes(p), `${k.name}/${s.name}: ${p} is no seat profile`);
+      seatProfiles.add(p);
+    }
+    if (s.operation) assert.ok(operations.some((o) => o.name === s.operation && !o.hookOnly), `${k.name}/${s.name}: operation ${s.operation}`);
+  }
+  assert.deepEqual([...seatProfiles].sort(), [...assigned].sort());
+  assert.deepEqual(roomKinds.map((k) => k.name), ["project", "general", "step", "attached", "stepAttached", "area"]);
 });
 
 test("the module account holds every right of each profile it assigns, in every room below projects", () => {
@@ -125,7 +140,7 @@ test("hook handlers are hook-only and each has a hook; requests reach only the o
   for (const h of hooks) assert.ok(operations.some((o) => o.name === h.op), `hook op ${h.op} is not an operation`);
 });
 
-test("the granting account acts in hooks and in seven operations; no operation asks for a person; the clerk never grants", () => {
+test("the granting account acts in hooks and in nine operations; no operation asks for a person; the clerk never grants", () => {
   // removeStep, removeArea and repairAccess act through `system` on rooms, groups, assignments
   // and content in ways no direct right covers yet, retryRepair on NeedsRepair, settleFinding on
   // the finding (tasks lets nobody close a task with a role), cloneProject on the copy's parts in
@@ -133,7 +148,8 @@ test("the granting account acts in hooks and in seven operations; no operation a
   // the caller's right; every other operation writes as the caller, or through the clerk where the
   // kernel offers the caller no right. Whoever holds the right of a profile runs the operation, a
   // person or an agent alike
-  const viaSystem = ["cloneProject", "createProject", "removeStep", "removeArea", "repairAccess", "retryRepair", "settleFinding"];
+  // addStep and setStepLead seat a step's lead, which only the module's operations may
+  const viaSystem = ["addStep", "cloneProject", "createProject", "removeStep", "removeArea", "repairAccess", "retryRepair", "settleFinding", "setStepLead"];
   for (const o of operations) {
     const imp = o.impersonates ?? [];
     if (!o.hookOnly) assert.equal(imp.includes("system"), viaSystem.includes(o.name), `${o.name}: impersonates system`);

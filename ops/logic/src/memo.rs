@@ -19,6 +19,7 @@ pub(crate) struct Memo<'a> {
     gets: RefCell<BTreeMap<String, Value>>,
     ends: RefCell<BTreeMap<EndsKey, Vec<String>>>,
     rooms: RefCell<Option<Value>>,
+    seats: RefCell<BTreeMap<String, Value>>,
 }
 
 impl<'a> Memo<'a> {
@@ -28,6 +29,7 @@ impl<'a> Memo<'a> {
             gets: RefCell::new(BTreeMap::new()),
             ends: RefCell::new(BTreeMap::new()),
             rooms: RefCell::new(None),
+            seats: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -36,6 +38,7 @@ impl<'a> Memo<'a> {
         self.gets.borrow_mut().clear();
         self.ends.borrow_mut().clear();
         self.rooms.borrow_mut().take();
+        self.seats.borrow_mut().clear();
     }
 }
 
@@ -74,6 +77,14 @@ impl Host for Memo<'_> {
         }
         let v = self.inner.rooms()?;
         self.rooms.borrow_mut().replace(v.clone());
+        Ok(v)
+    }
+    fn seat_holders(&self, room: &str) -> Result<Value, String> {
+        if let Some(v) = self.seats.borrow().get(room) {
+            return Ok(v.clone());
+        }
+        let v = self.inner.seat_holders(room)?;
+        self.seats.borrow_mut().insert(room.to_string(), v.clone());
         Ok(v)
     }
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
@@ -129,6 +140,9 @@ impl Host for Forgetting<'_, '_> {
     }
     fn rooms(&self) -> Result<Value, String> {
         self.inner.rooms()
+    }
+    fn seat_holders(&self, room: &str) -> Result<Value, String> {
+        self.inner.seat_holders(room)
     }
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
         self.inner.may(id, art)
@@ -223,6 +237,9 @@ mod tests {
         }
         fn blockers(&self, _: &[String]) -> Result<Value, String> {
             Ok(json!({ "items": [] }))
+        }
+        fn seat_holders(&self, _: &str) -> Result<Value, String> {
+            Ok(json!({ "seats": [] }))
         }
         fn system(&self) -> Result<Box<dyn Host + '_>, String> {
             Ok(Box::new(Handle(self.0)))

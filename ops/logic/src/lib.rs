@@ -39,11 +39,12 @@ mod memo;
 mod parties;
 mod remove;
 mod repair;
+mod seats;
 mod state;
 #[cfg(test)]
 mod tests;
 
-use access::{ACCESS_TYPES, LEAD, PARTICIPANTS, own_rooms};
+use access::{ACCESS_TYPES, own_rooms};
 pub use access::{guard_delete, settle_access};
 pub use areas::{AREA, AREA_ACCESS, guard_area, remove_area};
 pub use copy::clone_project;
@@ -151,6 +152,11 @@ pub trait Host {
     /// `blockers.unavailable` where it would name what the identity cannot read. Read-only: never
     /// aborts the order.
     fn blockers(&self, ids: &[String]) -> Result<Value, String>;
+    /// The seats of a room with their direct holders (`seat-holders`, kernel feature `seats`):
+    /// `{"seats": [{"name", "holders": [{"id", "type"}]}]}`, `type` `account` or `group`; a room
+    /// without a kind answers no seats, one the handle's identity does not read
+    /// `object.not_found`.
+    fn seat_holders(&self, room: &str) -> Result<Value, String>;
     /// A handle acting as the module's carrier `projects:system`, which grants: only hooks use it
     /// (and removeStep, removeArea and repairAccess, after checking the caller's right).
     fn system(&self) -> Result<Box<dyn Host + '_>, String>;
@@ -209,7 +215,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.clone_refused"
         | "projects.freeze_with_project"
         | "projects.role_frozen"
-        | "projects.group_missing"
+        | "projects.too_large"
         | "projects.no_read_room"
         | "projects.out_of_reach"
         | "version.changed" => 409,
@@ -305,6 +311,7 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "createProject" => create_project(host, params),
         "cloneProject" => clone_project(host, params),
         "addStep" => add_step(host, params),
+        "setStepLead" => set_step_lead(host, params),
         "addDependency" => add_dependency(host, params),
         "moveStep" => move_step(host, params),
         "removeStep" => remove_step(host, params),
@@ -857,9 +864,9 @@ const MAX_NEW_MEMBERS: usize = 10;
 /// `createProject`: `name`, optional `projectManager` (one ID), `projectMembers` (one ID or a list
 /// of at most 10) and `leadMayHandOver` (a boolean). The project is written as the caller, with the
 /// caller's rights, in `projects` (the profile `projects:planner`); the hook `settleAccess` builds
-/// its rooms, groups and assignments in the same order, moves it into its project room and makes
-/// the caller its manager (a default party). The rights of a call are fixed when it starts: the
-/// manager's group the hook gave the caller acts only from the caller's next call. So the module's
+/// its rooms with their kinds in the same order, moves it into its project room and makes the
+/// caller its manager (a default party, which seats it). The rights of a call are fixed when it
+/// starts: the manager's seat the hook gave the caller acts only from the caller's next call. So the module's
 /// account writes the parties for a `projectManager` other than the caller and for each member
 /// (roles `projects:manager` and `projects:member`) in the project room, for the caller who has
 /// just become the manager of the project it created; a manager named so replaces the default
@@ -948,7 +955,7 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
                 json!({ "op": "link", "reference": "projects:Party.who", "from": x, "to": who }),
             );
         }
-        // the caller manages the project it has just created, through a group its rights of this
+        // the caller manages the project it has just created, through a seat its rights of this
         // call do not hold yet: the module's account writes the parties, once it has read that
         // the caller is the manager (the default party settleAccess gave it)
         let sys = host.system()?;
@@ -967,10 +974,10 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
 }
 
 /// `addStep`: `project`, `name`, `start`, `finish`, optional `status` (default `planned`),
-/// `milestone` and `stepLead`. The caller needs write on the project. Creates the step in the
-/// project room and links it, all as the caller: the same order a client may send directly. The
-/// hook `settleAccess` builds its step room, read room, group and assignments in the same order.
-/// Returns `{step, room}`; `room` is the step room, or null for a caller who may not read it.
+/// `milestone` and `stepLead` (an account or group). The caller needs write on the project.
+/// Creates the step in the project room and links it to the project, as the caller; `settleAccess`
+/// builds its rooms in the same order. A `stepLead` is then seated as in `setStepLead`, with the
+/// same check of who may name a lead. Returns `{step, room}`.
 pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let project_id = param_str(params, "project")
         .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
@@ -997,25 +1004,111 @@ pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "write",
         "ask the project's manager to add the step",
     )?;
+    let lead = param_str(params, "stepLead");
+    if let Some(l) = lead
+        && get_live(host, l)?.is_none()
+    {
+        return Err(bad_params(
+            "stepLead",
+            "name an account or group you can read",
+        ));
+    }
     let expect = expected(params, &[project_id])?;
     let s = local("step", project_id);
     // in the project room, the one room the project lies in of its own (checkPlan holds that)
-    let mut ops = vec![
+    let ops = vec![
         json!({ "op": "create", "ref": s, "sameRoomsAs": project_id, "types": { STEP: values } }),
         json!({ "op": "link", "reference": "projects:Step.stepProject", "from": s, "to": project_id }),
     ];
-    if let Some(lead) = param_str(params, "stepLead") {
-        ops.push(
-            json!({ "op": "link", "reference": "projects:Step.stepLead", "from": s, "to": lead }),
-        );
-    }
     let out = host.order(&with_versions(Value::Array(ops), expect))?;
     let step = out[s.as_str()]
         .as_str()
         .ok_or("order returned no step")?
         .to_string();
+    if let Some(l) = lead {
+        let sys = host.system()?;
+        access::check_appoint(host, sys.as_ref(), project_id, Some(&step), "stepLead")?;
+        seat_lead(sys.as_ref(), &step, Some(l))?;
+    }
     let room = get_live(host, &step)?.and_then(|v| one_ref(&v, "room"));
     Ok(json!({ "step": step, "room": room }))
+}
+
+/// Seats `lead` (or nobody) on the step room's seat `lead`, as the module's carrier; refused with
+/// `projects.party_needs_account` for anything but an account or a group the carrier reads.
+fn seat_lead(sys: &dyn Host, step: &str, lead: Option<&str>) -> Result<(), String> {
+    if let Some(l) = lead
+        && !get_live(sys, l)?.is_some_and(|v| parties::is_carrier(&v))
+    {
+        return Err(error(
+            "projects.party_needs_account",
+            "a step's lead is an account or a group",
+            json!({ "step": step, "who": l }),
+            "name an account or a group",
+        ));
+    }
+    seats::set_lead(sys, step, lead)
+}
+
+/// `setStepLead`: `step`, `lead` (an account or group; missing or `null`: nobody leads the step).
+/// Sets the seat `lead` of the step's room, which the module alone fills; the kernel derives
+/// `stepLead` from it. Who may: the module's account, the project's manager, an administrator of
+/// projects, a member of the project and, where the project has `leadMayHandOver`, the step's
+/// current lead (`access::check_appoint`). The caller reads the step. Refused at a closed project
+/// (`projects.closed`) and, at an archived one, for anyone the block stops writing the step. The
+/// step's read room and the project's `participants` follow in the same call. Also takes what the
+/// kernel passes for a seat's operation (`room`, `seat`, `holder`, `change` `add` or `remove`).
+/// Returns `{step, lead}`.
+pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let sys_box = host.system()?;
+    let sys = sys_box.as_ref();
+    // the step, from the parameters or from the seat's room
+    let (step, lead) = match (param_str(params, "step"), param_str(params, "room")) {
+        (Some(s), _) => (s.to_string(), param_str(params, "lead").map(String::from)),
+        (None, Some(room)) => {
+            let Some(s) = get_live(host, room)?
+                .and_then(|r| one_ref(&r, "roomStep"))
+                .or(one_end(sys, room, "roomStep").ok().flatten())
+            else {
+                return Err(bad_params("room", "name the room of a step"));
+            };
+            let holder = param_str(params, "holder").map(String::from);
+            let lead = match params["change"].as_str() {
+                Some("remove") => None,
+                _ => holder,
+            };
+            (s, lead)
+        }
+        _ => return Err(bad_params("step", "give the ID of the step")),
+    };
+    if !params["lead"].is_null() && !params["lead"].is_string() {
+        return Err(bad_params(
+            "lead",
+            "give the account or group that leads the step, or leave it out for nobody",
+        ));
+    }
+    let view = get_kind(host, &step, STEP, "step")?;
+    let project = one_ref(&view, "stepProject").ok_or("step has no project")?;
+    state::refuse_closed(&project, &view)?;
+    if let Some(p) = get_live(sys, &project)? {
+        state::refuse_closed(&project, &p)?;
+        if archived(&p) {
+            require(
+                host,
+                &step,
+                "write",
+                "reopen the project first, or ask an administrator of projects",
+            )?;
+        }
+    }
+    if let Some(l) = &lead
+        && get_live(host, l)?.is_none()
+    {
+        return Err(bad_params("lead", "name an account or group you can read"));
+    }
+    access::check_appoint(host, sys, &project, Some(&step), "stepLead")?;
+    seat_lead(sys, &step, lead.as_deref())?;
+    Ok(json!({ "step": step, "lead": lead }))
 }
 
 /// `addDependency`: `predecessor`, `successor`, optional `kind` (default `finish_start`) and `lag`
@@ -1134,7 +1227,7 @@ fn reaches(sys: &dyn Host, from: &str, target: &str) -> Result<bool, String> {
 /// relinks `stepProject` in its own identity, which `guardPlan` checks (write on both projects,
 /// none archived); the hook `settleAccess` ends the step's own placement in the old project room,
 /// hangs its step room and read room below the new project's rooms with everything in them, and
-/// moves the group `lead` from the old project's `participants` to the new one's. Returns
+/// moves the step's lead from the old project's seat `participants` to the new one's. Returns
 /// `{step, project, room}`.
 pub fn move_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let step_id = param_str(params, "step")
