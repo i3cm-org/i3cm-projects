@@ -23,7 +23,9 @@ writes outside an explicit transaction.
 | `projects:Dependency` created (or its type attached), updated, linked or unlinked | transaction | `checkPlan` | built |
 | `projects:Project` created (or its type attached), a type attached to or detached from it, updated, linked or unlinked | transaction | `checkPlan` | built |
 | `projects:Step` about to be linked to or unlinked from a project (`stepProject`) | before | `guardPlan` | built |
-| `projects:Dependency` about to be updated, or one of its ends (`successor`, `predecessor`) about to be linked | before | `guardPlan` | built |
+| `projects:Dependency` about to be updated, or one of its ends (`successor`, `predecessor`) about to be linked or unlinked | before | `guardPlan` | built (unlink: 0.8.0-alpha.3) |
+| `projects:Project` about to be linked or unlinked at `room`, `attachedRoom` or `generalRoom`; `projects:Step` at `room` or `attachedRoom`; `projects:Area` at `room` | before | `guardEnds` | built (0.8.0-alpha.3) |
+| `projects:Party`, `projects:Step`, `projects:Dependency`, `projects:Folder`, `projects:Area` or `projects:AreaAccess` created (not as a copy) with its whole linked inside the create (`sameWholeAs`) | after | `settleAccess` (the rules of linking the whole) | built (0.8.0-alpha.3) |
 | an item linked at or unlinked from `attachments` of a project or step | after | `settleAttachments` | built |
 | `projects:OnHold`, `projects:Cancelled`, `projects:Archived` or `projects:NeedsRepair` about to be attached or detached (their `create` and `delete` hooks) | before | `guardState` | built |
 | `projects:Project`, `projects:Step`, `projects:Dependency`, `projects:Party`, `projects:ProjectFolder`, `projects:Folder`, `projects:Area`, `projects:AreaAccess` or `projects:RoleKind` about to be frozen (the object named, not the parts frozen with it) | before | `guardFreeze` | built |
@@ -31,7 +33,7 @@ writes outside an explicit transaction.
 | `projects:Party` linked to or unlinked from its project (`partyProject`), its role (`role`) or who fills it (`who`) | after | `settleAccess` | built |
 | `projects:Project` created, linked or unlinked, or one of its parties (a part) changed (`part`) | transaction | `checkParties` | built |
 | `projects:Party` about to be deleted | before | `guardDelete` | built |
-| `projects:Party` about to be linked to or unlinked from a project (`partyProject`) | before | `guardParty` | built |
+| `projects:Party` about to be linked to or unlinked from a project (`partyProject`), or linked at `role` or `area` | before | `guardParty` | built (`role`, `area`: 0.8.0-alpha.3) |
 | `projects:Party` created, updated, linked, unlinked or deleted | transaction | `checkParties` | built |
 | `projects:RoleKind` about to be updated or deleted | before | `guardRole` | built |
 | `projects:Archived` attached to or detached from a project | after | `settleAccess` | built |
@@ -40,8 +42,9 @@ writes outside an explicit transaction.
 | `projects:Step`, `projects:Party` or `projects:Dependency` created as a clone (`clonedFrom`; other creates pass) | after | `settleAccess` (moves it from `projects` into the copy's project room; a step's rooms and the seat `lead`; a party's seats, a party named for an area deleted) | built (0.7.0) |
 | `projects:Project` or `projects:Step` deleted | before | `guardDelete` | built |
 | `projects:ProjectFolder` or `projects:Folder` created (a project folder also by the module when a project is created; a clone moved into the copy's project room) | after | `settleAccess` | built (0.8.0-alpha.1) |
-| any `base:Folder` (the module's folder types included) about to be linked at `parent`; `projects:ProjectFolder` about to be created or attached (also each object of a clone), linked or unlinked at `project`, unlinked at `parent`, updated or deleted; `projects:Folder` about to be unlinked at `parent`, updated, linked or unlinked at `defaultArea`, deleted or detached | before | `guardFolder` | built (0.8.0-alpha.1) |
-| `projects:Area` about to be linked or unlinked at `areaProject` or deleted; `projects:AreaAccess` about to be linked at `accessArea` or deleted | before | `guardArea` | built |
+| any `base:Folder` (the module's folder types included) about to be linked at `parent`; `projects:ProjectFolder` about to be created or attached (also each object of a clone), linked or unlinked at `project` or `of`, unlinked at `parent`, updated or deleted; `projects:Folder` about to be unlinked at `parent`, updated, linked or unlinked at `defaultArea` or `of`, deleted or detached | before | `guardFolder` | built (0.8.0-alpha.1; `of`: 0.8.0-alpha.3) |
+| `projects:ProjectFolder` or `projects:Folder` with a part changed (`part`: a sub-folder created into it with `sameWholeAs`) | transaction | `checkFolders` (every sub-folder is a `projects:Folder`) | built (0.8.0-alpha.3) |
+| `projects:Area` about to be linked or unlinked at `areaProject` or deleted; `projects:AreaAccess` about to be linked at `accessArea` or `accessRole`, or deleted | before | `guardArea` | built (`accessRole`: 0.8.0-alpha.3) |
 | the module is activated in a tenant | lifecycle | `setupRoles` | built |
 | the module is upgraded | lifecycle | `upgradeAccess` (puts the module's roles into the catalog first, then queues every project that is not closed with `NeedsRepair`) | built |
 | every minute | schedule | `repairQueue` (converts and reconciles one queued project per run) | built |
@@ -83,6 +86,80 @@ attached to the project ([below](#project-state)).
 There is no placement rule for attached items: the kernel has none over the polymorphic end
 `concerns`. Items come into a read room only through the module's own placement
 ([below](#attachments), [decision 0015](../decisions/0015-attachments-placed-only-by-the-module.md)).
+
+## Reference policies
+
+The kernel checks the cardinality of a reference only at the end of an order, and a link at an
+end of one target adds a second target rather than replacing the first; hooks run after each
+operation, so within one order such an end can name two targets, or none, for a while. Every
+reference end of the module's types therefore has one policy, and the guard named refuses a second
+target whatever else the object names:
+
+- **module**: linked and unlinked by the module's account only (`projects.end_fixed`, 409; for the
+  project folder `projects.folder_fixed`).
+- **once**: linked once; a second link is refused for everyone, the module's account included, and
+  only the module's account unlinks it (`projects.end_set`, 409). The object goes with a delete.
+- **once (detach to delete)**: as `once`, but unlinked as the step before deleting the object;
+  that unlink, and any later link, changes access and is checked as an appointment.
+- **replace**: one target; a link while one is linked is refused for everyone
+  (`projects.end_taken`, 409; a party's role `projects.one_role`). A change is an unlink and a
+  link, each checked as the guard says.
+- **handover**: a party's `who`. A link while someone is named is checked as an appointment, then
+  the module's account unlinks the earlier `who` before anything reads the party again.
+- **within**: a folder's `parent`: every target lies below the project folder of the same
+  project, and only the module's account unlinks it.
+- **free**: changes no access (the reason is in the table).
+- **derived**: written by the kernel from a seat; nobody links it (`attribute.derived`).
+
+Besides the guard, the module reads every end of one target it takes access from as one target:
+an end that names two is refused (`projects.ambiguous`, 409) rather than read by its first
+target, and a party counts for a project's seats and for the right to appoint only where it names
+that project and no other.
+
+Some ends are linked without a link event, so no link hook runs for them (kernels up to
+0.13.0-beta.4): a create with `sameWholeAs` links the new object's whole inside the create, and a
+copy (`clone`) carries the links of its source over. The column "Create" names the ends that can
+come so; the create hooks (`settleAccess` after the create) and, for a folder hung below one of the
+module's folders, the transaction hook `checkFolders` on that folder run the same rules as the
+link: the right to add a party (`may_join` below), write on
+the plan, hanging a folder in, one target. A part copied along with its whole lands in the copy of
+the whole, which is checked as a whole; a part copied alone lands in its source's whole and is
+checked as a link there.
+
+| End | Policy | Guard | Create | Why |
+|---|---|---|---|---|
+| `projects:Project.room` | module | `guardEnds` | | the room access is read from; without it a check that reads the room would pass |
+| `projects:Project.attachedRoom` | module | `guardEnds` | | the read room, seated by the module |
+| `projects:Project.generalRoom` | module | `guardEnds` | | the room "General", seated by the module |
+| `projects:Project.projectManager` | derived | | | from the seat `manager` |
+| `projects:Project.projectMembers` | derived | | | from the seat `members` |
+| `projects:Project.attachments` | free | `settleAttachments` | | many targets; the hook asks the caller's read on each item and places only it in the read room |
+| `projects:Step.stepProject` | replace | `guardPlan` | `sameWholeAs`, clone | moved with `moveStep` (unlink, then link), write on both projects |
+| `projects:Step.stepLead` | derived | | | from the seat `lead` |
+| `projects:Step.room` | module | `guardEnds` | | the step room, seated by the module |
+| `projects:Step.attachedRoom` | module | `guardEnds` | | the step's read room |
+| `projects:Step.attachments` | free | `settleAttachments` | | as at the project |
+| `projects:Dependency.successor` | replace | `guardPlan` | `sameWholeAs`, clone | plan only; write on the successor's project |
+| `projects:Dependency.predecessor` | replace | `guardPlan` | clone | plan only; write on the successor's project |
+| `projects:OnHold.heldBy` | free | | | a record of who did it (`@weak`); gives no access |
+| `projects:Cancelled.cancelledBy` | free | | | as `heldBy` |
+| `projects:Archived.archivedBy` | free | | | as `heldBy` |
+| `projects:Party.partyProject` | once | `guardParty` | `sameWholeAs`, clone | the first project needs write on it or the right to appoint there |
+| `projects:Party.role` | replace | `guardParty` | clone | a change on a filled party is an appointment (`settleAccess`) |
+| `projects:Party.who` | handover | `settleAccess` | clone | naming and taking out are appointments; linking another `who` hands the party over: the newest counts, and `settleAccess` unlinks the earlier one in the same order |
+| `projects:Party.area` | replace | `guardParty` | clone (a copy named for an area is deleted) | naming someone for an area is an appointment |
+| `projects:ProjectFolder.project` | module | `guardFolder` | `sameWholeAs` | the module creates the project folder (its create is guarded as well) |
+| `projects:ProjectFolder.parent` | module | `guardFolder` | | the project folder hangs below no folder |
+| `projects:ProjectFolder.of` | module | `guardFolder` | | the project folder belongs to its project over `project` |
+| `projects:ProjectFolder.items` | free | | | filing gives no rights; the kernel asks write on the folder and read on the item |
+| `projects:Folder.parent` | within | `guardFolder` | `sameWholeAs`, clone | the manager hangs folders in and moves them within the project; a second parent in the same project changes no access |
+| `projects:Folder.of` | module | `guardFolder` | `sameWholeAs` | a folder of a project hangs below its project folder only |
+| `projects:Folder.items` | free | | | as at the project folder |
+| `projects:Folder.defaultArea` | replace | `guardFolder` | | places the folder in an area's room; the manager links it, one area of the same project |
+| `projects:Area.areaProject` | once | `guardArea` | `sameWholeAs` | an area stays in its project (`projects.area_moves`) |
+| `projects:Area.room` | module | `guardEnds` | | the area room, seated by the module |
+| `projects:AreaAccess.accessArea` | once (detach to delete) | `guardArea` | `sameWholeAs` | an entry stays at its area (`projects.area_moves`); unlinked before its delete, an appointment |
+| `projects:AreaAccess.accessRole` | replace | `guardArea` | | a change is an appointment (`settleAccess`) |
 
 ## Schedule rules
 
@@ -362,11 +439,12 @@ Parties named for an area (`area`) are not counted here: they sit in their area 
    the old role first, in the same order, then link the new one. The kernel checks a reference's
    cardinality only at the end of an order and does not replace the target of a single end, so
    without this a party would hold two roles between the two operations. Access is always read
-   from every role a party names, never from the first one only. The check runs on the seats as the order found them, before
-   this change moves any seat: unlinking the manager's `who` is checked while the seat `manager`
-   still holds the manager, so an order cannot empty the seat and then claim the project as an
-   empty seat allows. Unlinking a filled party of such a role from its project is checked the
-   same way, behind `guardParty`. An unfilled party, or one in a role without access in the
+   from every role a party names, never from the first one only. The check reads the manager parties as they were
+   before this change, and runs before any seat moves: unlinking the manager's `who` is checked
+   with the manager party still naming the manager, so an order cannot empty it and then claim
+   the project. Linking `who` is checked without the `who` just linked, so nobody names
+   themselves into the manager party. A party's project is set once (`guardParty`), so no party
+   leaves its project on the way. An unfilled party, or one in a role without access in the
    project and in its areas, needs no such right. A
    party names one `who`: a link at `who` while it names someone already replaces that one. The
    check runs first, in the caller's identity; then the module's account unlinks the earlier `who`
@@ -380,11 +458,17 @@ Parties named for an area (`area`) are not counted here: they sit in their area 
 3. The seats of the party's project are brought in step for the one it names (or named before);
    on an unlink at `partyProject` or a link at `role`, for everyone in the project.
 
-**`guardParty`** (phase `before`, a link or unlink at `partyProject`, or an update) keeps a filled
-party of a role with access (in the project or one of its areas, as above) in its project:
-unlinking it from its project or linking it to another one is refused (`projects.party_filled`,
-409). Unlink `who` first, in the same order; then the party moves and takes no access along.
-Linking a new party to its first project is free. On an update it guards the default mark: setting
+**`guardParty`** (phase `before`, a link or unlink at `partyProject`, a link at `role` or `area`,
+or an update) holds the [reference policies](#reference-policies) of a party: its project is set
+once. A second project is refused for everyone (`projects.end_set`, 409; for a filled party of a
+role with access, in the project or one of its areas, `projects.party_filled` as before), and only
+the module's account unlinks it (`projects.end_set`): a party leaves its project only with its
+delete. A party names one role and one area at a time (`projects.one_role`, `projects.end_taken`,
+409); unlink the old one first, in the same order. Linking a party to its first project needs
+write on that project (`write@projects:Project`: its manager, an administrator of projects) or the
+right to appoint there (`projects.not_permitted`, `params.end: "partyProject"`, 0.8.0-alpha.3); a
+party created into the project's parties with `sameWholeAs`, and a party copied alone, are checked
+the same way after their create. On an update it guards the default mark: setting
 `byDefault` on a party needs the module's account or the right to appoint at the party's project
 (`projects.not_permitted`, `params.art: "appoint"`), since the next manager party would replace a
 party so marked; clearing it is free (0.8.0-alpha.3). The guard on `delete` (`guardDelete`) uses
@@ -483,7 +567,8 @@ at `area` of a party: an area linked to its first project gets its room below
 table above says. An entry, and naming someone for an area, needs the right to appoint
 ([below](#who-may-appoint)). Archiving and reopening bring the area rooms in step as well.
 Because the entry is the appointment, a filled party of a role without access anywhere can be
-created by anyone who writes the project's parties, without the right to appoint; when the
+added by whoever may add a party to the project (who writes the project, or may appoint there,
+`guardParty`), without a separate appointment of the person; when the
 manager later adds an entry that opens an area to that role, everyone already named in it gets
 access to the area at once, with no appointment of each person. Check who fills a role before
 giving it an entry. Removing an area that is someone's only access (a filled party named for it, or one let in by
@@ -558,7 +643,10 @@ area's room, and its sub-folders with it.
 Naming someone in a party of a role with access, and setting a step's lead, grants or takes rights
 through the module's account, so write on the project is not enough. It is allowed for:
 
-- a holder of the seat `manager` of the project room (also through groups);
+- whoever a manager party of the project names (also through groups): a party in the manager
+  role that names this project alone, the manager role alone, no area and one `who`, read as it
+  was before the link or unlink the hook runs for (0.8.0-alpha.3; before, the holders of the seat
+  `manager` of the project room);
 - a holder of `projects:admin` at the project;
 - the module's account itself.
 
@@ -571,16 +659,20 @@ counts as `false`; `createProject` takes it as a parameter. Whoever sets a step'
 step, as linking `stepLead` asked before the seats: a member whose role only reads the plan names
 no lead, and neither does anyone the block of an archived project stops.
 
-While the project's seat `manager` is empty, or the project is not built yet (no project room),
-anyone who may write the project may appoint. This covers the order that creates a project; the
-manager rule then checks the creator at the end of the order. For a step's lead, the module asks
-for write on the project explicitly in that case, besides the write on the step. It also means that
-a project left without a manager can be claimed by anyone who writes it: when the last manager
-leaves, an administrator should name a new one. No order empties the seat on the way: unlinking
-the manager's `who` is itself checked as an appointment, on the seat as it was (step 1 above);
-adding a manager party that replaces the default party is checked before the default party goes
-(step 2), and marking a party `byDefault` needs the right to appoint (`guardParty`); taking oneself
-off the seat (the kernel lets every holder do that) is the manager's own act.
+While no party of the project in the manager role names anyone, anyone who may write the project
+may appoint. This covers the order that creates a project; the manager rule then checks the
+creator at the end of the order. For a step's lead, the module asks for write on the project
+explicitly in that case, besides the write on the step. Neither an empty seat `manager` nor a
+missing project room opens a project (0.8.0-alpha.3): the rooms are the module's
+([reference policies](#reference-policies)), and a manager who takes itself off the seat (the
+kernel lets every holder do that) still manages through its party: it hands over and appoints as
+before, and `repairAccess`, or the next change of the project's parties, seats it again. No order
+empties the manager party on the way: unlinking the manager's `who` or the manager party's role is
+itself checked as an appointment, on the parties as they were (step 1 above); its project is set
+once and a filled party is not deleted; adding a manager party that replaces the default party is
+checked before the default party goes (step 2), and marking a party `byDefault` needs the right to
+appoint (`guardParty`). A party in an ambiguous state (two projects, two roles, an area) gives
+nobody the right, and still keeps the project from counting as without a manager.
 
 An agent a person invited holds the person's profiles only as a copy of their assignments; it
 holds no seat. The check of who may appoint asks for the seat or `projects:admin` without a mask,
@@ -593,7 +685,7 @@ with `lock.held`.
 
 Otherwise the order is refused with `projects.not_permitted` (404), `params.art: "appoint"` and
 `params.end` naming the end. The check runs in the identity of the order, right after the
-operation, and sees the seats as the earlier operations of the order left them.
+operation, and sees the parties and seats as the earlier operations of the order left them.
 
 `projects:admin` counts only as an assignment without a mask at the project's room or a room above
 it. A masked copy, such as an agent's read-only copy of a person's assignments, does not count.

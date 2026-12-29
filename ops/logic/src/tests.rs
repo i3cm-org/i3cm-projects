@@ -223,6 +223,7 @@ fn reference(name: &str) -> (&'static str, &'static str, bool) {
         "projects:Folder.defaultArea" => ("defaultArea", "defaultFolders", false),
         "base:Folder.parent" => ("parent", "children", true),
         "base:Folder.items" => ("items", "_folders", false),
+        "base:Folder.of" => ("of", "_ownFolders", true),
         "projects:Area.room" => ("room", "roomArea", false),
         "projects:AreaAccess.accessArea" => ("accessArea", "accessEntries", true),
         "projects:AreaAccess.accessRole" => ("accessRole", "areaAccessEntries", false),
@@ -233,7 +234,7 @@ fn reference(name: &str) -> (&'static str, &'static str, bool) {
 }
 
 /// Every reference the fake knows, by name.
-const REFERENCES: [&str; 41] = [
+const REFERENCES: [&str; 42] = [
     "tasks:Task.series",
     "tasks:Task.current",
     "tasks:Task.escalateTo",
@@ -271,6 +272,7 @@ const REFERENCES: [&str; 41] = [
     "projects:Folder.defaultArea",
     "base:Folder.parent",
     "base:Folder.items",
+    "base:Folder.of",
     "projects:Area.room",
     "projects:AreaAccess.accessArea",
     "projects:AreaAccess.accessRole",
@@ -1977,6 +1979,23 @@ impl Handle<'_> {
                 }
                 folder_shape(&mut o);
                 self.fake.put(&id, o);
+                // `sameWholeAs`: a part of each whole of the model object, over the same part
+                // reference, linked inside the create: as the kernel up to now, no link event and
+                // so no link hook runs for it
+                if let Some(m) = op["sameWholeAs"].as_str() {
+                    let m = resolve(created, m);
+                    let model = self.fake.obj(&m);
+                    for name in REFERENCES {
+                        let (fe, _, part) = reference(name);
+                        let holder = name.rsplit_once('.').unwrap().0;
+                        if !part || !self.fake.obj(&id).has(holder) || !model.has(holder) {
+                            continue;
+                        }
+                        for w in model.refs.get(fe).cloned().unwrap_or_default() {
+                            self.fake.link(name, &id, &w);
+                        }
+                    }
+                }
                 let me = self.me();
                 self.fake
                     .state
@@ -2390,6 +2409,16 @@ const ACCESS_ENDS: [(&str, &str); 8] = [
     ("stepProject", STEP),
 ];
 
+/// The references to the rooms of a project, a step and an area, which `guardEnds` keeps.
+const ROOM_REFS: [&str; 6] = [
+    "projects:Project.room",
+    "projects:Project.attachedRoom",
+    "projects:Project.generalRoom",
+    "projects:Step.room",
+    "projects:Step.attachedRoom",
+    "projects:Area.room",
+];
+
 /// The references the kernel derives from seats (`@seat`): nobody writes them
 /// (`attribute.derived`).
 const DERIVED_REFS: [&str; 3] = [
@@ -2517,6 +2546,49 @@ impl Handle<'_> {
                     json!({ "phase": "before", "on": "create", "type": t, "op": op }),
                 ))
             }
+            // the ends of one target that a guard keeps to one (`ends::POLICIES`)
+            "link"
+                if matches!(
+                    op["reference"].as_str()?,
+                    "projects:Party.role"
+                        | "projects:Party.area"
+                        | "projects:AreaAccess.accessRole"
+                ) =>
+            {
+                let (end, _, _) = reference(op["reference"].as_str()?);
+                let (t, hook) = if end == "accessRole" {
+                    (AREA_ACCESS, "guardArea")
+                } else {
+                    (PARTY, "guardParty")
+                };
+                Some((
+                    hook,
+                    json!({ "phase": "before", "on": "link", "type": t, "id": local(op["from"].as_str()?), "end": end, "other": local(op["to"].as_str()?) }),
+                ))
+            }
+            // the rooms of a project, a step and an area: the module's (`guardEnds`)
+            "link" if ROOM_REFS.contains(&op["reference"].as_str()?) => {
+                let name = op["reference"].as_str()?;
+                let (t, _) = name.rsplit_once('.')?;
+                let (end, _, _) = reference(name);
+                Some((
+                    "guardEnds",
+                    json!({ "phase": "before", "on": "link", "type": t, "id": local(op["from"].as_str()?), "end": end, "other": local(op["to"].as_str()?) }),
+                ))
+            }
+            "unlink" if matches!(op["end"].as_str()?, "room" | "attachedRoom" | "generalRoom") => {
+                let id = op["id"].as_str()?;
+                let o = self.fake.state.borrow().objects.get(id)?.clone();
+                let t = [PROJECT, STEP, AREA].into_iter().find(|t| o.has(t))?;
+                Some((
+                    "guardEnds",
+                    json!({ "phase": "before", "on": "unlink", "type": t, "id": id, "end": op["end"], "other": op["target"] }),
+                ))
+            }
+            "unlink" if op["end"] == "successor" || op["end"] == "predecessor" => Some((
+                "guardPlan",
+                json!({ "phase": "before", "on": "unlink", "type": DEPENDENCY, "id": op["id"], "end": op["end"], "other": op["target"] }),
+            )),
             "link" if op["reference"] == "projects:Party.partyProject" => Some((
                 "guardParty",
                 json!({ "phase": "before", "on": "link", "type": PARTY, "id": local(op["from"].as_str()?), "end": "partyProject", "other": local(op["to"].as_str()?) }),
@@ -2602,6 +2674,15 @@ impl Handle<'_> {
             "create" if op["types"].get(PROJECT).is_some() => {
                 let id = local(op["ref"].as_str()?);
                 Some(json!({ "phase": "after", "on": "create", "type": PROJECT, "id": id }))
+            }
+            // the create hooks of the parts, as `module.ts` wires them (a copy runs its own)
+            "create" => {
+                let types = op["types"].as_object()?;
+                let t = [PARTY, STEP, DEPENDENCY, FOLDER, AREA, AREA_ACCESS]
+                    .into_iter()
+                    .find(|t| types.contains_key(*t))?;
+                let id = local(op["ref"].as_str()?);
+                Some(json!({ "phase": "after", "on": "create", "type": t, "id": id }))
             }
             "update" if op["types"].get(PROJECT).is_some() => Some(
                 json!({ "phase": "after", "on": "update", "type": PROJECT, "id": op["id"], "op": op }),
@@ -4008,7 +4089,12 @@ fn guard_plan_relinking_a_step_needs_write_on_both_projects() {
     }
     f.state.borrow_mut().read_only.clear();
     guard(&f, STEP, "unlink", "s1", "stepProject", "p").unwrap();
+    // a second project beside the first is refused: the unlink comes first
+    let e = guard(&f, STEP, "link", "s1", "stepProject", "q").unwrap_err();
+    assert_eq!(error_id(&e), "projects.end_taken", "{e}");
+    f.unlink("s1", "stepProject", "p");
     guard(&f, STEP, "link", "s1", "stepProject", "q").unwrap();
+    f.link("projects:Step.stepProject", "s1", "p");
     // other ends of a step are no change of the plan
     f.state.borrow_mut().read_only.insert("q".into());
     guard(&f, STEP, "link", "s1", "stepLead", "q").unwrap();
@@ -6273,7 +6359,7 @@ fn set_step_lead_replaces_the_lead_and_the_seats_that_follow_it() {
 }
 
 #[test]
-fn a_project_whose_manager_seat_is_empty_takes_a_manager_from_anyone_who_writes_it() {
+fn a_manager_who_left_the_seat_still_manages_and_nobody_else_claims_the_project() {
     let f = Fake::new();
     let (p, _) = built(&f);
     let room = f.refs(&p, "room")[0].clone();
@@ -6283,13 +6369,27 @@ fn a_project_whose_manager_seat_is_empty_takes_a_manager_from_anyone_who_writes_
         .order(&json!([{ "op": "unseat", "room": room, "seat": "manager", "holder": "me" }]))
         .unwrap();
     assert!(f.seat_holders_of(&room, "manager").is_empty());
+    // the empty seat opens nothing: the manager party still names the manager
     f.state.borrow_mut().caller_as = Some("ann".into());
     let x = party_id(&f, &p, KEY_MANAGER, "me");
-    f.caller()
+    let e = f
+        .caller()
         .order(
             &json!([{ "op": "link", "reference": "projects:Party.who", "from": x, "to": "ann" }]),
         )
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert!(e.contains("appoint"), "{e}");
+    assert!(f.seat_holders_of(&room, "manager").is_empty());
+    // the manager hands over as before, and the seat follows the parties again
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    f.state.borrow_mut().caller_as = Some("me".into());
+    f.caller()
+        .order(&json!([{ "op": "unseat", "room": room, "seat": "manager", "holder": "me" }]))
         .unwrap();
+    op(&f, "handOverProject", json!({ "project": p, "to": "ann" })).unwrap();
     assert_eq!(f.seat_holders_of(&room, "manager"), vec!["ann"]);
     assert_eq!(f.refs(&p, "projectManager"), vec!["ann"]);
 }
@@ -6350,7 +6450,7 @@ fn a_seat_operation_call_needs_a_holder_to_seat_and_a_known_change() {
 }
 
 #[test]
-fn with_the_manager_seat_empty_only_who_writes_the_project_and_the_step_names_a_lead() {
+fn with_the_manager_seat_empty_nobody_but_the_manager_party_names_a_lead() {
     let f = Fake::new();
     let (p, s) = built(&f);
     let room = f.refs(&p, "room")[0].clone();
@@ -6360,7 +6460,7 @@ fn with_the_manager_seat_empty_only_who_writes_the_project_and_the_step_names_a_
         .order(&json!([{ "op": "unseat", "room": room, "seat": "manager", "holder": "me" }]))
         .unwrap();
     assert!(f.seat_holders_of(&room, "manager").is_empty());
-    // bob takes no part: the empty seat lets the appointment through, the rights do not
+    // bob takes no part: the empty seat lets nobody through, whatever bob writes
     f.put("bob", obj("base:PersonAccount", "room-root", json!({})));
     f.state.borrow_mut().caller_as = Some("bob".into());
     f.state.borrow_mut().read_only.insert(p.clone());
@@ -6371,8 +6471,13 @@ fn with_the_manager_seat_empty_only_who_writes_the_project_and_the_step_names_a_
     let e = set_lead(&f, &s, Some("bob")).unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
     assert_eq!(f.members(&lead), vec!["lee"]);
-    // who writes both may, as the documentation of the empty seat says
+    // writing both is not enough either: the manager party still names the manager
     f.state.borrow_mut().read_only.remove(&s);
+    let e = set_lead(&f, &s, Some("bob")).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert_eq!(f.members(&lead), vec!["lee"]);
+    // the manager, off its seat, still names the lead
+    f.state.borrow_mut().caller_as = Some("me".into());
     set_lead(&f, &s, Some("bob")).unwrap();
     assert_eq!(f.members(&lead), vec!["bob"]);
 }
@@ -10152,6 +10257,10 @@ fn the_manager_hands_the_project_over_with_hand_over_project() {
     let e = op(&f, "handOverProject", json!({ "project": p, "to": "ann" })).unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
     f.state.borrow_mut().caller_as = None;
+    // the kernel rolls the refused order back; the stand-in does not
+    if f.refs(&x, "who").contains(&"ann".to_string()) {
+        f.unlink(&x, "who", "ann");
+    }
     // only to an account or group
     f.put("pat", obj("base:Person", "room-root", json!({})));
     let e = op(&f, "handOverProject", json!({ "project": p, "to": "pat" })).unwrap_err();
@@ -10214,16 +10323,17 @@ fn a_filled_party_does_not_move_to_another_project() {
         .order(&json!([{ "op": "link", "reference": "projects:Party.partyProject", "from": x, "to": q }]))
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.party_filled");
-    // emptied first, it moves
-    let caller = f.caller();
-    caller
+    // emptied first, it still stays: a party's project is set once
+    let e = f
+        .caller()
         .order(&json!([
             { "op": "unlink", "id": x, "end": "who", "target": "ann" },
             { "op": "unlink", "id": x, "end": "partyProject", "target": p },
             { "op": "link", "reference": "projects:Party.partyProject", "from": x, "to": q },
         ]))
-        .unwrap();
-    assert!(f.members(&f.find(&p, "members").unwrap()).is_empty());
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.end_set");
+    assert_eq!(f.refs(&x, "partyProject"), vec![p.clone()]);
 }
 
 #[test]
@@ -10983,8 +11093,8 @@ fn area_party_moved_to_another_area_leaves_the_old_seat() {
     let x = area_party_id(&f, &p, &costs);
     f.caller()
         .order(&json!([
-            { "op": "link", "reference": "projects:Party.area", "from": x, "to": other },
             { "op": "unlink", "id": x, "end": "area", "target": costs },
+            { "op": "link", "reference": "projects:Party.area", "from": x, "to": other },
         ]))
         .unwrap();
     assert!(
@@ -11027,7 +11137,6 @@ fn area_party_given_another_role_takes_the_seats_of_the_new_one() {
         ]))
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.one_role", "{e}");
-    f.unlink(&x, "role", &clerk);
     f.caller()
         .order(&json!([
             { "op": "unlink", "id": x, "end": "role", "target": auditor },
@@ -11718,6 +11827,10 @@ fn the_fake_runs_guard_folder_as_module_ts_wires_it() {
         (FOLDER, "link", Some("defaultArea")),
         (FOLDER, "unlink", Some("defaultArea")),
         (FOLDER, "delete", None),
+        (PROJECT_FOLDER, "link", Some("of")),
+        (PROJECT_FOLDER, "unlink", Some("of")),
+        (FOLDER, "link", Some("of")),
+        (FOLDER, "unlink", Some("of")),
     ] {
         assert!(
             hooks
@@ -11726,7 +11839,7 @@ fn the_fake_runs_guard_folder_as_module_ts_wires_it() {
             "{t} {on} {end:?} in {hooks:?}"
         );
     }
-    assert_eq!(hooks.len(), 12, "{hooks:?}");
+    assert_eq!(hooks.len(), 16, "{hooks:?}");
     // on base:Folder only `link parent`: a held module would otherwise stop every module's folders
     assert_eq!(
         hooks.iter().filter(|(t, _, _)| t == "base:Folder").count(),
@@ -13991,9 +14104,13 @@ fn only_the_module_and_a_clone_of_the_project_make_a_project_folder() {
         .order(&json!([{ "op": "clone", "id": top, "ref": "c", "room": "projects" }]))
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.folder_fixed", "{e}");
-    // a direct clone of the whole project by its manager takes the folder along
+    // a direct clone of the whole project by an administrator of projects takes the folder along
+    // (the manager holds no create on project folders, which only the module and administrators
+    // of projects create)
     let f = Fake::new();
     let (p, _) = built(&f);
+    admin_person(&f, "pat");
+    f.state.borrow_mut().caller_as = Some("pat".into());
     let out = f
         .caller()
         .order(&json!([{ "op": "clone", "id": p, "ref": "c", "room": "projects" }]))
@@ -14204,7 +14321,12 @@ fn cloning_a_step_with_twenty_dependencies_reads_each_object_about_once() {
     // reads and 214 touched in 29 orders, checkPlan 64 and 166 on the dependencies, 147 and 546 on
     // the steps. The bounds leave about a fifth above these.
     assert!(settle_orders <= 30, "{settle_orders} orders");
-    assert!(settle.0 <= 90 && settle.1 <= 260, "settleAccess {settle:?}");
+    // 0.8.0-alpha.3: settleAccess 107 and 225 in 26 orders, as each copied dependency reads its
+    // source's successor once (a copy of a dependency alone is checked as a link to the plan)
+    assert!(
+        settle.0 <= 130 && settle.1 <= 270,
+        "settleAccess {settle:?}"
+    );
     assert!(
         on_dependencies.0 <= 80 && on_dependencies.1 <= 200,
         "checkPlan on dependencies {on_dependencies:?}"
@@ -15124,4 +15246,504 @@ fn cost_report() {
             copy_of(&f, &p, json!({ "name": "Seven 2" })).unwrap();
         }),
     );
+}
+
+// ---------- reference policies: one target per end, whatever else the object names ----------
+
+/// The reference ends `i3cm/types/projects.ts` declares, as `type.end`, with those a folder type
+/// inherits from `base:Folder` (`parent`, `of`, `items`).
+fn declared_ends() -> BTreeSet<String> {
+    let src = include_str!("../../../i3cm/types/projects.ts");
+    let mut out = BTreeSet::new();
+    let mut class = String::new();
+    for line in src.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("export class ") {
+            class = format!("projects:{}", rest.split_whitespace().next().unwrap());
+            if rest.contains("extends BaseFolder") {
+                for e in ["parent", "of", "items"] {
+                    out.insert(format!("{class}.{e}"));
+                }
+            }
+        } else if line.starts_with("  ") && l.contains(": Ref<") && !l.starts_with('*') {
+            let before = &l[..l.find(": Ref<").unwrap()];
+            let name = before
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .split(['?', '!'])
+                .next()
+                .unwrap();
+            out.insert(format!("{class}.{name}"));
+        }
+    }
+    out
+}
+
+/// Every reference end of the module's types has a policy (`ends::POLICIES`), and every policy
+/// names a declared end; the guards are wired in `module.ts` (a link guard for every end that
+/// refuses a second target, an unlink guard for the ends the module keeps or sets once); and the
+/// table of `docs/developer/hooks.md` names each end with its policy.
+#[test]
+fn every_reference_end_has_a_policy_its_guard_and_its_row_in_the_documentation() {
+    let declared = declared_ends();
+    let listed: BTreeSet<String> = ends::POLICIES
+        .iter()
+        .map(|(t, e, ..)| format!("{t}.{e}"))
+        .collect();
+    assert_eq!(listed.len(), ends::POLICIES.len(), "an end listed twice");
+    let missing: Vec<&String> = declared.difference(&listed).collect();
+    assert!(missing.is_empty(), "ends without a policy: {missing:?}");
+    let unknown: Vec<&String> = listed.difference(&declared).collect();
+    assert!(
+        unknown.is_empty(),
+        "policies of no declared end: {unknown:?}"
+    );
+    let manifest = include_str!("../../../i3cm/module.ts");
+    let hook = |t: &str, on: &str, end: &str, op: &str| {
+        let inherited = ["parent", "of", "items"].contains(&end);
+        manifest.lines().any(|l| {
+            let l = l.trim();
+            let typed = l.contains(&format!("type: \"{t}\""))
+                || (inherited && l.contains("type: \"base:Folder\""));
+            typed
+                && l.contains(&format!("on: \"{on}\""))
+                && l.contains(&format!("end: \"{end}\""))
+                && l.contains(&format!("op: \"{op}\""))
+        })
+    };
+    let docs = include_str!("../../../docs/developer/hooks.md");
+    for (t, end, p, op) in ends::POLICIES {
+        use ends::Policy::*;
+        let ons: &[&str] = match p {
+            Module | Once | Within => &["link", "unlink"],
+            OnceDetach | Replace => &["link"],
+            Handover => &["link", "unlink"],
+            Free | Derived => &[],
+        };
+        for on in ons {
+            let phase_op = if p == Handover { "settleAccess" } else { op };
+            assert!(
+                hook(t, on, end, phase_op),
+                "{t}.{end} ({}): no hook {phase_op} on {on}",
+                p.name()
+            );
+        }
+        let row = format!("| `{t}.{end}` | {} |", p.name());
+        assert!(docs.contains(&row), "hooks.md lacks the row {row}");
+    }
+}
+
+/// A second project B the caller `me` only reads: `kim` manages it.
+fn foreign_project(f: &Fake) -> String {
+    person(f, "kim");
+    let b = dispatch(
+        &f.caller(),
+        "createProject",
+        &json!({ "name": "Beta", "projectManager": "me" }),
+    )
+    .unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    op(f, "handOverProject", json!({ "project": b, "to": "kim" })).unwrap();
+    f.state.borrow_mut().read_only.insert(b.clone());
+    b
+}
+
+/// The manager of project A only reads project B. A party in A's manager role is linked to B as
+/// a second project, to be named with its own manager and settled on B's manager seat: the second
+/// project is refused at once, whatever the party names, before anyone sits anywhere.
+#[test]
+fn a_party_never_names_a_second_project_so_no_manager_is_carried_into_another() {
+    let f = Fake::new();
+    let (a, _) = built(&f);
+    let b = foreign_project(&f);
+    let room_a = f.refs(&a, "room")[0].clone();
+    let room_b = f.refs(&b, "room")[0].clone();
+    let manager = role_of(&f, KEY_MANAGER);
+    let e = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "q", "room": room_a, "types": { PARTY: {} } },
+            { "op": "link", "reference": "projects:Party.partyProject", "from": "q", "to": a },
+            { "op": "link", "reference": "projects:Party.role", "from": "q", "to": manager },
+            { "op": "link", "reference": "projects:Party.partyProject", "from": "q", "to": b },
+            { "op": "link", "reference": "projects:Party.who", "from": "q", "to": "me" },
+        ]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.end_set", "{e}");
+    assert_eq!(f.seat_holders_of(&room_b, "manager"), vec!["kim"]);
+    // the module's account is refused a second project as well
+    let f = Fake::new();
+    let (a, _) = built(&f);
+    let b = foreign_project(&f);
+    let u = party_id_unfilled(&f, &a);
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    let e = sys
+        .order(&json!([{ "op": "link", "reference": "projects:Party.partyProject", "from": u, "to": b }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.end_set", "{e}");
+}
+
+/// An unfilled party of the member role in `p`, added by the caller.
+fn party_id_unfilled(f: &Fake, p: &str) -> String {
+    let member = role_of(f, KEY_MEMBER);
+    let ops = party(f, p, &member, None);
+    let x = ops[0]["ref"].as_str().unwrap().to_string();
+    let out = f.caller().order(&ops).unwrap();
+    out[x.as_str()].as_str().unwrap().to_string()
+}
+
+/// The way to a full settle of a project the caller only reads: a party linked to it and
+/// unlinked again. Its first project needs write on it or the right to appoint there, and only
+/// the module's account unlinks a party's project.
+#[test]
+fn a_party_is_not_linked_to_a_project_the_caller_only_reads_nor_unlinked_from_its_own() {
+    let f = Fake::new();
+    let (a, _) = built(&f);
+    let b = foreign_project(&f);
+    let room_a = f.refs(&a, "room")[0].clone();
+    let e = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "q2", "room": room_a, "types": { PARTY: {} } },
+            { "op": "link", "reference": "projects:Party.partyProject", "from": "q2", "to": b },
+        ]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert!(e.contains("partyProject"), "{e}");
+    // in its own project: an unfilled party stays there
+    let u = party_id_unfilled(&f, &a);
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "unlink", "id": u, "end": "partyProject", "target": a }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.end_set", "{e}");
+    assert_eq!(f.refs(&u, "partyProject"), vec![a.clone()]);
+}
+
+/// A party created into the parties of a project with `sameWholeAs` gets its project inside the
+/// create, without a link event: the create hook asks the same as the link.
+#[test]
+fn a_party_created_into_a_project_the_caller_only_reads_is_refused() {
+    let f = Fake::new();
+    let (a, _) = built(&f);
+    let b = foreign_project(&f);
+    let room_a = f.refs(&a, "room")[0].clone();
+    let model = party_id(&f, &b, KEY_MANAGER, "kim");
+    let e = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "w", "room": room_a, "sameWholeAs": model, "types": { PARTY: {} } },
+        ]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    // in a project the caller manages it is a party as any other
+    let f = Fake::new();
+    let (a, _) = built(&f);
+    let room_a = f.refs(&a, "room")[0].clone();
+    let model = party_id(&f, &a, KEY_MEMBER, "ann");
+    let out = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "w", "room": room_a, "sameWholeAs": model, "types": { PARTY: {} } },
+        ]))
+        .unwrap();
+    let w = out["w"].as_str().unwrap().to_string();
+    assert_eq!(f.refs(&w, "partyProject"), vec![a]);
+}
+
+/// A copy of a party alone lands in its source's project without a link event: who may not add a
+/// party there is refused.
+#[test]
+fn a_copy_of_a_party_alone_needs_the_right_to_add_a_party_there() {
+    let f = Fake::new();
+    let (a, _) = built(&f);
+    let u = party_id_unfilled(&f, &a);
+    person(&f, "bob");
+    f.state.borrow_mut().read_only.insert(a.clone());
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let room_a = f.refs(&a, "room")[0].clone();
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "clone", "id": u, "ref": "c", "room": room_a }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+}
+
+/// A plain folder created into a folder of a project (`sameWholeAs`) hangs below the module's
+/// folders without the link that the guard sees: the transaction check on the whole refuses it.
+#[test]
+fn a_plain_folder_created_into_a_folder_of_a_project_is_refused() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let offers = folder_in(&f, &p, "Offers", None);
+    let room = f.refs(&p, "room")[0].clone();
+    let top = f.refs(&p, "projectFolder")[0].clone();
+    f.caller()
+        .order(&json!([
+            { "op": "create", "ref": "plain", "room": room, "sameWholeAs": offers, "types": { "base:Folder": { "name": "Plain" } } },
+        ]))
+        .unwrap();
+    // the kernel runs the transaction hook of the whole the new folder is a part of
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    let e = dispatch(
+        sys.as_ref(),
+        "checkFolders",
+        &tx(PROJECT_FOLDER, &top, &["part"]),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_plain", "{e}");
+    dispatch(
+        sys.as_ref(),
+        "checkFolders",
+        &tx(FOLDER, &offers, &["part"]),
+    )
+    .unwrap();
+    // a folder of projects created so by someone who does not manage the project
+    person(&f, "bob");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let e = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "sneak", "room": room, "sameWholeAs": offers, "types": { FOLDER: { "name": "Sneak" } } },
+        ]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+}
+
+/// A writer of the project unlinks the project room (a check that reads the room would pass
+/// without it), or links a second one: the rooms are the module's.
+#[test]
+fn nobody_but_the_module_links_or_unlinks_the_rooms_of_a_project_a_step_or_an_area() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let x = area(&f, &p, "Costs");
+    person(&f, "bob");
+    let cases: Vec<(String, &str)> = vec![
+        (p.clone(), "room"),
+        (p.clone(), "attachedRoom"),
+        (p.clone(), "generalRoom"),
+        (s.clone(), "room"),
+        (s.clone(), "attachedRoom"),
+        (x.clone(), "room"),
+    ];
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    for (id, end) in cases {
+        let target = f.refs(&id, end)[0].clone();
+        let e = f
+            .caller()
+            .order(&json!([{ "op": "unlink", "id": id, "end": end, "target": target }]))
+            .unwrap_err();
+        assert_eq!(error_id(&e), "projects.end_fixed", "unlink {end}: {e}");
+        assert_eq!(f.refs(&id, end), vec![target.clone()], "{end}");
+        let t = if id == p {
+            "projects:Project"
+        } else if id == s {
+            "projects:Step"
+        } else {
+            "projects:Area"
+        };
+        let e = f
+            .caller()
+            .order(&json!([{ "op": "link", "reference": format!("{t}.{end}"), "from": id, "to": "room-root" }]))
+            .unwrap_err();
+        assert_eq!(error_id(&e), "projects.end_fixed", "link {end}: {e}");
+    }
+    // the manager party still decides who appoints: bob names nobody
+    let mgr = party_id(&f, &p, KEY_MANAGER, "me");
+    let e = f
+        .caller()
+        .order(
+            &json!([{ "op": "link", "reference": "projects:Party.who", "from": mgr, "to": "bob" }]),
+        )
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+}
+
+/// Every end of one target that a guard keeps to one refuses a second target while one is
+/// linked, for the project's manager and the module's account alike, whatever else the object
+/// names.
+#[test]
+fn every_end_of_one_target_refuses_a_second_target() {
+    // (case, the order of a second link, the expected error)
+    type Case = fn(&Fake, &Fixture) -> Value;
+    struct Fixture {
+        p: String,
+        p2: String,
+        s: String,
+        u: String,
+        x: String,
+        y: String,
+        entry: String,
+        dep: String,
+        s2: String,
+        folder: String,
+    }
+    let cases: [(&str, Case, &str); 11] = [
+        (
+            "partyProject",
+            |_, x| json!([{ "op": "link", "reference": "projects:Party.partyProject", "from": x.u, "to": x.p2 }]),
+            "projects.end_set",
+        ),
+        (
+            "role",
+            |f, x| json!([{ "op": "link", "reference": "projects:Party.role", "from": x.u, "to": role_of(f, KEY_CONTRIBUTOR) }]),
+            "projects.one_role",
+        ),
+        (
+            "area",
+            |_, x| json!([{ "op": "link", "reference": "projects:Party.area", "from": x.u, "to": x.y }]),
+            "projects.end_taken",
+        ),
+        (
+            "areaProject",
+            |_, x| json!([{ "op": "link", "reference": "projects:Area.areaProject", "from": x.x, "to": x.p2 }]),
+            "projects.area_moves",
+        ),
+        (
+            "accessArea",
+            |_, x| json!([{ "op": "link", "reference": "projects:AreaAccess.accessArea", "from": x.entry, "to": x.y }]),
+            "projects.area_moves",
+        ),
+        (
+            "accessRole",
+            |f, x| json!([{ "op": "link", "reference": "projects:AreaAccess.accessRole", "from": x.entry, "to": role_of(f, KEY_CONTRIBUTOR) }]),
+            "projects.end_taken",
+        ),
+        (
+            "stepProject",
+            |_, x| json!([{ "op": "link", "reference": "projects:Step.stepProject", "from": x.s, "to": x.p2 }]),
+            "projects.end_taken",
+        ),
+        (
+            "successor",
+            |_, x| json!([{ "op": "link", "reference": "projects:Dependency.successor", "from": x.dep, "to": x.s }]),
+            "projects.end_taken",
+        ),
+        (
+            "predecessor",
+            |_, x| json!([{ "op": "link", "reference": "projects:Dependency.predecessor", "from": x.dep, "to": x.s2 }]),
+            "projects.end_taken",
+        ),
+        (
+            "defaultArea",
+            |_, x| json!([{ "op": "link", "reference": "projects:Folder.defaultArea", "from": x.folder, "to": x.y }]),
+            "projects.end_taken",
+        ),
+        (
+            "unlink partyProject",
+            |_, x| json!([{ "op": "unlink", "id": x.u, "end": "partyProject", "target": x.p }]),
+            "projects.end_set",
+        ),
+    ];
+    for as_module in [false, true] {
+        for (name, order, want) in cases {
+            if as_module && name.starts_with("unlink") {
+                continue;
+            }
+            let f = Fake::new();
+            let (p, s) = built(&f);
+            let p2 = dispatch(
+                &f.caller(),
+                "createProject",
+                &json!({ "name": "Second", "projectManager": "me" }),
+            )
+            .unwrap()["project"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let x = area(&f, &p, "X");
+            let y = area(&f, &p, "Y");
+            let u = party_id_unfilled(&f, &p);
+            f.caller()
+                .order(&json!([{ "op": "link", "reference": "projects:Party.area", "from": u, "to": x }]))
+                .unwrap();
+            let visitor = tenant_role(&f, "tenant:visitor", "none", json!({}));
+            let entry = entry(&f, &x, &visitor, "read").unwrap();
+            let s2 = op(
+                &f,
+                "addStep",
+                json!({ "project": p, "name": "Later", "start": "2026-12-08", "finish": "2026-12-09" }),
+            )
+            .unwrap()["step"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let s3 = op(
+                &f,
+                "addStep",
+                json!({ "project": p, "name": "Last", "start": "2026-12-10", "finish": "2026-12-11" }),
+            )
+            .unwrap()["step"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let dep = op(
+                &f,
+                "addDependency",
+                json!({ "predecessor": s, "successor": s3 }),
+            )
+            .unwrap()["dependency"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let folder = folder_in(&f, &p, "Offers", None);
+            f.caller()
+                .order(&json!([{ "op": "link", "reference": "projects:Folder.defaultArea", "from": folder, "to": x }]))
+                .unwrap();
+            let fx = Fixture {
+                p,
+                p2,
+                s,
+                u,
+                x,
+                y,
+                entry,
+                dep,
+                s2,
+                folder,
+            };
+            let ops = order(&f, &fx);
+            let e = if as_module {
+                let caller = f.caller();
+                let sys = caller.system().unwrap();
+                sys.order(&ops).unwrap_err()
+            } else {
+                f.caller().order(&ops).unwrap_err()
+            };
+            assert_eq!(error_id(&e), want, "{name} (module: {as_module}): {e}");
+        }
+    }
+}
+
+/// A party in an ambiguous state (two projects, linked past the hooks) counts for neither
+/// project's seats, and gives nobody the right to appoint; reading it as one target is refused.
+#[test]
+fn a_party_with_two_projects_counts_for_neither() {
+    let f = Fake::new();
+    let (a, _) = built(&f);
+    let b = foreign_project(&f);
+    let room_b = f.refs(&b, "room")[0].clone();
+    let q = party_id(&f, &a, KEY_MANAGER, "me");
+    f.link("projects:Party.partyProject", &q, &b);
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    seats::settle_project(sys.as_ref(), &b, None).unwrap();
+    assert_eq!(f.seat_holders_of(&room_b, "manager"), vec!["kim"]);
+    let (filled, whos) = parties::manager_authority(sys.as_ref(), &b, None).unwrap();
+    assert!(filled);
+    assert_eq!(whos, vec!["kim".to_string()]);
+    let e = access::check_appoint(&f.caller(), sys.as_ref(), &b, None, "who").unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    let v = sys.get(&q).unwrap();
+    assert_eq!(
+        error_id(&sole_ref(&v, "partyProject").unwrap_err()),
+        "projects.ambiguous"
+    );
+    let e = one_end(sys.as_ref(), &q, "partyProject").unwrap_err();
+    assert_eq!(error_id(&e), "projects.ambiguous");
 }

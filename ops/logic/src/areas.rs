@@ -60,7 +60,8 @@ pub(crate) fn areas(sys: &dyn Host, project: &str) -> Result<Vec<AreaRow>, Strin
         let mut entries = vec![];
         for e in all_ends(sys, &id, "accessEntries")? {
             if let Some(ev) = get_live(sys, &e)?
-                && let Some(r) = one_ref(&ev, "accessRole")
+                && refs_of(&ev, "accessArea") == [id.as_str()]
+                && let Some(r) = sole_ref(&ev, "accessRole")?
             {
                 let a = attr_str(&ev, AREA_ACCESS, "access").unwrap_or("none");
                 entries.push((r, a.to_string()));
@@ -129,7 +130,10 @@ pub(crate) fn build_area(sys: &dyn Host, id: &str) -> Result<(), String> {
 
 /// The project of an area, if it has one.
 pub(crate) fn project_of_area(sys: &dyn Host, area: &str) -> Result<Option<String>, String> {
-    Ok(get_live(sys, area)?.and_then(|v| one_ref(&v, "areaProject")))
+    match get_live(sys, area)? {
+        Some(v) => sole_ref(&v, "areaProject"),
+        None => Ok(None),
+    }
 }
 
 /// The parties named for an area against the project: the area is one of this project's, the
@@ -201,22 +205,39 @@ pub(crate) fn settle_area_change(
             project_of_area(sys, id)?.or_else(|| from_other("areaProject"))
         }
         AREA_ACCESS => {
-            let area = get_live(sys, id)?
-                .and_then(|v| one_ref(&v, "accessArea"))
-                .or_else(|| from_other("accessArea"));
+            let area = match get_live(sys, id)? {
+                Some(v) => sole_ref(&v, "accessArea")?,
+                None => None,
+            }
+            .or_else(|| from_other("accessArea"));
             match area {
                 Some(f) => project_of_area(sys, &f)?,
                 None => None,
             }
         }
-        _ => get_live(sys, id)?.and_then(|v| one_ref(&v, "partyProject")),
+        _ => match get_live(sys, id)? {
+            Some(v) => sole_ref(&v, "partyProject")?,
+            None => None,
+        },
     };
     let Some(project) = project else {
         return Ok(());
     };
     let named =
-        t == parties::PARTY && get_live(sys, id)?.is_some_and(|v| one_ref(&v, "who").is_some());
-    if t == AREA_ACCESS || named {
+        t == parties::PARTY && get_live(sys, id)?.is_some_and(|v| !refs_of(&v, "who").is_empty());
+    if t == AREA_ACCESS {
+        access::check_appoint(host, sys, &project, None, end)?;
+    } else if named && let Some(o) = other {
+        // the parties as they were before this link or unlink of the party's area
+        let linked = get_live(sys, id)?.is_some_and(|v| refs_of(&v, "area").iter().any(|a| a == o));
+        let change = parties::Change {
+            party: id,
+            on: if linked { "link" } else { "unlink" },
+            end: "area",
+            other: o,
+        };
+        access::check_appoint_at(host, sys, &project, None, end, Some(change))?;
+    } else if named {
         access::check_appoint(host, sys, &project, None, end)?;
     }
     // an area or an entry changes the seats of the area rooms only; a party moving into or out of
@@ -250,17 +271,30 @@ pub fn guard_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "create a new area or entry where you need it, and remove this one",
         )
     };
+    let end = params["end"].as_str().unwrap_or("");
+    let linked = |e: &str| !refs_of(&v, e).is_empty();
+    match (t, on, end) {
+        (AREA, "link", "areaProject") if linked("areaProject") => {
+            return Err(moves("areaProject"));
+        }
+        (AREA, "unlink", "areaProject") => return Err(moves("areaProject")),
+        (AREA_ACCESS, "link", "accessArea") if linked("accessArea") => {
+            return Err(moves("accessArea"));
+        }
+        _ => {}
+    }
+    // the policy of the end (a second role of an entry), whatever else the object names
+    if on == "link" || on == "unlink" {
+        super::ends::check(host, sys.as_ref(), t, on, end, id)?;
+    }
     match (t, on) {
-        (AREA, "link") if one_ref(&v, "areaProject").is_some() => Err(moves("areaProject")),
-        (AREA, "unlink") => Err(moves("areaProject")),
-        (AREA_ACCESS, "link") if one_ref(&v, "accessArea").is_some() => Err(moves("accessArea")),
         (AREA, "delete") if !carrier => Err(error(
             "projects.use_operation",
             "areas are deleted through the module's operation",
             json!({ "id": id, "operation": "projects:removeArea" }),
             "call removeArea; it removes the area's room and its seats as well",
         )),
-        (AREA_ACCESS, "delete") if !carrier && one_ref(&v, "accessArea").is_some() => Err(error(
+        (AREA_ACCESS, "delete") if !carrier && linked("accessArea") => Err(error(
             "projects.entry_linked",
             "an entry is unlinked from its area before it is deleted",
             json!({ "id": id }),

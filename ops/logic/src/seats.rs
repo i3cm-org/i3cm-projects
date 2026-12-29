@@ -160,11 +160,10 @@ fn parties_for(
         Err(e) => return Err(e),
     };
     for id in ids {
-        if let Some(v) = get_live(sys, &id)? {
-            if one_ref(&v, "partyProject").as_deref() != Some(project) {
-                continue;
-            }
-            parties::push_party(&id, &v, &mut own, &mut named);
+        if let Some(v) = get_live(sys, &id)?
+            && parties::of_project(&v, project)
+        {
+            parties::push_party(&id, &v, &mut own, &mut named)?;
         }
     }
     Ok((own, named))

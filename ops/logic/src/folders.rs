@@ -94,27 +94,119 @@ pub(crate) fn project_of_folder(sys: &dyn Host, id: &str) -> Result<Option<Strin
 /// A cloned project folder or folder (hook `settleAccess` on create with `clonedFrom`): the
 /// kernel creates every object of a clone in `projects`; the folder moves into the project room of
 /// the copy it belongs to. Nothing for a folder of no project.
-pub(crate) fn settle_cloned_folder(sys: &dyn Host, id: &str) -> Result<(), String> {
+pub(crate) fn settle_cloned_folder(
+    host: &dyn Host,
+    sys: &dyn Host,
+    id: &str,
+    lone: bool,
+) -> Result<(), String> {
     // a cloned project folder is the folder of the copied project, and its only one: a clone of
     // the folder alone (which hangs at the same project) or of one without a project is refused
     if let Some(v) = get_live(sys, id)?
         && carries(&v, PROJECT_FOLDER)
     {
-        let alone = match one_ref(&v, "project") {
+        // refused where the copy has no project or a project folder besides this one
+        let not_the_only_one = match one_ref(&v, "project") {
             Some(p) => all_ends(sys, &p, "projectFolder")?.len() > 1,
             None => true,
         };
-        if alone {
+        if not_the_only_one {
             return Err(made_by_module("clone"));
         }
     }
     let Some(project) = project_of_folder(sys, id)? else {
         return Ok(());
     };
+    // a copy of a folder alone hangs below its source's parent without a link event: hanging a
+    // folder into a project is the manager's (a folder copied with its project lands in the copy)
+    if lone && host.me() != sys.me() {
+        manages(host, sys, &project, id, "create")?;
+    }
     if let Some(room) = one_end(sys, &project, "room")? {
         access::lie_only_in(sys, id, &room)?;
     }
     Ok(())
+}
+
+/// `settleAccess` for a folder of projects created other than as a copy. A plain create links
+/// nothing; a create with `sameWholeAs` hangs the folder below the model's parent (or makes it a
+/// part of the model's whole over `of`) inside the create, and the kernel runs no link hook for
+/// that. The rules of `guardFolder` for hanging a new folder in run here, as the writer: `of` is
+/// the module's (`projects.end_fixed`), a folder below a project is hung in by its manager or an
+/// administrator of projects, lying of its own only in rooms its parent lies in.
+pub(crate) fn settle_new_folder(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<(), String> {
+    if host.me() == sys.me() {
+        return Ok(());
+    }
+    let Some(v) = get_live(sys, id)? else {
+        return Ok(());
+    };
+    if !refs_of(&v, "of").is_empty() {
+        return Err(error(
+            "projects.end_fixed",
+            "this reference is kept by the module",
+            json!({ "type": FOLDER, "id": id, "end": "of" }),
+            "create the folder below a folder of the project (parent) instead",
+        ));
+    }
+    let Some(parent) = sole_ref(&v, "parent")? else {
+        return Ok(());
+    };
+    let Some(project) = project_of_folder(sys, &parent)? else {
+        return Err(moves(id, "parent"));
+    };
+    manages(host, sys, &project, id, "create")?;
+    in_parent_rooms(sys, id, &v, &parent)
+}
+
+/// Refused (`projects.folder_room`) where the folder lies of its own in a room its parent does not
+/// lie in, of any origin.
+fn in_parent_rooms(sys: &dyn Host, id: &str, v: &Value, parent: &str) -> Result<(), String> {
+    let allowed = get_live(sys, parent)?
+        .map(|t| rooms_any(&t))
+        .unwrap_or_default();
+    let own = access::own_rooms(v);
+    if own.iter().any(|r| !allowed.contains(r)) {
+        return Err(error(
+            "projects.folder_room",
+            "a folder hung into a project lies of its own only in rooms its parent folder lies in",
+            json!({ "id": id, "rooms": own, "allowed": allowed }),
+            "create it in the project room, or in another room its parent folder lies in; name a default area to have it lie in an area's room as well",
+        ));
+    }
+    Ok(())
+}
+
+/// Hook `checkFolders` (phase `transaction`, on the module's folder types for `part`, as the
+/// module's first carrier): every folder below a folder of projects is a `projects:Folder`
+/// (`projects.folder_plain`). A folder created with `sameWholeAs` a folder of projects hangs below
+/// that folder's parent inside the create, without the link event the hook on linking `parent`
+/// (`guardFolder`) sees; the kernel notes the whole as changed (`part`), and this check reads its
+/// sub-folders on the end state. It runs on the module's own folder types only, so it stops no
+/// other module's folders.
+pub fn check_folders(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let list = params["changed"].as_array().ok_or_else(|| {
+        bad_params(
+            "changed",
+            "transaction hooks are called by the kernel with the changed objects",
+        )
+    })?;
+    for c in list {
+        if c["deleted"] == true {
+            continue;
+        }
+        let Some(id) = c["id"].as_str() else {
+            continue;
+        };
+        for child in all_ends(host, id, "children")? {
+            if let Some(v) = get_live(host, &child)?
+                && !carries(&v, FOLDER)
+            {
+                return Err(plain(&child, id));
+            }
+        }
+    }
+    Ok(json!({}))
 }
 
 /// A project folder created or attached other than by the module or as the folder of a copied
@@ -279,7 +371,9 @@ fn other_end(params: &Value) -> Result<&str, String> {
 ///   in rooms its new parent lies in, `projects.folder_room` otherwise, and has only
 ///   `projects:Folder`s below it, `projects.folder_plain` otherwise), moves it, renames it, or links or
 ///   unlinks its `defaultArea` (`projects.not_permitted`), an area of the same project
-///   (`projects.area_foreign`); `parent` is not unlinked on its own (link the new parent instead);
+///   (`projects.area_foreign`), one at a time (`projects.end_taken` while one is linked, for
+///   everyone); `of` is linked and unlinked by the module's account only (`projects.end_fixed`);
+///   `parent` is not unlinked on its own (link the new parent instead);
 ///   the type is not detached (`projects.folder_type_fixed`); a plain delete passes.
 pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if params["on"] == "create" {
@@ -288,14 +382,20 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
     let sys = sys.as_ref();
+    let on = params["on"].as_str().unwrap_or("");
+    let end = params["end"].as_str().unwrap_or("");
+    // the policy of a folder's end first, the module's account included: `of` is the module's,
+    // a second default area is refused whatever else the folder names (a project folder's ends
+    // are all the module's: `projects.folder_fixed` below)
+    if (on == "link" || on == "unlink") && params["type"] == FOLDER {
+        super::ends::check(host, sys, FOLDER, on, end, id)?;
+    }
     if host.me() == sys.me() {
         return Ok(json!({}));
     }
     let Some(v) = get_live(sys, id)? else {
         return Ok(json!({}));
     };
-    let on = params["on"].as_str().unwrap_or("");
-    let end = params["end"].as_str().unwrap_or("");
     let detach = params["op"]["op"] == "detach";
     if !carries(&v, PROJECT_FOLDER) && !carries(&v, FOLDER) {
         // a folder of another type (the hook on `base:Folder` runs only for `link parent`): kept
@@ -350,18 +450,7 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     // its parent then); one elsewhere would stay. The kernel's route for
                     // sub-folders creates it where the parent lies of its own, else through its
                     // whole (the project room)
-                    let allowed = get_live(sys, target)?
-                        .map(|t| rooms_any(&t))
-                        .unwrap_or_default();
-                    let own = access::own_rooms(&v);
-                    if own.iter().any(|r| !allowed.contains(r)) {
-                        return Err(error(
-                            "projects.folder_room",
-                            "a folder hung into a project lies of its own only in rooms its parent folder lies in",
-                            json!({ "id": id, "rooms": own, "allowed": allowed }),
-                            "create it in the project room, or in another room its parent folder lies in; name a default area to have it lie in an area's room as well",
-                        ));
-                    }
+                    in_parent_rooms(sys, id, &v, target)?;
                     only_folders_below(sys, id)?;
                     Ok(json!({}))
                 }

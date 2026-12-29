@@ -435,7 +435,12 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             let Some(s) = get_live(sys, id)? else {
                 return Ok(json!({}));
             };
-            if let Some(project) = one_ref(&s, "stepProject")
+            // a copy of the step alone lands in its source's project, without a link event: the
+            // rules of that link (a step within a copied project lands in the copy)
+            if lone_copy(sys, params, "stepProject")? {
+                crate::check_new_part_of_plan(host, sys, STEP, id)?;
+            }
+            if let Some(project) = sole_ref(&s, "stepProject")?
                 && let Some(room) = project_room(sys, &project)?
             {
                 lie_only_in(sys, id, &room)?;
@@ -455,12 +460,23 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         // a cloned party: in its project room, with the membership of its role
         (Some(PARTY), "create", _, _) if params["clonedFrom"].is_string() => {
-            parties::settle_cloned_party(host, sys, id)?;
+            let lone = lone_copy(sys, params, "partyProject")?;
+            parties::settle_cloned_party(host, sys, id, lone)?;
         }
         // a cloned dependency: in the project room of its successor, the step it is a part of
         // (the successor is created before its parts and is live: one end of it, not its view)
         (Some(DEPENDENCY), "create", _, _) if params["clonedFrom"].is_string() => {
-            let project = match get_live(sys, id)?.and_then(|d| one_ref(&d, "successor")) {
+            // a copy of the dependency alone keeps its source's successor (one read: the copy's
+            // own view is read below anyway); within a copied step it names the copy
+            let successor = match get_live(sys, id)? {
+                Some(d) => sole_ref(&d, "successor")?,
+                None => None,
+            };
+            let source = params["clonedFrom"].as_str().unwrap_or("");
+            if successor.is_some() && successor == one_end(sys, source, "successor")? {
+                crate::check_new_part_of_plan(host, sys, DEPENDENCY, id)?;
+            }
+            let project = match successor {
                 Some(s) => one_end(sys, &s, "stepProject").ok().flatten(),
                 None => None,
             };
@@ -502,8 +518,45 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         (Some(folders::PROJECT_FOLDER | folders::FOLDER), "create", _, _)
             if params["clonedFrom"].is_string() =>
         {
-            folders::settle_cloned_folder(sys, id)?;
+            let lone = lone_copy(sys, params, "parent")?;
+            folders::settle_cloned_folder(host, sys, id, lone)?;
         }
+        // A part created into its whole with `sameWholeAs`: the kernel links the whole inside the
+        // create, without a link event, so the rules of that link run here, as the writer. A
+        // plain create links nothing, and nothing happens.
+        (Some(PARTY), "create", _, _) => parties::settle_new_party(host, sys, id)?,
+        (Some(STEP), "create", _, _) => {
+            if crate::check_new_part_of_plan(host, sys, STEP, id)?.is_some() {
+                check_attached_before(host, sys, id)?;
+                build_step(sys, id)?;
+            }
+        }
+        (Some(DEPENDENCY), "create", _, _) => {
+            if let Some(p) = crate::check_new_part_of_plan(host, sys, DEPENDENCY, id)?
+                && let Some(room) = project_room(sys, &p)?
+            {
+                lie_only_in(sys, id, &room)?;
+            }
+        }
+        (Some(areas::AREA), "create", _, _) => {
+            if let Some(p) = one_end(sys, id, "areaProject")? {
+                areas::settle_area_change(
+                    host,
+                    sys,
+                    areas::AREA,
+                    id,
+                    "areaProject",
+                    Some(p.as_str()),
+                )?;
+            }
+        }
+        (Some(areas::AREA_ACCESS), "create", _, _) => {
+            if let Some(a) = one_end(sys, id, "accessArea")? {
+                let t = areas::AREA_ACCESS;
+                areas::settle_area_change(host, sys, t, id, "accessArea", Some(a.as_str()))?;
+            }
+        }
+        (Some(folders::FOLDER), "create", _, _) => folders::settle_new_folder(host, sys, id)?,
         (Some(PARTY), "link" | "unlink", "partyProject" | "role" | "who", Some(other)) => {
             parties::settle_party(host, sys, id, on, end, other)?;
         }
@@ -533,6 +586,18 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         _ => {}
     }
     Ok(json!({}))
+}
+
+/// Whether a copy (`clonedFrom`) names the same target at `end` as its source: a copy of the part
+/// alone, which the kernel links to its source's whole (or parent) without a link event, rather
+/// than a part copied along with its whole, which lands in the copy of the whole.
+fn lone_copy(sys: &dyn Host, params: &Value, end: &str) -> Result<bool, String> {
+    let (Some(id), Some(source)) = (param_str(params, "id"), param_str(params, "clonedFrom"))
+    else {
+        return Ok(false);
+    };
+    let mine = one_end(sys, id, end)?;
+    Ok(mine.is_some() && mine == one_end(sys, source, end)?)
 }
 
 /// A step that was linked to another project (`moveStep`): its own placements in other project
@@ -583,14 +648,17 @@ fn settle_moved_step(sys: &dyn Host, id: &str, step: &Value, project: &str) -> R
 /// Whether the caller may change who sits for the project: name someone in a party of a role with
 /// access, or change an area entry (`end` names what changes), or, with `step`, set that step's
 /// lead (`setStepLead`, a copied step's lead). Seating grants through the module's account, so
-/// plain `write` is not enough. Allowed are the module account itself, a holder of the project
-/// room's seat `manager` (also through groups), a holder of `projects:admin` at the project, for a
+/// plain `write` is not enough. Allowed are the module account itself, whoever a manager party of
+/// the project names (also through groups), a holder of `projects:admin` at the project, for a
 /// step's lead also a holder of the seat `members` and, while the project has `leadMayHandOver`
 /// set, the step's current lead (a holder of the step room's seat `lead`, also through groups),
-/// and anyone while the project has no project room or an empty seat `manager` (a project being
-/// created; the manager rule at the end of the order then checks its creator). Hooks run in the
-/// order's identity, right after each operation, so the check sees the seats as the earlier
-/// operations of the order left them.
+/// and anyone while no party of the project in the manager role names anyone (a project being
+/// created; the manager rule at the end of the order then checks its creator). Who manages is
+/// read from the parties, not from the seat `manager`: every holder may leave a seat, and a
+/// project's rooms are kept by the module, so neither an empty seat nor a missing room opens the
+/// project. Hooks run in the order's identity, right after each operation, so the check sees the
+/// parties as the earlier operations of the order left them, and as they were before the link or
+/// unlink at a party the hook runs for (`change`).
 pub(crate) fn check_appoint(
     host: &dyn Host,
     sys: &dyn Host,
@@ -598,17 +666,25 @@ pub(crate) fn check_appoint(
     step_id: Option<&str>,
     end: &str,
 ) -> Result<(), String> {
+    check_appoint_at(host, sys, project, step_id, end, None)
+}
+
+/// `check_appoint`, with the parties read as they were before `change`.
+pub(crate) fn check_appoint_at(
+    host: &dyn Host,
+    sys: &dyn Host,
+    project: &str,
+    step_id: Option<&str>,
+    end: &str,
+    change: Option<parties::Change<'_>>,
+) -> Result<(), String> {
     let step = step_id.is_some();
     let me = host.me();
     if me == sys.me() {
         return Ok(());
     }
-    // the cheap answers first: a project being built, a seat `manager` without holders
-    let Some(room) = one_end(sys, project, "room")? else {
-        return Ok(());
-    };
-    let managers = seats::holders(sys, &room, SEAT_MANAGER)?;
-    if managers.is_empty() {
+    let (filled, managers) = parties::manager_authority(sys, project, change)?;
+    if !filled {
         return Ok(());
     }
     for m in &managers {
@@ -619,7 +695,7 @@ pub(crate) fn check_appoint(
     if administers(sys, &me, project)? {
         return Ok(());
     }
-    if step {
+    if step && let Some(room) = one_end(sys, project, "room")? {
         for m in seats::holders(sys, &room, SEAT_MEMBERS)? {
             if member_of(sys, &me, &m)? {
                 return Ok(());

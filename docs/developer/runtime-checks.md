@@ -1143,6 +1143,15 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   (`params.art: "appoint"`, `params.end: "role"`). The manager changes the role of a filled
   party (unlink, then link) → works, the seats follow. Record whether the kernel's own answer to a
   second role at the end of an order (`cardinality.violated`) is ever reached (it should not be).
+  From 0.8.0-alpha.3 on, the same for every end of one target in the table of
+  [reference policies](hooks.md#reference-policies): as `owner` (manager of P) and, where the
+  kernel lets the module's account write directly, as `system`, link a second target while one is
+  linked, each in an order of its own → refused at that link, whatever the object names:
+  `partyProject` (`projects.end_set`), a party's `role` (`projects.one_role`) and `area`, an
+  entry's `accessRole`, a step's `stepProject`, a dependency's `successor` and `predecessor`, a
+  folder's `defaultArea` (`projects.end_taken`), an area's `areaProject` and an entry's
+  `accessArea` (`projects.area_moves`); unlinking `partyProject` of an unfilled party →
+  `projects.end_set`. No seat changes in any of these orders.
 - C164. `setStepLead` without reading (0.8.0-alpha.3): a caller who cannot read the project names
   a lead it cannot read → `projects.bad_params` (`param: "lead"`), the same answer before and
   after the project is closed. A caller who cannot read a step calls `setStepLead` with the step
@@ -1156,6 +1165,46 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   role without access. An area whose entries only concern roles with access in the project (its
   content moves to "General", where they keep their access) → `outsider` removes it. The manager
   and `padmin` remove each.
+- C166. A manager carried into another project by a second `partyProject` (0.8.0-alpha.3):
+  `owner` manages P and only reads Q (`second` manages Q). In one order: create a party in
+  P's room, link `partyProject` to P, `role` to `projects:manager`, `partyProject` to Q → refused at
+  that link (`projects.end_set`); the order goes no further (the rest of the scenario: `who` to
+  `owner`, a second party linked to Q and unlinked again, `who` unlinked, both parties deleted,
+  `handOverProject` for Q). The seat `manager` of Q holds `second` only, before and after.
+  Separately: `owner` links a new party to Q → `projects.not_permitted` (`params.end:
+  "partyProject"`); `owner` unlinks `partyProject` of an unfilled party of P →
+  `projects.end_set`.
+- C167. The project room unlinked to open the check of who may appoint (0.8.0-alpha.3):
+  `outsider` (as in C158, writing the project) unlinks `room` of the project →
+  `projects.end_fixed`; the same for `generalRoom`, `attachedRoom`, a step's `room` and
+  `attachedRoom` and an area's `room`, and for linking a second room to each. Then, in one order,
+  `outsider` links `who` of the manager party to itself → `projects.not_permitted`
+  (`params.art: "appoint"`).
+- C168. An empty seat `manager` (0.8.0-alpha.3): `owner` takes itself off the seat
+  `manager` of P (the kernel lets every holder do so). `outsider` (writing the project) links
+  `who` of the manager party to itself → `projects.not_permitted`; `outsider` names a step's lead
+  with `setStepLead` → `projects.not_permitted`. `owner` still hands over with `handOverProject`
+  and names leads; `repairAccess` for P seats `owner` on `manager` again where it has not handed
+  over.
+- C169. A party attached to a project one only reads (0.8.0-alpha.3): `mem` (a
+  member of P, reading P) creates a party in a room it may create in and links `partyProject` to
+  P → `projects.not_permitted` (`params.end: "partyProject"`). `owner` and `padmin` add parties to
+  P as before.
+- C170. Parts created into their whole or copied alone, without link events (0.8.0-alpha.3;
+  the kernel links `sameWholeAs` and a copy's links inside the create): `owner`
+  (reading Q only) creates a party in P's room with `sameWholeAs` a party of Q →
+  `projects.not_permitted`, nothing created; with `sameWholeAs` a party of P → works, the party in
+  P. `mem` copies an unfilled party of P alone (`clone`) → `projects.not_permitted`. `owner`
+  creates a `base:Folder` with `sameWholeAs` a folder of P → `projects.folder_plain`; `mem`
+  creates a `projects:Folder` so → `projects.not_permitted`. `mem` (reading P only) creates a step
+  with `sameWholeAs` a step of P → `projects.not_permitted`; `owner` creates a step of P so → the step gets its rooms as one linked
+  to P. Record whether any `link` hook ran for these creates (it should not, up to kernel
+  0.13.0-beta.4; once the kernel sends link events for them, the link guards answer first and the
+  answers stay the same).
+- C171. A party with two projects past the hooks (0.8.0-alpha.3): only where the
+  kernel allows a test fixture to write past the module's hooks (a database fixture); otherwise
+  skip. A party of P that also names Q → `repairAccess` for Q seats nobody for it, and
+  `handOverProject` for Q by the party's `who` → `projects.not_permitted`.
 
 ### Package and user interface
 

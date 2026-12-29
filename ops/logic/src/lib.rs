@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod access;
 mod areas;
 mod copy;
+mod ends;
 mod folders;
 mod memo;
 mod parties;
@@ -186,6 +187,10 @@ fn status_of(id: &str) -> u16 {
         | "projects.role_in_use"
         | "projects.module_role"
         | "projects.party_filled"
+        | "projects.ambiguous"
+        | "projects.end_fixed"
+        | "projects.end_set"
+        | "projects.end_taken"
         | "projects.area_manager"
         | "projects.area_foreign"
         | "projects.area_moves"
@@ -343,6 +348,8 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "guardFolder" => guard_folder(host, params),
         "removeArea" => remove_area(host, params),
         "guardArea" => guard_area(host, params),
+        "guardEnds" => ends::guard_ends(host, params),
+        "checkFolders" => folders::check_folders(host, params),
         "setupRoles" => setup_roles(host, params),
         other => Err(error(
             "projects.unknown_operation",
@@ -539,15 +546,63 @@ fn ends_at_most(
 /// object's types lack, and for an empty end. Unlike `get_live`, an object the open order deleted
 /// still answers its link (as the kernel lists it); callers use it where that cannot happen or
 /// does not matter.
+///
+/// The ends read this way hold one target at the end of every order; within an order the kernel
+/// adds a second row for a second link and checks the cardinality only at its end. Two targets
+/// are refused here (`projects.ambiguous`) rather than one of them taken: a check that read the
+/// first target only could be run on another object than the one that counts.
 fn one_end(host: &dyn Host, id: &str, end: &str) -> Result<Option<String>, String> {
-    match host.ends(id, end, 0, 1) {
+    match host.ends(id, end, 0, 2) {
+        Ok(ids) if ids.len() > 1 && ids[0] != ids[1] => Err(ambiguous(id, end, &ids)),
         Ok(ids) => Ok(ids.into_iter().next()),
         Err(e) if is_not_found(&e) || e.contains("\"reference.unknown_end\"") => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-/// The one ID at a reference end of a viewed object (`stepProject`, `room`, …).
+/// An end of a single target that names more than one within the open order.
+fn ambiguous(id: &str, end: &str, targets: &[String]) -> String {
+    error(
+        "projects.ambiguous",
+        "a reference of one target names more than one",
+        json!({ "id": id, "end": end, "targets": targets }),
+        "unlink the current target first, in the same order, then link the new one",
+    )
+}
+
+/// The one ID at an end of one target of a viewed object, for the ends access is read from
+/// (`partyProject`, `who`, `area`, `accessArea`, `areaProject`, …): `None` for an empty end, and
+/// `projects.ambiguous` for an end that names more than one target, as `one_end`.
+fn sole_ref(view: &Value, end: &str) -> Result<Option<String>, String> {
+    let Some(list) = view["references"][end].as_array() else {
+        return Ok(None);
+    };
+    let mut ids: Vec<String> = vec![];
+    for x in list.iter().filter_map(|x| x.as_str()) {
+        if !ids.iter().any(|i| i == x) {
+            ids.push(x.to_string());
+        }
+    }
+    if ids.len() > 1 {
+        return Err(ambiguous(view["id"].as_str().unwrap_or(""), end, &ids));
+    }
+    Ok(ids.into_iter().next())
+}
+
+/// Every ID at an end of a viewed object.
+fn refs_of(view: &Value, end: &str) -> Vec<String> {
+    view["references"][end]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The first ID at a reference end of a viewed object (`stepProject`, `room`, …). For the ends
+/// access is read from, `sole_ref` instead: it refuses an end that names two targets.
 fn one_ref(view: &Value, end: &str) -> Option<String> {
     view["references"][end]
         .as_array()?
@@ -1056,7 +1111,7 @@ pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// Besides `access::check_appoint`, whoever names a step's lead must write the step, as linking
-/// `stepLead` did before the seats; while the project's seat `manager` is empty (where the
+/// `stepLead` did before the seats; while no manager party of the project names anyone (where the
 /// appointment check lets anyone through) also the project. The module's account is not asked.
 fn lead_writes(host: &dyn Host, sys: &dyn Host, project: &str, step: &str) -> Result<(), String> {
     if host.me() == sys.me() {
@@ -1068,9 +1123,7 @@ fn lead_writes(host: &dyn Host, sys: &dyn Host, project: &str, step: &str) -> Re
         "write",
         "ask the project's manager or the step's lead to name the lead",
     )?;
-    if let Some(room) = one_end(sys, project, "room")?
-        && seats::holders(sys, &room, seats::SEAT_MANAGER)?.is_empty()
-    {
+    if !parties::manager_authority(sys, project, None)?.0 {
         require(
             host,
             project,
@@ -1102,7 +1155,7 @@ fn seat_lead(sys: &dyn Host, step: &str, lead: Option<&str>) -> Result<(), Strin
 /// `stepLead` from it. Who may: the module's account, the project's manager, an administrator of
 /// projects, a member of the project and, where the project has `leadMayHandOver`, the step's
 /// current lead (`access::check_appoint`); besides, the caller must write the step, and while the
-/// project's seat `manager` is empty the project as well. Refused at a closed project
+/// project has no filled manager party the project as well. Refused at a closed project
 /// (`projects.closed`) and, at an archived one, for anyone the block stops writing the step. The
 /// step's read room and the project's `participants` follow in the same call. Also takes what the
 /// kernel passes for a seat's operation (`room`, `seat`, `holder`, `change` `seat` or `unseat`):
@@ -1214,7 +1267,8 @@ pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "stepLead",
     ))?;
     conceal(lead_writes(host, sys, &project, &step))?;
-    seat_lead(sys, &step, lead.as_deref())?;
+    // the lead's own refusals too (not an account or group): a hidden caller learns nothing more
+    conceal(seat_lead(sys, &step, lead.as_deref()))?;
     Ok(json!({ "step": step, "lead": lead }))
 }
 
@@ -2107,10 +2161,12 @@ fn project_of(sys: &dyn Host, step: &str) -> Result<Option<String>, String> {
     one_end(sys, step, "stepProject")
 }
 
-/// Hook `guardPlan` (phase `before`), in the identity of the order: who changes the plan. Linking a
+/// Hook `guardPlan` (phase `before`), in the identity of the order: who changes the plan. A step
+/// names one project and a dependency one successor and one predecessor: a link while one is
+/// linked is refused for everyone (`projects.end_taken`). Linking a
 /// step to a project or unlinking it from one needs write on that project, so moving a step needs
 /// write on both (a step's lead writes the step, not the projects). Updating a dependency or
-/// linking one of its ends needs write on the project of its successor: a lead writes the step and
+/// linking or unlinking one of its ends needs write on the project of its successor: a lead writes the step and
 /// with it the dependencies that are its parts, but does not free the step from its predecessors.
 /// A step that has its rooms never moves into or out of an archived project, for anyone but the
 /// module's account: an administrator of projects, whom the block does not stop, included.
@@ -2183,7 +2239,52 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         _ => {}
     }
+    // one project per step, one successor and one predecessor per dependency, whoever links: a
+    // change is an unlink and a link (`projects.end_taken`), after the writer's rights above
+    if let (Some(t), Some(on @ ("link" | "unlink")), Some(end)) = (
+        params["type"].as_str(),
+        params["on"].as_str(),
+        params["end"].as_str(),
+    ) {
+        ends::check(host, sys, t, on, end, id)?;
+    }
     Ok(json!({}))
+}
+
+/// The rules `guardPlan` holds for linking a step's project or a dependency's successor, for a
+/// step or dependency that has it from its create: a create with `sameWholeAs` and a copy link
+/// their whole inside the create, without a link event, so no link hook runs for it. Write on the
+/// project (`caller_writes`), the plan of a cancelled project kept, one target
+/// (`projects.ambiguous`). Nothing for an object without its whole.
+fn check_new_part_of_plan(
+    host: &dyn Host,
+    sys: &dyn Host,
+    t: &str,
+    id: &str,
+) -> Result<Option<String>, String> {
+    let project = match t {
+        STEP => one_end(sys, id, "stepProject")?,
+        DEPENDENCY => match one_end(sys, id, "successor")? {
+            Some(s) => project_of(sys, &s)?,
+            None => None,
+        },
+        _ => None,
+    };
+    let Some(project) = project else {
+        return Ok(None);
+    };
+    if host.me() != sys.me() {
+        caller_writes(
+            host,
+            sys,
+            &project,
+            json!({ "id": project, "art": "write", "created": id }),
+            "the caller may not add to this project's plan",
+            "ask the project's manager to add it",
+        )?;
+        refuse_cancelled_plan(host, sys, &project)?;
+    }
+    Ok(Some(project))
 }
 
 /// One entry of `changed` of a transaction hook: the object, what happened to it in the order, the

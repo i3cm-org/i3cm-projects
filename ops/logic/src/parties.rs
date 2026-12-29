@@ -8,7 +8,7 @@
 //! access sits nowhere in the project; an area entry may open an area to it (`areas`). Parties
 //! named for an area sit in their area only.
 
-use super::access::{GROUP, check_appoint};
+use super::access::{GROUP, check_appoint, check_appoint_at};
 use super::areas;
 use super::*;
 
@@ -192,11 +192,21 @@ pub(crate) fn split_parties(
 ) -> Result<(Vec<PartyRow>, Vec<areas::AreaParty>), String> {
     let (mut own, mut named) = (vec![], vec![]);
     for id in all_ends(sys, project, "parties")? {
-        if let Some(v) = get_live(sys, &id)? {
-            push_party(&id, &v, &mut own, &mut named);
+        if let Some(v) = get_live(sys, &id)?
+            && of_project(&v, project)
+        {
+            push_party(&id, &v, &mut own, &mut named)?;
         }
     }
     Ok((own, named))
+}
+
+/// Whether a party counts for `project`: it names that project and no other. The project's
+/// `parties` lists every party linked to it, also one that names a second project within the
+/// open order; such a party counts for neither (its guard refuses the second link, this is the
+/// second line).
+pub(crate) fn of_project(view: &Value, project: &str) -> bool {
+    refs_of(view, "partyProject") == [project]
 }
 
 /// The roles a party names, in the order they were linked. One at the end of every order (the
@@ -214,15 +224,18 @@ pub(crate) fn roles_of(view: &Value) -> Vec<String> {
 }
 
 /// One party as rows of `split_parties`: one row per role it names (a person in two roles sits
-/// for both, the widest access wins), one row without a role where it names none.
+/// for both, the widest access wins), one row without a role where it names none. A party that
+/// names two areas is refused (`projects.ambiguous`) rather than read by one of them. Of two `who`
+/// the newest counts: linking another `who` hands the party over, and `settleAccess` unlinks the
+/// earlier one in the same order (the policy `handover`).
 pub(crate) fn push_party(
     id: &str,
     view: &Value,
     own: &mut Vec<PartyRow>,
     named: &mut Vec<areas::AreaParty>,
-) {
-    let who = one_ref(view, "who");
-    let area = one_ref(view, "area");
+) -> Result<(), String> {
+    let who = refs_of(view, "who").pop();
+    let area = sole_ref(view, "area")?;
     let mut roles: Vec<Option<String>> = roles_of(view).into_iter().map(Some).collect();
     if roles.is_empty() {
         roles.push(None);
@@ -233,6 +246,7 @@ pub(crate) fn push_party(
             Some(f) => named.push((id.to_string(), role, who.clone(), f.clone())),
         }
     }
+    Ok(())
 }
 
 /// Whether a filled party with these roles gives access (`party_gives_access` for any of them).
@@ -281,6 +295,81 @@ pub(crate) fn manager_whos(sys: &dyn Host, project: &str) -> Result<Vec<String>,
         Some(role) => whos(sys, project, &role),
         None => Ok(vec![]),
     }
+}
+
+/// A link or unlink at a party that a hook runs after: `check_appoint_at` reads the parties as
+/// they were before it.
+#[derive(Clone, Copy)]
+pub(crate) struct Change<'a> {
+    pub party: &'a str,
+    pub on: &'a str,
+    pub end: &'a str,
+    pub other: &'a str,
+}
+
+/// Who manages the project for the check of who may appoint, from its parties in the manager role
+/// as they were before `change`: `(filled, whos)`. `filled` is read loosely: whether any party the
+/// project lists in the manager role names anyone, also one that names a second project, a second
+/// role or an area. `whos` is read strictly: the `who` of each manager party that names this
+/// project alone, the manager role alone, no area and one `who`. A party in an ambiguous state
+/// thus keeps the project from counting as without a manager, and gives nobody the right.
+pub(crate) fn manager_authority(
+    sys: &dyn Host,
+    project: &str,
+    change: Option<Change<'_>>,
+) -> Result<(bool, Vec<String>), String> {
+    let Some(manager) = find_role(sys, KEY_MANAGER)? else {
+        return Ok((false, vec![]));
+    };
+    let mut ids = access::linking(sys, project, "parties", &manager, "roleParties")?;
+    if let Some(c) = change
+        && !ids.iter().any(|x| x == c.party)
+    {
+        ids.push(c.party.to_string());
+    }
+    let (mut filled, mut whos) = (false, vec![]);
+    for id in ids {
+        let Some(v) = get_live(sys, &id)? else {
+            continue;
+        };
+        let mut projects = refs_of(&v, "partyProject");
+        let mut roles = refs_of(&v, "role");
+        let mut who = refs_of(&v, "who");
+        let mut area = refs_of(&v, "area");
+        if let Some(c) = change
+            && c.party == id
+        {
+            let list = match c.end {
+                "partyProject" => Some(&mut projects),
+                "role" => Some(&mut roles),
+                "who" => Some(&mut who),
+                "area" => Some(&mut area),
+                _ => None,
+            };
+            if let Some(l) = list {
+                if c.on == "link" {
+                    if let Some(i) = l.iter().position(|x| x == c.other) {
+                        l.remove(i);
+                    }
+                } else if c.on == "unlink" && !l.iter().any(|x| x == c.other) {
+                    l.push(c.other.to_string());
+                }
+            }
+        }
+        if !projects.iter().any(|p| p == project) || !roles.contains(&manager) || who.is_empty() {
+            continue;
+        }
+        filled = true;
+        if projects.len() == 1
+            && roles.len() == 1
+            && area.is_empty()
+            && who.len() == 1
+            && !whos.contains(&who[0])
+        {
+            whos.push(who[0].clone());
+        }
+    }
+    Ok((filled, whos))
 }
 
 /// A project created by a person who names no manager: the creator becomes its manager, as a party
@@ -346,15 +435,21 @@ pub(crate) fn replace_default(
 
 /// `settleAccess` for a cloned party (`clonedFrom`), created after its project in the rooms of the
 /// clone (`projects`): it moves into its project room, where every party of the project lies, and
-/// seats its `who` as its role gives, as linking `who` does. A party named for an area is
+/// seats its `who` as its role gives, as linking `who` does; a copy of the party alone (`lone`,
+/// in its source's project) needs the right to add a party there (`may_join`). A party named for an area is
 /// not copied (areas are not cloned, so it would name the source's area): it is emptied and
 /// deleted in the same order.
-pub(crate) fn settle_cloned_party(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<(), String> {
+pub(crate) fn settle_cloned_party(
+    host: &dyn Host,
+    sys: &dyn Host,
+    id: &str,
+    lone: bool,
+) -> Result<(), String> {
     let Some(v) = get_live(sys, id)? else {
         return Ok(());
     };
-    let who = one_ref(&v, "who");
-    if one_ref(&v, "area").is_some() {
+    let who = sole_ref(&v, "who")?;
+    if sole_ref(&v, "area")?.is_some() {
         let mut ops = vec![];
         if let Some(w) = &who {
             ops.push(json!({ "op": "unlink", "id": id, "end": "who", "target": w }));
@@ -364,7 +459,12 @@ pub(crate) fn settle_cloned_party(host: &dyn Host, sys: &dyn Host, id: &str) -> 
         sys.order(&Value::Array(ops))?;
         return Ok(());
     }
-    let project = one_ref(&v, "partyProject");
+    let project = sole_ref(&v, "partyProject")?;
+    // a copy of the party alone carries its project over without a link event: the rules of
+    // that link here (a party copied with its project lands in the copy, checked as a whole)
+    if lone && let Some(p) = &project {
+        may_join(host, sys, p)?;
+    }
     if let Some(p) = &project
         && let Some(room) = one_end(sys, p, "room")?
     {
@@ -409,7 +509,16 @@ pub(crate) fn settle_party(
             "unlink the party's role first, in the same order, then link the new one",
         ));
     }
-    let project = view.as_ref().and_then(|v| one_ref(v, "partyProject"));
+    let project = match &view {
+        Some(v) => sole_ref(v, "partyProject")?,
+        None => None,
+    };
+    let change = Change {
+        party: id,
+        on,
+        end,
+        other,
+    };
     let mut roles: Vec<Role> = vec![];
     for r in &role_ids {
         if let Some(x) = read_role(sys, r)? {
@@ -417,7 +526,10 @@ pub(crate) fn settle_party(
         }
     }
     let manager_role = roles.iter().find(|r| r.key == KEY_MANAGER).cloned();
-    let for_area = view.as_ref().is_some_and(|v| one_ref(v, "area").is_some());
+    let for_area = match &view {
+        Some(v) => sole_ref(v, "area")?.is_some(),
+        None => false,
+    };
     // the project the party's access is read in: its own, or the one it was just unlinked from
     let scope = project
         .clone()
@@ -448,7 +560,7 @@ pub(crate) fn settle_party(
             for_area,
         )?
     {
-        check_appoint(host, sys, p, None, end)?;
+        check_appoint_at(host, sys, p, None, end, Some(change))?;
         appointed = true;
     }
     if on == "link" && end == "who" && view.is_some() {
@@ -459,7 +571,7 @@ pub(crate) fn settle_party(
         if !earlier.is_empty() {
             // the check first, while the caller still is who it was
             if let (Some(project), true, false) = (&project, gives_access, appointed) {
-                check_appoint(host, sys, project, None, end)?;
+                check_appoint_at(host, sys, project, None, end, Some(change))?;
             }
             appointed = true;
             let ops: Vec<Value> = earlier
@@ -470,13 +582,16 @@ pub(crate) fn settle_party(
             view = get_live(sys, id)?;
         }
     }
-    let who = view.as_ref().and_then(|v| one_ref(v, "who"));
+    let who = match &view {
+        Some(v) => sole_ref(v, "who")?,
+        None => None,
+    };
     if on == "link"
         && let Some(project) = &project
         && !roles.is_empty()
     {
         if who.is_some() && gives_access && !appointed {
-            check_appoint(host, sys, project, None, end)?;
+            check_appoint_at(host, sys, project, None, end, Some(change))?;
         }
         let by_default = view
             .as_ref()
@@ -541,7 +656,7 @@ fn changes_access(
     gives_access: bool,
     for_area: bool,
 ) -> Result<bool, String> {
-    let filled = view.is_some_and(|v| one_ref(v, "who").is_some());
+    let filled = view.is_some_and(|v| !refs_of(v, "who").is_empty());
     match (on, end) {
         ("unlink", "who") => Ok(gives_access),
         ("unlink", "partyProject") if filled => Ok(gives_access),
@@ -686,33 +801,36 @@ fn touched_parties(
 ) -> Result<(Vec<PartyRow>, Vec<areas::AreaParty>), String> {
     let (mut own, mut named): (Vec<PartyRow>, Vec<areas::AreaParty>) = (vec![], vec![]);
     let mut seen: Vec<String> = vec![];
-    let mut add = |id: &str, v: &Value, own: &mut Vec<PartyRow>, named: &mut Vec<_>| {
-        if seen.iter().any(|x| x == id) {
-            return;
-        }
-        seen.push(id.to_string());
-        push_party(id, v, own, named);
-    };
+    let mut add =
+        |id: &str, v: &Value, own: &mut Vec<PartyRow>, named: &mut Vec<_>| -> Result<(), String> {
+            if seen.iter().any(|x| x == id) {
+                return Ok(());
+            }
+            seen.push(id.to_string());
+            push_party(id, v, own, named)
+        };
     let mut roles: Vec<String> = required.to_vec();
     if let Some(m) = find_role(sys, KEY_MANAGER)? {
         roles.push(m);
     }
     for id in changed {
         if let Some(v) = get_live(sys, id)?
-            && one_ref(&v, "partyProject").as_deref() == Some(project)
+            && of_project(&v, project)
         {
             for r in roles_of(&v) {
                 if !roles.contains(&r) && read_role(sys, &r)?.is_some_and(|x| x.one) {
                     roles.push(r);
                 }
             }
-            add(id, &v, &mut own, &mut named);
+            add(id, &v, &mut own, &mut named)?;
         }
     }
     for r in &roles {
         for id in access::linking(sys, project, "parties", r, "roleParties")? {
-            if let Some(v) = get_live(sys, &id)? {
-                add(&id, &v, &mut own, &mut named);
+            if let Some(v) = get_live(sys, &id)?
+                && of_project(&v, project)
+            {
+                add(&id, &v, &mut own, &mut named)?;
             }
         }
     }
@@ -764,14 +882,18 @@ pub fn check_parties(host: &dyn Host, params: &Value) -> Result<Value, String> {
             changed.push(id.to_string());
         }
         let project = match kind {
-            PARTY => get_live(host, id)?.and_then(|v| one_ref(&v, "partyProject")),
+            PARTY => match get_live(host, id)? {
+                Some(v) => sole_ref(&v, "partyProject")?,
+                None => None,
+            },
             areas::AREA => areas::project_of_area(host, id)?,
-            areas::AREA_ACCESS => {
-                match get_live(host, id)?.and_then(|v| one_ref(&v, "accessArea")) {
+            areas::AREA_ACCESS => match get_live(host, id)? {
+                Some(v) => match sole_ref(&v, "accessArea")? {
                     Some(f) => areas::project_of_area(host, &f)?,
                     None => None,
-                }
-            }
+                },
+                None => None,
+            },
             _ => Some(id.to_string()),
         };
         let full = match kind {
@@ -857,10 +979,16 @@ pub fn guard_role(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({}))
 }
 
-/// Hook `guardParty` (phase `before`, a link or unlink at `partyProject` of a party, or its
-/// update): a party that names someone in a role with access (`party_gives_access`: in the
-/// project or in one of its areas) does not leave its project, nor move to another one
-/// (`projects.party_filled`); unlink `who` first. Linking a party to its first project is free.
+/// Hook `guardParty` (phase `before`, a link or unlink at `partyProject` of a party, a link at its
+/// `role` or `area`, or its update), in the writer's identity, read as the module's account.
+///
+/// The ends first, whatever else the party names: `partyProject` is set once (a second project
+/// and every unlink but the module's are refused, `projects.end_set`; a party that names someone
+/// in a role with access answers `projects.party_filled`, as before); `role` and `area` name one
+/// target (`projects.one_role`, `projects.end_taken`): unlink the old one first, in the same
+/// order. Linking a party to its first project needs write on that project
+/// (`write@projects:Project`) or the right to appoint there (`check_appoint`): a party created in
+/// one's own room is not attached to a project one only reads.
 ///
 /// On an update it guards the default mark: `byDefault` set on a party (a manager party marked so
 /// is replaced, and so emptied, by the next manager party added to the project) needs the module's
@@ -869,18 +997,21 @@ pub fn guard_role(host: &dyn Host, params: &Value) -> Result<Value, String> {
 pub fn guard_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
-    let Some(v) = get_live(sys.as_ref(), id)? else {
+    let sys = sys.as_ref();
+    let Some(v) = get_live(sys, id)? else {
         return Ok(json!({}));
     };
-    if params["on"] == "update" {
+    let on = params["on"].as_str().unwrap_or("");
+    let end = params["end"].as_str().unwrap_or("");
+    if on == "update" {
         let marks = params["op"]["types"][PARTY]["byDefault"] == json!(true)
             && attr(&v, PARTY, "byDefault").and_then(Value::as_bool) != Some(true);
         if !marks || host.me() == sys.me() {
             return Ok(json!({}));
         }
-        return match one_ref(&v, "partyProject") {
+        return match sole_ref(&v, "partyProject")? {
             Some(p) => {
-                check_appoint(host, sys.as_ref(), &p, None, "byDefault")?;
+                check_appoint(host, sys, &p, None, "byDefault")?;
                 Ok(json!({}))
             }
             None => Err(error(
@@ -891,24 +1022,75 @@ pub fn guard_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
             )),
         };
     }
-    if params["on"] == "link" && one_ref(&v, "partyProject").is_none() {
-        return Ok(json!({}));
+    if (on, end) == ("link", "role") {
+        let roles = roles_of(&v);
+        if !roles.is_empty() {
+            return Err(error(
+                "projects.one_role",
+                "a party has one role",
+                json!({ "id": id, "roles": roles }),
+                "unlink the party's role first, in the same order, then link the new one",
+            ));
+        }
     }
-    let Some(who) = one_ref(&v, "who") else {
-        return Ok(json!({}));
-    };
-    let project = one_ref(&v, "partyProject");
-    let for_area = one_ref(&v, "area").is_some();
-    let access = any_gives_access(sys.as_ref(), project.as_deref(), &roles_of(&v), for_area)?;
-    if access {
-        return Err(error(
-            "projects.party_filled",
-            "a party that gives access stays in its project",
-            json!({ "id": id, "who": who }),
-            "unlink who of the party first, in the same order, or add a new party in the other project",
-        ));
+    if end == "partyProject" && !refs_of(&v, "partyProject").is_empty() {
+        // a filled party of a role with access, as before: unlink `who` first (and then the
+        // party still stays in its project, below)
+        if let Some(who) = refs_of(&v, "who").first() {
+            let project = refs_of(&v, "partyProject").first().cloned();
+            let for_area = !refs_of(&v, "area").is_empty();
+            if any_gives_access(sys, project.as_deref(), &roles_of(&v), for_area)? {
+                return Err(error(
+                    "projects.party_filled",
+                    "a party that gives access stays in its project",
+                    json!({ "id": id, "who": who }),
+                    "unlink who of the party first, in the same order, or add a new party in the other project",
+                ));
+            }
+        }
+    }
+    super::ends::check(host, sys, PARTY, on, end, id)?;
+    if (on, end) == ("link", "partyProject") {
+        let project = param_str(params, "other")
+            .ok_or_else(|| bad_params("other", "hooks on links are called with the other end"))?;
+        may_join(host, sys, project)?;
     }
     Ok(json!({}))
+}
+
+/// Whether the writer may add a party to `project`: the module's account, whoever writes the
+/// project (`write@projects:Project`: its manager, an administrator of projects) or may appoint
+/// there (`check_appoint`). Asked for every way a party comes to a project: a link at
+/// `partyProject` (`guardParty`), a create into the project's parties (`sameWholeAs`, which the
+/// kernel links without a link event) and a copy (`settleAccess` on the create).
+pub(crate) fn may_join(host: &dyn Host, sys: &dyn Host, project: &str) -> Result<(), String> {
+    if host.me() == sys.me()
+        || host.may(project, &format!("write@{PROJECT}"))?
+        || check_appoint(host, sys, project, None, "partyProject").is_ok()
+    {
+        return Ok(());
+    }
+    Err(error(
+        "projects.not_permitted",
+        "only who writes the project or may appoint there adds a party to it",
+        json!({ "id": project, "art": "write", "end": "partyProject" }),
+        "ask the project's manager to add the party",
+    ))
+}
+
+/// `settleAccess` for a party created other than as a copy. A plain create links nothing, but a
+/// create with `sameWholeAs` makes the party a part of the model's project inside the create,
+/// and the kernel runs no link hook for that: the rules of linking `partyProject` run here (one
+/// project, `may_join`), and the party is settled as after that link.
+pub(crate) fn settle_new_party(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<(), String> {
+    let Some(v) = get_live(sys, id)? else {
+        return Ok(());
+    };
+    let Some(project) = sole_ref(&v, "partyProject")? else {
+        return Ok(());
+    };
+    may_join(host, sys, &project)?;
+    settle_party(host, sys, id, "link", "partyProject", &project)
 }
 
 /// Part of hook `guardDelete`: a party that still names someone in a role with access
@@ -918,12 +1100,22 @@ pub(crate) fn guard_party_delete(sys: &dyn Host, id: &str) -> Result<(), String>
     let Some(v) = get_live(sys, id)? else {
         return Ok(());
     };
-    let Some(who) = one_ref(&v, "who") else {
+    let Some(who) = refs_of(&v, "who").first().cloned() else {
         return Ok(());
     };
-    let project = one_ref(&v, "partyProject");
-    let for_area = one_ref(&v, "area").is_some();
-    let access = any_gives_access(sys, project.as_deref(), &roles_of(&v), for_area)?;
+    // every project and area it names: a party in an ambiguous state is judged by all of them
+    let for_area = !refs_of(&v, "area").is_empty();
+    let mut access = false;
+    for project in refs_of(&v, "partyProject")
+        .into_iter()
+        .map(Some)
+        .chain(std::iter::once(None))
+    {
+        if any_gives_access(sys, project.as_deref(), &roles_of(&v), for_area)? {
+            access = true;
+            break;
+        }
+    }
     if access {
         return Err(error(
             "projects.party_filled",

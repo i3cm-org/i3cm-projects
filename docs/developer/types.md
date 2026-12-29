@@ -183,8 +183,8 @@ party of a role with access takes the seats its access gives.
 
 | Attribute or reference | Type | Meaning |
 |---|---|---|
-| `partyProject` | reference to `projects:Project`, end `parties`, `@partOf` | the project; a change of a party is a change of the project (a new version, kind `part` for its transaction hooks), and a party takes the rights the caller has on the project |
-| `role` | reference to `projects:RoleKind`, end `roleParties` | required |
+| `partyProject` | reference to `projects:Project`, end `parties`, `@partOf` | the project; a change of a party is a change of the project (a new version, kind `part` for its transaction hooks), and a party takes the rights the caller has on the project. Set once: a party stays in its project until it is deleted, and only who writes the project or may appoint there adds a party to it ([reference policies](hooks.md#reference-policies)) |
+| `role` | reference to `projects:RoleKind`, end `roleParties` | required; one at a time: unlink the old role before linking another (`projects.one_role`) |
 | `who` | reference to any object, end `partyIn`, optional | who fills the role: an account, a group, a person, a company. Empty is a role not filled yet: it gives nobody access. A role with access needs an account or a group here (`projects.party_needs_account`) |
 | `from`, `until` | calendar days, optional | describe only; they change no rights. Deleting the party ends the access |
 | `note` | Markdown text, optional | describes only |
