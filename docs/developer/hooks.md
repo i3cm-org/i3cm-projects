@@ -40,7 +40,7 @@ writes outside an explicit transaction.
 | `projects:Step`, `projects:Party` or `projects:Dependency` created as a clone (`clonedFrom`; other creates pass) | after | `settleAccess` (moves it from `projects` into the copy's project room; a step's rooms and the seat `lead`; a party's seats, a party named for an area deleted) | built (0.7.0) |
 | `projects:Project` or `projects:Step` deleted | before | `guardDelete` | built |
 | `projects:ProjectFolder` or `projects:Folder` created (a project folder also by the module when a project is created; a clone moved into the copy's project room) | after | `settleAccess` | built (0.8.0-alpha.1) |
-| any `base:Folder` (the module's folder types included) about to be linked at `parent`; `projects:ProjectFolder` about to be linked or unlinked at `project`, unlinked at `parent`, updated or deleted; `projects:Folder` about to be unlinked at `parent`, updated, linked or unlinked at `defaultArea`, deleted or detached | before | `guardFolder` | built (0.8.0-alpha.1) |
+| any `base:Folder` (the module's folder types included) about to be linked at `parent`; `projects:ProjectFolder` about to be created or attached (also each object of a clone), linked or unlinked at `project`, unlinked at `parent`, updated or deleted; `projects:Folder` about to be unlinked at `parent`, updated, linked or unlinked at `defaultArea`, deleted or detached | before | `guardFolder` | built (0.8.0-alpha.1) |
 | `projects:Area` about to be linked or unlinked at `areaProject` or deleted; `projects:AreaAccess` about to be linked at `accessArea` or deleted | before | `guardArea` | built |
 | the module is activated in a tenant | lifecycle | `setupRoles` | built |
 | the module is upgraded | lifecycle | `upgradeAccess` (puts the module's roles into the catalog first, then queues every project that is not closed with `NeedsRepair`) | built |
@@ -308,11 +308,16 @@ object looked through. It allows 20 000, checked on the seats before the objects
 through, every page while they are, and on everyone found; at 0.3 to 0.4 ms per statement that is
 6 to 8 seconds, within the kernel's limit of 10 seconds. About 60 people on the seats of a project
 with few steps fit, or 30 people with 25 steps; 60 member parties with 20 steps led by others (81
-members) do not. Only work that is done counts: a block set already that adds nobody and misses no
-assignment passes whatever its size, so `repairAccess` is never refused at an archived project for
-its rooms alone. A member added to the block of an archived project (by `settleAccess` for a seat
-that changes, or by `repairAccess`) is checked as well, and also the whole group as it would then
-be, so that the group stays small enough to take apart in one call. A direct holder the module's
+members) do not. Only work that is done counts toward this budget: a block set already that adds nobody and misses
+no assignment passes the budget whatever its size. The two bounds on what is looked through still
+hold for it: past 5000 objects in the rooms or past the child rooms the kernel lists at once,
+`repairAccess` on an archived project is refused with `projects.too_large` even where it would
+write nothing, since the module cannot tell then that nobody is missing (a block that skipped what
+it did not look at would let a direct holder through). A member added to the block of an archived
+project (by `settleAccess` for a seat that changes, or by `repairAccess`), or an assignment added
+(an area added to an archived project), is checked as well, and also the whole group as it would
+then be, its memberships and its assignments (250 each, plus 4 000), so that the group stays small
+enough to take apart in one call. A direct holder the module's
 account cannot read (an agent a person invited, for example) cannot be made a member and is left
 out; the block reaches it only through the person's own seat or assignment. Taking `Archived` off
 deletes the group, and the kernel ends its memberships and assignments with it: one delete by the
@@ -351,8 +356,13 @@ Parties named for an area (`area`) are not counted here: they sit in their area 
    room, so they are appointed, taken out, kept in the project and deleted as any party of a role
    with access (0.8.0-alpha.3). Naming someone in a role with access grants
    rights through the module's account. Taking someone out needs the same right: unlinking `who`
-   of a party in a role with access, and unlinking or replacing the role of a filled party whose
-   role gives access (0.8.0-alpha.3). The check runs on the seats as the order found them, before
+   of a party in a role with access, and linking or unlinking the role of a filled party where a
+   role it has before or after the change gives access (0.8.0-alpha.3). A party has one role:
+   linking a role while another one is still linked is refused (`projects.one_role`, 409); unlink
+   the old role first, in the same order, then link the new one. The kernel checks a reference's
+   cardinality only at the end of an order and does not replace the target of a single end, so
+   without this a party would hold two roles between the two operations. Access is always read
+   from every role a party names, never from the first one only. The check runs on the seats as the order found them, before
    this change moves any seat: unlinking the manager's `who` is checked while the seat `manager`
    still holds the manager, so an order cannot empty the seat and then claim the project as an
    empty seat allows. Unlinking a filled party of such a role from its project is checked the
@@ -472,6 +482,12 @@ at `area` of a party: an area linked to its first project gets its room below
 `projects/folders` and is placed there; then every area room's seats are brought in step as the
 table above says. An entry, and naming someone for an area, needs the right to appoint
 ([below](#who-may-appoint)). Archiving and reopening bring the area rooms in step as well.
+Because the entry is the appointment, a filled party of a role without access anywhere can be
+created by anyone who writes the project's parties, without the right to appoint; when the
+manager later adds an entry that opens an area to that role, everyone already named in it gets
+access to the area at once, with no appointment of each person. Check who fills a role before
+giving it an entry. Removing an area that is someone's only access (a filled party named for it, or one let in by
+an entry) needs the right to appoint as well (`removeArea`).
 
 **`guardArea`** (phase `before`) keeps an area in its project and an entry at its area
 (`projects.area_moves`, 409), refuses every plain delete of an area by anyone but the module's
@@ -494,7 +510,8 @@ The project folder (`projects:ProjectFolder`) and its folders (`projects:Folder`
 
 **`settleAccess` on folders**: creating a project (not a copy) creates its project folder in the
 project room, named after the project, and links it at `project`, as the module's account. A
-folder created as a clone (`clonedFrom`) lies afterwards only in the copy's project room.
+folder created as a clone (`clonedFrom`) lies afterwards only in the copy's project room; a cloned
+project folder must be the only folder of the copied project (`projects.folder_fixed`).
 
 **`guardFolder`** (phase `before`; the module's account passes). Only its hook on linking
 `base:Folder.parent` runs for every folder of the tenant, so that no other folder hangs in a
@@ -510,8 +527,13 @@ no other module's folders beyond hanging one below another.
   folder type one level down only). The kernel's route for sub-folders creates a
   `projects:Folder` below the project folder and below a `projects:Folder` by default, at any
   depth, and it passes;
-- on a project folder: a link or unlink at `project`, a link at `parent` and a delete are refused
-  (`projects.folder_fixed`, 409); an update (its name) needs the project's manager or `write` on
+- on a project folder: a create or an attach of the type by anyone but the module's account is
+  refused (`projects.folder_fixed`, 409, `params.op` `create` or `attach`), except for the project
+  folder a clone of a project takes along (`clonedFrom`); `settleAccess` then refuses a cloned
+  project folder that is not the only folder of its project (a clone of the folder alone, which
+  hangs at the same project; `params.op` `clone`). Attaching the type to another object would make
+  that object undeletable, as a project folder is never deleted on its own. A link or unlink at
+  `project`, a link at `parent` and a delete are refused (`projects.folder_fixed`, 409); an update (its name) needs the project's manager or `write` on
   projects of an administrator (`projects.not_permitted`);
 - on a folder: a link at `parent` to a folder outside the project folder of its project, and every
   unlink at `parent`, are refused (`projects.folder_moves`, 409); hanging a new folder in, a move

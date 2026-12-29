@@ -53,7 +53,7 @@ The tenant administrator assigns these three:
 | Profile | Assign to | Grants |
 |---|---|---|
 | `directory` | everyone who works with projects | read accounts and groups (`base:Carrier`) in the root room, so that people can be named as manager, member or lead; without it nobody can link a member |
-| `planner` | people who start projects; includes `directory` | create projects in `projects`, and their project folders (a direct copy of a project with the kernel's clone creates the copy's project folder with the caller's rights). A planner must name itself or one of its groups (also through groups) as manager, or the module refuses the project; the rest follows from `manager` |
+| `planner` | people who start projects; includes `directory` | create projects in `projects` (the module creates their project folders; a copy of a project is `cloneProject`, run by its manager). A planner must name itself or one of its groups (also through groups) as manager, or the module refuses the project; the rest follows from `manager` |
 | `admin` | the people who look after all projects; includes `directory` | read, write and create projects, steps and dependencies in the module room, create project folders (for a direct copy of a project), delete steps, folders, areas and dependencies, freeze projects, read the rooms there; name anyone as manager, member or lead; keep the catalog of roles, which is also the right `repairAccess` asks for; reopen and close any project with `reopenProject` and `closeProject`; steps and areas are deleted only through `removeStep` and `removeArea`, projects never, and a project is frozen only through `closeProject`; tasks and documents in the project rooms only as far as other profiles allow |
 
 The others belong to the seats of the module's rooms. Every room the module makes has a kind
@@ -301,8 +301,11 @@ In practice: about 60 people in a project with few steps, or 30 people with 25 s
 child-room bound of 500 is no longer the one that counts. Remove the steps or parties the project
 no longer needs, or split it. The same bound holds while the project is archived: adding someone
 to the block (a lead or party named by an administrator, a direct assignment found by
-`repairAccess`) is refused where the block would then be too large to take apart again in one
-call. `repairAccess` on an archived project that adds nobody is never refused for its size.
+`repairAccess`, an area added by an administrator) is refused where the block would then be too
+large to take apart again in one call, counting each member and each area room of the block.
+`repairAccess` on an archived project that adds nobody is not refused for the time the block
+would take; it is still refused past 5000 objects or 500 child rooms in the project's rooms, where
+the module cannot look through everything to be sure that nobody is missing.
 Reopening ends the block in one step: the group is deleted with its memberships, which the kernel
 still checks one by one, so reopening also takes longer with more people; it is expected to take
 less than archiving and is measured in the runtime checks. Archiving, a change of a project's

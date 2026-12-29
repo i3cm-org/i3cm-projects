@@ -106,12 +106,12 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read"], types: ["projects:RoleKind"], room: "projects/roles" } ] },
   /**
    * Creates projects. Whoever creates a project without naming a manager becomes its manager; the
-   * module refuses a new project whose manager is not the caller or one of its groups. Creating a
-   * project folder goes with it: a copy of a project (the kernel's clone) creates the copy's
-   * project folder, a part of the project, with the caller's rights.
+   * module refuses a new project whose manager is not the caller or one of its groups. The module
+   * creates the project folder; copying a project is cloneProject (or the kernel's clone by an
+   * administrator of projects, who creates every part of the copy).
    */
   { name: "planner", includes: ["projects:directory"], rights: [
-    { sign: "+", art: ["create"], types: ["projects:Project", "projects:ProjectFolder"], room: "projects" } ] },
+    { sign: "+", art: ["create"], types: ["projects:Project"], room: "projects" } ] },
   /**
    * Administers every project of the tenant. Deletes steps and areas only through the operations
    * (removeStep, removeArea); projects are archived, never deleted. Attaches and takes off the
@@ -359,6 +359,7 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   manager). A party linked or unlinked brings the seats its role gives in step with the
  *   project's parties of that role; naming someone in a role with access needs the right to grant
  *   at the project (its manager, an administrator of projects).
+ *   A party has one role: linking a second one before the first is unlinked is refused.
  * - guardParty (phase before): a party that names someone in a role with access (in the project
  *   or in one of its areas) does not leave its project or move to another one; only the module or
  *   whoever may grant at the project marks a party byDefault.
@@ -374,8 +375,9 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   the project's manager and administrators of projects create it there (lying of its own only
  *   in rooms its parent lies in, with only folders of projects below it), rename or move it, or
  *   link or unlink its `defaultArea` (an area of the same project); the type `projects:Folder` is
- *   not detached; the project folder is linked to its project, deleted and hung below another
- *   folder by the module's account only. On `base:Folder`, only for hanging a folder below another
+ *   not detached; the project folder is created or attached, linked to its project, deleted and
+ *   hung below another folder by the module's account only (a clone of its project takes it along;
+ *   settleAccess refuses a cloned project folder that is not the folder of the copied project). On `base:Folder`, only for hanging a folder below another
  *   (it passes at once when the new parent is none of the module's folders): a folder of another
  *   type, a plain `base:Folder` included, is not hung below any of the module's folders.
  * - checkParties (phase transaction, on projects, parties, areas and entries): exactly one
@@ -494,6 +496,7 @@ export const hooks: HookDef[] = [
   // at every level); every other hook on the module's own folder types, which no other module's
   // orders touch
   { type: "base:Folder", on: "link", end: "parent", phase: "before", op: "guardFolder" },
+  { type: "projects:ProjectFolder", on: "create", phase: "before", op: "guardFolder" },
   { type: "projects:ProjectFolder", on: "link", end: "project", phase: "before", op: "guardFolder" },
   { type: "projects:ProjectFolder", on: "unlink", end: "project", phase: "before", op: "guardFolder" },
   { type: "projects:ProjectFolder", on: "unlink", end: "parent", phase: "before", op: "guardFolder" },

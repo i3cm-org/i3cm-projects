@@ -1109,7 +1109,9 @@ fn seat_lead(sys: &dyn Host, step: &str, lead: Option<&str>) -> Result<(), Strin
 /// `seat` needs a `holder` (the operation picks nobody itself); an `unseat` of someone who is not
 /// the step's lead changes nothing and checks nothing, one without `holder` clears the lead.
 /// A caller who does not read the project is refused with the step's ID only
-/// (`projects.not_permitted`), also at a closed project. Returns `{step, lead}`.
+/// (`projects.not_permitted`, for every refusal after the lead is found readable), also at a
+/// closed project; a caller who does not read the step named by `room` is answered as for a room
+/// of no step. Returns `{step, lead}`.
 pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys_box = host.system()?;
     let sys = sys_box.as_ref();
@@ -1123,6 +1125,11 @@ pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
             else {
                 return Err(bad_params("room", "name the room of a step"));
             };
+            // the step was found as the module's account: a caller who does not read it is
+            // answered as for a room of no step, before anything about the step or its lead
+            if host.me() != sys.me() && peek(host, &s, STEP)?.is_none() {
+                return Err(bad_params("room", "name the room of a step"));
+            }
             let holder = param_str(params, "holder").map(String::from);
             let lead = match params["change"].as_str() {
                 Some("unseat") => {
@@ -1167,23 +1174,26 @@ pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // a caller who does not read the project learns neither its ID nor whether it is closed: the
     // refusals that name the project answer with the step alone
     let hidden = host.me() != sys.me() && peek(host, &project, PROJECT)?.is_none();
+    // every refusal while hidden, the kernel's own included (a read or a right asked of the
+    // project in `lead_writes`)
     let conceal = |r: Result<(), String>| -> Result<(), String> {
         match r {
-            Err(e)
-                if hidden
-                    && (e.contains("\"projects.closed\"")
-                        || e.contains("\"projects.not_permitted\"")) =>
-            {
-                Err(error(
-                    "projects.not_permitted",
-                    "the caller may not name this step's lead",
-                    json!({ "id": step, "art": "appoint", "end": "stepLead" }),
-                    "ask the project's manager to name the step's lead",
-                ))
-            }
+            Err(_) if hidden => Err(error(
+                "projects.not_permitted",
+                "the caller may not name this step's lead",
+                json!({ "id": step, "art": "appoint", "end": "stepLead" }),
+                "ask the project's manager to name the step's lead",
+            )),
             r => r,
         }
     };
+    // the lead first: whether it is readable must not depend on the project's state, which a
+    // hidden caller would learn from the order of the answers
+    if let Some(l) = &lead
+        && !reads(host, l)?
+    {
+        return Err(bad_params("lead", "name an account or group you can read"));
+    }
     conceal(state::refuse_closed(&project, &view))?;
     if let Some(p) = peek(sys, &project, PROJECT)? {
         conceal(state::refuse_closed(&project, &p))?;
@@ -1195,11 +1205,6 @@ pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 "reopen the project first, or ask an administrator of projects",
             ))?;
         }
-    }
-    if let Some(l) = &lead
-        && !reads(host, l)?
-    {
-        return Err(bad_params("lead", "name an account or group you can read"));
     }
     conceal(access::check_appoint(
         host,

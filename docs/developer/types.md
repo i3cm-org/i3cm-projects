@@ -213,7 +213,7 @@ folders.
 
 | Attribute or reference | Type | Meaning |
 |---|---|---|
-| `project` | reference to `projects:Project`, end `projectFolder` (0..1), `@partOf` | the project; set by the module. A project folder stays with its project, is not hung below another folder and is not deleted on its own (`projects.folder_fixed`); the manager and administrators of projects rename it |
+| `project` | reference to `projects:Project`, end `projectFolder` (0..1), `@partOf` | the project; set by the module. A project folder is created by the module only, or along with a copy of its project (the type is not attached to other objects); it stays with its project, is not hung below another folder and is not deleted on its own (`projects.folder_fixed`); the manager and administrators of projects rename it |
 
 ### `projects:Folder`
 

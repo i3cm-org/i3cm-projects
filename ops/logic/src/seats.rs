@@ -164,11 +164,7 @@ fn parties_for(
             if one_ref(&v, "partyProject").as_deref() != Some(project) {
                 continue;
             }
-            let (role, w) = (one_ref(&v, "role"), one_ref(&v, "who"));
-            match one_ref(&v, "area") {
-                None => own.push((id, role, w)),
-                Some(f) => named.push((id, role, w, f)),
-            }
+            parties::push_party(&id, &v, &mut own, &mut named);
         }
     }
     Ok((own, named))
@@ -737,6 +733,9 @@ pub(crate) struct BlockCost {
     pub rooms: usize,
     /// the objects looked through so far
     pub looked: usize,
+    /// the assignments of the block the group holds once it is done (the project room and every
+    /// area room): deleting the group ends them as well
+    pub held: usize,
 }
 
 /// Refuses the block of an archived project with `projects.too_large` where the work it does
@@ -744,9 +743,10 @@ pub(crate) struct BlockCost {
 /// call may run: the order would fail on the kernel's limit, without saying why. Only a block that
 /// writes is refused: one set already, with nobody new and no assignment missing, passes whatever
 /// its rooms, so an archived project can always be repaired; the base of the archiving order
-/// counts only where the group is made. Where members are added, the whole group (as it will
-/// be) must fit the budget as well, so that reopening the project, which takes the group apart,
-/// stays within one call.
+/// counts only where the group is made. Where members or assignments are added (a new area of an
+/// archived project brings one), the whole group as it will be, its memberships and its
+/// assignments (`held`), must fit the budget as well, so that reopening the project, which takes
+/// the group apart, stays within one call.
 pub(crate) fn check_block_cost(
     project: &str,
     want: &BTreeSet<String>,
@@ -767,11 +767,12 @@ pub(crate) fn check_block_cost(
     if work.fresh {
         cost += BLOCK_COST_BASE;
     }
-    if new > 0 {
-        // the group as it will be, as reopening takes it apart
+    if new > 0 || work.assignments > 0 {
+        // the group as it will be, as reopening takes it apart: each membership and each
+        // assignment it ends
         let mut members: BTreeSet<&str> = current.iter().map(|(_, m)| m.as_str()).collect();
         members.extend(want.iter().map(String::as_str));
-        cost = cost.max(BLOCK_COST_BASE + members.len() * BLOCK_COST_MEMBER);
+        cost = cost.max(BLOCK_COST_BASE + (members.len() + work.held) * BLOCK_COST_MEMBER);
     }
     if cost <= BLOCK_BUDGET {
         return Ok(());
@@ -832,6 +833,7 @@ pub(crate) fn settle_archive(
         } else {
             0
         },
+        held: block_at.len(),
         ..BlockCost::default()
     };
     let want: BTreeSet<String> = match only {

@@ -1112,13 +1112,50 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `projects:lead` assigned directly at the step room): refused with `projects.not_permitted` and
   `params.id` the step, also once the project is closed; the project's ID appears nowhere in the
   answer.
-- C161. A direct copy of a project with the kernel's `clone` (room `projects`) by `padmin` and by
-  `owner` (a planner) → works: the copy has its project folder, nothing is masked as
-  `room.unknown`.
+- C161. A direct copy of a project with the kernel's `clone` (room `projects`) by `padmin` →
+  works: the copy has its project folder, nothing is masked as `room.unknown`. By `owner` (a
+  planner, from 0.8.0-alpha.3 without `create` on `projects:ProjectFolder`) → refused (expected
+  `rights.denied`: it creates no parties, steps or folders either; record the answer), nothing
+  created; `owner`
+  copies with `cloneProject` instead. Direct creates of a project folder (0.8.0-alpha.3): `padmin`
+  creates a `projects:ProjectFolder` in the project room of a project it administers →
+  `projects.folder_fixed` (`params.op: "create"`); `padmin` attaches `projects:ProjectFolder` to a
+  document in "General" → `projects.folder_fixed` (`params.op: "attach"`), the document stays
+  deletable; `padmin` clones the project folder of a project alone → refused
+  (`projects.folder_fixed` with `params.op: "clone"`, or the kernel's `cardinality.violated` at
+  `projectFolder`), nothing created.
 - C162. The block's budget after archiving (0.8.0-alpha.3): on an archived project near the limit
   (C153's largest accepted size), `repairAccess` with nobody new → works, whatever the number of
   rooms. `padmin` names a further party there until the group would pass the limit → that change is
-  refused with `projects.too_large`; `reopenProject` still works.
+  refused with `projects.too_large`; `reopenProject` still works. From the same start, `padmin`
+  adds areas to the archived project one by one: each area brings an assignment of the block, which
+  counts toward the group (250 each, as a member) → refused with `projects.too_large` once the
+  group with its assignments would pass the limit; `reopenProject` works after the last accepted
+  one. On a project with more than 5000 objects in its rooms and nothing to repair, `repairAccess`
+  answers `projects.too_large` (documented: the module cannot tell then that nobody is missing).
+- C163. A party has one role (0.8.0-alpha.3): `outsider` (as in C158) creates a party in the
+  project room with `partyProject` the project, `role` a tenant role with access `none` and no area
+  entry, `who` itself → works, no seat. Then, in one order, link `role` `projects:manager`, unlink
+  the old role, unlink `who` of the real manager party, delete it → `projects.one_role` at the
+  first link, nothing changed, the seat `manager` unchanged. The same with
+  `projects:member`, `projects:contributor` and a tenant role with access `none` that an entry
+  opens an area to. The same orders with the old role unlinked first → `projects.not_permitted`
+  (`params.art: "appoint"`, `params.end: "role"`). The manager changes the role of a filled
+  party (unlink, then link) → works, the seats follow. Record whether the kernel's own answer to a
+  second role at the end of an order (`cardinality.violated`) is ever reached (it should not be).
+- C164. `setStepLead` without reading (0.8.0-alpha.3): a caller who cannot read the project names
+  a lead it cannot read → `projects.bad_params` (`param: "lead"`), the same answer before and
+  after the project is closed. A caller who cannot read a step calls `setStepLead` with the step
+  room (`room`, `seat: "lead"`, `holder` someone who does not lead it, `change: "unseat"`) →
+  `projects.bad_params` (`param: "room"`), neither the step nor its lead in the answer. With the
+  seat `manager` empty and a caller who cannot read the project, every refusal is
+  `projects.not_permitted` naming the step only.
+- C165. `removeArea` and the right to appoint (0.8.0-alpha.3): `outsider` (as in C158) removes an
+  area with a filled party named for it → `projects.not_permitted` (`params.art: "appoint"`), the
+  area and its seats unchanged; the same for an area whose entry opens it to a filled party of a
+  role without access. An area whose entries only concern roles with access in the project (its
+  content moves to "General", where they keep their access) → `outsider` removes it. The manager
+  and `padmin` remove each.
 
 ### Package and user interface
 

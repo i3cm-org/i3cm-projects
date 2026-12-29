@@ -317,9 +317,38 @@ fn seat_group(sys: &dyn Host, group: &str) -> Result<bool, String> {
         .is_some_and(|v| attr_str(&v, GROUP, "seat").is_some_and(|n| !n.is_empty())))
 }
 
+/// Whether removing area `id` of `project` takes someone's access away: a filled party named for
+/// the area, or a filled party of the project in a role without access of its own that an entry of
+/// the area opens the area to.
+fn takes_people_out(sys: &dyn Host, project: &str, id: &str) -> Result<bool, String> {
+    let (own, named) = parties::split_parties(sys, project)?;
+    if named.iter().any(|(_, _, who, f)| f == id && who.is_some()) {
+        return Ok(true);
+    }
+    let Some(row) = areas(sys, project)?.into_iter().find(|f| f.id == id) else {
+        return Ok(false);
+    };
+    for (r, a) in &row.entries {
+        if a == "none"
+            || !own
+                .iter()
+                .any(|(_, pr, who)| pr.as_deref() == Some(r.as_str()) && who.is_some())
+        {
+            continue;
+        }
+        if read_role(sys, r)?.is_some_and(|x| !x.gives_access()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `removeArea`: `id`, optional `moveContent` (boolean), `expectVersions` (the area). Whoever
 /// holds `delete` on the area (projects:manager, projects:admin; the hook guardArea refuses
-/// deleting it directly) removes it. Content in its room (documents, mails, tasks) is refused
+/// deleting it directly) removes it; where the area is someone's only access (a filled party named
+/// for it, or a filled party of a role without access in the project that an entry opens the area
+/// to) removing it takes them out, which needs the right to appoint at the project as well
+/// (`check_appoint`: the seat `manager`, an administrator of projects). Content in its room (documents, mails, tasks) is refused
 /// (`projects.area_not_empty`), unless `moveContent` is true: then it moves to the project's room
 /// "General" in the same order, where more roles may see it. Folders that lie there only because
 /// they name the area at `defaultArea` (or are parts of such a folder) are no content: they lose
@@ -374,6 +403,14 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     let room = get_live(sys, id)?.and_then(|v| one_ref(&v, "room"));
+    // removing an area takes people out of it, as unlinking `who` would: a filled party named for
+    // it, or a filled party of a role without access in the project that the area's entry opens
+    // the area to (a party of a role with access keeps that access in "General", where the content
+    // moves), needs the right to appoint at the project (`check_appoint`), not `delete` on the area
+    // alone
+    if takes_people_out(sys, &project, id)? {
+        access::check_appoint(host, sys, &project, None, "area")?;
+    }
     let inside = match &room {
         Some(r) => room_objects(sys, r)?,
         None => vec![],

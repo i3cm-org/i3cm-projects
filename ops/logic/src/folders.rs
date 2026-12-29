@@ -95,6 +95,19 @@ pub(crate) fn project_of_folder(sys: &dyn Host, id: &str) -> Result<Option<Strin
 /// kernel creates every object of a clone in `projects`; the folder moves into the project room of
 /// the copy it belongs to. Nothing for a folder of no project.
 pub(crate) fn settle_cloned_folder(sys: &dyn Host, id: &str) -> Result<(), String> {
+    // a cloned project folder is the folder of the copied project, and its only one: a clone of
+    // the folder alone (which hangs at the same project) or of one without a project is refused
+    if let Some(v) = get_live(sys, id)?
+        && carries(&v, PROJECT_FOLDER)
+    {
+        let alone = match one_ref(&v, "project") {
+            Some(p) => all_ends(sys, &p, "projectFolder")?.len() > 1,
+            None => true,
+        };
+        if alone {
+            return Err(made_by_module("clone"));
+        }
+    }
     let Some(project) = project_of_folder(sys, id)? else {
         return Ok(());
     };
@@ -102,6 +115,36 @@ pub(crate) fn settle_cloned_folder(sys: &dyn Host, id: &str) -> Result<(), Strin
         access::lie_only_in(sys, id, &room)?;
     }
     Ok(())
+}
+
+/// A project folder created or attached other than by the module or as the folder of a copied
+/// project (`how`: `create`, `attach` or `clone`).
+fn made_by_module(how: &str) -> String {
+    error(
+        "projects.folder_fixed",
+        "the folder of a project is created by the module with its project, or along with a copy of the project",
+        json!({ "type": PROJECT_FOLDER, "op": how }),
+        "create folders in the project folder as projects:Folder; copy the whole project to copy its folder",
+    )
+}
+
+/// Hook `guardFolder` on the create of a project folder (phase `before`, also for an attach and
+/// for each object of a clone): only the module's account creates one, and a clone (`clonedFrom`)
+/// takes one along; `settleAccess` checks after the clone that it is the folder of the copied
+/// project. Attaching the type to an object is refused to everyone else: the module would then
+/// keep that object from being deleted.
+fn guard_folder_create(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let sys = host.system()?;
+    if host.me() == sys.me() {
+        return Ok(json!({}));
+    }
+    if params["op"]["op"] == "attach" {
+        return Err(made_by_module("attach"));
+    }
+    if params["clonedFrom"].is_string() {
+        return Ok(json!({}));
+    }
+    Err(made_by_module("create"))
 }
 
 /// `linked`: whether the project folder is linked to a project already (an existing one hung
@@ -226,7 +269,8 @@ fn other_end(params: &Value) -> Result<&str, String> {
 ///   (writable, not frozen, no cycle), not this: it keeps every folder of a project a
 ///   `projects:Folder`, which the profiles' rights reach at every level, while the kernel carries
 ///   a right on a folder type through `parent` one level down only;
-/// - the project folder (`projects:ProjectFolder`) is linked to its project and unlinked from it,
+/// - the project folder (`projects:ProjectFolder`) is created and attached by the module only, or
+///   taken along by a clone of its project (`projects.folder_fixed`); it is linked to its project and unlinked from it,
 ///   deleted and hung below another folder by the module only (`projects.folder_fixed`); renamed
 ///   by the project's manager or an administrator of projects;
 /// - a folder (`projects:Folder`) hangs below the project folder of a project or below another
@@ -238,6 +282,9 @@ fn other_end(params: &Value) -> Result<&str, String> {
 ///   (`projects.area_foreign`); `parent` is not unlinked on its own (link the new parent instead);
 ///   the type is not detached (`projects.folder_type_fixed`); a plain delete passes.
 pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    if params["on"] == "create" {
+        return guard_folder_create(host, params);
+    }
     let id = hook_id(params)?;
     let sys = host.system()?;
     let sys = sys.as_ref();

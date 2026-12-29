@@ -1228,7 +1228,12 @@ impl Fake {
             Some(r) => self.rooms_above(&r),
             None => self.rooms_above("room-projects"),
         };
-        manages || self.holds_profile_at(&carriers, access::PROFILE_ADMIN, &rooms)
+        // as the kernel: the profile `projects:manager` assigned directly at the project room
+        // gives its rights without the seat
+        let direct = self.refs(project, "room").first().is_some_and(|r| {
+            self.holds_profile_at(&carriers, access::PROFILE_MANAGER, std::slice::from_ref(r))
+        });
+        manages || direct || self.holds_profile_at(&carriers, access::PROFILE_ADMIN, &rooms)
     }
 
     /// The rights the profiles of `module.ts` give people for what the five operations that act
@@ -2703,6 +2708,25 @@ impl Handle<'_> {
         local: &dyn Fn(&str) -> String,
     ) -> Option<(&'static str, Value)> {
         let kind = op["op"].as_str()?;
+        // as the kernel: a create, an attach and each object of a clone run the type's create
+        // hooks, the attach with `op` in the shape of a create
+        if kind == "create" || kind == "attach" {
+            let named: Vec<String> = match kind {
+                "create" => op["types"].as_object()?.keys().cloned().collect(),
+                _ => vec![op["type"].as_str()?.to_string()],
+            };
+            let (t, _, _) = folder_guard_hooks()
+                .into_iter()
+                .find(|(t, h_on, _)| h_on == "create" && named.contains(t))?;
+            let mut p = json!({ "phase": "before", "on": "create", "type": t });
+            if kind == "attach" {
+                p["id"] = op["id"].clone();
+                p["op"] = json!({ "op": "attach", "id": op["id"], "types": { t: op["values"] } });
+            } else {
+                p["op"] = op.clone();
+            }
+            return Some(("guardFolder", p));
+        }
         let id = match kind {
             "link" => local(op["from"].as_str()?),
             "unlink" | "update" | "delete" | "detach" => op["id"].as_str()?.to_string(),
@@ -2844,10 +2868,11 @@ impl Handle<'_> {
             }
             let given: Map<String, Value> =
                 attrs.iter().map(|(t, a)| (t.clone(), json!(a))).collect();
-            if let Some((hook, p)) = self.before_hook(
+            if let Some((hook, mut p)) = self.before_hook(
                 &json!({ "op": "create", "ref": "", "types": given }),
                 created,
             ) {
+                p["clonedFrom"] = json!(src);
                 self.run_hook(hook, p)?;
             }
             if let Some((t, _)) = types
@@ -7936,9 +7961,11 @@ fn every_operation_of_the_manifest_is_known_and_none_removes_a_project() {
 }
 
 /// A copy of a project (the kernel's `clone`) creates its parts with the caller's rights, the
-/// project folder among them: every profile that creates projects creates project folders too.
+/// project folder among them: the profiles that create every part of a project (the
+/// administrator's, the module's account) create project folders; the planner, who creates
+/// projects only, does not (`guardFolder` refuses every other create of the type).
 #[test]
-fn every_profile_that_creates_projects_creates_project_folders() {
+fn only_the_profiles_that_create_every_part_create_project_folders() {
     let manifest = include_str!("../../../i3cm/module.ts");
     let start = manifest.find("export const profiles").unwrap();
     let section = &manifest[start..start + manifest[start..].find("\n];").unwrap()];
@@ -7952,13 +7979,25 @@ fn every_profile_that_creates_projects_creates_project_folders() {
                     && l.contains(&format!("\"{t}\""))
             })
         };
-        if creates("projects:Project") {
+        let every_part = [
+            "projects:Project",
+            "projects:Step",
+            "projects:Dependency",
+            "projects:Party",
+            "projects:Folder",
+        ]
+        .iter()
+        .all(|t| creates(t));
+        if creates("projects:ProjectFolder") {
             checked += 1;
-            assert!(creates("projects:ProjectFolder"), "{name}");
+            assert!(every_part, "{name}");
+        }
+        if name == "planner" {
+            assert!(creates("projects:Project") && !creates("projects:ProjectFolder"));
         }
     }
-    // planner, admin and the module's account `system`
-    assert_eq!(checked, 3);
+    // admin and the module's account `system`
+    assert_eq!(checked, 2);
 }
 
 // ---------- checks before placing, failures, sections ----------
@@ -10142,7 +10181,10 @@ fn a_link_that_replaces_the_role_moves_the_membership() {
     let general = f.refs(&p, "generalRoom")[0].clone();
     assert_eq!(f.seat_holders_of(&general, "writers"), vec!["lee"]);
     let x = party_id(&f, &p, KEY_CONTRIBUTOR, "lee");
-    // the kernel replaces the single target without an unlink hook
+    // the kernel does not replace a single target: linking a second role keeps the first one
+    // (and refuses the order at its end), and the module refuses it at the link
+    // (`projects.one_role`). An order unlinks the old role first; here its hook is left out, and
+    // the hook of the link alone moves the seats
     relink(&f, &x, "projects:Party.role", &member);
     dispatch(
         &f.caller(),
@@ -10977,10 +11019,19 @@ fn area_party_given_another_role_takes_the_seats_of_the_new_one() {
             .contains(&"kim".to_string())
     );
     let x = area_party_id(&f, &p, &costs);
-    f.caller()
+    // a second role beside the first is refused: the old one is unlinked first
+    let e = f
+        .caller()
         .order(&json!([
             { "op": "link", "reference": "projects:Party.role", "from": x, "to": clerk },
+        ]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.one_role", "{e}");
+    f.unlink(&x, "role", &clerk);
+    f.caller()
+        .order(&json!([
             { "op": "unlink", "id": x, "end": "role", "target": auditor },
+            { "op": "link", "reference": "projects:Party.role", "from": x, "to": clerk },
         ]))
         .unwrap();
     // write in the area: kim writes and, as every writer, reads there
@@ -10992,8 +11043,8 @@ fn area_party_given_another_role_takes_the_seats_of_the_new_one() {
     // and back to read: the seat among the writers goes, the one among the readers stays
     f.caller()
         .order(&json!([
-            { "op": "link", "reference": "projects:Party.role", "from": x, "to": auditor },
             { "op": "unlink", "id": x, "end": "role", "target": clerk },
+            { "op": "link", "reference": "projects:Party.role", "from": x, "to": auditor },
         ]))
         .unwrap();
     assert!(
@@ -11656,6 +11707,7 @@ fn the_fake_runs_guard_folder_as_module_ts_wires_it() {
     let hooks = folder_guard_hooks();
     for (t, on, end) in [
         ("base:Folder", "link", Some("parent")),
+        (PROJECT_FOLDER, "create", None),
         (PROJECT_FOLDER, "link", Some("project")),
         (PROJECT_FOLDER, "unlink", Some("project")),
         (PROJECT_FOLDER, "unlink", Some("parent")),
@@ -11674,7 +11726,7 @@ fn the_fake_runs_guard_folder_as_module_ts_wires_it() {
             "{t} {on} {end:?} in {hooks:?}"
         );
     }
-    assert_eq!(hooks.len(), 11, "{hooks:?}");
+    assert_eq!(hooks.len(), 12, "{hooks:?}");
     // on base:Folder only `link parent`: a held module would otherwise stop every module's folders
     assert_eq!(
         hooks.iter().filter(|(t, _, _)| t == "base:Folder").count(),
@@ -13911,6 +13963,47 @@ fn the_manager_rule_leaves_out_a_project_the_module_created() {
     assert_eq!(error_id(&e), "projects.not_permitted");
 }
 
+/// A project folder is made by the module, or taken along by a clone of its project: a direct
+/// create, an attach of the type to another object and a clone of the folder alone are refused.
+#[test]
+fn only_the_module_and_a_clone_of_the_project_make_a_project_folder() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "create", "ref": "pf", "room": room, "types": { PROJECT_FOLDER: { "name": "Mine" } } }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_fixed", "{e}");
+    assert!(e.contains("\"op\":\"create\""), "{e}");
+    // attached to a document of the project: refused, the document stays deletable
+    f.put("d", obj(DOCUMENT, &room, json!({ "title": "d" })));
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "attach", "id": "d", "type": PROJECT_FOLDER, "values": { "name": "x" } }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_fixed", "{e}");
+    assert!(!f.obj("d").has(PROJECT_FOLDER));
+    // the folder alone, cloned: it would hang at the same project as a second project folder
+    let top = f.refs(&p, "projectFolder")[0].clone();
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "clone", "id": top, "ref": "c", "room": "projects" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_fixed", "{e}");
+    // a direct clone of the whole project by its manager takes the folder along
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let out = f
+        .caller()
+        .order(&json!([{ "op": "clone", "id": p, "ref": "c", "room": "projects" }]))
+        .unwrap();
+    let c = out["c"].as_str().unwrap().to_string();
+    let folders = f.refs(&c, "projectFolder");
+    assert_eq!(folders.len(), 1);
+    assert_ne!(folders[0], f.refs(&p, "projectFolder")[0]);
+}
+
 #[test]
 fn a_direct_clone_by_someone_who_may_not_appoint_is_refused() {
     let f = Fake::new();
@@ -14253,6 +14346,149 @@ fn a_writer_without_the_seat_manager_neither_unlinks_who_nor_takes_the_project_o
     }
 }
 
+/// The role a takeover by a role swap reaches for: a role of the module, or a role of the tenant
+/// without access in the project that an area entry opens an area to.
+fn swap_target(f: &Fake, p: &str, key: &str) -> String {
+    if key != "area" {
+        return role_of(f, key);
+    }
+    let costs = area(f, p, "Costs");
+    let r = tenant_role(f, "tenant:auditor", "none", json!({}));
+    entry(f, &costs, &r, "write").unwrap();
+    r
+}
+
+/// A writer without the seat `manager` names itself in a party of a role without access (free: it
+/// seats nobody), then links a role with access beside it and unlinks the old one. A party has one
+/// role: the link is refused at once, before any seat moves, so the stand-in never sits on
+/// `manager` and cannot take the real manager out after.
+#[test]
+fn a_second_role_linked_beside_the_first_is_refused_before_it_seats_anyone() {
+    for key in [KEY_MANAGER, KEY_MEMBER, KEY_CONTRIBUTOR, "area"] {
+        let f = Fake::new();
+        let (p, _) = built(&f);
+        let room = f.refs(&p, "room")[0].clone();
+        let visitor = tenant_role(&f, "tenant:visitor", "none", json!({}));
+        let target = swap_target(&f, &p, key);
+        person(&f, "bob");
+        f.state.borrow_mut().caller_as = Some("bob".into());
+        f.caller()
+            .order(&party(&f, &p, &visitor, Some("bob")))
+            .unwrap();
+        let x = party_id(&f, &p, "tenant:visitor", "bob");
+        let mgr_party = f
+            .refs(&p, "parties")
+            .into_iter()
+            .find(|x| f.refs(x, "role") == vec![role_of(&f, KEY_MANAGER)])
+            .unwrap();
+        let e = f
+            .caller()
+            .order(&json!([
+                { "op": "link", "reference": "projects:Party.role", "from": x, "to": target },
+                { "op": "unlink", "id": x, "end": "role", "target": visitor },
+                { "op": "unlink", "id": mgr_party, "end": "who", "target": "me" },
+            ]))
+            .unwrap_err();
+        f.state.borrow_mut().caller_as = None;
+        assert_eq!(error_id(&e), "projects.one_role", "{key}: {e}");
+        assert_eq!(f.seat_holders_of(&room, "manager"), vec!["me"], "{key}");
+        assert_eq!(f.seat_holders_of(&room, "members"), vec!["ann"], "{key}");
+        assert_eq!(f.refs(&mgr_party, "who"), vec!["me"], "{key}");
+    }
+}
+
+/// The same swap with the old role unlinked first: giving the filled party a role with access (in
+/// the project or in an area) needs the right to appoint, which the stand-in lacks. The manager
+/// does it.
+#[test]
+fn giving_a_filled_party_a_role_with_access_needs_the_right_to_appoint() {
+    for key in [KEY_MANAGER, KEY_MEMBER, KEY_CONTRIBUTOR, "area"] {
+        let f = Fake::new();
+        let (p, _) = built(&f);
+        let room = f.refs(&p, "room")[0].clone();
+        let visitor = tenant_role(&f, "tenant:visitor", "none", json!({}));
+        let target = swap_target(&f, &p, key);
+        person(&f, "bob");
+        f.state.borrow_mut().caller_as = Some("bob".into());
+        f.caller()
+            .order(&party(&f, &p, &visitor, Some("bob")))
+            .unwrap();
+        let x = party_id(&f, &p, "tenant:visitor", "bob");
+        let swap = json!([
+            { "op": "unlink", "id": x, "end": "role", "target": visitor },
+            { "op": "link", "reference": "projects:Party.role", "from": x, "to": target },
+        ]);
+        let e = f.caller().order(&swap).unwrap_err();
+        f.state.borrow_mut().caller_as = None;
+        assert_eq!(error_id(&e), "projects.not_permitted", "{key}: {e}");
+        assert!(e.contains("\"art\":\"appoint\""), "{key}: {e}");
+        assert_eq!(f.seat_holders_of(&room, "manager"), vec!["me"], "{key}");
+        assert_eq!(f.seat_holders_of(&room, "members"), vec!["ann"], "{key}");
+        if key == KEY_MANAGER {
+            continue;
+        }
+        // the manager gives the role (on a fresh party: the stand-in does not take back)
+        person(&f, "kim");
+        f.caller()
+            .order(&party(&f, &p, &visitor, Some("kim")))
+            .unwrap();
+        let y = party_id(&f, &p, "tenant:visitor", "kim");
+        f.caller()
+            .order(&json!([
+                { "op": "unlink", "id": y, "end": "role", "target": visitor },
+                { "op": "link", "reference": "projects:Party.role", "from": y, "to": target },
+            ]))
+            .unwrap();
+    }
+}
+
+/// A party that names two roles (only past the hooks: the module refuses a second role at the
+/// link) is judged by all of them, never by the first one alone: it seats for the widest, it is
+/// not deleted while filled, and taking its person out needs the right to appoint.
+#[test]
+fn a_party_with_two_roles_is_judged_by_all_of_them() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let general = f.refs(&p, "generalRoom")[0].clone();
+    let visitor = tenant_role(&f, "tenant:visitor", "none", json!({}));
+    let contributor = role_of(&f, KEY_CONTRIBUTOR);
+    person(&f, "kim");
+    person(&f, "bob");
+    f.state.borrow_mut().hooks = false;
+    f.put("party-two", obj(PARTY, &room, json!({})));
+    f.link("projects:Party.partyProject", "party-two", &p);
+    f.link("projects:Party.role", "party-two", &visitor);
+    f.link("projects:Party.role", "party-two", &contributor);
+    f.link("projects:Party.who", "party-two", "kim");
+    f.state.borrow_mut().hooks = true;
+    // the seats: the second role counts
+    dispatch(
+        &f.caller(),
+        "settleAccess",
+        &json!({ "phase": "after", "on": "link", "type": PARTY, "id": "party-two", "end": "who", "other": "kim" }),
+    )
+    .unwrap();
+    assert!(
+        f.seat_holders_of(&general, "writers")
+            .contains(&"kim".to_string())
+    );
+    // not deleted while filled
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "delete", "id": "party-two" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.party_filled", "{e}");
+    // taking kim out needs the right to appoint
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let e = f
+        .caller()
+        .order(&json!([{ "op": "unlink", "id": "party-two", "end": "who", "target": "kim" }]))
+        .unwrap_err();
+    f.state.borrow_mut().caller_as = None;
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+}
+
 #[test]
 fn the_manager_and_an_administrator_take_people_out_and_hand_over_in_one_order() {
     let f = Fake::new();
@@ -14304,6 +14540,105 @@ fn set_step_lead_by_a_caller_who_does_not_read_the_project_is_not_permitted() {
     f.state.borrow_mut().read_only.insert(p.clone());
     let e = set_lead(&f, &s, Some("ann")).unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+}
+
+/// Removing an area takes the people out whose access it is: a writer without the seat `manager`
+/// (allowed to delete the area through `projects:manager` assigned directly) is refused while a
+/// filled party is named for the area or a filled party of a role without access is let in by an
+/// entry; an area that is nobody's only access it removes. The manager removes either.
+#[test]
+fn removing_an_area_that_seats_anyone_needs_the_right_to_appoint() {
+    for how in ["party", "entry", "nobody"] {
+        let f = Fake::new();
+        let (p, _) = built(&f);
+        let costs = area(&f, &p, "Costs");
+        person(&f, "kim");
+        person(&f, "bob");
+        let room = f.refs(&p, "room")[0].clone();
+        f.put(
+            "asg-bob",
+            obj(
+                "base:Assignment",
+                &room,
+                json!({ "profile": access::PROFILE_MANAGER }),
+            ),
+        );
+        f.link("base:Assignment.holder", "asg-bob", "bob");
+        match how {
+            "party" => {
+                let auditor = tenant_role(&f, "tenant:auditor", "read", json!({}));
+                f.caller()
+                    .order(&area_party(&f, &p, &costs, &auditor, "kim"))
+                    .unwrap();
+            }
+            "entry" => {
+                let visitor = tenant_role(&f, "tenant:visitor", "none", json!({}));
+                entry(&f, &costs, &visitor, "read").unwrap();
+                f.caller()
+                    .order(&party(&f, &p, &visitor, Some("kim")))
+                    .unwrap();
+            }
+            // the members keep their access in "General": an entry for their role, or none, takes
+            // nobody out
+            _ => {
+                entry(&f, &costs, &role_of(&f, KEY_MEMBER), "write").unwrap();
+            }
+        }
+        f.state.borrow_mut().caller_as = Some("bob".into());
+        let out = op(&f, "removeArea", json!({ "id": costs }));
+        f.state.borrow_mut().caller_as = None;
+        if how == "nobody" {
+            out.unwrap();
+            continue;
+        }
+        let e = out.unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{how}: {e}");
+        assert!(e.contains("\"art\":\"appoint\""), "{how}: {e}");
+        assert!(f.exists(&costs), "{how}");
+        op(&f, "removeArea", json!({ "id": costs })).unwrap();
+        assert!(!f.exists(&costs), "{how}");
+    }
+}
+
+/// A hidden caller naming a lead it cannot read is answered the same at an open and a closed
+/// project: the lead is checked before the project's state.
+#[test]
+fn set_step_lead_checks_the_lead_before_the_state_of_a_hidden_project() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    person(&f, "bob");
+    person(&f, "zed");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    f.state.borrow_mut().hidden.insert(p.clone());
+    f.state.borrow_mut().hidden.insert("zed".into());
+    let open = set_lead(&f, &s, Some("zed")).unwrap_err();
+    f.state.borrow_mut().objects.get_mut(&p).unwrap().frozen = true;
+    let closed = set_lead(&f, &s, Some("zed")).unwrap_err();
+    assert_eq!(error_id(&open), "projects.bad_params", "{open}");
+    assert_eq!(open, closed);
+}
+
+/// `setStepLead` for a seat's operation names a room: a caller who does not read the step it
+/// belongs to learns neither the step nor its lead, also where the unseat would change nothing.
+#[test]
+fn set_step_lead_by_room_answers_nothing_about_a_step_the_caller_does_not_read() {
+    let f = Fake::new();
+    let (_, s) = built(&f);
+    let room = f.refs(&s, "room")[0].clone();
+    person(&f, "bob");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    f.state.borrow_mut().hidden.insert(s.clone());
+    f.state.borrow_mut().hidden.insert(room.clone());
+    for change in ["unseat", "seat"] {
+        let e = dispatch(
+            &f.caller(),
+            "setStepLead",
+            &json!({ "room": room, "seat": "lead", "holder": "ann", "change": change }),
+        )
+        .unwrap_err();
+        assert_eq!(error_id(&e), "projects.bad_params", "{change}: {e}");
+        assert!(!e.contains(&s) && !e.contains("lee"), "{change}: {e}");
+    }
 }
 
 /// A caller who does not read the project learns neither its ID nor its closed state from
@@ -14551,6 +14886,7 @@ fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done(
         assignments: 1,
         rooms: 4,
         looked: 0,
+        held: 1,
     };
     // archiving: the base, 61 people and 4 rooms fit, 64 do not
     check_block_cost("p", &people(61), &[], &fresh).unwrap();
@@ -14578,6 +14914,7 @@ fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done(
         assignments: 0,
         rooms: 450,
         looked: 4_900,
+        held: 1,
     };
     check_block_cost("p", &people(70), &members(70), &repair).unwrap();
     // one member more to a group that large: refused, it could not be reopened in one call
@@ -14602,6 +14939,40 @@ fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done(
             rooms: 0,
             looked: 0,
             ..repair
+        },
+    )
+    .unwrap();
+    // the assignments the group holds count toward reopening as its memberships do: 60 members
+    // and 3 assignments fit (4 000 + 63 x 250 = 19 750), 5 are refused (20 250), also with
+    // nobody new
+    let area_added = BlockCost {
+        fresh: false,
+        assignments: 1,
+        rooms: 0,
+        looked: 0,
+        held: 3,
+    };
+    check_block_cost("p", &people(60), &members(60), &area_added).unwrap();
+    let e = check_block_cost(
+        "p",
+        &people(60),
+        &members(60),
+        &BlockCost {
+            held: 5,
+            ..area_added
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.too_large");
+    // nothing to write: no cap, whatever the group holds
+    check_block_cost(
+        "p",
+        &people(60),
+        &members(60),
+        &BlockCost {
+            assignments: 0,
+            held: 50,
+            ..area_added
         },
     )
     .unwrap();
