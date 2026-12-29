@@ -354,11 +354,14 @@ about 70 people at once is refused; change fewer people at a time (move some of 
 to another role in smaller orders), or remove the area as a whole. Taking one person's access
 away (a party removed, emptied or given another role, a hand-over) is not refused for its size:
 one person holds up to two seats per area, and where that is more than the server unseats in one
-go (a writer in 34 areas or more, the manager handing over in 43 or more, as the next manager's
-seats count as well), or more than fits into about 3.5 seconds from the start of the change (in
-a project with many areas: some 15 to 20 area seats go at once at 110 areas, some 30 at 40), the
-project's rooms and the first area seats go at once and the rest with the repair queue
-(`handOverProject` says `pending: true`). Adding people works the same way, after any seats taken
+go (a writer in 34 areas or more, the manager handing over in 68 or more), or more than fits
+into about 3.5 seconds from the start of the change (in a project with many areas: some 15 to 20
+area seats go at once at 110 areas, some 30 at 40), the project's rooms and the first area seats
+go at once and the rest with the repair queue (`handOverProject` says `pending: true`). The queue
+takes access away before it seats anyone. Where it still has seats of the project to settle, a
+further removal takes only about one second of area seats at once and leaves the rest to it, so
+that several removals in one order stay within the server's limit; in a large project, remove
+one person per order all the same: that is the fastest way. Adding people works the same way, after any seats taken
 away: a member or contributor gets a seat in every area room their role reaches (areas inherit
 nothing from the project), so adding one to a project of 110 areas means some 110 to 220 seats.
 The project's own rooms are seated at once, the area rooms as far as the same 3.5 seconds go, and

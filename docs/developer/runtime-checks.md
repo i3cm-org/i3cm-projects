@@ -1517,10 +1517,11 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   the project, then the unlink, then the end) → accepted, the unlink under 5.5 s also on a host
   of two cores (measured with the 4 s bound: 1.65 s on a fast host, 6.65 s on a host of two cores
   at avg60 3.2, 70 seats left; with the earlier 6 s: 7.22 s, 46 seats left). Record the seats left
-  and the load. A project of 50 areas → `handOverProject` → `pending:
-  true` (the next manager's 53 seats count toward the order: from 43 areas on), the earlier
-  manager's last area `manager` seat goes with the queue's next run; one of 10 areas → no
-  `pending`. Record each time.
+  and the load. A project of 80 areas → `handOverProject` → `pending:
+  true` (the earlier manager's 83 unseats pass 70; each settle bounds its own seats, so the next
+  manager's seats no longer count toward the earlier manager's: from 68 areas on, fewer where the
+  3.5 s are short), the earlier manager's last area `manager` seats go with the queue's next run;
+  one of 10 areas → no `pending`. Record each time and the seats left.
 - C186. Seats left over always finish (0.8.0-alpha.3): a contributor in 110 areas (224 seats) →
   unlink `who` → accepted at once (record the time; expected about 4 to 4.5 s, under 5 s;
   measured with the 4 s bound: 1.58 s on a fast host, 4.56 s on a host of two cores; with the
