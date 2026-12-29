@@ -56,27 +56,30 @@ The tenant administrator assigns these three:
 | `planner` | people who start projects; includes `directory` | create projects in `projects`. A planner must name itself or one of its groups (also through groups) as manager, or the module refuses the project; the rest follows from `manager` |
 | `admin` | the people who look after all projects; includes `directory` | read, write and create projects, steps and dependencies in the module room, delete steps, folders, areas and dependencies, freeze projects, read the rooms there; name anyone as manager, member or lead; keep the catalog of roles, which is also the right `repairAccess` asks for; reopen and close any project with `reopenProject` and `closeProject`; steps and areas are deleted only through `removeStep` and `removeArea`, projects never, and a project is frozen only through `closeProject`; tasks and documents in the project rooms only as far as other profiles allow |
 
-The module's account assigns the others, each to a group the module keeps in the project's rooms.
-These profiles name no room and are meant for data (`assign: "data"`); nobody assigns them by
-hand. The groups are named `projects:<project or step id>:<role>`, for example
-`projects:<project id>:members`, because group names are unique in a tenant
-([decision 0012](../decisions/0012-group-names-carry-the-project-or-step-id.md)).
+The others belong to the seats of the module's rooms. Every room the module makes has a kind
+(project room, "General", step room, read rooms, area room), and each kind has seats; the module's
+account seats the parties there, and the kernel keeps a group per seat in the room with the
+seat's profiles assigned. You do not set up these groups; you can see them, and who holds each
+seat, at the room. The profiles are ordinary profiles: someone who may grant can also assign one
+at a room by hand, which gives its rights but no seat, and the module neither makes nor ends such
+an assignment.
 
-| Profile | Assigned at | To the group | Grants there and below |
+| Profile | Seat | Holders | Grants there and below |
 |---|---|---|---|
-| `member` | project room | `members` (the parties in the role `projects:member`) and the group of every other role with access `read` | read everything in the project room and its step rooms |
-| `contributor` | the project's room "General" and area rooms | `contributors` (the parties in the role `projects:contributor`) and the group of every other role with access `write` | read everything in the project room and its step rooms; create and write documents, tasks and deadlines; from 0.8.0 file into the project's folders that lie in its area rooms (write on `projects:Folder`; renaming, moving and the default area stay with the manager) |
-| `manager` | project room | `manager` (the party in the role `projects:manager`) | read everything; write the project; create, write and delete its parties; create and write steps and dependencies; create, rename, move and delete the project's folders (`projects:Folder`; rename the project folder); delete steps, areas and dependencies (steps and areas through `removeStep` and `removeArea`); freeze the project, which counts only as the check of `closeProject`; create and write documents, tasks and deadlines |
-| `lead` | step room | `lead` of the step (the carrier at `stepLead`) | read everything in the step room; write the step; create and write documents, tasks and deadlines |
-| `planReader` | project room | `participants` (the groups `members`, `manager` and every step's `lead`) | read projects, steps and dependencies, nothing else; so a step's lead reads the whole plan but not the rooms of other steps |
-| `attachedReader` | project's read room; step's read room | `members` and `manager` at the project's read room; the step's `lead` at the step's read room | read documents, renditions, images, tasks and deadlines attached to the project or step |
-| `archived` | project room, only while the project is archived | `participants` | a block: nobody taking part writes, creates or deletes in the project's rooms |
+| `member` | project room `members`; area room `readers` | every filled party of a role with access, other than the manager's; in an area, the parties whose role reads there | read everything in the project room and its step rooms |
+| `contributor` | "General" `writers`; area room `writers` | the parties of a role with access `write` (`projects:contributor` and the tenant's own such roles) | read everything in the project room and its step rooms; create and write documents, tasks and deadlines; from 0.8.0 file into the project's folders that lie in its area rooms (write on `projects:Folder`; renaming, moving and the default area stay with the manager) |
+| `manager` | project room `manager`; area room `manager` | the party in the role `projects:manager` | read everything; write the project; create, write and delete its parties; create and write steps and dependencies; create, rename, move and delete the project's folders (`projects:Folder`; rename the project folder); delete steps, areas and dependencies (steps and areas through `removeStep` and `removeArea`); freeze the project, which counts only as the check of `closeProject`; create and write documents, tasks and deadlines |
+| `lead` | step room `lead` | the step's lead (set with `setStepLead`) | read everything in the step room; write the step; create and write documents, tasks and deadlines |
+| `planReader` | project room `participants` | the manager, the members and every step's lead | read projects, steps and dependencies, nothing else; so a step's lead reads the whole plan but not the rooms of other steps |
+| `attachedReader` | project's read room `readers`; step's read room `readers` | the manager and the members; the step's lead | read documents, renditions, images, tasks and deadlines attached to the project or step |
+| `archived` | none: a group of the module's own, `projects:<project id>:archived`, at the project room and every area room, only while the project is archived | every holder of a seat of the project's rooms, and whoever holds a seat profile directly at one of them | a block: nobody taking part writes, creates or deletes in the project's rooms |
 
 Rights on a whole apply to its parts, so whoever reads or writes a project reads or writes its
 steps and dependencies. Members also read the groups, memberships and assignments in the project
 room, so they see who takes part. Who leaves a party (its `who` unlinked, or the party deleted),
-or is removed from the deprecated `projectMembers` or `projectManager` or from `stepLead`, loses
-the rights from the project when the order ends.
+or stops leading a step, loses the seat and with it the rights from the project when the order
+ends. `projectManager`, `projectMembers` and `stepLead` show who holds the seats; they cannot be
+linked by hand.
 
 ### Parties and the catalog of roles
 
@@ -90,8 +93,7 @@ every project needs. A role with access needs an account or a group to fill it; 
 company without an account takes a role without access. The access of a role is fixed once a
 party has it, and a role parties have is not deleted; add a new role instead. The manager hands a
 project over with the operation `handOverProject`. The module's own roles keep their rules; only their label
-may change. Projects of earlier builds keep the deprecated links `projectManager` and
-`projectMembers`; they count as parties until the project is converted.
+may change.
 
 ### Areas (the folders of 0.6.0, renamed in 0.8.0)
 
@@ -110,10 +112,11 @@ every area.
 
 ### Folders (from 0.8.0)
 
-**Do not install 0.8.0 on an instance whose tenants have project data from 0.7.0 or earlier.**
-0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's folders and access areas, and it
+**Do not install 0.8.0 on an instance whose tenants have project data from 0.7.0 or earlier, or
+from 0.8.0-alpha.1.** 0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's folders and
+access areas, and the module's groups by the seats of room kinds (from 0.8.0-alpha.2), and it
 cannot take over existing projects yet. Its upgrade hook (`upgradeAccess`) therefore fails for an
-upgrade from a version before 0.8.0 while the tenant has any project
+upgrade from a version before 0.8.0-alpha.2 while the tenant has any project
 (`projects.upgrade_unsupported`). The kernel does not take the new package back: the module's sync
 of that tenant stays undone, retried at every start, and until it succeeds the module is held
 there. Its operations and schedules answer `module.upgrade_pending` (409), and so do other
@@ -150,11 +153,10 @@ same order (`POST /v1/orders`). A plain `base:Folder` or another module's folder
 the module's folders (`projects.folder_plain`).
 
 Writing the project is not enough to change who takes part, because such a link grants rights.
-Members and the manager are named by a member of the project's group `manager` or by a holder of
-`admin` at the project; a step's lead also by a member of the project and, where the project has
-`leadMayHandOver` set, by the step's current lead. The lead hands the step over in one order: first
-the link of the new lead, then the unlink of itself (the other way round is refused). It loses its
-say once it has left. `admin` counts only as an
+Members and the manager are named by the holder of the project's seat `manager` or by a holder of
+`admin` at the project; a step's lead (operation `setStepLead`) also by a member of the project
+and, where the project has `leadMayHandOver` set, by the step's current lead, who hands the step
+over in one call. It loses its say once it has left. `admin` counts only as an
 assignment without a mask at the project's room or a room above it. While a project has no
 manager, anyone who writes it may name one; so when the last manager leaves, an administrator
 should name a new one
@@ -162,7 +164,7 @@ should name a new one
 on the project, even for the lead of its successor.
 
 `system` belongs to the module's own account and is assigned by activation. It creates, moves and
-deletes the rooms, keeps the groups and assignments, places items in the read rooms and hangs the
+deletes the rooms, fills the seats, keeps the group `archived`, places items in the read rooms and hangs the
 room of an archived project below `projects/archive`, in the module's hooks. It reads every type
 in the root room, so that it sees every part of an item before placing it. It holds every right of
 the profiles it assigns, including create and write on documents, tasks and deadlines in the
@@ -273,31 +275,24 @@ included. Documents, mails and tasks in a project are deleted on their own.
 
 ## Repairing access
 
-The module keeps groups and assignments in step with each change, but it does not notice changes
-made past it: a group deleted or moved by hand, a room hung elsewhere, a membership added directly.
+The module keeps the seats in step with each change, but it does not notice changes made past it:
+a holder who left a seat, a room hung elsewhere, a room without its kind.
 A holder of `projects:admin` (without a mask; the operation asks for its right to keep the catalog
 of roles, or, for one project, for `projects:admin` assigned at the project's room or above)
 finds and repairs such drift with the operation `repairAccess`:
 
 - `{}`: counts only, across the tenant, in sections (pass the answer's `cursor` until `done`, and
-  add up the counts): the projects without their group `participants` (`withoutParticipants`, the
-  first 50 in `items`), groups that carry the name of a module group but lie elsewhere
-  (`decoyGroups`), then rooms that belong to no project (`orphanRooms`) and items lying directly in
+  add up the counts): the projects whose project room is missing or has no kind (`withoutSeats`,
+  the first 50 in `items`), then rooms that belong to no project (`orphanRooms`) and items lying directly in
   `projects/attached` (`strandedItems`).
 - `{"project": "<project id>", "count": true}`: counts what a repair of that project would create, end
   and move, and writes nothing; in sections as well.
 - `{"project": "<project id>"}`: repairs the project in full, in sections; while the answer has
   `done: false`, call again with its `cursor` (when that is `null`, call again without one). It
-  recreates missing rooms, groups, memberships and assignments, ends memberships and module assignments that nothing calls for, and sets rooms and
-  placements right, also for the project's steps. After a complete repair, a second one answers
+  recreates missing rooms, seats as the parties say and unseats who they no longer name, and
+  sets rooms and placements right, also for the project's steps. After a complete repair, a second one answers
   `created: 0, ended: 0, moved: 0`.
 
-A group that carries the name of one of the module's groups but lies outside its project or step
-room blocks the module's own group, because group names are unique in a tenant. `repairAccess`
-does not touch it; it reports it in `decoyGroups` and leaves out that group's memberships and
-assignments. Remove or rename the decoy, then repair again. A step cannot be added to or moved into
-a project whose group `participants` is missing (`projects.group_missing`); repair the project
-first, after removing a decoy of that name if `repairAccess` reports one.
 A step whose dates break a schedule rule is left out and listed in `failedItems`; correct it and
 repair again. A project or step whose room hangs outside `projects` (or that lies of its own in a
 room outside it) is left out as well, with `projects.out_of_reach`, before anything of it is
@@ -309,9 +304,7 @@ written: the module's account moves and removes only below `projects`. Hang the 
 Projects are not deleted. Earlier development builds of 0.5.0 removed projects over several calls;
 such a removal may have stopped halfway. A project left partly removed by such a build shows the
 deprecated status `archived`, a value in its attribute `removal`, and fewer steps than it had (each step that
-is gone went completely, with its dependencies, its group `lead` and its two rooms); once no step
-was left, the group `members` may hold fewer memberships than the project names at
-`projectMembers`. It cannot be removed further. Reopen it, which clears the status `archived` and
+is gone went completely, with its dependencies and its two rooms). It cannot be removed further. Reopen it, which clears the status `archived` and
 `removal` and lifts the archive's write block:
 
 ```sh
@@ -352,22 +345,15 @@ add them again with `addStep` if they are needed. Archive the project again if i
 - An attached item with types beyond the five readable types (document, rendition, image, task, deadline), such as a mail, is readable in a read room only
   with the parts of these types.
 - Drift does not heal by itself; it shows only when an administrator runs `repairAccess`
-  ([above](#repairing-access)). Do not rename, move or delete the module's groups by hand: the
-  module finds them by name in the project's or step's room, and deleting a step's
-  `lead` lets a plain delete of the step through, which leaves its rooms behind. Deleting a project
-  is refused in any case.
-- A group named like one of the module's groups but lying elsewhere, made by someone who may grant
-  there, is ignored by the module but stops it from creating its own group, because group names
-  are unique in a tenant; the order is then refused. `repairAccess` reports such groups as
-  `decoyGroups`.
+  ([above](#repairing-access)). Do not move or delete the module's rooms by hand: a room carries
+  its seats, and deleting it ends them. Deleting a project is refused in any case.
 - A step or area that a live reference protecting its target points at (a clone's
   `clonedFrom`, a document's `concerns` with `dms` before 0.7.0-alpha.22, a task's with `tasks`
-  before 0.8.0-alpha.8, and with those a task assigned to its group `lead` or an area group) is
+  before 0.8.0-alpha.8, and with those a task assigned to the group of a seat of its rooms) is
   not removed (`projects.referenced`, naming the blockers): release those links first, or cancel
   the step. Weak references (`concerns` and assignees from `tasks` 0.8.0-alpha.8 and `dms`
   0.7.0-alpha.22 on) end with the step or area instead; the answer counts the tasks that lost a
-  group as assignee (`unassignedTasks`). `removeArea` deletes only the groups the module made
-  for the area's parties; a group you made in an area's room stops it
+  group as assignee (`unassignedTasks`). The seats of an area end with its room; a group you made in an area's room stops `removeArea`
   (`projects.area_not_empty`, `params.groups`): move or delete that group first.
   A task attached to the step or area that has subtasks or occurrences of other tasks stops it
   too (`projects.task_linked`): take those off in `tasks` first.

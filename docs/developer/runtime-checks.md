@@ -1,6 +1,9 @@
 # Runtime checks on a real kernel
 
-This is the test plan for running `projects` 0.5.0 on a real kernel. The unit tests in
+This is the test plan for running `projects` 0.5.0 on a real kernel. It describes the groups of
+the builds up to 0.8.0-alpha.1; from 0.8.0-alpha.2 the seats of room kinds take their place
+([decision 0026](../decisions/0026-seats-of-room-kinds-replace-the-modules-groups.md)), and the
+checks that name groups, decoys or duplicates apply to those earlier builds only. The unit tests in
 `ops/logic/src/tests.rs` already cover the logic against an in-memory stand-in for the kernel (see
 [building.md](building.md#testing)). This plan names what only a real kernel can show: what its
 cascades cost, how its placements, locks and lifecycle sections behave, and whether the rights

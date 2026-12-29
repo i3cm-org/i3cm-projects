@@ -57,8 +57,8 @@ graphical planning.
 
 It provides projects and project steps, each with its own room; dates, durations,
 dependencies between steps and milestones; rights that follow project membership,
-the project's manager and step responsibility, kept by the module as groups and
-assignments at the project's rooms, so that nobody has to set up a group per project;
+the project's manager and step responsibility, kept by the module in the seats of the
+project's rooms, so that nobody has to set up a group per project;
 and a Gantt chart in which steps can be moved and resized by drag and drop. Every
 change made in the chart is an ordinary request to the server, which validates it,
 for example against a violated dependency. Tasks and documents attach to a project
@@ -74,15 +74,17 @@ German and English (`de`, `en`).
 
 ### Changes in 0.8.0 (in development)
 
-Version 0.8.0-alpha.1 on a development branch, not released. It follows the kernel's
+Version 0.8.0-alpha.2 on a development branch, not released. It follows the kernel's
 new model of structures, rooms, folders and seats and is built against a development commit of the
-kernel that brings folders (`base:Folder`, kernel feature `folders`); room kinds and seats come
-in a later step. Only new data is covered: there is no upgrade from 0.7.0 yet.
+kernel that brings folders (`base:Folder`, kernel feature `folders`), room kinds and seats
+(`room-kinds`, `seats`). Only new data is covered: there is no upgrade from 0.7.0 or
+0.8.0-alpha.1 yet.
 
-**Do not install 0.8.0 on an instance whose tenants have project data from 0.7.0 or earlier.**
-0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's folders and access areas, and it
+**Do not install 0.8.0 on an instance whose tenants have project data from 0.7.0 or earlier, or
+from 0.8.0-alpha.1.** 0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's folders and
+access areas, and the module's groups by the seats of room kinds (from 0.8.0-alpha.2), and it
 cannot take over existing projects yet. Its upgrade hook (`upgradeAccess`) therefore fails for an
-upgrade from a version before 0.8.0 while the tenant has any project
+upgrade from a version before 0.8.0-alpha.2 while the tenant has any project
 (`projects.upgrade_unsupported`). The kernel does not take the new package back: the module's sync
 of that tenant stays undone, retried at every start, and until it succeeds the module is held
 there. Its operations and schedules answer `module.upgrade_pending` (409), and so do other
@@ -126,8 +128,21 @@ that converts existing projects.
   before in "General" or the step's room.
 - `cloneProject` copies the project folder with its folders, without their items and default
   areas; areas and the parties named for them stay with the source.
+- Every room of the module has a kind with seats (`roomKinds`): the project room (`manager`,
+  `members`, `participants`), "General" (`writers`), a step room (`lead`), the read rooms
+  (`readers`) and an area room (`manager`, `readers`, `writers`). The module fills every seat from
+  the parties and their roles; it keeps no groups of its own for access, except the group
+  `archived` of an archived project, which carries the block. `projectManager`, `projectMembers`
+  and `stepLead` derive from the seats and are read only (`attribute.derived`).
+- `setStepLead` sets or clears a step's lead (the manager, a member, an administrator of
+  projects, or the current lead where `leadMayHandOver` allows it); `addStep` takes `stepLead` as
+  before. The seat profiles are ordinary profiles: a tenant administrator may assign one at a room
+  by hand, which gives its rights but no seat.
+- `repairAccess` and the queue seat as the parties say and report `withoutSeats` (a project
+  room without its kind); the counts of duplicate and decoy groups are gone, and so is the
+  conversion of the ends `projectManager` and `projectMembers` of earlier builds.
 - Not yet: an upload operation for folders (the kernel carries the declaration but has no upload
-  route yet), room kinds and seats in place of the areas' groups and assignments.
+  route yet); a conversion of projects of earlier builds to seats.
 
 ### Changes in 0.7.1
 

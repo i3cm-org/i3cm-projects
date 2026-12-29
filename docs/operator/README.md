@@ -64,10 +64,11 @@ instance started for development.
 
 ## Upgrades
 
-**Do not install 0.8.0 on an instance whose tenants have project data from 0.7.0 or earlier.**
-0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's folders and access areas, and it
+**Do not install 0.8.0 on an instance whose tenants have project data from 0.7.0 or earlier, or
+from 0.8.0-alpha.1.** 0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's folders and
+access areas, and the module's groups by the seats of room kinds (from 0.8.0-alpha.2), and it
 cannot take over existing projects yet. Its upgrade hook (`upgradeAccess`) therefore fails for an
-upgrade from a version before 0.8.0 while the tenant has any project
+upgrade from a version before 0.8.0-alpha.2 while the tenant has any project
 (`projects.upgrade_unsupported`). The kernel does not take the new package back: the module's sync
 of that tenant stays undone, retried at every start, and until it succeeds the module is held
 there. Its operations and schedules answer `module.upgrade_pending` (409), and so do other
@@ -94,7 +95,8 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
 - The module's schedule `repairQueue` runs every minute in every tenant as the module's account
   `projects:system`, one project carrying `NeedsRepair` per run, in one order. A run marks an
   attempt (`attemptAt`); the next run does the work: it converts a project of an earlier build
-  (a removal begun, the deprecated `status`, `projectManager` and `projectMembers`), then
+  (a removal begun, the deprecated `status`; up to 0.8.0-alpha.1 also `projectManager` and
+  `projectMembers`), then
   reconciles it in full as `repairAccess` does, as far as the write budget goes. A project that
   does not fit goes on in later attempts from the position kept in `position`, one each minute
   (a section marks the next attempt). A work run stops starting new work after 3 s, well below
@@ -180,11 +182,11 @@ so a run taken back or cut short and run again ends in the same state):
    type the project carries already stays, so an archived project that carries `OnHold` keeps
    both. Which state an archived project had before is not stored by earlier builds and cannot be
    recovered;
-3. `projectManager`: a party in the role `projects:manager`, then the link ended;
-4. `projectMembers`: a party in the role `projects:member` each, one per account, then the links
-   ended;
-5. the groups follow the parties (`settleAccess`);
-6. the room "General" is created and what lies of its own in the project room and is not of the
+3. up to 0.8.0-alpha.1: `projectManager` and `projectMembers` became parties in the roles
+   `projects:manager` and `projects:member`, and the groups followed the parties. From
+   0.8.0-alpha.2 these ends derive from the seats, and an upgrade from an earlier build with
+   projects is refused ([Upgrades](#upgrades));
+4. the room "General" is created and what lies of its own in the project room and is not of the
    plan (documents, mails, tasks) moves there; steps, dependencies and the project stay.
 
 The reconciliation as in 0.5.0:
@@ -209,9 +211,8 @@ The reconciliation as in 0.5.0:
   the last committed section. A run that starts over ends in the same state.
 - `repairAccess` without `project` counts what the module rooms hold: `orphanRooms` (rooms that
   belong to no project or step, such as step rooms of steps deleted in 0.4.0; they stay, and an
-  administrator can remove them by hand), `strandedItems`, and per project `decoyGroups` (groups
-  that carry the name of one of the module's groups but lie elsewhere; the tenant administrator
-  removes them, then an administrator of projects runs `repairAccess` for the project).
+  administrator can remove them by hand), `strandedItems`, and (from 0.8.0-alpha.2) `withoutSeats`, the projects whose
+  project room is missing or has no kind; up to 0.8.0-alpha.1 it counted `decoyGroups` instead.
 - **Kernels up to 0.12.8.** A repair or upgrade that recreates a group deleted earlier (for example
   after a removal) fails there with `value.not_unique`, because the kernel keeps the unique name
   of the deleted group. Kernel 0.13.0, which 0.5.0 needs, has this fixed.

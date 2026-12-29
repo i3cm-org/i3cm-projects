@@ -27,7 +27,7 @@ writes outside an explicit transaction.
 | an item linked at or unlinked from `attachments` of a project or step | after | `settleAttachments` | built |
 | `projects:OnHold`, `projects:Cancelled`, `projects:Archived` or `projects:NeedsRepair` about to be attached or detached (their `create` and `delete` hooks) | before | `guardState` | built |
 | `projects:Project`, `projects:Step`, `projects:Dependency`, `projects:Party`, `projects:ProjectFolder`, `projects:Folder`, `projects:Area`, `projects:AreaAccess` or `projects:RoleKind` about to be frozen (the object named, not the parts frozen with it) | before | `guardFreeze` | built |
-| `projects:Project` created or updated, linked to or unlinked from `projectMembers` or `projectManager` | after | `settleAccess` | built |
+| `projects:Project` created or updated | after | `settleAccess` | built |
 | `projects:Party` linked to or unlinked from its project (`partyProject`), its role (`role`) or who fills it (`who`) | after | `settleAccess` | built |
 | `projects:Project` created, linked or unlinked, or one of its parties (a part) changed (`part`) | transaction | `checkParties` | built |
 | `projects:Party` about to be deleted | before | `guardDelete` | built |
@@ -36,8 +36,8 @@ writes outside an explicit transaction.
 | `projects:RoleKind` about to be updated or deleted | before | `guardRole` | built |
 | `projects:Archived` attached to or detached from a project | after | `settleAccess` | built |
 | `projects:OnHold` or `projects:Cancelled` attached to a project | after | `settleAccess` (links who attached it) | built (0.6.0) |
-| `projects:Step` linked to or unlinked from `stepLead` or a project (`stepProject`) | after | `settleAccess` | built |
-| `projects:Step`, `projects:Party` or `projects:Dependency` created as a clone (`clonedFrom`; other creates pass) | after | `settleAccess` (moves it from `projects` into the copy's project room; a step's rooms and group `lead`; a party's membership, a party named for an area deleted) | built (0.7.0) |
+| `projects:Step` linked to or unlinked from a project (`stepProject`) | after | `settleAccess` | built |
+| `projects:Step`, `projects:Party` or `projects:Dependency` created as a clone (`clonedFrom`; other creates pass) | after | `settleAccess` (moves it from `projects` into the copy's project room; a step's rooms and the seat `lead`; a party's seats, a party named for an area deleted) | built (0.7.0) |
 | `projects:Project` or `projects:Step` deleted | before | `guardDelete` | built |
 | `projects:ProjectFolder` or `projects:Folder` created (a project folder also by the module when a project is created; a clone moved into the copy's project room) | after | `settleAccess` | built (0.8.0-alpha.1) |
 | any `base:Folder` (the module's folder types included) about to be linked at `parent`; `projects:ProjectFolder` about to be linked or unlinked at `project`, unlinked at `parent`, updated or deleted; `projects:Folder` about to be unlinked at `parent`, updated, linked or unlinked at `defaultArea`, deleted or detached | before | `guardFolder` | built (0.8.0-alpha.1) |
@@ -142,7 +142,7 @@ Placements are checked as well:
 
 The project's rooms are checked whenever the project is created, updated, linked or unlinked; the
 step's rooms when the step is created, linked or unlinked, at any end. This is stricter than
-before: a transaction hook names the kind of change, not the end, so a link at `stepLead` or
+before: a transaction hook names the kind of change, not the end, so a link at
 `attachments` checks the step's rooms as well, and a step whose rooms drifted out of place blocks
 such a link until it is repaired (`repairAccess`). A dependency's room is checked when it is
 created. Only the
@@ -198,7 +198,7 @@ identity of whoever writes it:
 - a state type or `NeedsRepair` is attached only to an existing project, never given with a new
   object (`projects.state_on_create`, 409);
 - `Cancelled` is never taken off, by nobody (`projects.cancel_final`, 409); work goes on in a copy;
-- the state types are attached and taken off by the project's manager (a member of its group
+- the state types are attached and taken off by the project's manager (a holder of its seat
   `manager`, also through groups) or an administrator of projects, `NeedsRepair` only by an
   administrator of projects (`projects.not_permitted`); whoever keeps the catalog of roles (the
   tenant administrator) also takes `NeedsRepair` off, but does not attach it;
@@ -248,85 +248,69 @@ done step as complete whatever its stored progress.
 
 ## Access
 
-**`settleAccess`** (phase `after`, as the module's account) writes, for each change, what that
-change needs and leaves alone what exists already. One exception: a link at `projectManager` or
-`stepLead` also ends the memberships of whoever that end no longer names, in case the kernel
-replaces the single target without an unlink:
+Every room the module makes has a kind with seats ([types.md](types.md#room-kinds-and-seats)),
+and the module fills every seat itself (`fill: "operation"`): it seats and unseats as the
+module's account, and the kernel writes the seat's group, its assignments and the derived
+references `projectManager`, `projectMembers` and `stepLead` in the same order
+([decision 0026](../decisions/0026-seats-of-room-kinds-replace-the-modules-groups.md)).
+
+**`settleAccess`** (phase `after`, as the module's account) brings the seats in step with what the
+change touches: who should sit is computed from the parties and their roles, compared with who
+sits, and only the difference is seated or unseated. Only accounts and groups sit.
 
 - **A project is created:** it must be created directly in `projects` (`projects.foreign_room`
-  otherwise). The hook creates its project room and read room, the groups `members`, `manager` and
-  `participants` in the project room (`members` and `manager` become members of `participants`),
-  the memberships of what is linked at `projectMembers` and `projectManager`, and the assignments
-  of `member`, `manager` and `planReader` at the project room and of `attachedReader` at the read
-  room. Then it moves the project into its project room.
-- **A step is linked to its first project:** if the step already names a lead, the caller's right
-  to appoint the lead is checked first. Then the hook creates its step room and read room, the
-  group `lead` in the step room, the memberships of what is linked at `stepLead`, the assignments
-  of `lead` at the step room and of `attachedReader` at the step's read room, and makes `lead` a
-  member of the project's `participants`.
+  otherwise). The hook creates its project room (kind `projects:project`), its room "General"
+  (`projects:general`) and its read room (`projects:attached`), seats the parties, and moves the
+  project into its project room.
+- **A step is linked to its first project:** the hook creates its step room (`projects:step`) and
+  read room (`projects:stepAttached`). A step gets its lead through `addStep` or
+  [setStepLead](operations.md#setsteplead), never through a link: `stepLead` is derived.
 - **A project created by a person:** when it names no manager yet, the creator becomes its manager
   as a party in the role `projects:manager` marked `byDefault` ([Parties](#parties)).
 - **A link or unlink at a party's `partyProject`, `role` or `who`:** see [Parties](#parties).
-- **A link or unlink at the deprecated `projectMembers` or `projectManager`:** first the caller's
-  right to appoint is checked ([below](#who-may-appoint)). Then the group `members` or `manager`
-  is brought in step with the member or manager role ([Parties](#parties)); a link at
-  `projectManager` replaces a default manager party.
-- **A link or unlink at `stepLead`:** first the caller's right to appoint is checked. Then one
-  membership in the step's `lead` is made or ended; a link also ends the membership of anyone the
-  end no longer names, in case the kernel replaces the single target without an unlink.
-- **A step is linked to a later project or unlinked from one:** its group `lead` joins or leaves
-  that project's `participants`. On the link, the step's own placements in other project rooms
+- **A step is linked to a later project or unlinked from one:** its lead takes or leaves the seat
+  `participants` of that project. On the link, the step's own placements in other project rooms
   end, and its step room and read room hang below the new project's rooms with everything in them
   (this is how `moveStep` moves it, 0.6.0).
-- **A project is updated, or `Archived` is attached to it or taken off:** the block `archived` at
-  the project room for `participants` and the place of the project room follow whether the project
-  is archived: while it is, the block is assigned and the project room hangs directly below
-  `projects/archive`; otherwise the block is ended and the room hangs directly below `projects`. A
-  project room that hangs anywhere else (moved by hand) is left to `repairAccess`. A project out of
-  the archive loses a `removal` an earlier build left.
+- **A project is updated, or `Archived` is attached to it or taken off:** the block of the archive
+  and the place of the project room follow whether the project is archived: while it is, the group
+  `archived` ([below](#the-archive-block)) holds the block and the project room hangs directly
+  below `projects/archive`; otherwise the group ends and the room hangs directly below `projects`.
+  A project room that hangs anywhere else (moved by hand) is left to `repairAccess`. A project out
+  of the archive loses a `removal` an earlier build left.
 
-Each assignment is created in an order of its own, with its link to the holder, as the kernel
-requires.
+The hook reads no overall state. A seat left by its holder, or a room without its kind, does not
+heal by itself; the next change of the project's parties seats again, and an administrator repairs
+the rest with `repairAccess` ([operations.md](operations.md#repairaccess)).
 
-The groups are found by name, `projects:<project or step id>:<role>`, because the kernel keeps
-group names unique in a tenant
-([decision 0012](../decisions/0012-group-names-carry-the-project-or-step-id.md)). Only a group of
-that name in the owner's own room counts: the project room for the project's groups, the step room
-for `lead`. A group of the same name elsewhere is ignored; but because names are unique, it stops
-the module from creating its own group, and the order is refused. The hook reads no overall
-state. Drift does not heal by itself; an administrator finds and repairs it with `repairAccess`
-([operations.md](operations.md#repairaccess)), which also reports such decoys.
+### The archive block
 
-**A step needs its project's `participants`:** when a step is linked to its first project, or moved
-to another one (`moveStep`), and that project has no group `participants` (deleted by hand, or
-blocked by a decoy of the same name), the hook refuses the order with `projects.group_missing`
-(409) instead of leaving the step's lead without the plan. An administrator runs `repairAccess` for
-the project first; if it reports a decoy, the tenant administrator removes or renames the decoy
-before that, since the module cannot.
+Only the kernel writes the assignments of a seat's group, so the block `archived` of an archived
+project needs a group of the module's own: `projects:<project id>:archived` in the project room. It
+holds `archived` at the project room and at every area room of the project, one order per
+assignment, and its members are every holder of a seat of the project's rooms (project room,
+"General", read room, step rooms, step read rooms, area rooms) and whoever holds a seat profile
+directly at one of these rooms or at a room below the project room or the read room. At most 5000
+objects are looked through for that (`projects.too_large`, 409, beyond). Taking `Archived` off ends
+the group with its memberships and assignments; a closed project keeps it.
 
 ### Parties
 
 Who takes part in a project are its parties (`projects:Party`, [types.md](types.md#parties-and-roles)).
-Each role with access has one group in the project room, whose members are exactly who fills the
-role in the project: the `who` of its filled parties and, for the manager and member roles, what
-the deprecated `projectManager` and `projectMembers` still name.
+A filled party of a role with access sits, by its `who`, where its access says:
 
-| Role | Group | Profiles at the project room | At "General" | At the read room |
-|---|---|---|---|---|
-| `projects:manager` | `manager` | `manager` | (from the project room) | `attachedReader` |
-| `projects:member`, any role with access `read` | `members`, `role-<role id>` | `member` | (from the project room) | `attachedReader` |
-| `projects:contributor`, any role with access `write` | `contributors`, `role-<role id>` | `member` | `contributor` | `attachedReader` |
+| Access of the role | Seats |
+|---|---|
+| `projects:manager` | `manager` and `participants` of the project room, `readers` of the read room, `manager` of every area room |
+| `read` | `members` and `participants` of the project room, `readers` of the read room |
+| `write` | as `read`, and `writers` of "General" |
 
 Content is written in "General", not in the project room: a contributor reads the project room
-and writes in "General". A group of an earlier build that held `contributor` at the project room
-gets `member` there instead the next time its role is settled.
-
-Each of these groups is a member of `participants`, so the block of an archived project reaches
-it. A person in two roles is in both groups: the rights add up, the widest access wins. A role
-without access has no group, unless an area entry opens an area to it; then its group holds
-assignments at area rooms only and is no member of `participants`. An unfilled party (`who`
-empty) gives nobody access. Parties named for an area (`area`) are not counted here: they have
-groups of their own ([below](#areas)).
+and writes in "General". A step's lead sits in `lead` of the step room, `readers` of the step's
+read room and `participants` of the project room. A person in two roles holds the seats of both:
+the rights add up, the widest access wins. An unfilled party (`who` empty) gives nobody access.
+Parties named for an area (`area`) are not counted here: they sit in their area only
+([below](#areas)).
 
 **`settleAccess` on a party** (a link or unlink at `partyProject`, `role` or `who`):
 
@@ -338,15 +322,8 @@ groups of their own ([below](#areas)).
    earlier `who` (0.6.0).
 2. A manager party that is not a default party replaces the project's default manager party: the
    hook unlinks its `who` and deletes it.
-3. The group of the party's role in its project is brought in step: missing memberships are made,
-   those of anyone the role no longer names end, and the group holds the profile of its role
-   (another of `manager`, `member`, `contributor` at the project room ends). On an unlink at
-   `partyProject` or `role`, the group of the project or role named before is brought in step as
-   well. A link at `role` may replace the old role without an unlink of its own, so after it every
-   role group of the project is brought in step: the groups of the manager and member roles, of
-   every party's role, and every role group that is a member of `participants`. The group of a
-   role other than manager and member is created when someone first fills the role in the
-   project, with its assignments and its membership in `participants`.
+3. The seats of the party's project are brought in step for the one it names (or named before);
+   on an unlink at `partyProject` or a link at `role`, for everyone in the project.
 
 **`guardParty`** (phase `before`, a link or unlink at `partyProject`) keeps a filled party of a role
 with access in its project: unlinking it from its project or linking it to another one is refused
@@ -355,8 +332,7 @@ takes no access along. Linking a new party to its first project is free.
 
 **The creator becomes the manager.** A project created by a person (not by the module's own
 account) that names no manager yet gets a manager party for its creator, marked `byDefault`, in the
-same order. A manager party added to the project later, or a manager linked at the deprecated
-`projectManager`, replaces it; `createProject` relies on this when it names another manager. A
+same order. A manager party added to the project later replaces it; `createProject` relies on this when it names another manager. A
 hook cannot see the rest of the order, so the default party is made at once and removed again,
 rather than made only where the order names no one else. A transaction hook sees the whole order,
 but it only reads (`module.read_only`), so it cannot add the party.
@@ -365,10 +341,10 @@ but it only reads (`module.read_only`), so it cannot add the party.
 `projects:Party` (create, update, link, unlink, delete), so a project is checked even where a link
 at a party's `who` or `role` does not reach it as `part`. It checks every project the order
 created, linked or changed a party of, on the end state, and only reads: where the catalog lacks
-the manager role, only the deprecated `projectManager` counts, and it must name exactly one.
+the manager role, the check passes.
 
-- exactly one manager, filled: one party in `projects:manager` (counting `projectManager` as one
-  where no party names the same), and it names someone (`projects.manager_count`, 409);
+- exactly one manager, filled: one party in `projects:manager`, and it names someone
+  (`projects.manager_count`, 409);
 - at most one party of a role with cardinality `one` (`projects.role_cardinality`, 409);
 - at least `minimum` filled parties of every role with a minimum, in every project
   (`projects.role_minimum`, 409);
@@ -383,18 +359,14 @@ the project too) is checked for what it touches: the changed parties, and every 
 the manager role, in a role with a minimum and in a role of cardinality one among the changed. These
 are found through the IDs both sides name (the project's `parties` and the role's `roleParties`),
 so neither the project's other parties nor the role's parties in other projects are read. A
-deleted party can break only the manager or a minimum rule, which this covers. The deprecated
-ends `projectManager` and `projectMembers` count toward the manager role, which is always
-checked, and the member role, whose rules no one changes. So an order of the conversion (three
-parties created, the deprecated end unlinked) costs the check the same some 40 reads in a project
-with 160 parties as in one with four.
+deleted party can break only the manager or a minimum rule, which this covers.
 
 The manager hands the project over with `handOverProject`
 ([operations.md](operations.md#overview)), or by the same plain order: link the next manager at
 `who` of the manager party. The link is checked while the caller still manages the project, and
-then the module's account unlinks the earlier `who`, which ends the caller's membership of
-`manager` (0.6.0). Unlinking oneself first does not work: it ends that membership, and with it the
-right to name the next one, at once. An administrator may also change the manager by any plain
+then the module's account unlinks the earlier `who`, which unseats the caller from `manager`
+(0.6.0). Unlinking oneself first does not work: it ends that seat, and with it the right to name
+the next one, at once. An administrator may also change the manager by any plain
 order (unlink `who` of the old party, delete it, add a new one, or relink `who`). The state between,
 without a manager, does not count. On an archived project the block stops the manager; an
 administrator of projects hands it over.
@@ -406,7 +378,7 @@ same order ([operations.md](operations.md#rights)): `tasks` 0.8 marks an open ta
 
 **`guardDelete` on a party** refuses deleting a party that still names someone in a role with access
 (`projects.party_filled`, 409): unlink `who` first, in the same order. Unlinking ends the
-membership at once; a delete runs no unlink hook the module could rely on.
+seats at once; a delete runs no unlink hook the module could rely on.
 
 **`guardRole`** (phase `before`) keeps the access of a role once a party has it
 (`projects.role_in_use`, 409): a different access would change the rights in every project at
@@ -422,29 +394,26 @@ that is missing.
 ### Areas
 
 Areas (`projects:Area`, [types.md](types.md#areas)) have rooms of their own below
-`projects/folders`. At every area room of a project the module assigns, from the project's
-parties, the area entries and the area parties (every role group lying in the area room is
-brought in step, so one a party left ends empty):
+`projects/folders`, of the kind `projects:area`. From the project's parties, the area entries and
+the area parties the module seats, at every area room of a project:
 
-| Holder | Profile at the area room |
-|---|---|
-| the project's group `manager` | `manager`, in every area |
-| the group of every other role of the project | `member` where the role's access there is `read`, `contributor` where it is `write`, nothing for `none`. The access there is the area's entry for the role, else the role's own access |
-| a group per area and role, `projects:<area id>:role-<role id>` in the area room, whose members are the parties named for that area in that role | the same, in that area only |
-| every holder above, while the project is archived | `archived` as well: the block reaches every area room |
+| Seat | Profile | Holders |
+|---|---|---|
+| `manager` | `manager` | the project's manager, in every area |
+| `readers` | `member` | the parties whose role reads there: the area's entry for the role, else the role's own access, is `read` |
+| `writers` | `contributor` | the parties whose role writes there |
 
-Only plus rights are given, never a block other than `archived`: a person in two roles has the
-wider access. A party named for an area joins no group of the project, so someone named only
-there sees the area, not the project. Areas do not nest: an entry or a party counts in its own
-area only. Room kinds and seats of the kernel are to replace these groups and assignments in a
-later step.
+A party named for an area counts in that area only, the project's parties in every area. Only plus
+rights are given; a person in two roles has the wider access. A party named for an area holds no
+seat of the project, so someone named only there sees the area, not the project. Areas do not
+nest: an entry or a party counts in its own area only. While the project is archived, the group
+`archived` holds the block at every area room as well.
 
 **`settleAccess` on areas**, after a link or unlink at `areaProject` of an
 area, at `accessArea` or `accessRole` of an entry, an update of an entry, and a link or unlink
 at `area` of a party: an area linked to its first project gets its room below
-`projects/folders` and is placed there; then the role groups of the project are brought in step
-(a role an entry opens gets its group) and every area room's assignments are made or ended as
-the table above says. An entry, and naming someone for an area, needs the right to appoint
+`projects/folders` and is placed there; then every area room's seats are brought in step as the
+table above says. An entry, and naming someone for an area, needs the right to appoint
 ([below](#who-may-appoint)). Archiving and reopening bring the area rooms in step as well.
 
 **`guardArea`** (phase `before`) keeps an area in its project and an entry at its area
@@ -507,44 +476,28 @@ area's room, and its sub-folders with it.
 
 ### Who may appoint
 
-A link or unlink at `projectMembers` or `projectManager`, and naming someone in a party of a role
-with access, grants or takes rights through the module's account, so write on the project is not
-enough. It is allowed for:
+Naming someone in a party of a role with access, and setting a step's lead, grants or takes rights
+through the module's account, so write on the project is not enough. It is allowed for:
 
-- a member of the project's group `manager` (also through groups);
+- a holder of the seat `manager` of the project room (also through groups);
 - a holder of `projects:admin` at the project;
 - the module's account itself.
 
-At `stepLead` the members of the project's group `members` may also appoint. Where the project has
-`leadMayHandOver` set to `true`, the step's current lead (a member of the step's group `lead`, also
-through groups) may also change that step's `stepLead`, to hand the step over; once it has left the
-group, it no longer may. The kernel does not replace the single target of `stepLead` on a link, so
-the old lead must be unlinked in the same order. A hand-over by the lead works in one order, in one
-sequence only:
+A step's lead may also be set by a holder of the seat `members` of the project room. Where the
+project has `leadMayHandOver` set to `true`, the step's current lead (a holder of the seat `lead`
+of the step room, also through groups) may also set that step's lead with `setStepLead`, to hand
+the step over; once it has left the seat, it no longer may. For `leadMayHandOver`, a missing value
+counts as `false`; `createProject` takes it as a parameter.
 
-- **link the new lead, then unlink oneself.** The kernel counts the cardinality of `stepLead` only
-  at the end of the order, so both may be named in between; the lead is still in `lead` for both
-  operations.
-
-The other sequence is refused: unlinking oneself first ends the lead's membership in `lead` at once
-(hooks run right after each operation), so the link that follows is no longer the lead's and fails
-with `projects.not_permitted`. The manager, the members and the administrators of projects may
-change `stepLead` in either sequence.
-
-For `leadMayHandOver`, a missing value counts as `false`; `createProject` takes it as a parameter. It applies only to a step
-that has its group `lead`: when a step is first linked to its project, the lead it names is checked
-as before.
-While the project has
-an empty group `manager`, or is not built yet (no project room), anyone who may write the project
-may link at these ends. A built project whose group `manager` is missing (moved or deleted by
-hand) refuses instead. This
-covers the order that creates a project; the manager rule then checks the creator at the end of
-the order. It also means that a project left without a manager can be claimed by anyone who writes
-it: when the last manager leaves, an administrator should name a new one.
+While the project's seat `manager` is empty, or the project is not built yet (no project room),
+anyone who may write the project may appoint. This covers the order that creates a project; the
+manager rule then checks the creator at the end of the order. It also means that a project left
+without a manager can be claimed by anyone who writes it: when the last manager leaves, an
+administrator should name a new one.
 
 Otherwise the order is refused with `projects.not_permitted` (404), `params.art: "appoint"` and
 `params.end` naming the end. The check runs in the identity of the order, right after the
-operation, and sees the groups as the earlier operations of the order left them.
+operation, and sees the seats as the earlier operations of the order left them.
 
 `projects:admin` counts only as an assignment without a mask at the project's room or a room above
 it. A masked copy, such as an agent's read-only copy of a person's assignments, does not count.
@@ -554,7 +507,7 @@ This holds for every check of the module that names `projects:admin`.
 
 In `checkPlan`, when a project is created: every account that wrote it in the order (`by` of the
 transaction hook), other than the module's own account, must be the project's manager (named by
-the manager party or at `projectManager`), belong to a group named there (also through groups), or
+the manager party), belong to a group named there (also through groups), or
 hold `projects:admin` at the project;
 otherwise `projects.not_permitted`. The check reads the groups, memberships and assignments as
 they stand within the order, because rights count from the start of an order. It looks through at
@@ -566,13 +519,13 @@ most 500 groups of the caller (`projects.too_many_groups` beyond that).
 operation (`projects` for `cloneProject`), fixed before any hook runs; it clones the whole before
 its parts and runs, per object, its `before` hooks, its `create` and its `after` hooks, with the
 flat parameter `clonedFrom`; links and content taken over run no link hooks. So `settleAccess` on
-the create of a project builds the copy's three rooms and its groups as for a new project and
+the create of a project builds the copy's rooms and seats as for a new project and
 moves it into its project room, but gives the one who copies no default manager party (the cloned
 parties come next). A cloned step, party or dependency moves into the copy's project room (a
 dependency into the project room of its successor, the step it is a part of) and ends its
 placement in `projects`: the copy already exists when a part's hook runs. A step then gets its
-rooms and group `lead` with its lead, as for a step linked to its first project; a party gives
-`who` the membership of its role, as linking `who` does. A party named for an area is emptied and
+rooms, and the first holder of the source step's seat `lead` takes the copy's (after the right to
+appoint is checked): seats are not cloned. A party seats its `who`, as linking `who` does. A party named for an area is emptied and
 deleted: areas are not cloned, so it would name the source's area. The link of a dependency to
 the predecessor's copy comes with that step, and `checkPlan` judges it on the end state.
 
@@ -586,9 +539,8 @@ runs the `delete` hooks of every type an object carries, and of their supertypes
 gave the right (a detach runs only the hooks of the detached type; parts deleted along with a
 whole run none of their own). It refuses
 every plain delete of a step by anyone but the module's account with `projects.use_operation`
-(409), naming `removeStep`, also of a step without its group `lead` (the manager and
-administrators hold `delete` on steps only for the operation's check); the module's account too
-while the group exists: `removeStep` deletes that group first. It refuses deleting a filled
+(409), naming `removeStep` (the manager and administrators hold `delete` on steps only for the
+operation's check). Deleting the step room ends its seat. It refuses deleting a filled
 party of a role with access ([Parties](#parties)).
 
 **`upgradeAccess`** (lifecycle `upgrade`, as the module's account) only queues the work when a new
@@ -617,7 +569,7 @@ or 200 projects looked at per section, answering `{"more": true, "state": {after
 alreadyQueued, requeued, closed, closedUnconverted, closedUnconvertedCount, failed, failedItems}}`; the last section answers the
 same counts without `more`. A closed project is frozen and takes no type: it is left out before
 anything is written and counted in `closed`; one still in the form of an earlier build (deprecated
-`status`, a removal begun, `projectManager` or `projectMembers`) is listed in `closedUnconverted`
+`status` or a removal begun) is listed in `closedUnconverted`
 (at most 50) and counted in `closedUnconvertedCount`. A project it cannot read is listed in `failedItems` (`{project, errorId}`) and left
 out. A run that starts over ends in the same state.
 
@@ -646,18 +598,13 @@ so the failed runs never come three in a row.
 2. A run in the minute after the mark does the work: the conversion (below) and the full
    reconciliation of `repairAccess` ([operations.md](operations.md#repairaccess)), with the room
    "General" and moving what lies of its own in the project room and is not of the plan into it,
-   from `position`, within the budget. The project's core (rooms, its own placement, groups,
-   their assignments and the two groups in `participants`) reads a bounded amount and has no
-   position of its own; as long as the call wrote nothing, neither budget nor time stops it, so
-   that every call gets past it. The memberships of `members` and `manager` follow in pages of
-   10 with positions of their own: first whom the parties and the deprecated ends name gets a
-   membership (`f:`), then each membership is kept only if a party of the role or the deprecated
-   end still names its member, and a second one of the same member ends (`g:`); one the module's
-   account cannot read stays. A party naming something that is no account or group gets no
-   membership; `checkParties` refuses it in a role with access. A membership is
-   found through the IDs both sides name (the group's `memberships` and the member's
-   `groupMemberships`), and a party naming an account through the project's `parties` and the
-   account's `partyIn`, so neither a large project nor an account in many projects is read
+   from `position`, within the budget. The project's core (rooms, its own placement) reads a
+   bounded amount and has no position of its own; as long as the call wrote nothing, neither
+   budget nor time stops it, so that every call gets past it. The seats of the project and its
+   steps are brought in step as the hooks do, outside the budget. A party naming something that
+   is no account or group takes no seat; `checkParties` refuses it in a role with access. A party
+   naming an account is found through the project's `parties` and the account's `partyIn`, so
+   neither a large project nor an account in many projects is read
    object by object. Done, it takes `NeedsRepair` off and the point `repair` out
    of the finding (`phase: done`). Cut short by the budget, it writes the position to `position`
    (`core` while the conversion or the core is not done: both find from what exists where they
@@ -676,26 +623,17 @@ so the failed runs never come three in a row.
    after 4 s (`HARD_LIMIT`; counting, after 3 s): units that only read move the position on, so
    the next call goes on after them. A read is a tenth of a write in the budget but takes the
    kernel 12 to 15 ms on a test server, so a call also starts no unit after 250 reads
-   (`READ_MAX`, some 3 to 4 s), with what the hooks read for each party a conversion creates
-   counted as 40. A call aims at 5 s at most, half the kernel's limit. The limits are asked at
+   (`READ_MAX`, some 3 to 4 s). A call aims at 5 s at most, half the kernel's limit. The limits are asked at
    the start of a unit: a unit that reserved its writes (a room and the placements it relies on)
-   always runs to its end. A page of memberships is the exception: it is also cut between two
-   memberships once the call is past a limit, and goes on from there, so it never runs on for
-   long; the stand-in counts at most 250 reads per call for a project with 160 members, counting
-   or writing. A party's hooks settle
-   only the account or group it names, through the IDs both sides name, and the conversion asks
-   the same way whether a party names an account already; so a party costs the same (some 40
-   reads with its hooks) in a project with 160 members as in one with three, and in a project
-   whose account takes part in 300 others as in its first. Whether the writer manages the project
-   or administers projects is read from the manager group's and the `projects:admin`
+   always runs to its end. Whether the writer manages the project
+   or administers projects is read from the seat `manager`'s and the `projects:admin`
    assignments' side, not from the writer's groups: the writer is the holder itself, or a
    member of it, directly (two reads of IDs) or through groups among its members at any depth
    (up to 500 groups, as before). A holder that is no group (a person's account) has no members;
    a miss reads the memberships of the groups passed through and their members, so its cost
-   follows the size of those groups, not the number of projects the writer takes part in. Such a project of 0.5.0 converts in some
-   forty runs, one each minute (three parties per unit). A known risk remains: in a project with areas, every change of a
-   party still settles the area rooms, which reads all parties of the project; a large project
-   with areas costs more per party.
+   follows the size of those groups, not the number of projects the writer takes part in. A known risk remains: every change of a party
+   settles the seats of the project's rooms, the area rooms included, which reads all parties of
+   the project; a large project costs more per party.
 3. A run two or more minutes after the mark counts the attempt as failed, since its run did not
    finish (`failures` + 1, `lastError` names the mark; the error itself is in the kernel's record
    of the run), and marks the next attempt (`phase: failed`). So each work run that was taken back
@@ -732,10 +670,8 @@ and `repairAccess`), each step a unit that first looks whether it is done: (1) a
 `removal` cleared, `Archived` attached, the point `removal` in the finding, the removal not
 continued; (2) the deprecated `status`: the state type of `on_hold`, `cancelled` or `archived`
 attached (`OnHold` taken off for `Cancelled`; `OnHold` not attached beside `Cancelled` or
-`Archived`; a type the project carries already stays), then `status` cleared; (3)
-`projectManager` and (4) `projectMembers`: a party per account in the role `projects:manager`
-or `projects:member` where none names it, then the link ended, at most 3 parties per unit. The
-hooks of the new version treat both forms alike meanwhile. A closed project is not converted.
+`Archived`; a type the project carries already stays), then `status` cleared. The hooks of the
+new version treat both forms alike meanwhile. A closed project is not converted.
 Counting mode (`count: true`) leaves the conversion out.
 
 **Findings.** What the repair cannot settle goes to people as a finding: the project's part

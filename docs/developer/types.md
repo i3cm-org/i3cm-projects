@@ -30,10 +30,10 @@ target, and deleting the account ends the link.
 
 Cloning (`clone`, kernel 0.13.0-beta.1 on; [cloneProject](operations.md#cloneproject)): a project
 is copied with its steps, dependencies and parties, and the module's create hooks build the copy's
-rooms, groups and access. So the references to the source's rooms are `@noClone`
+rooms, seats and access. So the references to the source's rooms are `@noClone`
 (`Project.room`, `attachedRoom`, `generalRoom`, `Step.room`, `attachedRoom`: each room takes one
-such link), and so are the attachments of project and steps, the deprecated `projectManager` and
-`projectMembers`, and `Project.removal`. `OnHold`, `Cancelled`, `Archived` and `NeedsRepair` are
+such link), and so are the attachments of project and steps, the references derived from seats
+(`projectManager`, `projectMembers`, `stepLead`), and `Project.removal`. `OnHold`, `Cancelled`, `Archived` and `NeedsRepair` are
 `@noClone`: a copy is active. `Area` and `AreaAccess` stay `@notClonable` (`object.no_clone`;
 left out of a project's clone, with the parties named for an area). The project folder and its
 folders are cloned with the project, without what they file (`base:Folder.items` is `@noClone`
@@ -53,9 +53,9 @@ module, is not cloned either, and its state types are left out the same way.
 | `room` | reference to `base:Room`, end `roomProject`, `0..1` | the project room, below `projects` (below `projects/archive` while archived); set by the module only |
 | `attachedRoom` | reference to `base:Room`, end `attachedOfProject`, `0..1` | the project's read room below `projects/attached`, where attached items lie for reading; set by the module only |
 | `parties` | the parties of the project (end of `projects:Party.partyProject`) | who takes part, and in which role; see [Parties and roles](#parties-and-roles) |
-| `projectManager` | reference to a carrier (account or group), end `managedProjects`, optional | deprecated: the manager is the party in the role `projects:manager`. Projects of earlier builds keep the link until they are converted; until then it counts as a manager party (when the module reads who manages, in `checkParties` and for the group `manager`) |
-| `projectMembers` | references to carriers, end `projectMemberships` | deprecated: members are parties in the role `projects:member`. Projects of earlier builds keep the links until they are converted; until then each counts as a member party |
-| `leadMayHandOver` | boolean, optional | `true`: a step's current lead may change the step's `stepLead` itself and so hand the step over ([hooks.md](hooks.md#who-may-appoint)); missing means `false` |
+| `projectManager` | references to carriers (accounts or groups), end `managedProjects` | derived from the seat `manager` of the project room (`@seat`), read only (`attribute.derived`): who holds it. The module seats the filled party of the role `projects:manager` there |
+| `projectMembers` | references to carriers, end `projectMemberships` | derived from the seat `members` of the project room, read only: every filled party of a role with access `read` or `write` other than the manager's |
+| `leadMayHandOver` | boolean, optional | `true`: a step's current lead may set the step's lead with `setStepLead` itself and so hand the step over ([hooks.md](hooks.md#who-may-appoint)); missing means `false` |
 | `attachments` | references to any object, end `attachedToProjects` | items shared with the project for reading, frozen ones (a mail) included; see [operations.md](operations.md#attaching) |
 | `removal` | text, optional | set by the module only, by the removal of projects in earlier builds; projects are no longer removed and nothing sets it any more. Cleared when the project leaves the archive; see [operations.md](operations.md#versions). Missing on projects that no removal has begun, also those from before 0.5.0 |
 
@@ -70,17 +70,41 @@ module, is not cloned either, and its state types are left out the same way.
 | `milestone` | boolean | a milestone starts and finishes on the same day |
 | `status` | `planned`, `active`, `done`, `cancelled`, indexed | required |
 | `progress` | integer, percent | 0 to 100, written by hand; the Gantt chart shows a done step as complete |
-| `stepLead` | reference to a carrier, end `ledSteps` | who leads the step |
+| `stepLead` | references to carriers, end `ledSteps` | derived from the seat `lead` of the step room (`@seat`), read only (`attribute.derived`): who leads the step. Set with [setStepLead](operations.md#setsteplead) or `stepLead` of `addStep` |
 | `room` | reference to `base:Room`, end `roomStep`, `0..1` | the step room, directly below the project room; set by the module only |
 | `attachedRoom` | reference to `base:Room`, end `attachedOfStep`, `0..1` | the step's read room, directly below the project's read room; set by the module only |
 | `attachments` | references to any object, end `attachedToSteps` | items shared with the step for reading, as at the project |
 
 The four room references are `0..1`. The hook `settleAccess` sets them, as the module's account,
 in the order that creates the project or first links the step to its project, whether that order
-comes from `createProject`, `addStep` or a plain create through the API. No reference leads from a
-project or step to its groups: the module finds them by name, `projects:<id>:<role>`
-([decision 0012](../decisions/0012-group-names-carry-the-project-or-step-id.md)). The reference `stepRooms` of version
-0.4.0 is gone; the room tree alone links a project to the rooms of its steps.
+comes from `createProject`, `addStep` or a plain create through the API. Every room the module makes
+has a kind of the module with seats ([Room kinds and seats](#room-kinds-and-seats)); the module
+keeps no groups for access, except the group `archived` of an archived project
+([decision 0026](../decisions/0026-seats-of-room-kinds-replace-the-modules-groups.md)). The
+reference `stepRooms` of version 0.4.0 is gone; the room tree alone links a project to the rooms
+of its steps.
+
+## Room kinds and seats
+
+The module declares six room kinds (kernel features `room-kinds` and `seats`). A room gets its
+kind when the module creates it; every seat is filled by the module only (`fill: "operation"`),
+as the parties and the access of their roles say. A seat is a group of the kernel in its room with
+an assignment of each of its profiles there.
+
+| Kind | Room | Seat | Profiles | Holders |
+|---|---|---|---|---|
+| `projects:project` | the project room | `manager` | `manager` | the filled party of `projects:manager` |
+| | | `members` | `member` | every filled party of a role with access, but the manager's |
+| | | `participants` | `planReader` | the manager, the members and every step's lead |
+| `projects:general` | the room "General" | `writers` | `contributor` | every filled party of a role with access `write` |
+| `projects:step` | a step room | `lead` | `lead` | the step's lead |
+| `projects:attached` | the project's read room | `readers` | `attachedReader` | the manager, the members |
+| `projects:stepAttached` | a step's read room | `readers` | `attachedReader` | the step's lead |
+| `projects:area` | an area room | `manager`, `readers`, `writers` | `manager`; `member`; `contributor` | the manager; parties whose role reads in the area; parties whose role writes there |
+
+The kernel lets any holder leave a seat; the next change of the project's parties, or
+`repairAccess`, seats it again where the parties still name it. A tenant administrator who may
+grant can assign a seat's profile directly at a room: that gives its rights, not a seat.
 
 ## `projects:Dependency`
 
@@ -144,16 +168,16 @@ role. The roles come from a catalog, `projects:RoleKind`, kept in the module roo
 The module brings three roles and puts them into the catalog when it is activated (lifecycle hook
 `setupRoles`), when it is upgraded, and whenever it needs one that is missing:
 
-| Key | Access | Cardinality | Minimum | Group in the project room |
+| Key | Access | Cardinality | Minimum | Seats in the project's rooms |
 |---|---|---|---|---|
-| `projects:manager` | write (profile `manager`) | one | 1 | `manager` |
-| `projects:member` | read | many | – | `members` |
-| `projects:contributor` | write | many | – | `contributors` |
+| `projects:manager` | write (profile `manager`) | one | 1 | `manager`, `participants`, read room `readers` |
+| `projects:member` | read | many | – | `members`, `participants`, read room `readers` |
+| `projects:contributor` | write | many | – | as a member, and `writers` of "General" |
 
 Their key, access, cardinality and minimum are changed, and the roles deleted, by the module's
 account only (`projects.module_role`); their label may be changed. Other modules and the tenant add
-roles of their own (profile `admin` creates, writes and deletes in `projects/roles`); each role
-with access gets a group `role-<role id>` in a project once someone fills it there.
+roles of their own (profile `admin` creates, writes and deletes in `projects/roles`); a filled
+party of a role with access takes the seats its access gives.
 
 ### `projects:Party`
 
@@ -238,8 +262,8 @@ it in from the project room, or create it in the order that links it.
 An area divides a project's content by access ("Costs", "Reports", "Letters"): each has a room of
 its own and may carry access rules. Areas do not nest and inherit nothing from each other. Content
 without an area lies in the project's room "General" (`generalRoom` of the project, below the
-project room, built with the project). Room kinds and seats of the kernel are to take over the
-groups and assignments the module keeps at area rooms in a later step.
+project room, built with the project). An area room has the kind `projects:area`; its seats carry
+the access ([Room kinds and seats](#room-kinds-and-seats)).
 
 ### `projects:Area`
 
