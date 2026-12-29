@@ -16028,6 +16028,81 @@ fn an_area_that_would_seat_too_many_people_at_once_is_refused_before_any_seat() 
 }
 
 #[test]
+fn remove_area_cost_counts_parties_seats_items_and_named_parties() {
+    use super::seats::{REMOVE_AREA_BUDGET, RemoveAreaCost, check_remove_area_cost};
+    let work = |parties: usize, seats: usize| RemoveAreaCost {
+        parties,
+        seats,
+        ..RemoveAreaCost::default()
+    };
+    let cost = |e: &str| serde_json::from_str::<Value>(e).unwrap()["params"]["cost"].clone();
+    // an area without entries: 1 000 + 10 per party + 30 per seat; 174 parties and the manager
+    // fit exactly, one more does not
+    check_remove_area_cost("a", "p", &work(175, 175)).unwrap();
+    let e = check_remove_area_cost("a", "p", &work(176, 176)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.too_large");
+    assert_eq!(cost(&e), json!(8_040));
+    // a write entry for all of them seats each twice: 99 fit, 100 do not
+    check_remove_area_cost("a", "p", &work(100, 199)).unwrap();
+    let e = check_remove_area_cost("a", "p", &work(101, 201)).unwrap_err();
+    assert_eq!(cost(&e), json!(8_040));
+    // 131 parties with a write entry (measured 9 698 statements in 7.24 s): refused; without the
+    // entry (measured 5 927) it fits
+    let e = check_remove_area_cost("a", "p", &work(132, 263)).unwrap_err();
+    let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+    assert_eq!(params["cost"], json!(10_210));
+    assert_eq!(params["max"], json!(REMOVE_AREA_BUDGET));
+    assert_eq!(params["seats"], json!(263));
+    assert_eq!(params["parties"], json!(132));
+    assert_eq!(params["id"], json!("a"));
+    check_remove_area_cost("a", "p", &work(132, 132)).unwrap();
+    // content and the parties named for the area count as well: 110 items fit exactly
+    let full = RemoveAreaCost {
+        parties: 10,
+        seats: 10,
+        items: 110,
+        named: 0,
+    };
+    check_remove_area_cost("a", "p", &full).unwrap();
+    let e = check_remove_area_cost("a", "p", &RemoveAreaCost { named: 1, ..full }).unwrap_err();
+    assert_eq!(cost(&e), json!(8_150));
+}
+
+/// A large area with a write entry is refused by removeArea before anything is written; removing
+/// the entry first (an area change of its own, within its budget) brings it within reach.
+#[test]
+fn remove_area_refuses_a_large_area_and_goes_in_steps() {
+    let f = Fake::new();
+    let members = uuid_people(&f, 9, 131);
+    let p = project_with(&f, "Crowd", &members);
+    let a = area(&f, &p, "All");
+    let r = f.refs(&a, "room")[0].clone();
+    let x = entry(&f, &a, &role_of(&f, KEY_MEMBER), "write").unwrap();
+    assert_eq!(f.seat_holders_of(&r, "writers").len(), 131);
+    let n = f.orders().len();
+    let e = op(&f, "removeArea", json!({ "id": a })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.too_large", "{e}");
+    let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+    assert_eq!(params["seats"], json!(263));
+    assert_eq!(params["cost"], json!(10_210));
+    assert_eq!(f.orders().len(), n, "nothing written");
+    assert!(f.exists(&a) && f.exists(&r));
+    assert_eq!(f.seat_holders_of(&r, "readers").len(), 131);
+    // the entry first, in an order of its own: 131 unseated from writers
+    f.caller()
+        .order(&json!([
+            { "op": "unlink", "id": x, "end": "accessArea", "target": a },
+            { "op": "delete", "id": x },
+        ]))
+        .unwrap();
+    assert!(f.seat_holders_of(&r, "writers").is_empty());
+    assert_eq!(f.seat_holders_of(&r, "readers").len(), 131);
+    // then the area: 132 seats, 6 280 estimated
+    op(&f, "removeArea", json!({ "id": a })).unwrap();
+    assert!(!f.exists(&a) && !f.exists(&r));
+}
+
+#[test]
 fn an_entry_seats_its_role_whichever_end_is_linked_first() {
     let member = |f: &Fake| role_of(f, KEY_MEMBER);
     // its area first, then its role (as `entry` does): the link of the role seats

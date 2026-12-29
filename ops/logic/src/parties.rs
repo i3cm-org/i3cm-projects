@@ -180,7 +180,7 @@ pub fn setup_roles(host: &dyn Host, _params: &Value) -> Result<Value, String> {
 /// A party as `(id, role, who)`.
 pub(crate) type PartyRow = (String, Option<String>, Option<String>);
 
-/// The live parties of a project, without those named for an area (`areas::area_parties`).
+/// The live parties of a project, without those named for an area (`split_parties`).
 pub(crate) fn parties(sys: &dyn Host, project: &str) -> Result<Vec<PartyRow>, String> {
     Ok(split_parties(sys, project)?.0)
 }

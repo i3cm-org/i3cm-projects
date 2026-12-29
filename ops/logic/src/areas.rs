@@ -100,11 +100,6 @@ pub(crate) fn reaches_area(all: &[AreaRow], role: &str) -> bool {
 /// A party named for an area: `(id, role, who, area)`.
 pub(crate) type AreaParty = (String, Option<String>, Option<String>, String);
 
-/// The live parties of the project named for an area.
-pub(crate) fn area_parties(sys: &dyn Host, project: &str) -> Result<Vec<AreaParty>, String> {
-    Ok(parties::split_parties(sys, project)?.1)
-}
-
 /// The room of a new area below `projects/folders`, the area placed in it. Nothing while the
 /// area has a room or no project.
 pub(crate) fn build_area(sys: &dyn Host, id: &str) -> Result<(), String> {
@@ -384,8 +379,13 @@ fn seat_group(sys: &dyn Host, group: &str) -> Result<bool, String> {
 /// Whether removing area `id` of `project` takes someone's access away: a filled party named for
 /// the area, or a filled party of the project in a role without access of its own that an entry of
 /// the area opens the area to.
-fn takes_people_out(sys: &dyn Host, project: &str, id: &str) -> Result<bool, String> {
-    let (own, named) = parties::split_parties(sys, project)?;
+fn takes_people_out(
+    sys: &dyn Host,
+    project: &str,
+    id: &str,
+    own: &[parties::PartyRow],
+    named: &[AreaParty],
+) -> Result<bool, String> {
     if named.iter().any(|(_, _, who, f)| f == id && who.is_some()) {
         return Ok(true);
     }
@@ -427,7 +427,11 @@ fn takes_people_out(sys: &dyn Host, project: &str, id: &str) -> Result<bool, Str
 /// account reads them (as in removeStep: capped, `null` when the read fails). A group in the
 /// area's room other than a seat of the room is refused as
 /// `projects.area_not_empty` with `params.groups`, also with `moveContent`: the kernel keeps a
-/// group in its room. Returns `{area, project, moved, unassignedTasks}`.
+/// group in its room. The whole order must fit into one call: where its estimate
+/// (`seats::check_remove_area_cost`: the project's parties, the seats of the room, the content and
+/// folders and the parties named for the area) passes the budget, it is refused with
+/// `projects.too_large` before anything is written; the area's entries, removed one at a time in
+/// orders of their own, bring its seats down first. Returns `{area, project, moved, unassignedTasks}`.
 pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the area"))?;
     get_kind(host, id, AREA, "id")?;
@@ -472,7 +476,10 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // the area to (a party of a role with access keeps that access in "General", where the content
     // moves), needs the right to appoint at the project (`check_appoint`), not `delete` on the area
     // alone
-    if takes_people_out(sys, &project, id)? {
+    // the project's parties, read once: for the right to appoint, the parties named for the
+    // area, and the estimate of the order
+    let (own, named) = parties::split_parties(sys, &project)?;
+    if takes_people_out(sys, &project, id, &own, &named)? {
         access::check_appoint(host, sys, &project, None, "area")?;
     }
     let inside = match &room {
@@ -553,22 +560,41 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
             }
         }
     }
+    let mut items = content.len();
     // the folders naming the area lose it (and with it their placement there, the rule's)
     for x in all_ends(sys, id, "defaultFolders")? {
         if get_live(sys, &x)?.is_some() {
             ops.push(json!({ "op": "unlink", "id": x, "end": "defaultArea", "target": id }));
+            items += 1;
         }
     }
     // the parties named for the area go with it, emptied first
-    for (pid, _, who, f) in area_parties(sys, &project)? {
+    let mut gone_parties = 0;
+    for (pid, _, who, f) in &named {
         if f == id {
             if let Some(w) = who {
                 ops.push(json!({ "op": "unlink", "id": pid, "end": "who", "target": w }));
             }
-            ops.extend(super::repair::task_off(sys, &pid)?);
+            ops.extend(super::repair::task_off(sys, pid)?);
             ops.push(json!({ "op": "delete", "id": pid }));
+            gone_parties += 1;
         }
     }
+    // the whole order within one call: the kernel ends every seat of the room with it
+    let held = match &room {
+        Some(r) => seats::seats_at(sys, r)?.values().map(Vec::len).sum(),
+        None => 0,
+    };
+    seats::check_remove_area_cost(
+        id,
+        &project,
+        &seats::RemoveAreaCost {
+            parties: own.len() + named.len(),
+            seats: held,
+            items,
+            named: gone_parties,
+        },
+    )?;
     // the seats of the room end with it, as the kernel ends them. Tasks assigned to a seat group
     // lose that assignee with it (a weak reference): counted for the answer
     let mut unassigned = Unassigned::default();

@@ -446,7 +446,8 @@ fn settle_rooms(
 ///   its checks): 85. The module puts all of them into one order already; their cost is the
 ///   kernel's;
 /// - in an archived project, the block follows (the group's assignment at a new area room, and
-///   looking through the project's rooms again): 1 700, and 320 for every area room.
+///   looking through the project's rooms again): 1 700, and 320 for every area room (measured
+///   201 to 215 per further area room: kept on purpose, it errs on the safe side).
 const AREA_COST_BASE: usize = 750;
 const AREA_COST_SEAT: usize = 85;
 const AREA_COST_ARCHIVED: usize = 1_700;
@@ -483,6 +484,90 @@ pub(crate) fn check_area_cost(
         "the change of the area seats or unseats too many people to do it in one order",
         json!({ "project": project, "seats": seat_changes, "cost": cost, "max": AREA_BUDGET }),
         "give the access through fewer roles or fewer people at once, or split the project; in an archived project, reopen it first",
+    ))
+}
+
+/// What the kernel takes, in statements, for `removeArea`: one order that deletes the area with
+/// its room, which ends every seat of the room, fitted to the measurements on the kernel image of
+/// 0.13.0-beta.5 (`pg_stat_statements`; parties counting the manager's):
+///
+/// | area | parties | seats | measured | estimate |
+/// |---|---|---|---|---|
+/// | entry member write, 20 parties | 21 | 41 | 2 327 | 2 440 |
+/// | entry member write, 60 parties | 61 | 121 | 4 964 | 5 240 |
+/// | no entry, 107 parties | 108 | 108 | 4 988 | 5 320 |
+/// | no entry, 131 parties | 132 | 132 | 5 927 | 6 280 |
+/// | entry member write, 100 parties | 101 | 201 | 7 612 | 8 040 |
+/// | entry member write, 131 parties | 132 | 263 | 9 698 | 10 210 |
+///
+/// - the rest of the order (the hooks, the checks, reading the room's content): 1 000;
+/// - each party of the project, read for the right to appoint and for the parties named for the
+///   area: 10 (fitted 8.8 when they were read twice; now they are read once);
+/// - each seat of the room the kernel ends (a membership of a seat's group): 30 (fitted 28.8);
+/// - each item that moves to "General" or leaves the area, and each folder that loses the area as
+///   its default: 60 (not measured; a folder moved with `moveFolder` took about 40);
+/// - each party named for the area, emptied and deleted besides its seat: 150 (not measured).
+///
+/// The estimate lies 5 to 7 % above every measurement. The deletes took more time per statement
+/// than seating (about 0.75 ms against 0.33 ms: 9 698 statements in 7.24 s at little load), so
+/// the budget is lower than for an area change.
+const REMOVE_AREA_COST_BASE: usize = 1_000;
+const REMOVE_AREA_COST_PARTY: usize = 10;
+const REMOVE_AREA_COST_SEAT: usize = 30;
+const REMOVE_AREA_COST_ITEM: usize = 60;
+const REMOVE_AREA_COST_NAMED: usize = 150;
+/// Most statements the estimate of `removeArea` may reach: 8 000, about 6 s at the 0.75 ms per
+/// statement measured, which leaves the kernel's limit of 10 seconds for one call some room under
+/// load. It allows an area without entries for up to 174 parties (175 seats with the manager:
+/// 8 000), and an area whose entry gives all of them write for up to 99 (7 970; 100: 8 040).
+pub(crate) const REMOVE_AREA_BUDGET: usize = 8_000;
+
+/// The work of `removeArea` besides its base (`check_remove_area_cost`).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RemoveAreaCost {
+    /// the parties of the project, those named for an area included
+    pub parties: usize,
+    /// the seats of the area room (each holder of each seat)
+    pub seats: usize,
+    /// the items that move to "General" or leave the area, and the folders that lose it
+    pub items: usize,
+    /// the parties named for the area, deleted with it
+    pub named: usize,
+}
+
+/// Refuses `removeArea` with `projects.too_large`, before anything is written, where its estimate
+/// passes `REMOVE_AREA_BUDGET`: the order would fail on the kernel's limit for one call, and the
+/// area could not be removed at all. The way down is in steps that are each bounded: the area's
+/// entries removed (or narrowed) one at a time, each an area change within the budget of
+/// `check_area_cost`, which unseats the people of one role; content moved out and parties named
+/// for the area unnamed one at a time where they are many. Then `removeArea` again.
+pub(crate) fn check_remove_area_cost(
+    area: &str,
+    project: &str,
+    work: &RemoveAreaCost,
+) -> Result<(), String> {
+    let cost = REMOVE_AREA_COST_BASE
+        + work.parties * REMOVE_AREA_COST_PARTY
+        + work.seats * REMOVE_AREA_COST_SEAT
+        + work.items * REMOVE_AREA_COST_ITEM
+        + work.named * REMOVE_AREA_COST_NAMED;
+    if cost <= REMOVE_AREA_BUDGET {
+        return Ok(());
+    }
+    Err(error(
+        "projects.too_large",
+        "the area seats too many people, or holds too much, to remove it in one order",
+        json!({
+            "id": area,
+            "project": project,
+            "parties": work.parties,
+            "seats": work.seats,
+            "items": work.items,
+            "named": work.named,
+            "cost": cost,
+            "max": REMOVE_AREA_BUDGET,
+        }),
+        "remove the area's entries first, one at a time in separate orders (each unseats the people of one role); move its content out and unname its parties first where they are many; then call removeArea again",
     ))
 }
 
@@ -876,10 +961,12 @@ const REOPEN_COST_HELD: usize = 150;
 /// to 7 seconds at 0.4 to 0.6 ms per statement measured on a moderately loaded server (139 × 0:
 /// 10 696 in 4.3 to 4.5 s; 120 × 0: 9 329 in 5.4 to 5.7 s), which leaves the kernel's limit of 10
 /// seconds for one call some room. It allows 150 people (the manager included) on the seats of a
-/// project without steps or areas (149 × 0 is exactly 12 000; about one fewer per step: 147 × 1
-/// 11 985 passes, 148 × 1 12 060 does not), 60 people with 49 steps, 30 with 66 or 10 with 77
-/// (every step led by a person of its own); not 151 people, 60 people with 50 steps, 30 with 67 or
-/// 10 with 78.
+/// project without steps or areas (149 × 0 estimates 11 995; about one fewer per step: 147 × 1
+/// 11 980 passes), 60 people with 49 steps (11 935), 30 with 66 (11 980) or 10 with 77 (11 965)
+/// (every step led by a person of its own; an accepted block finds one assignment more than it
+/// looks at rooms); not 151 people (150 × 0: 12 050) or 148 × 1 (12 025), both refused on the seats
+/// before any assignment is read, nor 60 people with 50 steps, 30 with 67 or 10 with 78 (12 005
+/// each, refused while reading the assignments).
 /// Reopening stays far below it: its group would need about 350 members to reach it.
 pub(crate) const BLOCK_BUDGET: usize = 12_000;
 
