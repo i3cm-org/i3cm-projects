@@ -418,6 +418,9 @@ fn settle_rooms(
             only,
         );
     }
+    if areas_only && !ops.is_empty() {
+        check_area_cost(project, ops.len(), archived(&p).then_some(w.areas.len()))?;
+    }
     if !ops.is_empty() {
         sys.order(&Value::Array(ops))?;
     }
@@ -425,6 +428,54 @@ fn settle_rooms(
         settle_archive(sys, project, only)?;
     }
     Ok(())
+}
+
+/// What the kernel takes, in statements, for one change of an area or of an area's entry, fitted
+/// to the measurements on the kernel of the seats (`pg_stat_statements`):
+///
+/// | change | seat changes | measured | estimate |
+/// |---|---|---|---|
+/// | area, no party | 1 | 755 | 835 |
+/// | area, 40 parties | 41 | 4 132 | 4 235 |
+/// | entry member write, 40 parties | 40 | 4 321 | 4 150 |
+/// | area and entry in one order, 60 parties (two changes) | 61 + 60 | 10 888 | 11 785 |
+/// | area of an archived project, 55 parties, 1st and 7th area | 56 | 7 263, 9 174 | 7 530, 9 450 |
+///
+/// - the rest of the order (the hooks, reading the parties, the areas and the seats): 750;
+/// - one person seated or unseated at an area room (the kernel's membership in the seat group, with
+///   its checks): 85. The module puts all of them into one order already; their cost is the
+///   kernel's;
+/// - in an archived project, the block follows (the group's assignment at a new area room, and
+///   looking through the project's rooms again): 1 700, and 320 for every area room.
+const AREA_COST_BASE: usize = 750;
+const AREA_COST_SEAT: usize = 85;
+const AREA_COST_ARCHIVED: usize = 1_700;
+const AREA_COST_ARCHIVED_AREA: usize = 320;
+
+/// Refuses a change of an area or of an area's entry with `projects.too_large`, before any seat
+/// is written, where its estimate passes the budget of one order (`BLOCK_BUDGET`, as for the
+/// block of an archived project): it would fail on the kernel's limit for one call. `areas` is the
+/// number of area rooms of an archived project, none for one that is not archived. The order is
+/// refused as a whole; one that creates an area and its entries together makes two such changes,
+/// each checked on its own.
+pub(crate) fn check_area_cost(
+    project: &str,
+    seat_changes: usize,
+    areas: Option<usize>,
+) -> Result<(), String> {
+    let mut cost = AREA_COST_BASE + seat_changes * AREA_COST_SEAT;
+    if let Some(n) = areas {
+        cost += AREA_COST_ARCHIVED + n * AREA_COST_ARCHIVED_AREA;
+    }
+    if cost <= BLOCK_BUDGET {
+        return Ok(());
+    }
+    Err(error(
+        "projects.too_large",
+        "the change of the area seats or unseats too many people to do it in one order",
+        json!({ "project": project, "seats": seat_changes, "cost": cost, "max": BLOCK_BUDGET }),
+        "give the access through fewer roles or fewer people at once, or split the project; in an archived project, reopen it first",
+    ))
 }
 
 /// Brings the step's read room and the project's `participants` in step with the step's lead:
@@ -713,27 +764,50 @@ fn all_blocked(
     Ok(out)
 }
 
-/// What the kernel takes, in statements, for the block of an archived project, fitted to the
-/// measurements of archiveProject on the kernel of the seats (10 to 61 members, 4 to 104 rooms:
-/// the estimate below lies within 3 % of what was measured):
+/// What the kernel takes, in statements, for the block of an archived project. Fitted to the
+/// measurements of archiveProject and reopenProject on the kernel of the seats with its bundled
+/// reads (`pg_stat_statements`, every step led by an account of its own; holders = members, leads
+/// and the manager; rooms = the rooms looked at):
+///
+/// | members × steps | holders | rooms | archive measured | estimate | reopen measured | estimate |
+/// |---|---|---|---|---|---|---|
+/// | 10 × 10 | 21 | 23 | 3 089 | about 3 300 | 1 513–1 568 | 1 730 |
+/// | 20 × 20 | 41 | 43 | 5 288 | about 5 800 | 1 987–2 161 | 2 330 |
+/// | 50 × 0 | 51 | 3 | 4 671 | about 5 250 | 2 245–2 500 | 2 630 |
+/// | 55 × 0 | 56 | 3 | 5 068 | about 5 700 | 2 365–2 627 | 2 780 |
+/// | 55 × 0, 7 parties more | 63 | | | | 2 851 | 2 990 |
+/// | 55 × 0, 7 areas more | 56 (8 assignments) | | | | 3 682 | 3 830 |
+///
+/// The archive grows by about 80 statements per holder (50 × 0 to 55 × 0: 397 for 5) and 35 per
+/// room (the step rooms of 10 × 10 and 20 × 20 once the holders are taken off); the objects that
+/// are not assignments are listed only, about 2 each (a refusal after 5 001 documents took
+/// 10 532). The estimate counts the objects on top of the holders (about four per holder: 254 in
+/// the rooms of a project of 61 holders) and lies 7 to 12 % above every measurement, the margin
+/// for the fit's error.
 /// - the rest of the order that archives a project (its state, the project room's move, the
-///   hooks): about 4 000, counted only where the group is made;
-/// - one new member of the group (a membership and its two links, with the checks of granting):
-///   250; the same for one assignment of the block at a room (alone in its order);
-/// - one room looked at (its seats and the list of what lies there): 90;
-/// - one object looked through in those rooms: 3 (an object that is not an assignment is listed
-///   only; measured: 12 813 statements for a refusal after 5 001 documents).
-const BLOCK_COST_BASE: usize = 4_000;
-const BLOCK_COST_MEMBER: usize = 250;
-const BLOCK_COST_ROOM: usize = 90;
-const BLOCK_COST_OBJECT: usize = 3;
-/// Most statements the block may take, the rest of the order that sets it included: 20 000. At
-/// the 0.3 to 0.4 ms the kernel takes per statement that is 6 to 8 seconds, below its limit of 10
-/// seconds for one call with room for the estimate's error. The size it allows (about 60 people
-/// on the seats of a project with few steps, or about 170 rooms with nobody on their seats) also
-/// bounds what reopening has to take apart: the group is deleted as one, but the kernel still
-/// checks each of its memberships.
-pub(crate) const BLOCK_BUDGET: usize = 20_000;
+///   hooks): 500, counted only where the group is made;
+/// - one new member of the group (a membership and its two links): 80;
+/// - one assignment of the block at a room (alone in its order): 150;
+/// - one room looked at (its seats and the list of what lies there): 35;
+/// - one object looked through in those rooms: 2.
+const BLOCK_COST_BASE: usize = 500;
+const BLOCK_COST_MEMBER: usize = 80;
+const BLOCK_COST_ASSIGNMENT: usize = 150;
+const BLOCK_COST_ROOM: usize = 35;
+const BLOCK_COST_OBJECT: usize = 2;
+/// Reopening deletes the group as one, and the kernel ends each of its memberships (about 30
+/// statements each) and each assignment it holds (about 150, the area rooms' included), after a
+/// base of about 950 (55 × 0: 2 365–2 627 measured, 2 780 estimated).
+const REOPEN_COST_BASE: usize = 950;
+const REOPEN_COST_MEMBER: usize = 30;
+const REOPEN_COST_HELD: usize = 150;
+/// Most statements the estimate of one order may reach: 12 000. With the estimate above the
+/// measurements, a block that passes takes at most about 11 000, under 5 seconds at the 0.3 to
+/// 0.4 ms the kernel takes per statement, which leaves the kernel's limit of 10 seconds for one
+/// call room for a loaded server. It allows about 120 people on the seats of a project with few
+/// steps, 60 people with 35 steps, 30 with 50 or 10 with 65 (every step led by a person of its
+/// own). Reopening stays far below it: its group would need about 350 members to reach it.
+pub(crate) const BLOCK_BUDGET: usize = 12_000;
 
 /// The work besides the new members that the block in hand will do (`check_block_cost`).
 #[derive(Clone, Copy, Default)]
@@ -774,7 +848,8 @@ pub(crate) fn check_block_cost(
     if new == 0 && work.assignments == 0 && !work.fresh {
         return Ok(());
     }
-    let mut cost = (new + work.assignments) * BLOCK_COST_MEMBER
+    let mut cost = new * BLOCK_COST_MEMBER
+        + work.assignments * BLOCK_COST_ASSIGNMENT
         + work.rooms * BLOCK_COST_ROOM
         + work.looked * BLOCK_COST_OBJECT;
     if work.fresh {
@@ -785,7 +860,9 @@ pub(crate) fn check_block_cost(
         // assignment it ends
         let mut members: BTreeSet<&str> = current.iter().map(|(_, m)| m.as_str()).collect();
         members.extend(want.iter().map(String::as_str));
-        cost = cost.max(BLOCK_COST_BASE + (members.len() + work.held) * BLOCK_COST_MEMBER);
+        cost = cost.max(
+            REOPEN_COST_BASE + members.len() * REOPEN_COST_MEMBER + work.held * REOPEN_COST_HELD,
+        );
     }
     if cost <= BLOCK_BUDGET {
         return Ok(());

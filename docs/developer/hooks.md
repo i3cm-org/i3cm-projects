@@ -438,14 +438,17 @@ project room and of the read room (as many as the kernel lists at once); beyond 
 is refused with `projects.too_large` (409) rather than leave rooms out. The archive is refused the
 same way, before the group exists, where the block would take longer than one call may run. The
 module estimates the work in statements of the kernel, fitted to measurements of `archiveProject`
-(within 3 % for 10 to 61 members and 4 to 104 rooms): 4 000 for the rest of the archiving order,
-counted where the group is made; 250 for each member still to make (a membership with its two
-links) and for each assignment of the block still to make; 90 for each room looked at; 3 for each
-object looked through. It allows 20 000, checked on the seats before the objects are looked
-through, every page while they are, and on everyone found; at 0.3 to 0.4 ms per statement that is
-6 to 8 seconds, within the kernel's limit of 10 seconds. About 60 people on the seats of a project
-with few steps fit, or 30 people with 25 steps; 60 member parties with 20 steps led by others (81
-members) do not. Only work that is done counts toward this budget: a block set already that adds nobody and misses
+and `reopenProject` on the kernel of the seats (10 × 10, 20 × 20, 50 × 0 and 55 × 0 members ×
+steps, every step led by a person of its own; the estimate lies 7 to 12 % above each
+measurement): 500 for the rest of the archiving order, counted where the group is made; 80 for
+each member still to make (a membership with its two links); 150 for each assignment of the block
+still to make; 35 for each room looked at; 2 for each object looked through. It allows 12 000,
+checked on the seats before the objects are looked through, every page while they are, and on
+everyone found. A block that passes takes at most about 11 000 statements, under 5 seconds at 0.3
+to 0.4 ms per statement, which leaves the kernel's limit of 10 seconds room for a loaded server.
+With every step led by a person of its own, about 120 people on the seats of a project with few
+steps fit, 60 people with 35 steps, 30 with 50 or 10 with 65 (measured: 55 × 0 took 5 068
+statements, 20 × 20 5 288); 60 people with 50 steps do not. Only work that is done counts toward this budget: a block set already that adds nobody and misses
 no assignment passes the budget whatever its size. The two bounds on what is looked through still
 hold for it: past 5000 objects in the rooms or past the child rooms the kernel lists at once,
 `repairAccess` on an archived project is refused with `projects.too_large` even where it would
@@ -453,14 +456,14 @@ write nothing, since the module cannot tell then that nobody is missing (a block
 it did not look at would let a direct holder through). A member added to the block of an archived
 project (by `settleAccess` for a seat that changes, or by `repairAccess`), or an assignment added
 (an area added to an archived project), is checked as well, and also the whole group as it would
-then be, its memberships and its assignments (250 each, plus 4 000), so that the group stays small
-enough to take apart in one call. A direct holder the module's
+then be, as reopening takes it apart: 950, plus 30 for each membership and 150 for each assignment
+(measured: 2 365 to 2 627 statements for 56 members), so that the group stays small enough to take
+apart in one call; that allows about 350 members. A direct holder the module's
 account cannot read (an agent a person invited, for example) cannot be made a member and is left
 out; the block reaches it only through the person's own seat or assignment. Taking `Archived` off
 deletes the group, and the kernel ends its memberships and assignments with it: one delete by the
 module, but the kernel checks each membership it ends, so reopening also grows with the group.
-Reopening is expected to cost less than archiving, which looks through the rooms as well; the
-runtime checks measure it. A closed project keeps the group.
+Reopening costs about half of archiving, which looks through the rooms as well. A closed project keeps the group.
 
 A direct holder of `projects:manager` at an archived project is blocked like any seat holder, and
 it cannot reopen the project either: `reopenProject` asks whether the caller is named in a
@@ -641,6 +644,20 @@ access to the area at once, with no appointment of each person. Check who fills 
 giving it an entry. Removing an area that is someone's only access (a filled party named for it, or one let in by
 an entry) needs the right to appoint as well (`removeArea`).
 
+An entry linked to its area before its role (as one order that creates both does) seats nobody
+until its role is linked, so that link settles the area rooms once. A change of an area or an
+entry writes all its seat changes in one order of the module; the cost of each seat change is the
+kernel's (about 85 statements: a membership of the seat's group with its checks). The change is
+refused with `projects.too_large` (409; `params.seats`, `params.cost`, `params.max`) before any
+seat is written where its estimate passes the budget of one order, the same 12 000 statements as
+for the archive block: 750 plus 85 per seat change, and in an archived project 1 700 plus 320 per
+area room for the block that follows (fitted to the measurements: an area with 40 parties 4 132
+statements, an area of an archived project with 55 parties 7 263 to 9 174). That allows about 130
+seat changes at once: an area for about 130 people with access, or, in an archived project with
+55 people, 14 areas. An order that creates an area together with an entry that gives its role
+write makes two changes, each checked on its own (60 parties: 10 888 statements, about 4 to 5 s
+on an idle server); for more than about 60 people, link the entries in an order of their own.
+
 **`guardArea`** (phase `before`) keeps an area in its project and an entry at its area
 (`projects.area_moves`, 409), refuses every plain delete of an area by anyone but the module's
 account, also of one without its room (`projects.use_operation`, 409: use `removeArea`; the
@@ -711,7 +728,10 @@ no other module's folders beyond hanging one below another.
   where the parent lies of its own, else through its whole, so in the project room. A folder hung in
   has only `projects:Folder`s below it (`projects.folder_plain`) and at most 200 sub-folders at
   all levels (`projects.too_many_folders`, 409), also one that got its type after its
-  sub-folders; a link at `defaultArea` names an area of the same project (`projects.area_foreign`), and a link or unlink
+  sub-folders; a folder moved within its project takes at most 200 sub-folders along as well
+  (`projects.too_many_folders`: the kernel moves the placements of each, 5.9 s for 201). Creating
+  folders below a folder of a project costs about 45 statements each with the hooks: create at
+  most about 100 in one order (200 in one order ran past the kernel's limit of 10 seconds); a link at `defaultArea` names an area of the same project (`projects.area_foreign`), and a link or unlink
   at `defaultArea` needs the manager or an administrator as well; detaching the type
   `projects:Folder` is refused (`projects.folder_type_fixed`, 409); a delete of a folder of a
   project needs the project's manager or an administrator of projects as well, or the module's

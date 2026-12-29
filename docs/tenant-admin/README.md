@@ -288,29 +288,39 @@ read room may have at most 500 child rooms. Beyond either, `archiveProject` is r
 `projects.too_large` rather than leave anyone out of the block: move content out of the project's
 rooms, or split the project, then archive again. The same answer comes, before anything is
 written, where setting the block would take longer than one call may run. The module estimates
-the work in the kernel's statements and allows 20 000:
+the work in the kernel's statements and allows 12 000 (a block that passes takes under 5 seconds
+on an idle server, leaving room for a loaded one):
 
-- 4 000 for the rest of the archiving call;
-- 250 for each account or group that joins the block (everyone on a seat of the project's rooms,
-  step leads included, and every direct holder of a seat profile there), and 250 for the block's
+- 500 for the rest of the archiving call;
+- 80 for each account or group that joins the block (everyone on a seat of the project's rooms,
+  step leads included, and every direct holder of a seat profile there), and 150 for the block's
   assignment at the project room and at each area room;
-- 90 for each room looked at (3 for the project, 1 per area, 2 per step);
-- 3 for each object found in those rooms.
+- 35 for each room looked at (3 for the project, 1 per area, 2 per step);
+- 2 for each object found in those rooms.
 
-In practice: about 60 people in a project with few steps, or 30 people with 25 steps, fit; the
-child-room bound of 500 is no longer the one that counts. Remove the steps or parties the project
-no longer needs, or split it. The same bound holds while the project is archived: adding someone
-to the block (a lead or party named by an administrator, a direct assignment found by
-`repairAccess`, an area added by an administrator) is refused where the block would then be too
-large to take apart again in one call, counting each member and each area room of the block.
+In practice, with every step led by a person of its own: about 120 people in a project with few
+steps, 60 people with 35 steps, 30 people with 50 steps or 10 people with 65 steps fit; 60 people
+with 50 steps do not. Measured, archiving 55 people took about 5 000 statements and 4 seconds on a
+loaded test server. The child-room bound of 500 is not the one that counts. Remove the steps or
+parties the project no longer needs, or split it. The same bound holds while the project is
+archived: adding someone to the block (a lead or party named by an administrator, a direct
+assignment found by `repairAccess`, an area added by an administrator) is refused where the block
+would then be too large to take apart again in one call (950 plus 30 per member and 150 per area
+room of the block: about 350 members).
 `repairAccess` on an archived project that adds nobody is not refused for the time the block
 would take; it is still refused past 5000 objects or 500 child rooms in the project's rooms, where
 the module cannot look through everything to be sure that nobody is missing.
 Reopening ends the block in one step: the group is deleted with its memberships, which the kernel
-still checks one by one, so reopening also takes longer with more people; it is expected to take
-less than archiving and is measured in the runtime checks. Archiving, a change of a project's
-areas and `repairAccess` write the seats of all the project's rooms at once; the time they take
-grows with the number of steps, areas and people taking part.
+still checks one by one, so reopening also takes longer with more people; it takes about half as
+long as archiving. Archiving, a change of a project's areas and `repairAccess` write the seats of
+all the project's rooms at once; the time they take grows with the number of steps, areas and
+people taking part. A change of an area or of an area's entry that would seat or unseat more than
+about 130 people at once is refused with `projects.too_large` before anything is written (in an
+archived project fewer, as the block follows: with 55 people, up to 14 areas). An order that
+creates an area together with an entry counts as two such changes; for more than about 60 people,
+add the entry in an order of its own. Folders: a folder hung into a project or moved within it
+takes at most 200 sub-folders along (`projects.too_many_folders`); create at most about 100
+folders in one order.
 
 ## Repairing access
 

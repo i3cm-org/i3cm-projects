@@ -26,7 +26,8 @@ pub(crate) const BASE_FOLDER: &str = "base:Folder";
 /// Most levels the module walks up a chain of folders to find its project folder.
 const MAX_LEVELS: usize = 256;
 /// Most sub-folders (at every level below it) a folder may bring along when it is hung into a
-/// project: the walk reads each one and its ends, within the time a hook has.
+/// project or moved within one: the walk reads each one and its ends, and the kernel moves the
+/// placements of each, within the time one call has (a move of 201 took 5.9 s).
 pub(crate) const MAX_SUB_FOLDERS: usize = 200;
 
 /// The live project folder of `project`, if it has one.
@@ -355,12 +356,7 @@ fn only_folders_below(sys: &dyn Host, id: &str, project: &str) -> Result<(), Str
                 seen.insert(c.clone());
                 subs += 1;
                 if subs > MAX_SUB_FOLDERS {
-                    return Err(error(
-                        "projects.too_many_folders",
-                        "the folder has more sub-folders than a folder hung into a project may bring along",
-                        json!({ "id": id, "max": MAX_SUB_FOLDERS }),
-                        "hang its sub-folders in one by one, or create the folders in the project",
-                    ));
+                    return Err(too_many_folders(id));
                 }
                 next.push(c);
             }
@@ -368,6 +364,40 @@ fn only_folders_below(sys: &dyn Host, id: &str, project: &str) -> Result<(), Str
         level = next;
     }
     Ok(())
+}
+
+/// Refused (`projects.too_many_folders`) when more than [`MAX_SUB_FOLDERS`] folders hang below
+/// `id`, at any depth: a folder moved within its project takes them along, as one hung in does.
+/// Reads only the ends `children` (every folder below a folder of a project is a
+/// `projects:Folder` already), and stops past the bound.
+fn count_below(sys: &dyn Host, id: &str) -> Result<(), String> {
+    let mut seen: BTreeSet<String> = BTreeSet::from([id.to_string()]);
+    let mut level = vec![id.to_string()];
+    while !level.is_empty() {
+        let mut next = vec![];
+        for x in &level {
+            for c in all_ends(sys, x, "children")? {
+                if !seen.insert(c.clone()) {
+                    continue;
+                }
+                if seen.len() - 1 > MAX_SUB_FOLDERS {
+                    return Err(too_many_folders(id));
+                }
+                next.push(c);
+            }
+        }
+        level = next;
+    }
+    Ok(())
+}
+
+fn too_many_folders(id: &str) -> String {
+    error(
+        "projects.too_many_folders",
+        "the folder has more sub-folders than a folder hung into a project or moved within it may bring along",
+        json!({ "id": id, "max": MAX_SUB_FOLDERS }),
+        "move its sub-folders in smaller parts, or create the folders where they belong",
+    )
 }
 
 /// Refused (`projects.area_foreign`) when the folder viewed as `v` names a default area that is
@@ -409,7 +439,8 @@ fn other_end(params: &Value) -> Result<&str, String> {
 ///   folder of it (`projects.folder_moves`), and stays with the same project. Only the project's
 ///   manager or an administrator of projects hangs a new folder in (one that lies of its own only
 ///   in rooms its new parent lies in, `projects.folder_room` otherwise, and has only
-///   `projects:Folder`s below it, `projects.folder_plain` otherwise), moves it, renames it, or links or
+///   `projects:Folder`s below it, `projects.folder_plain` otherwise), moves it (with at most
+///   `MAX_SUB_FOLDERS` below it, as hanging in: `projects.too_many_folders`), renames it, or links or
 ///   unlinks its `defaultArea` (`projects.not_permitted`), an area of the same project
 ///   (`projects.area_foreign`), one at a time (`projects.end_taken` while one is linked, for
 ///   everyone); `of` is linked and unlinked by the module's account only (`projects.end_fixed`);
@@ -499,7 +530,12 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
             match current {
                 // a folder that hangs in a project already: moved within it, by its manager
                 Some(from) if from != to => Err(moves(id, "parent")),
-                Some(from) => manages(host, sys, &from, id, "move").map(|_| json!({})),
+                Some(from) => {
+                    manages(host, sys, &from, id, "move")?;
+                    // a move takes the sub-folders along as hanging in does: the same bound
+                    count_below(sys, id)?;
+                    Ok(json!({}))
+                }
                 // a folder hung in (a new one, or one that was in no project): by the manager,
                 // lying of its own only where its new parent lies, with only folders of projects
                 // below it

@@ -12226,6 +12226,42 @@ fn a_folder_hung_in_brings_at_most_the_bound_of_sub_folders_along() {
 }
 
 #[test]
+fn a_folder_moved_within_its_project_takes_at_most_the_bound_of_sub_folders_along() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let top = f.refs(&p, "projectFolder")[0].clone();
+    let room = f.refs(&p, "room")[0].clone();
+    let max = folders::MAX_SUB_FOLDERS;
+    folder_tree(&f, &room, "big", max);
+    f.caller()
+        .order(
+            &json!([{ "op": "link", "reference": "base:Folder.parent", "from": "big", "to": top }]),
+        )
+        .unwrap();
+    let g = folder_in(&f, &p, "G", None);
+    let mv = |from: &str, to: &str| {
+        json!([
+            { "op": "link", "reference": "base:Folder.parent", "from": "big", "to": to },
+            { "op": "unlink", "id": "big", "end": "parent", "target": from },
+        ])
+    };
+    // exactly the bound: moves
+    f.caller().order(&mv(&top, &g)).unwrap();
+    assert_eq!(f.refs("big", "parent"), vec![g.clone()]);
+    // one more below it (the route hangs sub-folders in one at a time): the move is refused
+    let mut o = obj(FOLDER, &room, json!({ "name": "extra" }));
+    folder_shape(&mut o);
+    f.put("extra", o);
+    f.link("base:Folder.parent", "extra", &format!("big-{max}"));
+    let e = f.caller().order(&mv(&g, &top)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.too_many_folders", "{e}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&e).unwrap()["params"]["max"],
+        json!(max)
+    );
+}
+
+#[test]
 fn remove_folder_deletes_its_sub_folders_and_keeps_what_they_file() {
     let f = Fake::new();
     let (p, _) = built(&f);
@@ -15188,15 +15224,48 @@ fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done(
         looked: 0,
         held: 1,
     };
-    // archiving: the base, 61 people and 4 rooms fit, 64 do not
-    check_block_cost("p", &people(61), &[], &fresh).unwrap();
-    let e = check_block_cost("p", &people(64), &[], &fresh).unwrap_err();
+    // archiving: the base, 140 people and 4 rooms fit (500 + 150 + 140 x 80 + 4 x 35 = 11 990),
+    // 141 do not
+    check_block_cost("p", &people(140), &[], &fresh).unwrap();
+    let e = check_block_cost("p", &people(141), &[], &fresh).unwrap_err();
     assert_eq!(error_id(&e), "projects.too_large");
-    // the objects looked through count: 5 000 of them with 10 people are past the budget
-    check_block_cost("p", &people(10), &[], &fresh).unwrap();
+    assert!(e.contains(&format!("\"max\":{BLOCK_BUDGET}")), "{e}");
+    assert_eq!(BLOCK_BUDGET, 12_000);
+    // the sizes of the measurements, every step led by a person of its own, with four objects per
+    // holder: 60 x 0, 60 x 20, 30 x 25 and 10 x 50 fit; 60 x 50 does not
+    let size = |m: usize, s: usize| {
+        let holders = m + s + 1;
+        (
+            people(holders),
+            BlockCost {
+                rooms: 3 + 2 * s,
+                looked: 4 * holders,
+                ..fresh
+            },
+        )
+    };
+    for (m, s) in [
+        (60, 0),
+        (60, 20),
+        (30, 25),
+        (10, 50),
+        (120, 0),
+        (60, 35),
+        (10, 65),
+    ] {
+        let (w, c) = size(m, s);
+        check_block_cost("p", &w, &[], &c).unwrap_or_else(|e| panic!("{m} x {s}: {e}"));
+    }
+    for (m, s) in [(60, 50), (130, 0), (60, 40), (10, 70)] {
+        let (w, c) = size(m, s);
+        let e = check_block_cost("p", &w, &[], &c).unwrap_err();
+        assert_eq!(error_id(&e), "projects.too_large", "{m} x {s}");
+    }
+    // the objects looked through count: 5 000 of them with 50 people are past the budget
+    check_block_cost("p", &people(50), &[], &fresh).unwrap();
     let e = check_block_cost(
         "p",
-        &people(10),
+        &people(50),
         &[],
         &BlockCost {
             looked: 5_000,
@@ -15205,9 +15274,6 @@ fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done(
     )
     .unwrap_err();
     assert_eq!(error_id(&e), "projects.too_large");
-    // the 60 x 20 project of the measurements (81 people, 44 rooms) no longer fits
-    let e = check_block_cost("p", &people(81), &[], &BlockCost { rooms: 44, ..fresh }).unwrap_err();
-    assert!(e.contains(&format!("\"max\":{BLOCK_BUDGET}")), "{e}");
     // a repair of a block set already, nobody new: passes whatever its rooms and objects
     let repair = BlockCost {
         fresh: false,
@@ -15216,41 +15282,27 @@ fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done(
         looked: 4_900,
         held: 1,
     };
-    check_block_cost("p", &people(70), &members(70), &repair).unwrap();
-    // one member more to a group that large: refused, it could not be reopened in one call
-    let e = check_block_cost(
-        "p",
-        &people(71),
-        &members(70),
-        &BlockCost {
-            rooms: 0,
-            looked: 0,
-            ..repair
-        },
-    )
-    .unwrap_err();
+    check_block_cost("p", &people(400), &members(400), &repair).unwrap();
+    // one member more to a group that could no longer be reopened in one call
+    // (950 + 364 x 30 + 150 = 12 020): refused
+    let one_more = BlockCost {
+        rooms: 0,
+        looked: 0,
+        ..repair
+    };
+    let e = check_block_cost("p", &people(364), &members(363), &one_more).unwrap_err();
     assert_eq!(error_id(&e), "projects.too_large");
-    // one member more to a small group passes
-    check_block_cost(
-        "p",
-        &people(11),
-        &members(10),
-        &BlockCost {
-            rooms: 0,
-            looked: 0,
-            ..repair
-        },
-    )
-    .unwrap();
-    // the assignments the group holds count toward reopening as its memberships do: 60 members
-    // and 3 assignments fit (4 000 + 63 x 250 = 19 750), 5 are refused (20 250), also with
-    // nobody new
+    // one member more to a smaller group passes
+    check_block_cost("p", &people(363), &members(362), &one_more).unwrap();
+    check_block_cost("p", &people(11), &members(10), &one_more).unwrap();
+    // the assignments the group holds count toward reopening (150 each): 60 members and 61
+    // assignments fit (950 + 1 800 + 9 150 = 11 900), 62 are refused, also with nobody new
     let area_added = BlockCost {
         fresh: false,
         assignments: 1,
         rooms: 0,
         looked: 0,
-        held: 3,
+        held: 61,
     };
     check_block_cost("p", &people(60), &members(60), &area_added).unwrap();
     let e = check_block_cost(
@@ -15258,7 +15310,7 @@ fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done(
         &people(60),
         &members(60),
         &BlockCost {
-            held: 5,
+            held: 62,
             ..area_added
         },
     )
@@ -15271,11 +15323,95 @@ fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done(
         &members(60),
         &BlockCost {
             assignments: 0,
-            held: 50,
+            held: 500,
             ..area_added
         },
     )
     .unwrap();
+}
+
+#[test]
+fn area_cost_counts_the_seat_changes_and_the_block_of_an_archived_project() {
+    use super::seats::check_area_cost;
+    // 750 + 132 x 85 = 11 970 fits, 133 seat changes do not
+    check_area_cost("p", 132, None).unwrap();
+    let e = check_area_cost("p", 133, None).unwrap_err();
+    assert_eq!(error_id(&e), "projects.too_large");
+    let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+    assert_eq!(params["seats"], json!(133));
+    assert_eq!(params["max"], json!(12_000));
+    // an area and its entry for 60 parties in one order: two changes, each fits
+    check_area_cost("p", 61, None).unwrap();
+    check_area_cost("p", 60, None).unwrap();
+    // an archived project with 55 parties: its 14th area fits, the 15th does not
+    // (750 + 56 x 85 + 1 700 + n x 320)
+    check_area_cost("p", 56, Some(14)).unwrap();
+    let e = check_area_cost("p", 56, Some(15)).unwrap_err();
+    assert_eq!(error_id(&e), "projects.too_large");
+}
+
+#[test]
+fn an_area_that_would_seat_too_many_people_at_once_is_refused_before_any_seat() {
+    let f = Fake::new();
+    let members = uuid_people(&f, 7, 132);
+    let p = project_with(&f, "Crowd", &members);
+    let room = f.refs(&p, "room")[0].clone();
+    // the manager and 132 members on the seats of the new area room: 133 seat changes
+    let e = f
+        .caller()
+        .order(&json!([
+            { "op": "create", "ref": "a", "room": room, "types": { AREA: { "name": "All" } } },
+            { "op": "link", "reference": "projects:Area.areaProject", "from": "a", "to": p },
+        ]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.too_large", "{e}");
+    // the stand-in keeps a refused order's earlier writes: no seat was written
+    for a in f.refs(&p, "areas") {
+        for r in f.refs(&a, "room") {
+            assert!(f.seat_holders_of(&r, "readers").is_empty());
+            assert!(f.seat_holders_of(&r, "manager").is_empty());
+        }
+    }
+    // one member fewer: the area is made, everyone seated
+    let f = Fake::new();
+    let members = uuid_people(&f, 8, 131);
+    let p = project_with(&f, "Crowd", &members);
+    let a = area(&f, &p, "All");
+    let r = f.refs(&a, "room")[0].clone();
+    assert_eq!(f.seat_holders_of(&r, "readers").len(), 131);
+}
+
+#[test]
+fn an_entry_seats_its_role_whichever_end_is_linked_first() {
+    let member = |f: &Fake| role_of(f, KEY_MEMBER);
+    // its area first, then its role (as `entry` does): the link of the role seats
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let a = area(&f, &p, "Costs");
+    let r = f.refs(&a, "room")[0].clone();
+    assert!(f.seat_holders_of(&r, "writers").is_empty());
+    entry(&f, &a, &member(&f), "write").unwrap();
+    assert_eq!(f.seat_holders_of(&r, "writers"), vec!["ann"]);
+    // its role first, then its area: the link of the area seats
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let a = area(&f, &p, "Costs");
+    let r = f.refs(&a, "room")[0].clone();
+    let room = f.refs(&a, "room")[0].clone();
+    f.caller()
+        .order(&json!([
+            { "op": "create", "ref": "x", "room": room, "types": { AREA_ACCESS: { "access": "write" } } },
+            { "op": "link", "reference": "projects:AreaAccess.accessRole", "from": "x", "to": member(&f) },
+            { "op": "link", "reference": "projects:AreaAccess.accessArea", "from": "x", "to": a },
+        ]))
+        .unwrap();
+    assert_eq!(f.seat_holders_of(&r, "writers"), vec!["ann"]);
+    // the role unlinked: the entry gives nothing any more
+    let x = f.refs(&a, "accessEntries")[0].clone();
+    f.caller()
+        .order(&json!([{ "op": "unlink", "id": x, "end": "accessRole", "target": member(&f) }]))
+        .unwrap();
+    assert!(f.seat_holders_of(&r, "writers").is_empty());
 }
 
 // ---------- cost of the large calls, as the stand-in counts it ----------

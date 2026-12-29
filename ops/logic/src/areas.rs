@@ -248,6 +248,15 @@ pub(crate) fn settle_area_change(
     } else if named {
         access::check_appoint(host, sys, &project, None, end)?;
     }
+    // an entry without a role (linked to its area before its role, as one order creating both
+    // does) seats nobody: the link of its role settles. Unlinking the role settles, as it ends
+    // what the entry gave
+    if t == AREA_ACCESS
+        && end != "accessRole"
+        && get_live(sys, id)?.is_some_and(|v| refs_of(&v, "accessRole").is_empty())
+    {
+        return Ok(());
+    }
     // an area or an entry changes the seats of the area rooms only; a party moving into or out of
     // an area changes its seats in the project's rooms as well
     if t == parties::PARTY {

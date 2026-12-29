@@ -879,7 +879,7 @@ Every error carries a `hint` in English with the next step.
 | `projects.referenced` | 409 | `removeStep`, `removeArea`: live references from outside that protect their target point at what the operation deletes (a clone's `clonedFrom`, references of other modules not marked `@weak`, such as a document's `concerns` with `dms` before 0.7.0-alpha.22); `params.ids` (the step or area only), `params.blockers` (at most 100, each `{object, type, field, target}`, as the kernel's `object.referenced` names them, by the caller's rights), `params.total`, `params.more_hidden`, `params.hidden_settings` and `params.total_capped` (when present). Release the references first; nothing is written |
 | `projects.task_linked` | 409 | `removeStep`, `removeArea`, replacing the default party: a task attached to what the module would delete has subtasks, occurrences of a series or a series whose current occurrence it is; `params.id` (the object carrying the task), `params.ends` (`subtasks`, `occurrences`, `currentOf`). Those links are data of other tasks: take them off in `tasks` first; nothing is written |
 | `projects.has_frozen_items` | 409 | up to 0.6.x, `removeStep`: frozen items were attached through `concerns`; from 0.7.0 no longer given (frozen references do not count) |
-| `projects.too_large` | 409 | the group `archived` of a project is to be built, and the project's rooms (project room, "General", read room, area rooms, step rooms and step read rooms) hold more than 5000 objects of any kind to look through for direct holders of seat profiles, or the project room or its read room has more child rooms than the kernel lists at once (500): the module refuses rather than leave rooms out of the block; or setting the block would take longer than one order may run (`params.holders`, `params.rooms`, `params.cost`, `params.max`). Move content out of the project's rooms, remove steps or parties it no longer needs, or split the project, then archive again |
+| `projects.too_large` | 409 | the group `archived` of a project is to be built, and the project's rooms (project room, "General", read room, area rooms, step rooms and step read rooms) hold more than 5000 objects of any kind to look through for direct holders of seat profiles, or the project room or its read room has more child rooms than the kernel lists at once (500): the module refuses rather than leave rooms out of the block; or setting the block would take longer than one order may run (`params.holders`, `params.rooms`, `params.cost`, `params.max`). Move content out of the project's rooms, remove steps or parties it no longer needs, or split the project, then archive again. Also a change of an area or an entry that would seat or unseat too many people in one order (`params.seats`, `params.cost`, `params.max`) |
 | `projects.room_without_kind` | 409 | `repairAccess`: a room of the project (project room, read room, "General") has no kind or another one, so it has no seats (a room of a build before 0.8.0-alpha.2). It appears as `errorId` in `failedItems`, the project is left out before anything is written and the run goes on |
 | `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are archived, not deleted |
 | `projects.state_conflict` | 409 | a step linked to or from a cancelled project or a dependency changed in one (`guardPlan`; the plan of a project on hold stays open), `OnHold` for a cancelled or archived project, `Cancelled` for an archived one or (attached directly) one on hold, `closeProject` for a project that is not archived; `params.state` names the state present, `params.wanted` the change |
@@ -915,7 +915,7 @@ Every error carries a `hint` in English with the next step.
 | `projects.foreign_part` | 409 | an object of the module would become a part of another object through a part end of another type (a task's `parent`, a folder's `of`), at the link, at attaching a type of the module to an object linked so, or at a create with `sameWholeAs` of an object carrying a task; `params.id`, `params.end` |
 | `projects.folder_plain` | 409 | a folder that is not a `projects:Folder` hung below one of the module's folders: a plain `base:Folder` (the kernel's route for sub-folders makes one with `"type": "base:Folder"`) or another module's folder; or a folder hung into a project with such a folder below it (`params.id` names that one); also a plain folder created with `sameWholeAs` one of the module's folders, refused by `checkFolders` at the end of the order |
 | `projects.folder_room` | 409 | a folder hung into a project lies of its own in a room its new parent does not lie in (`params.allowed` lists the rooms it may lie in) |
-| `projects.too_many_folders` | 409 | a folder hung into a project has more than 200 sub-folders at all levels below it, more than the module checks within the time of a hook |
+| `projects.too_many_folders` | 409 | a folder hung into a project, or moved within it, has more than 200 sub-folders at all levels below it, more than the module checks within the time of a hook |
 | `projects.folder_type_fixed` | 409 | the type `projects:Folder` detached from a folder |
 | `projects.upgrade_unsupported` | 409 | the upgrade hook, for an upgrade from a version before 0.8.0-alpha.2 to 0.8.0-alpha.2 or later while the tenant has projects: the conversion of existing projects is not built yet. The kernel keeps the new package and holds the module in that tenant (`module.upgrade_pending`) until the hook succeeds; the data stays, nobody gains rights. Install the earlier package again or restore the backup |
 | `projects.folder_fixed` | 409 | a project folder created or attached (`params.op` `create` or `attach`), unlinked from or linked to a project, hung below another folder, or deleted, by anyone but the module's account; a project folder cloned other than along with its project (`params.op` `clone`) |
@@ -940,8 +940,9 @@ for gets `projects.not_permitted`, as a person does.
 - A schedule check reads at most 500 dependencies on each side of a step; the cycle check visits
   at most 1000 steps. Beyond that the order is refused.
 - `createProject` names at most 10 members.
-- A folder hung into a project brings at most 200 sub-folders along (all levels below it); the
-  module reads each of them in the hook. Hang larger trees in part by part.
+- A folder hung into a project, or moved within it, brings at most 200 sub-folders along (all
+  levels below it); the module reads each of them in the hook. Hang or move larger trees in part
+  by part. Create at most about 100 folders in one order.
 - `checkParties` counts at most 100 roles with a minimum.
 - Lists in the parameters of an error name at most 50 entries, with the `total`.
 - Operations and hooks run under the kernel's limits for module code (10 s per order and per
@@ -955,10 +956,15 @@ for gets `projects.not_permitted`, as a person does.
 - Archiving a project looks through at most 5000 objects in its rooms, of any kind, and refuses a
   project room or read room with more than 500 child rooms (`projects.too_large`). It also refuses
   a project whose block would take longer than one call may run (`projects.too_large` with
-  `params.cost` and `params.max`: 4 000 for the archiving order, 250 per member of the group
-  `archived` and per assignment of the block still to make, 90 per room looked at, 3 per object
-  looked through, at most 20 000; see [hooks.md](hooks.md)). A block that adds nobody is not
-  refused, and adding a member to the block of an archived project is refused where the whole
-  group would no longer fit. `reopenProject` deletes the group in one operation; the kernel still
-  checks each of its memberships, so its cost grows with the group, expected below that of
-  archiving.
+  `params.cost` and `params.max`: 500 for the archiving order, 80 per member of the group
+  `archived` and 150 per assignment of the block still to make, 35 per room looked at, 2 per
+  object looked through, at most 12 000: about 120 people with few steps, 60 people with 35
+  steps, 30 with 50; see [hooks.md](hooks.md)). A block that adds nobody is not refused, and
+  adding a member to the block of an archived project is refused where the whole group would no
+  longer fit (950 plus 30 per member and 150 per assignment). `reopenProject` deletes the group in
+  one operation; the kernel still checks each of its memberships, so its cost grows with the
+  group, about half that of archiving.
+- A change of an area or of an area's entry that would seat or unseat more than about 130 people
+  at once (fewer in an archived project) is refused before any seat is written
+  (`projects.too_large` with `params.seats`, `params.cost`, `params.max`; see
+  [hooks.md](hooks.md#areas)).
