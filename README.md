@@ -75,8 +75,8 @@ German and English (`de`, `en`).
 ### Changes in 0.8.0 (in development)
 
 Version 0.8.0-alpha.3 on a development branch, not released. It follows the kernel's
-new model of structures, rooms, folders and seats and is built against a development commit of the
-kernel that brings folders (`base:Folder`, kernel feature `folders`), room kinds and seats
+new model of structures, rooms, folders and seats and is built against the kernel's tag
+v0.13.0-beta.5, which brings folders (`base:Folder`, kernel feature `folders`), room kinds and seats
 (`room-kinds`, `seats`), `link` with `replace` (`link-replace`), reads with a choice of
 reference ends (`get-with`) and `query` by room (`query-room`); the package needs kernel
 0.13.0-beta.5 or later (`minKernel`), the first to list `query-room`. Only new data is covered:

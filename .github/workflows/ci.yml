@@ -16,10 +16,9 @@ permissions:
 env:
   # the kernel the module needs: `object.referenced`, `blockers`, `clone`, weak references and
   # folders (typecat knows `@noClone`, `@notClonable`, `@weak`, `base:Folder` and `folderTypes`
-  # from there). Folders, room kinds and seats are not released yet: pinned to a commit of the
-  # kernel's development branch for rooms and seats; switch back to the kernel's tag once it
-  # releases them.
-  KERNEL_REF: 4b95692b0f75bc37e2a08414ed1203bbb696fb89
+  # from there). Pinned to the kernel's tag v0.13.0-beta.5 (commit e7da31e8bb12), the first
+  # release with folders, room kinds and seats, as `minKernel` in module.ts.
+  KERNEL_REF: v0.13.0-beta.5
   # packages of the required modules tasks and dms (URL and SHA-256): typecat and pack.mjs build
   # the catalog with them, so a release can be packed
   MODULE_DEPS: |
