@@ -523,10 +523,13 @@ statement measured on a moderately loaded server (the slowest archive measured, 
 9 329 statements, took 5.7 s; the largest, 139 × 0 with 10 696 statements, took 4.3 to 4.5 s),
 which leaves the kernel's limit of 10 seconds for one call some room. With every step led by a
 person of its own, 150 people (the manager included) in a project without steps or areas fit
-(about one fewer per step: 149 × 0 estimates exactly 12 000, 147 × 1 11 985, 148 × 1 12 060 is
-refused), 60 people with 49 steps, 30 with 66 or 10 with 77 (estimated: 60 × 49 11 940, 10 × 77
-11 970); 151 people without steps, 148 parties with one step, 60 people with 50 steps, 30 with 67 and 10
-with 78 people do not. Only work that is done counts toward this budget: a block set already that adds
+(about one fewer per step: 149 × 0 estimates 11 995, 147 × 1 11 980), 60 people with 49 steps,
+30 with 66 or 10 with 77 (estimated: 60 × 49 11 935, 30 × 66 11 980, 10 × 77 11 965; an accepted
+block finds one assignment more than it looks at rooms); 151 people without steps, 148 parties
+with one step, 60 people with 50 steps, 30 with 67 and 10 with 78 people do not. The first two
+are refused on the seats, before any assignment is read (`params.cost` 12 050 for 150 × 0 and
+12 025 for 148 × 1, `params.found` 0); the others while the assignments are read (`params.cost`
+12 005 each). Only work that is done counts toward this budget: a block set already that adds
 nobody and misses no assignment passes whatever its size, so `repairAccess` on an archived project
 that writes nothing is never refused. A refusal names `holders` (the members still to make),
 `rooms` (the rooms looked at), `found` (the assignments found at them so far), `cost` and `max`,
@@ -739,16 +742,38 @@ parties 11 610, an area of an archived project with 55 parties 7 263 to 9 174, w
 0.13.0-beta.5, an area took about 0.30 ms per statement, as the archive does, since the module
 reads each person as the object alone (not by type): an area for 107 parties took 2.9 s (9 614
 statements, estimate 3 % above), areas of an archived project with 66 people 2.4 to 2.9 s
-(7 391 to 8 409, estimate 13 to 19 % above; each further area room took about 204 statements, not
-320). The budget allows 132 seat changes at once, about 3.6 s by that rate: an area for 131
+(7 391 to 8 409, estimate 13 to 19 % above; each further area room took about 201 to 215
+statements, not 320: that weight is kept on purpose and errs on the safe side). The budget allows 132 seat changes at once, about 3.6 s by that rate: an area for 131
 parties and the manager, or, in an archived project with 55 people, 14 areas, with 66 people 12.
 An order that creates an area together with an entry that gives its role write makes two
 changes, and several changes of areas or entries in one order are each checked on their own
 against the budget, while the kernel's limit of 10 seconds holds for the whole order: an area and
-a write entry for 60 parties took 10 888 statements, about 4 to 5 s on an idle server, and for
-131 parties they would take about 23 000 statements, past the limit, although each passes alone.
-Do not create an area and its entries for more than about 60 people in one order; link the
-entries in an order of their own.
+a write entry for 60 parties took 10 888 statements, about 4 to 5 s on an idle server; for 100
+parties 16 116 statements in 5.1 s, for 131 parties 20 381 statements in 6.7 s (about 0.33 ms per
+statement, at little load), each accepted. At the 0.4 to 0.6 ms per statement of a moderately
+loaded server 131 parties would take 8 to 12 s, near or past the limit. Do not create an area and
+its entries for more than about 60 people in one order; link the entries in an order of their own.
+
+Removing an area (`removeArea`) is one order as well: the kernel ends every seat of its room
+with it, and the deletes took more time per statement than seating (an area with a write entry
+for 131 parties: 9 698 statements in 7.24 s at little load, about 0.75 ms each; without the
+entry 5 927 in 4.24 s). It is refused with `projects.too_large` (409; `params.parties`,
+`params.seats`, `params.items`, `params.named`, `params.cost`, `params.max`) before anything is
+written where its estimate passes 8 000 statements, about 6 s at that rate: 1 000, plus 10 per
+party of the project, 30 per seat of the area room (each holder of each seat), 60 per item that
+moves to "General" or leaves the area and per folder that loses it as its default, and 150 per
+party named for the area (the last two not measured yet). The estimate lies 5 to 7 % above
+every removal measured (20 to 131 parties). That removes an area without entries for up to 174
+parties, and an area whose entry gives all of them write for up to 99 (100: `params.cost`
+8 040; 131: 10 210). A larger area is removed in steps, each bounded on its own: remove its
+entries one at a time, each in an order of its own (unlink `accessArea` and delete the entry):
+each is a change of the area, within the budget of 12 000 above, and unseats the people of one
+role (131 writers at once is within it); then `removeArea`. Where content or parties named for
+the area are many, move the content out and unname those parties first, one at a time. An area
+whose room seats more than 174 people even without entries exists only where people were added
+to the project one by one after the area was made; there add an entry `none` for one role at a
+time (each again an area change, at most about 131 people of that role), and for a role with
+more people than that change or unname its parties one at a time first.
 
 **`guardArea`** (phase `before`) keeps an area in its project and an entry at its area
 (`projects.area_moves`, 409), refuses every plain delete of an area by anyone but the module's

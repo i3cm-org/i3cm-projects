@@ -1103,8 +1103,12 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   10 × 77; refused for 150 × 0, 148 × 1, 60 × 50, 60 × 100, 30 × 67 and 10 × 78 (10 of the 60 in a
   contributor role). Record
   `params.cost` (or the estimate, for an accepted size, with 75 per holder, 25 per room and 5 per
-  assignment found at the rooms) beside the statements measured, and the statements of the
-  queries by room alone per room (`query` of `base:Assignment` with `room` at every room looked
+  assignment found at the rooms) beside the statements measured. Expected estimates of the
+  accepted sizes (an accepted block finds one assignment more than it looks at rooms): 149 × 0
+  11 995, 147 × 1 11 980, 60 × 49 11 935, 30 × 66 11 980, 10 × 77 11 965. Refused before the
+  assignments are read, with `params.found` 0: 150 × 0 `params.cost` 12 050, 148 × 1 12 025;
+  refused while reading them: 60 × 50, 30 × 67 and 10 × 78 `params.cost` 12 005 each. Record
+  also the statements of the queries by room alone per room (`query` of `base:Assignment` with `room` at every room looked
   at, and `query` of `base:Room` with `room` at the project room and the read room). The weights
   were measured on the kernel image of 0.13.0-beta.5 (about 71 statements per holder, about 27 per
   room with its assignment, the query one SQL statement per room); the estimate should lie 5 to
@@ -1135,8 +1139,9 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   about 0.30 ms per statement). An entry linked to its area before its role seats once, at the link
   of the role. An area plus a write entry in one order at 100 and 131 parties: each change is
   checked on its own, the kernel's limit holds for the order; record the time and the statements
-  (estimated about 23 000 at 131, past the limit; the documented advice is at most about 60 people
-  in one such order).
+  (measured on the kernel image of 0.13.0-beta.5 at little load: 100 parties 16 116 statements in
+  5.1 s, 131 parties 20 381 in 6.7 s, both accepted; a moderately loaded server could take 8 to
+  12 s for 131, so the documented advice stays at most about 60 people in one such order).
 - C156. Repair of a drifted project, timed: a project of 60 member parties and 100 steps, each
   with a lead (as in C153), not archived; `tadmin` unseats 30 holders
   across the project room, "General", the read room and 20 step rooms → `repairAccess` for the
@@ -1426,6 +1431,18 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `tadmin`, attach `projects:Party` to a group → `projects.foreign_type` (`guardTypes`), so the
   link at `partyProject` that the kernel would refuse with `partOf.kernel_object` is not reached;
   record which answer comes.
+- C182. `removeArea` at size (0.8.0-alpha.3): a project with 131 member parties, an area for all of
+  them and an entry giving the member role write (in an order of its own; 263 seats in the area
+  room) → `removeArea` by `owner` → `projects.too_large` (`params.seats` 263, `params.parties`
+  132, `params.cost` 10 210, `params.max` 8 000), nothing removed, every seat as before; record
+  the time and the statements of the refusal. Then the stepwise route, each step timed with its
+  statements: unlink `accessArea` of the entry and delete it, in one order → works (131 unseated
+  from `writers`, an area change of its own, within 12 000); `removeArea` → works (132 seats,
+  estimate 6 280; measured before the bound 5 927 statements in 4.24 s). The same with 99 parties
+  and the entry → `removeArea` works at once (estimate 7 970), with 100 → refused (8 040). Expected:
+  no accepted step takes more than about 6 s at little load. Where possible, also time
+  `removeArea` with `moveContent` and 50 documents in the area, and with 10 parties named for the
+  area, to check the weights not measured yet (60 per item, 150 per named party).
 
 ### Package and user interface
 

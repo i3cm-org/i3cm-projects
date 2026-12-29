@@ -108,8 +108,10 @@ taken: someone in two roles has the wider access. The manager reaches every area
 changes (the role or access of an entry, a link with `replace`) and deletes entries; `admin`
 creates and changes areas and entries but does not read what lies in them. An area is removed
 empty with the operation `removeArea`, which can move the content to "General" first; that makes
-it visible to more roles, so it is a deliberate choice. In an archived project the block reaches
-every area.
+it visible to more roles, so it is a deliberate choice. A large area (more than about 100 people
+with write, or about 175 with read) is removed in steps: its entries first, one at a time, then the
+area (the bounds of size and time are under [Archived projects](#archived-projects)). In an
+archived project the block reaches every area.
 
 ### Folders (from 0.8.0)
 
@@ -344,9 +346,16 @@ people taking part. A change of an area or of an area's entry that would seat or
 follows: with 55 people up to 14 areas, with 66 people 12). It uses the archive's budget of
 12 000; measured, an area for 107 parties took 2.9 seconds. An order that creates an area together
 with an entry counts as two such changes, each checked on its own, but the kernel's limit of 10
-seconds holds for the whole order: an area and a write entry for 131 people would take about
-23 000 statements, past the limit. Do not create an area and its entries for more than about 60
-people in one order; add the entries in an order of their own. Folders: a folder hung into a project or moved takes at most 200 sub-folders
+seconds holds for the whole order: an area and a write entry took 5.1 seconds for 100 people and
+6.7 seconds for 131 people on a server with little load, which a busier server could push past
+the limit. Do not create an area and its entries for more than about 60 people in one order; add
+the entries in an order of their own. Removing an area is one order too, and it is refused with
+`projects.too_large` before anything is written where it would take too long (about 6 seconds):
+an area without entries goes in one step for up to 174 people, an area whose entry lets all of
+them write for up to 99 (with 131 people it took 7.2 seconds). For a larger area, remove its
+entries first, one at a time, each in an order of its own (each unseats the people of one role,
+and is bounded like any change of an area), then remove the area; where it holds much content or
+many people named for it, move the content out and unname them first, one at a time. Folders: a folder hung into a project or moved takes at most 200 sub-folders
 along (`projects.too_many_folders`, `moveFolder` as well; 200 took about 4 seconds), `removeFolder`
 deletes at most 150 with a folder (`projects.too_large`: remove some of them first; 200 took about 8
 seconds, too near the limit); a folder with many more sub-folders deleted

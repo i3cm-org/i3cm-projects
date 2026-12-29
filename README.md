@@ -189,7 +189,10 @@ that converts existing projects.
   of an area seats or unseats at most 132 people at once (budget 12 000, an area for 107 parties
   took 2.9 s); an area and its entries for more than about 60 people go in orders of their own. `moveFolder`, and a folder hung in or moved, take at most 200 sub-folders
   along (`projects.too_many_folders`; 200 in about 4 s); `removeFolder` deletes at most 150
-  (`projects.too_large`; 200 took about 8 s). The kernel's query by room gets slower with many
+  (`projects.too_large`; 200 took about 8 s). `removeArea` refuses an area too large to remove in
+  one call (`projects.too_large`, an estimate within 8 000 statements: up to 174 parties without
+  entries, 99 with a write entry for all of them; 131 with such an entry took 7.2 s); its entries,
+  removed one at a time first, bring it within reach. The kernel's query by room gets slower with many
   objects in a room (about 23 ms a call at 5 000), which adds time to archiving, not statements.
 - Not yet: an upload operation for folders (the kernel carries the declaration but has no upload
   route yet); a conversion of projects of earlier builds to seats.
