@@ -1495,13 +1495,21 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   until `phase: done` and no seat of that person left (expected three work runs). While seats
   remain, `owner` creates an area in the project → accepted (the person's leftovers are the
   queue's). Then the same with the project carrying `NeedsRepair` from before: (a) `position`
-  set past the core (`s:`) by `tadmin`; (b) `failures` 5 and `findingState` `raised` (given up) →
-  after the unlink, reason "seats left for the queue", `position`, `failures`, `lastError`,
-  `attemptAt` and `findingState` empty, and the queue finishes as above. Priority: five projects
-  with `NeedsRepair` (reason `upgrade`, lower IDs), one of them in progress (a section written),
-  then the unlink in the 110-area project → at most one more run of the project in progress
-  (`yielded: true`), then only the seats project until its seats are off; the `@projects:
-  repairSeats` filter lists it alone. A `removeArea` part while the area's version changed
+  set past the core (`s:`) and `failures` 2 by `tadmin` → after the unlink, reason "seats left for
+  the queue", `position` `core>s:`, `failures` still 2; each seat section keeps `core>s:` and
+  halves `failures`; once the seats are off the run goes on at `s:`; (b) `failures` 5 and
+  `findingState` `raised` (given up), `position` `a:` → after the unlink `position` `core>a:`,
+  `failures`, `lastError`, `attemptAt` and `findingState` empty, and the queue finishes as above.
+  Priority and sharing: five projects with `NeedsRepair` (reason `upgrade`, lower IDs), one of them
+  in progress (a section written), then the unlink in the 110-area project → at most one more run
+  of the project in progress (`yielded: true`), then the seats project, which after 3 sections in
+  a row (`turns` 3) gives way (`yielded: true`) for one project of the rest (a mark, then one
+  section), and so on until its seats are off; the `@projects:repairSeats` filter lists it while
+  its seats are open. A race: while a work run of the seats project is under way (watch for the
+  minute's run), a second client unlinks another person of the project who holds seats in many
+  areas → either that order or the run is refused with `version.changed` or `order.retry` (409);
+  repeat the refused unlink until accepted (record how often); the run after takes both people's
+  seats off, none is left behind. Record the share of refused unlinks. A `removeArea` part while the area's version changed
   (`cancel` between the read and the part, by a second client) → `projects.seats_changed`, no
   seat taken. Record each time with the server's load.
 - C184. Taking access away at size (0.8.0-alpha.3): a project with 131 member parties,
