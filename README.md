@@ -188,14 +188,15 @@ that converts existing projects.
   measured, 9 329 statements, took 5.7 s; the largest, 10 696 statements, 4.3 to 4.5 s). A change
   of an area seats at most 132 people at once (budget 12 000, an area for 107 parties took 2.9 s)
   and unseats at most 70 (unseating takes about 78 ms a person, three times as long as seating);
-  any other change that unseats is bounded the same way; an area and its entries for more than
+  any other change that unseats many people is bounded the same way, while one person's access
+  always goes (from 34 areas on the rest of their area seats with the repair queue's next run); an area and its entries for more than
   about 60 people go in orders of their own. `moveFolder`, and a folder hung in or moved, take at most 200 sub-folders
   along (`projects.too_many_folders`; 200 in about 4 s); `removeFolder` deletes at most 150
   (`projects.too_large`; 200 took about 8 s). `removeArea` removes an area in one call
   within an estimate of 8 000 statements (up to 207 parties without entries, 107 with a write entry
   for all of them); a larger area goes in parts: each call unseats at most 60 holders of its room
   and answers `done: false`, until the call that fits deletes it (131 people with a write entry:
-  two calls). Content and parties named for the area beyond what fits are refused
+  two calls; `cancel: true` takes a removal begun back). Content and parties named for the area beyond what fits are refused
   (`projects.too_large`): move them out first. The kernel's query by room gets slower with many
   objects in a room (about 23 ms a call at 5 000), which adds time to archiving, not statements.
 - Not yet: an upload operation for folders (the kernel carries the declaration but has no upload

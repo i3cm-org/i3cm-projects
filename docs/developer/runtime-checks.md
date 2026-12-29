@@ -1465,6 +1465,26 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   order of ten at a time): `removeArea` until `done: true` → five calls (60, 60, 60, 14 unseated,
   then the delete), each at most about 6 s, no seat left (`GET /v1/rooms/{id}/seats` of the room
   answers `object.not_found`). Record each call's time and statements.
+  Obstacles first and the way back (same build): in a fresh project of 131 members with the
+  write entry, a record of another module with a protecting reference to the area (or a task on
+  the area with a subtask) → the first `removeArea` → `projects.referenced` (or
+  `projects.task_linked`), nothing written: no `removing`, 131 writers; record the time of the
+  refusal (the area's trial delete; expected well under 1 s). Without it, a part by `tadmin`
+  holding no right to appoint at the project → `projects.not_permitted` (`params.art`
+  `appoint`). After the first part (51 unseated): a new entry for another role, a party named for
+  the area, a folder's `defaultArea` to it, `fileItem` with `area` → each `projects.area_removing`
+  (409). `removeArea` with `cancel: true` by `owner` → `cancelled: true`, `seated` 51, `pending`
+  0; the mark gone, 131 writers again; the entry for another role → accepted. In the 200-member
+  project after three parts (180 unseated): `cancel: true` → `seated` 132, `pending` 48, the
+  project carries `NeedsRepair` (reason "seats left for the queue"); within two minutes the
+  repair queue gives back the rest (401 seats) and takes `NeedsRepair` off. Record the time of the
+  cancel call (expected about 3.6 s).
+- C185. One person out of many areas (0.8.0-alpha.3): a project with a contributor and 40 areas
+  (84 seats of that person) → unlink `who` of the contributor's party → accepted; the project
+  room, "General" and the read room no longer seat that person at once, 14 area seats remain and
+  the project carries `NeedsRepair`; within two minutes the repair queue takes them off. A
+  project of 68 areas → `handOverProject` → `pending: true`, the earlier manager's last area
+  `manager` seat goes with the queue's next run. Record each time.
 - C184. Taking access away at size (0.8.0-alpha.3): a project with 131 member parties,
   an area for all of them and an entry giving the member role write (in an order of its own) →
   `owner` updates the entry's access from write to read → `projects.too_large` (`params.unseats`

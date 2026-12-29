@@ -765,13 +765,20 @@ the cheap way (below).
 The same bound holds for every other change the hooks settle, counted on the people they unseat
 only (seating in the project's rooms is cheap, and a new project seats all its people at once): a
 change at one party (`who`, its role, its project, its area) unseats one account or group, from at
-most the project room's three seats, "General", the read room and two seats per area room, so it
-reaches 70 only in a project where that person writes in more than 32 areas; a hand-over unseats
-the earlier manager from the project room, the read room and each area room's `manager`, past 70
-only with more than about 66 areas; `setStepLead` and `removeStep` unseat one lead. Such a change
-is refused with `projects.too_large` rather than running into the kernel's limit: remove areas the
-project no longer needs first. `repairAccess` is not bounded so: it heals what drifted, outside the
-budget of its call. Archiving unseats nobody (it adds members to the group `archived`); reopening
+most the project room's three seats, "General", the read room and two seats per area room: a
+writer holds 4 + 2 seats per area, so past 70 from 34 areas on (a reader, 3 + 1 per area, from 68
+on); a hand-over unseats the earlier manager from the project room's `manager` and
+`participants`, the read room and each area room's `manager`, 3 + 1 per area, which fits up to 67
+areas; `setStepLead` and `removeStep` unseat one lead. Taking someone's access away is never
+refused, by design: where one account's or group's unseats pass the bound, the seats of the
+project's rooms (they come first) and as many area seats as fit (70 in all) go in this order, and
+the same order attaches `NeedsRepair` to the project (reason "seats left for the queue"; nothing
+where it carries one already). The repair queue's next run, a minute or two later, settles every
+seat of the project and is not bounded, so it takes the remaining area seats off; `handOverProject`
+answers `pending: true` then. Until that run the person still reads and writes in the area rooms
+left; where that cannot wait, deactivate the account in the kernel (it then reaches nothing). A
+change of many people at once (an entry, a role's access) is still refused as above.
+`repairAccess` is not bounded either: it heals what drifted, outside the budget of its call. Archiving unseats nobody (it adds members to the group `archived`); reopening
 deletes that group, which ends its memberships as the room's delete ends seats (about 30 statements
 each, bounded with the block, see above).
 
@@ -804,9 +811,36 @@ unseats as many holders of the room as must go before the rest fits, at most 60 
 750 + 60 × 160 = 10 350 by the weights of an area change), writers before readers, in one order,
 and answers `done: false` with `unseated` and `seats` (what the room still seats). From the mark on
 the hooks seat nobody new in that room: whoever still sits keeps the seat while the data justifies
-it, whoever loses the justification is unseated as usual, and no settle undoes a part. The caller
-calls `removeArea` again, with the same parameters, until it answers `done: true`; the call that
-fits deletes the area as above. An area whose write entry covers 131 people (263 seats, 9 630)
+it, whoever loses the justification is unseated as usual, and no settle undoes a part. Nothing
+links into a marked area either (`projects.area_removing`, 409): no new entry (`guardArea`), no
+party named for it (`guardParty`), no folder's `defaultArea` (`guardFolder`), no item filed there
+(`fileItem`, with `area` or through a folder's default area). The caller calls `removeArea` again
+until it answers `done: true`, with `expectVersions` only on the call that marks the area (the
+mark changes its version); the call that fits deletes the area as above.
+
+A part takes people's seats away, so every part needs the right to appoint at the project
+(`check_appoint`), whoever the area seats. What would stop the last call is refused before the
+first part writes anything: a task on the area that other tasks link to (`projects.task_linked`),
+and a live reference that protects the area (`projects.referenced`): the kernel's `blockers`
+deletes the area with its entries on trial for the caller (the parties named for the area point
+at it and are passed over: the last call deletes them). That trial costs about what deleting the
+area and its entries takes, without the room (not measured on its own; well below a part). The
+room is not tried: its trial would end every seat of the room, 32 per seat (263 seats: about
+8 400 statements), as costly as the removal the parts are there to avoid. A reference at the room
+or its seat groups, or at a party named for the area, therefore still stops the last call, which
+asks about the whole order after its deletes; the way back below takes the removal back then. A
+part reads the seats before its order: a holder who left meanwhile (another order's settle, a
+second call at the same time) makes the kernel refuse the unseat (`seat.not_holder`); the call
+answers `projects.seats_changed` (409), nothing was written, and the next call reads anew.
+
+**The way back.** `removeArea` with `cancel: true` (the rights of `removeArea` and always the
+right to appoint) clears the mark as the module's account (with `expectVersions`, the area) and
+gives the seats back as a settle of the areas would, as many as one change seats (132 at 85 each,
+11 970). Where more are missing (an area of 200 writers after three parts: 180), the same order
+attaches `NeedsRepair` to the project, and the repair queue's next run gives back the rest (a
+further call with `cancel: true` gives back the next 132 at once). Until they are back, a change of
+the area's entries settles them all and may meet `projects.too_large`. It answers `{area, project,
+cancelled, seated, pending}`; on an area without the mark it only gives back missing seats. An area whose write entry covers 131 people (263 seats, 9 630)
 goes in two calls: 51 writers unseated, then the area with its 212 seats (7 998). Every state
 between two calls is a valid one: the area exists, marked, with fewer seats; its content stays in
 its room until the last call moves it. What a part does not take away is refused at once with
