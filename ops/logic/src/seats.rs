@@ -538,18 +538,20 @@ fn settle_rooms(
     let unseated = unseats(&ops);
     let seated = ops.len() - unseated;
     let mut pending = 0;
+    // whether the order puts the project into the repair queue (`repair::queue_op`, last)
+    let mut queued = false;
     match mode {
         Mode::Areas if !ops.is_empty() => {
             let areas = archived(&p).then_some(w.areas.len());
             if area_cost(seated, unseated, areas) > AREA_BUDGET {
-                leave_to_queue(&mut ops, &p, &w);
+                queued = leave_to_queue(&mut ops, &p, &w);
             }
             let unseated = unseats(&ops);
             check_area_cost(project, ops.len() - unseated, unseated, areas)?;
         }
         Mode::Project if unseated > 0 && only.is_none() => {
             if area_cost(0, unseated, None) > AREA_BUDGET {
-                leave_to_queue(&mut ops, &p, &w);
+                queued = leave_to_queue(&mut ops, &p, &w);
             }
             check_area_cost(project, 0, unseats(&ops), None)?;
         }
@@ -560,11 +562,7 @@ fn settle_rooms(
             let rooms: BTreeSet<&str> = w.areas.iter().map(|a| a.0.as_str()).collect();
             let others = others.unwrap_or(unseated);
             pending = spill_unseats(&mut ops, seated + others, &rooms);
-            if pending > 0
-                && let Some(q) = super::repair::queue_op(&p, project)
-            {
-                ops.push(q);
-            }
+            queued = pending > 0;
         }
         Mode::Repair(limit) => {
             // in parts, in the order of `ops` (the project's rooms first): the next call of the
@@ -590,7 +588,12 @@ fn settle_rooms(
         _ => {}
     }
     let seated = ops.iter().filter(|o| o["op"] == "seat").count();
-    if !ops.is_empty() {
+    if queued {
+        // the unseats left out go to the queue in the same order, which expects the project as
+        // read here: a run of the queue that committed meanwhile refuses it
+        ops.push(super::repair::queue_op(&p, project));
+        sys.order(&super::repair::queue_order(ops, &p, project))?;
+    } else if !ops.is_empty() {
         sys.order(&Value::Array(ops))?;
     }
     if archived(&p) {
@@ -602,11 +605,14 @@ fn settle_rooms(
 /// While the repair queue still has seats of the project to settle (`repair::seats_queued`): drops
 /// from `ops` the unseats of holders whom no party of the project seats anywhere any more (`w`),
 /// such as someone removed from more area rooms than one change unseats. The queue takes those
-/// off, so that a change made meanwhile counts its own seats only.
-fn leave_to_queue(ops: &mut Vec<Value>, p: &Value, w: &Wanted) {
+/// off, so that a change made meanwhile counts its own seats only. Answers whether it dropped
+/// any: then the same order writes the project's `NeedsRepair` (`repair::queue_op`), so that a run
+/// of the queue that computed the seats before refuses instead of leaving them.
+fn leave_to_queue(ops: &mut Vec<Value>, p: &Value, w: &Wanted) -> bool {
     if !super::repair::seats_queued(p) {
-        return;
+        return false;
     }
+    let before = ops.len();
     let seated_somewhere = |h: &str| {
         w.manager.contains(h)
             || w.members.contains(h)
@@ -615,6 +621,7 @@ fn leave_to_queue(ops: &mut Vec<Value>, p: &Value, w: &Wanted) {
                 .any(|a| a.1.contains(h) || a.2.contains(h) || a.3.contains(h))
     };
     ops.retain(|o| o["op"] != "unseat" || o["holder"].as_str().is_some_and(seated_somewhere));
+    ops.len() < before
 }
 
 /// What the kernel takes for one change of an area or of an area's entry, in statements weighed by
@@ -784,12 +791,10 @@ pub(crate) fn reseat_area(
         ops.push(o.clone());
     }
     let pending = all.len() - ops.len();
-    if pending > 0
-        && let Some(q) = super::repair::queue_op(&p, project)
-    {
-        ops.push(q);
-    }
-    if !ops.is_empty() {
+    if pending > 0 {
+        ops.push(super::repair::queue_op(&p, project));
+        sys.order(&super::repair::queue_order(ops, &p, project))?;
+    } else if !ops.is_empty() {
         sys.order(&Value::Array(ops))?;
     }
     Ok((seated + unseated, pending))

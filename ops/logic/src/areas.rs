@@ -308,7 +308,7 @@ pub fn guard_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if on == "create" || on == "update" {
         let sys = host.system()?;
         // under any type key: the kernel may list the attribute under a subtype's key
-        let marks = op_value(params, AREA, "removing", &[])?.is_some();
+        let marks = op_value(params, AREA, "removing", &[TASK])?.is_some();
         if marks && host.me() != sys.me() {
             return Err(error(
                 "projects.use_operation",
@@ -781,10 +781,17 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
 
 /// `projects.seats_changed` (409) for an order of a part the kernel refused because a holder read
 /// before it had left (`seat.not_holder`), or because the area changed since this call read it
-/// (`version.changed` on the version the part expects of its own, not one the caller gave:
-/// `caller_expects`); any other error as it is.
+/// (`version.changed` that names the area alone, on the version the part expects of its own, not
+/// one the caller gave: `caller_expects`); any other error as it is.
 pub(crate) fn seats_changed(id: &str, e: String, caller_expects: bool) -> String {
-    let moved = !caller_expects && super::repair::is_error(&e, "version.changed");
+    let area_alone = serde_json::from_str::<Value>(&e).is_ok_and(|v| {
+        let params = &v["params"];
+        params["id"] == id
+            && params["objects"]
+                .as_array()
+                .is_none_or(|o| o.iter().all(|x| x["id"] == id))
+    });
+    let moved = !caller_expects && area_alone && super::repair::is_error(&e, "version.changed");
     if !super::repair::is_error(&e, "seat.not_holder") && !moved {
         return e;
     }

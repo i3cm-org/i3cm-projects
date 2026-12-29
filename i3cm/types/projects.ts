@@ -184,19 +184,21 @@ export class Archived {
 export class NeedsRepair {
   /** Why: `upgrade` (and `upgrade from before 0.5.0`) from the upgrade, or what an administrator wrote. */
   repairReason!: string;
-  /** Failed attempts in a row; the schedule repairQueue leaves the project to people at 5. */
+  /** Failed attempts, halved by each attempt that ends well; the schedule repairQueue leaves the project to people at 5. */
   failures?: Int;
   /** The error of the last failed attempt, as far as it is known. */
   lastError?: string;
   /** When the schedule marked the attempt in progress; the next run works on it. */
   attemptAt?: DateTime;
-  /** Where the repair goes on: set by the schedule when a run did not finish the project. */
+  /** Where the repair goes on: set by the schedule when a run did not finish the project; `core>…` is the core (seats left for the queue) and then that position. */
   position?: string;
   /**
    * The finding of a project the schedule gave up on: `pending` until a run writes it, `raised`
    * once written, `failed` when it could not be written (`lastError` says why).
    */
   findingState?: Enum<"pending" | "raised" | "failed">;
+  /** Sections in a row the schedule gave the project while its seats were open; at 3 the rest of the queue gets a run. */
+  turns?: Int;
 }
 
 /**

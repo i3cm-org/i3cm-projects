@@ -1845,14 +1845,16 @@ pub(crate) fn replacing(params: &Value) -> bool {
 }
 
 /// The value the operation of a `before` hook (`create`, `update`, `attach`) gives the attribute
-/// `key` of the type `owner`: under `op.types[owner]` or under any other type key of the operation
-/// but those in `skip`. The kernel may list the attributes of a supertype under the key of the
-/// subtype the object carries, so a guard that read the owner's key alone would miss a value
-/// written through a subtype; where the attribute stands under several keys, the kernel writes the
-/// one of the key it takes last, which a guard cannot tell. So a value given under more than one
-/// key must be the same under each, or the operation is refused (`projects.ambiguous_value`).
-/// `skip` names types of other modules that carry an attribute of the same name
-/// (`tasks:Task.status` beside `projects:Project.status`).
+/// `key` of the type `owner`: under `op.types[owner]`, or where the operation does not name the
+/// owner, under any other type key of the operation but those in `skip`. The kernel may list the
+/// attributes of a supertype under the key of the subtype the object carries, so a guard that read
+/// the owner's key alone would miss a value written through a subtype. Where the owner's key gives
+/// the attribute, its value applies, and an attribute of the same name under a type of another
+/// module is that type's own; only another type of this module (`projects:`) that gives it a
+/// different value is refused, as is a value given differently under several keys without the
+/// owner's (`projects.ambiguous_value`): the kernel writes the one of the key it takes last, which
+/// a guard cannot tell. `skip` names types of other modules that carry an attribute of the same
+/// name (`tasks:Task.status` beside `projects:Project.status`).
 pub(crate) fn op_value<'a>(
     params: &'a Value,
     owner: &str,
@@ -1862,10 +1864,14 @@ pub(crate) fn op_value<'a>(
     let Some(types) = params["op"]["types"].as_object() else {
         return Ok(None);
     };
-    let mut found: Option<&'a Value> = None;
-    let mut keys: Vec<&str> = vec![];
+    let owned = types.get(owner).and_then(|m| m.get(key));
+    let mut found = owned;
+    let mut keys: Vec<&str> = owned.map(|_| owner).into_iter().collect();
     for (t, m) in types {
-        if t != owner && skip.contains(&t.as_str()) {
+        if t == owner || skip.contains(&t.as_str()) {
+            continue;
+        }
+        if owned.is_some() && !t.starts_with("projects:") {
             continue;
         }
         let Some(v) = m.get(key) else {

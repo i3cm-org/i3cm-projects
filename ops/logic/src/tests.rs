@@ -483,7 +483,14 @@ struct State {
     old_kernel: bool,
     /// Every hook the fake ran, as (operation, parameters), for tests that look at the events.
     hook_log: Vec<(String, Value)>,
+    /// Another order that commits right after the next read of an object (`Fake::meanwhile`):
+    /// the object's ID and what that order does, as a concurrent writer would between the read
+    /// and the order of the module.
+    meanwhile: Option<(String, Meanwhile)>,
 }
+
+/// What another order does in `State::meanwhile`.
+type Meanwhile = Box<dyn FnOnce(&Fake)>;
 
 /// How many levels of wholes the fake follows for the rooms of an object: as the kernel, a whole
 /// spreads its rooms to every level of parts (a chain of folders included); the bound only keeps
@@ -880,6 +887,15 @@ fn room_obj(parent: &str) -> Obj {
 }
 
 impl Fake {
+    /// Runs the order set with `State::meanwhile` once `id` was read.
+    fn meanwhile(&self, id: &str) {
+        let due = matches!(&self.state.borrow().meanwhile, Some((x, _)) if x == id);
+        if due {
+            let (_, f) = self.state.borrow_mut().meanwhile.take().unwrap();
+            f(self);
+        }
+    }
+
     /// The module rooms: `projects` below the root, `archive` and `attached` below it.
     fn new() -> Self {
         let f = Fake {
@@ -2480,6 +2496,14 @@ impl Handle<'_> {
                     st.objects.get_mut(&x).unwrap().frozen = true;
                 }
             }
+            // as the kernel: locks the object until the order ends, without a new version; an
+            // object the handle does not read does not exist for it
+            "hold" => {
+                let id = resolve(created, op["id"].as_str().unwrap());
+                if !self.fake.exists(&id) {
+                    return Err(kernel_error("object.not_found", json!({ "id": id })));
+                }
+            }
             other => panic!("unknown op {other}"),
         }
         Ok(())
@@ -3434,12 +3458,14 @@ impl Host for Handle<'_> {
         self.tick();
         let (view, answered) = self.view(id)?;
         self.touch(answered);
+        self.fake.meanwhile(id);
         Ok(view)
     }
 
     fn get_with(&self, id: &str, ends: &[&str]) -> Result<Value, String> {
         self.tick();
         let (mut view, _) = self.view(id)?;
+        self.fake.meanwhile(id);
         // as the kernel's `get-with`: `references` for the ends named only, none for no ends
         let o = view.as_object_mut().expect("a view is an object");
         let refs = o.remove("references").unwrap_or(json!({}));
@@ -3568,11 +3594,17 @@ impl Host for Handle<'_> {
                 .filter(|o| o["op"] == "update" || o["op"] == "delete")
                 .filter_map(|o| o["id"].as_str().map(String::from))
                 .collect();
+            // a held object is locked and compared as well, without a new version
+            let held: BTreeSet<String> = all
+                .iter()
+                .filter(|o| o["op"] == "hold")
+                .filter_map(|o| o["id"].as_str().map(String::from))
+                .collect();
             let expect: Vec<(String, Value)> = ops["expectVersions"]
                 .as_object()
                 .map(|m| {
                     m.iter()
-                        .filter(|(k, _)| written.contains(*k))
+                        .filter(|(k, _)| written.contains(*k) || held.contains(*k))
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect()
                 })
@@ -3790,7 +3822,7 @@ impl Host for Handle<'_> {
                                         super::repair::REASON_SEATS
                                             | super::repair::REASON_SEATS_RELINK
                                     )
-                                ) && pos.is_none_or(|p| p.is_empty() || p == "core")
+                                ) && pos.is_none_or(|p| p.is_empty() || p.starts_with("core"))
                                     && a.get("failures")
                                         .and_then(Value::as_i64)
                                         .is_none_or(|n| n < FAILURE_LIMIT)
@@ -14313,8 +14345,8 @@ fn after_a_failure_the_queue_works_in_smaller_pieces() {
     assert!((1..120).contains(&made), "{made}");
     assert_eq!(
         f.attr(&p, NEEDS_REPAIR, "failures"),
-        Value::Null,
-        "progress clears the count"
+        json!(1),
+        "progress halves the count"
     );
     drain(&f);
     assert_eq!(placed(&f), 120);
@@ -18651,6 +18683,14 @@ fn a_part_whose_holder_left_meanwhile_asks_to_call_again() {
         "projects.seats_changed"
     );
     assert_eq!(areas::seats_changed("a", moved.clone(), true), moved);
+    // a version.changed that names another object as well stays as it is
+    let more = kernel_error(
+        "version.changed",
+        json!({ "id": "a", "objects": [{ "id": "a" }, { "id": "b" }] }),
+    );
+    assert_eq!(areas::seats_changed("a", more.clone(), false), more);
+    let other = kernel_error("version.changed", json!({ "id": "b" }));
+    assert_eq!(areas::seats_changed("a", other.clone(), false), other);
 }
 
 // ---------- seats left for the repair queue always finish ----------
@@ -18708,22 +18748,227 @@ fn remove_kim(f: &Fake, x: &str) {
 }
 
 /// Seats left over while the project's repair stands past its core (an upgrade half done): the
-/// project starts at its core again, for seats, and its seats are taken off.
+/// project goes back to its core for the seats and keeps its position for afterwards (`core>…`);
+/// failures below the limit keep counting.
 #[test]
 fn seats_left_over_reset_a_repair_past_its_core() {
+    use super::seats::REPAIR_ELAPSED_MS;
     let f = Fake::new();
     let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
-    set_needs_repair(&f, &p, json!({ "position": "s:", "attemptAt": null }));
+    set_needs_repair(
+        &f,
+        &p,
+        json!({ "position": "s:", "attemptAt": null, "failures": 2, "lastError": "lock.held" }),
+    );
     remove_kim(&f, &x);
     assert_eq!(kim_seats(&f, &rooms), 14);
     assert_eq!(
         f.attr(&p, NEEDS_REPAIR, "repairReason"),
         json!(super::repair::REASON_SEATS)
     );
-    assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), Value::Null);
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), json!("core>s:"));
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "failures"), json!(2));
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "lastError"), json!("lock.held"));
+    // one unseat a run: while seats are left, the position after the core stays
+    REPAIR_ELAPSED_MS.with(|c| c.set(Some(6_000)));
+    let sections = std::cell::Cell::new(0);
+    drain_until(&f, |out| {
+        if out.as_ref().is_ok_and(|o| o["phase"] == "section") {
+            sections.set(sections.get() + 1);
+        }
+        sections.get() == 1
+    });
+    REPAIR_ELAPSED_MS.with(|c| c.set(None));
+    assert_eq!(kim_seats(&f, &rooms), 13);
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), json!("core>s:"));
+    // a success halves the failures
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "failures"), json!(1));
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "lastError"), json!("lock.held"));
     drain_until(&f, |_| false);
     assert_eq!(kim_seats(&f, &rooms), 0);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// A change that leaves seats for the queue always writes `NeedsRepair`, also where the seats are
+/// open in the queue already: the project gets a new version.
+#[test]
+fn seats_left_over_always_write_needs_repair() {
+    let f = Fake::new();
+    let (p, _, x) = kim_in_areas(&f, "Crowd", 40);
+    set_needs_repair(
+        &f,
+        &p,
+        json!({ "repairReason": super::repair::REASON_SEATS, "position": "core" }),
+    );
+    f.state.borrow_mut().objects.get_mut(&p).unwrap().version = Some(3);
+    remove_kim(&f, &x);
+    let v = f.obj(&p).version.unwrap();
+    assert!(v > 3, "{v}");
+    let order = f
+        .orders()
+        .into_iter()
+        .map(|(_, o)| o)
+        .rfind(|o| {
+            o["ops"]
+                .as_array()
+                .is_some_and(|ops| ops.iter().any(|x| x["types"].get(NEEDS_REPAIR).is_some()))
+        })
+        .expect("the order that queues");
+    assert_eq!(order["expectVersions"][&p], json!(3), "{order}");
+    assert!(
+        order["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["op"] == "unseat"),
+        "{order}"
+    );
+}
+
+/// The race of a change that leaves seats for the queue with a run of the queue: the run reads
+/// the project, the change commits, the run holds the project with the version it read and is
+/// refused (`version.changed`), writing nothing; the next run settles what the change left.
+#[test]
+fn a_run_of_the_queue_is_refused_when_seats_are_left_meanwhile() {
+    let f = Fake::new();
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 110);
+    remove_kim(&f, &x);
+    assert_eq!(kim_seats(&f, &rooms), 154);
+    // the run that marks
+    let out = drain_until(&f, |_| true);
+    assert_eq!(
+        out[0].as_ref().unwrap()["phase"],
+        json!("marked"),
+        "{out:?}"
+    );
+    f.state.borrow_mut().objects.get_mut(&p).unwrap().version = Some(1);
+    // a change that leaves seats commits right after the run read the project
+    let q = p.clone();
+    f.state.borrow_mut().meanwhile = Some((
+        p.clone(),
+        Box::new(move |f: &Fake| {
+            let sys = Handle {
+                fake: f,
+                carrier: true,
+                clerk: false,
+                made: Default::default(),
+            };
+            let view = sys.get(&q).unwrap();
+            sys.order(&super::repair::queue_order(
+                vec![super::repair::queue_op(&view, &q)],
+                &view,
+                &q,
+            ))
+            .unwrap();
+        }),
+    ));
+    next_minute(&f, 5);
+    let sys = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+        made: Default::default(),
+    };
+    let e = dispatch(&sys, "repairQueue", &json!({})).unwrap_err();
+    assert_eq!(error_id(&e), "version.changed", "{e}");
+    assert!(f.state.borrow().meanwhile.is_none(), "the change ran");
+    assert_eq!(f.obj(&p).version, Some(2));
+    // the run wrote nothing: every seat as before, the repair at its core
+    assert_eq!(kim_seats(&f, &rooms), 154);
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), Value::Null);
+    // the next runs settle the seats
+    drain_until(&f, |_| false);
+    assert_eq!(kim_seats(&f, &rooms), 0);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// The other side of the race: a run of the queue commits after the change read the project; the
+/// change expects the version it read and is refused (`version.changed`) instead of leaving its
+/// unseats to a repair that is past them. Called again, it goes through.
+#[test]
+fn a_change_that_leaves_seats_is_refused_when_the_queue_ran_meanwhile() {
+    let f = Fake::new();
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    // kim's party emptied without its hooks: the seats are not settled yet
+    f.state.borrow_mut().hooks = false;
+    remove_kim(&f, &x);
+    f.state.borrow_mut().hooks = true;
+    set_needs_repair(
+        &f,
+        &p,
+        json!({ "repairReason": super::repair::REASON_SEATS, "position": "core" }),
+    );
+    f.state.borrow_mut().objects.get_mut(&p).unwrap().version = Some(1);
+    // a run of the queue commits right after the settle read the project: past the core
+    let q = p.clone();
+    f.state.borrow_mut().meanwhile = Some((
+        p.clone(),
+        Box::new(move |f: &Fake| set_needs_repair(f, &q, json!({ "position": "s:" }))),
+    ));
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    let e = super::seats::settle_project(sys.as_ref(), &p, Some("kim")).unwrap_err();
+    assert_eq!(error_id(&e), "version.changed", "{e}");
+    assert_eq!(kim_seats(&f, &rooms), 80);
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), json!("s:"));
+    // again: the unseats that do not fit go to the queue, which goes back to the core for them
+    super::seats::settle_project(sys.as_ref(), &p, Some("kim")).unwrap();
+    assert_eq!(kim_seats(&f, &rooms), 14);
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), json!("core>s:"));
+    drain_until(&f, |_| false);
+    assert_eq!(kim_seats(&f, &rooms), 0);
+}
+
+/// A project with seats open gets at most `SEAT_TURNS` sections in a row while the rest of the
+/// queue waits; then a project of the rest gets a run.
+#[test]
+fn a_project_with_seats_open_shares_the_queue() {
+    use super::repair::SEAT_TURNS;
+    use super::seats::REPAIR_ELAPSED_MS;
+    let f = Fake::new();
+    let upgraded: Vec<String> = (0..2)
+        .map(|i| project_with(&f, &format!("U{i}"), &[]))
+        .collect();
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    for u in &upgraded {
+        set_needs_repair(&f, u, json!({}));
+    }
+    remove_kim(&f, &x);
+    assert_eq!(kim_seats(&f, &rooms), 14);
+    // one unseat a run: 14 sections of the seats project
+    REPAIR_ELAPSED_MS.with(|c| c.set(Some(6_000)));
+    let order = std::cell::RefCell::new(vec![]);
+    drain_until(&f, |out| {
+        if let Ok(o) = out
+            && (o["phase"] == "section" || o["phase"] == "done")
+        {
+            order
+                .borrow_mut()
+                .push(o["project"].as_str().unwrap_or("").to_string());
+        }
+        !f.obj(&p).has(NEEDS_REPAIR)
+    });
+    REPAIR_ELAPSED_MS.with(|c| c.set(None));
+    let order = order.into_inner();
+    // while the rest of the queue waits (up to its last run), never more than SEAT_TURNS
+    // sections of the seats project in a row; each project of the rest got its run
+    let last = order.iter().rposition(|id| *id != p).expect("the rest ran");
+    let mut row = 0;
+    for id in &order[..last] {
+        if *id == p {
+            row += 1;
+            assert!(row <= SEAT_TURNS as usize, "{order:?}");
+        } else {
+            row = 0;
+        }
+    }
+    let others: BTreeSet<&String> = order.iter().filter(|id| **id != p).collect();
+    assert_eq!(others.len(), upgraded.len(), "{order:?}");
+    assert_eq!(kim_seats(&f, &rooms), 0);
+    drain_until(&f, |_| false);
+    for u in &upgraded {
+        assert!(!f.obj(u).has(NEEDS_REPAIR), "{u}");
+    }
 }
 
 /// Seats left over at a project the queue gave up on: it goes back into the queue (failures, last
@@ -18740,15 +18985,10 @@ fn seats_left_over_put_a_given_up_project_back_into_the_queue() {
     );
     remove_kim(&f, &x);
     assert_eq!(kim_seats(&f, &rooms), 14);
-    for k in [
-        "failures",
-        "lastError",
-        "attemptAt",
-        "position",
-        "findingState",
-    ] {
+    for k in ["failures", "lastError", "attemptAt", "findingState"] {
         assert_eq!(f.attr(&p, NEEDS_REPAIR, k), Value::Null, "{k}");
     }
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), json!("core>a:"));
     drain_until(&f, |_| false);
     assert_eq!(kim_seats(&f, &rooms), 0);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
@@ -18923,13 +19163,16 @@ fn a_hand_over_counts_the_next_managers_seats() {
     assert_eq!(out.get("pending"), None, "{out}");
 }
 
-/// A value under two type keys of an operation must be the same under each: the kernel writes the
-/// one of the key it takes last.
+/// A value under the owner's key applies; an attribute of the same name under a type of another
+/// module is that type's own. Refused only where another type of this module gives it differently,
+/// or where several keys give it differently without the owner's: the kernel writes the one of the
+/// key it takes last.
 #[test]
 fn a_value_given_differently_under_two_keys_is_refused() {
     let f = Fake::new();
     let (p, _) = built(&f);
     let sub = "other:Sub";
+    let own = "projects:Sub";
     let x = party_id(&f, &p, KEY_MEMBER, "ann");
     let guard = |values: Value| {
         dispatch(
@@ -18939,18 +19182,25 @@ fn a_value_given_differently_under_two_keys_is_refused() {
                 "op": { "op": "update", "id": x, "types": values } }),
         )
     };
-    let e =
-        guard(json!({ PARTY: { "byDefault": false }, sub: { "byDefault": true } })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.ambiguous_value", "{e}");
+    // the owner's value applies beside another module's attribute of the same name
+    guard(json!({ PARTY: { "byDefault": false }, sub: { "byDefault": true } })).unwrap();
     guard(json!({ PARTY: { "byDefault": false }, sub: { "byDefault": false } })).unwrap();
-    let e = dispatch(
+    // another type of this module that gives it differently
+    let e =
+        guard(json!({ PARTY: { "byDefault": false }, own: { "byDefault": true } })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.ambiguous_value", "{e}");
+    // without the owner's key, two keys that differ
+    let e = guard(json!({ sub: { "byDefault": false }, "third:Sub": { "byDefault": true } }))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.ambiguous_value", "{e}");
+    // the owner's `status: null` applies; another module's `status` is its own
+    dispatch(
         &f.caller(),
         "guardState",
         &json!({ "phase": "before", "on": "update", "type": PROJECT, "id": p,
             "op": { "op": "update", "id": p, "types": { PROJECT: { "status": null }, sub: { "status": "active" } } } }),
     )
-    .unwrap_err();
-    assert_eq!(error_id(&e), "projects.ambiguous_value", "{e}");
+    .unwrap();
 }
 
 /// Each part of a removal writes the mark and expects the area's version it read before the
