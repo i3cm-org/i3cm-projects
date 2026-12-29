@@ -302,11 +302,16 @@ write it), hangs the step room and the read room below the new project's rooms, 
 that lies in them, and moves the step's lead from the old project's seat `participants` to the
 new one's (where it leads no other step there). Moving a step to the project it belongs to changes nothing.
 
-Carrying the lead along is no appointment of its own in the new project: the caller writes the new
-project, which only its manager and administrators of projects do, and both may appoint there
-anyway; the lead was appointed in the step already. This is the module's assumption, to be
-confirmed (0.8.0-alpha.3); a project whose manager should approve each person coming in with a
-step would need `moveStep` to ask the right to appoint there as well.
+Carrying the lead along is an appointment in the new project: the lead comes to sit on its seat
+`participants` and keeps the step's rooms, which now hang below the new project's. Write on the
+project is not enough for that, since a profile given directly at the project room brings write
+without the right to appoint. So a step that has a lead (or holders on its read room) moves only
+for a caller who may name a step's lead in the new project: whoever a manager party of that
+project names, a member of it, an administrator of projects or the module's account
+(`projects.not_permitted`, `params.art: "appoint"`). The step's own lead does not count here,
+even where the new project lets a lead hand over. `moveStep` checks this before it writes
+anything, and `settleAccess` checks it again after a direct relink of `stepProject`. A step
+without a lead moves with write on both projects.
 
 Relinking `stepProject` directly, without `moveStep`, needs write on both projects (`guardPlan`)
 and is refused for a step that has its rooms while either project is archived (`guardPlan`, also

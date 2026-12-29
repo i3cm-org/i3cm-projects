@@ -2569,7 +2569,9 @@ impl Handle<'_> {
                         json!({ "phase": "before", "on": "delete", "type": t, "id": id }),
                     ));
                 }
-                let t = [PROJECT, STEP, PARTY].into_iter().find(|t| o.has(t))?;
+                let t = [PROJECT, STEP, PARTY, DEPENDENCY]
+                    .into_iter()
+                    .find(|t| o.has(t))?;
                 Some((
                     "guardDelete",
                     json!({ "phase": "before", "on": "delete", "type": t, "id": id }),
@@ -6158,6 +6160,102 @@ fn move_step_moves_the_lead_between_the_participants() {
     // the step keeps its lead
     assert_eq!(f.refs(&s, "stepLead"), vec!["lee"]);
     assert_eq!(f.obj(&s).placements(), f.refs(&q, "room"));
+}
+
+/// A step's lead carried into another project sits on its `participants`: an appointment there.
+/// An account that writes the target project (a profile on its room, no party) but does not
+/// manage it moves no step with a lead there, not even its own lead into a project that lets a
+/// lead hand over; with no lead the move is free, and a manager of both projects moves it.
+#[test]
+fn move_step_carrying_a_lead_needs_the_right_to_appoint_in_the_target() {
+    for (lead, hand_over) in [("zed", false), ("bob", true)] {
+        let f = Fake::new();
+        let (p, _) = built(&f);
+        let pr = f.refs(&p, "room")[0].clone();
+        if hand_over {
+            f.set(&p, PROJECT, "leadMayHandOver", json!(true));
+        }
+        person(&f, "bob");
+        person(&f, "zed");
+        f.state.borrow_mut().caller_as = Some("bob".into());
+        let q = dispatch(
+            &f.caller(),
+            "createProject",
+            &json!({ "name": "Own", "projectManager": "bob" }),
+        )
+        .unwrap()["project"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let s = dispatch(
+            &f.caller(),
+            "addStep",
+            &json!({ "project": q, "name": "Carry", "start": "2026-12-01", "finish": "2026-12-02", "stepLead": lead }),
+        )
+        .unwrap()["step"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let e = dispatch(&f.caller(), "moveStep", &json!({ "step": s, "project": p })).unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+        assert!(e.contains("appoint"), "{e}");
+        assert_eq!(f.refs(&s, "stepProject"), vec![q.clone()]);
+        assert!(
+            !f.seat_holders_of(&pr, "participants")
+                .contains(&lead.to_string())
+        );
+        // without a lead the step carries nobody: write on both projects is enough
+        let s2 = dispatch(
+            &f.caller(),
+            "addStep",
+            &json!({ "project": q, "name": "Free", "start": "2026-12-01", "finish": "2026-12-02" }),
+        )
+        .unwrap()["step"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        dispatch(
+            &f.caller(),
+            "moveStep",
+            &json!({ "step": s2, "project": p }),
+        )
+        .unwrap();
+        assert_eq!(f.refs(&s2, "stepProject"), vec![p.clone()]);
+        // past the operation, relinking directly (placed by the clerk, as moveStep does):
+        // settleAccess refuses the same
+        f.caller()
+            .clerk()
+            .unwrap()
+            .order(&json!([{ "op": "place", "id": s, "room": pr }]))
+            .unwrap();
+        let e = f
+            .caller()
+            .order(&json!([
+                { "op": "unlink", "id": s, "end": "stepProject", "target": q },
+                { "op": "link", "reference": "projects:Step.stepProject", "from": s, "to": p },
+            ]))
+            .unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    }
+    // the manager of both projects moves a step with its lead
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let q = dispatch(
+        &f.caller(),
+        "createProject",
+        &json!({ "name": "Beta", "projectManager": "me" }),
+    )
+    .unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    dispatch(&f.caller(), "moveStep", &json!({ "step": s, "project": q })).unwrap();
+    let qr = f.refs(&q, "room")[0].clone();
+    assert!(
+        f.seat_holders_of(&qr, "participants")
+            .contains(&"lee".to_string())
+    );
+    assert_ne!(f.refs(&s, "stepProject"), vec![p]);
 }
 
 #[test]
@@ -16013,6 +16111,93 @@ fn a_manager_party_gone_past_its_hooks_leaves_the_seat_and_opens_nothing() {
         f.seat_holders_of(&room, "manager")
             .contains(&"bob".to_string())
     );
+}
+
+/// A full settle of the seats follows changes that need no right to appoint (a party naming
+/// nobody moves into an area): it leaves the seat `manager` with its holders while no manager
+/// party names anyone, so an outsider never empties it into the free pass. `repairAccess`, an
+/// administrator's explicit repair, empties it.
+#[test]
+fn a_full_settle_keeps_the_manager_seat_while_no_manager_party_names_anyone() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let costs = area(&f, &p, "Costs");
+    f.delete(&manager_party(&f, &p));
+    assert_eq!(f.seat_holders_of(&room, "manager"), vec!["me"]);
+    let n = tenant_role(&f, "tenant:visitor", "none", json!({}));
+    person(&f, "bob");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let out = f.caller().order(&party(&f, &p, &n, None)).unwrap();
+    let x = out
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.starts_with("party-"))
+        .and_then(|(_, v)| v.as_str())
+        .unwrap()
+        .to_string();
+    f.caller()
+        .order(
+            &json!([{ "op": "link", "reference": "projects:Party.area", "from": x, "to": costs }]),
+        )
+        .unwrap();
+    assert_eq!(f.seat_holders_of(&room, "manager"), vec!["me"]);
+    // an administrator's repair empties the seat
+    f.state.borrow_mut().caller_as = None;
+    f.admin();
+    let out = repair(&f, json!({ "project": p })).unwrap();
+    assert!(f.seat_holders_of(&room, "manager").is_empty(), "{out}");
+}
+
+/// A dependency and a folder of a project are deleted directly only by the project's manager, an
+/// administrator of projects or the module's account: a profile given directly at the project
+/// room (the kernel's `delete`) is not enough.
+#[test]
+fn deleting_a_dependency_or_a_folder_needs_whoever_manages_the_project() {
+    let f = Fake::new();
+    let (p, s1) = built(&f);
+    let s2 = op(
+        &f,
+        "addStep",
+        json!({ "project": p, "name": "Next", "start": "2026-12-06", "finish": "2026-12-07" }),
+    )
+    .unwrap()["step"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let d = op(
+        &f,
+        "addDependency",
+        json!({ "predecessor": s1, "successor": s2 }),
+    )
+    .unwrap()["dependency"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let folder = folder_in(&f, &p, "Kept", None);
+    person(&f, "bob");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let e = dispatch(
+        &f.caller(),
+        "guardDelete",
+        &json!({ "phase": "before", "on": "delete", "type": DEPENDENCY, "id": d, "op": { "op": "delete", "id": d } }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    let e = dispatch(
+        &f.caller(),
+        "guardFolder",
+        &json!({ "phase": "before", "on": "delete", "type": FOLDER, "id": folder, "op": { "op": "delete", "id": folder } }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    // the manager deletes both
+    f.state.borrow_mut().caller_as = None;
+    f.caller()
+        .order(&json!([{ "op": "delete", "id": d }, { "op": "delete", "id": folder }]))
+        .unwrap();
+    assert!(!f.exists(&d) && !f.exists(&folder));
 }
 
 /// An area made outside any project, with an entry giving a role without access in the project

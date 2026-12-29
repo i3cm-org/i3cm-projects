@@ -1383,6 +1383,9 @@ fn reaches(sys: &dyn Host, from: &str, target: &str) -> Result<bool, String> {
 
 /// `moveStep`: `step`, `project` (the project it moves to), optional `expectVersions`. The caller
 /// needs write on both projects; neither may be archived, and the step must have no dependency.
+/// A step with a lead carries the lead onto the new project's `participants`: the caller needs the
+/// right to appoint a step's lead there as well (`access::check_carry_lead`: the new project's
+/// manager, a member, an administrator of projects), not the step's own lead.
 /// The module's carrier `projects:clerk` (no `grant`) places the step in the new project room, the
 /// one thing the caller has no right for: a step is a part of its project, and linking it to a
 /// whole it does not lie with yet needs `place` there, which no profile of the module hands out
@@ -1431,8 +1434,14 @@ pub fn move_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "remove the step's dependencies before moving it to another project",
         ));
     }
-    // the new project room as the clerk reads it: the caller may not read the room object
+    // the step's lead comes to sit on the new project's participants: an appointment there, so
+    // write on both projects is not enough (settleAccess checks the same after the link). The
+    // clerk reads the seats, parties and assignments for the check, and the new project room
+    // (the caller may not read the room object)
     let clerk = host.clerk()?;
+    if access::carries_seats(clerk.as_ref(), &step)? {
+        access::check_carry_lead(host, clerk.as_ref(), new_id, step_id)?;
+    }
     let new_room = one_ref(&clerk.get(new_id)?, "room").ok_or("project has no project room")?;
     // first a placement of its own in the new project room, so that linking the step to its new
     // whole needs no `place` of the caller and the step never lies in no room

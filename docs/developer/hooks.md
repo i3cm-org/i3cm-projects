@@ -41,6 +41,7 @@ writes outside an explicit transaction.
 | `projects:Step` linked to or unlinked from a project (`stepProject`) | after | `settleAccess` | built |
 | `projects:Step`, `projects:Party` or `projects:Dependency` created as a clone (`clonedFrom`; other creates pass) | after | `settleAccess` (moves it from `projects` into the copy's project room; a step's rooms and the seat `lead`; a party's seats, a party named for an area deleted) | built (0.7.0) |
 | `projects:Project` or `projects:Step` deleted | before | `guardDelete` | built |
+| `projects:Dependency` about to be deleted (only the project's manager, an administrator of projects or the module's account) | before | `guardDelete` | built (0.8.0-alpha.3) |
 | `projects:ProjectFolder` or `projects:Folder` created (a project folder also by the module when a project is created; a clone moved into the copy's project room) | after | `settleAccess` | built (0.8.0-alpha.1) |
 | any `base:Folder` (the module's folder types included) about to be linked at `parent`; `projects:ProjectFolder` about to be created or attached (also each object of a clone), linked or unlinked at `project` or `of`, unlinked at `parent`, updated or deleted; `projects:Folder` about to be unlinked at `parent`, updated, linked or unlinked at `defaultArea` or `of`, deleted or detached | before | `guardFolder` | built (0.8.0-alpha.1; `of`: 0.8.0-alpha.3) |
 | `projects:ProjectFolder` or `projects:Folder` with a part changed (`part`: a sub-folder created into it with `sameWholeAs`) | transaction | `checkFolders` (every sub-folder is a `projects:Folder`) | built (0.8.0-alpha.3) |
@@ -141,7 +142,7 @@ checked as a link there.
 | `projects:Project.projectManager` | derived | | | from the seat `manager` |
 | `projects:Project.projectMembers` | derived | | | from the seat `members` |
 | `projects:Project.attachments` | free | `settleAttachments` | | many targets; the hook asks the caller's read on each item and places only it in the read room |
-| `projects:Step.stepProject` | replace | `guardPlan` | `sameWholeAs`, clone | moved with `moveStep` (unlink, then link), write on both projects |
+| `projects:Step.stepProject` | replace | `guardPlan` | `sameWholeAs`, clone | moved with `moveStep` (unlink, then link), write on both projects; with a lead, the right to appoint a lead in the new one |
 | `projects:Step.stepLead` | derived | | | from the seat `lead` |
 | `projects:Step.room` | module | `guardEnds` | | the step room, seated by the module |
 | `projects:Step.attachedRoom` | module | `guardEnds` | | the step's read room |
@@ -182,7 +183,7 @@ types, against the guard of its whole:
 | `projects:Step.stepProject` | project | never | none |
 | `projects:Area.areaProject` | project | never | none |
 | `projects:ProjectFolder.project` | project | never | none |
-| `projects:Dependency.successor` | step | only by `removeStep` (`guardDelete`), which checks the step | its dependencies, by design |
+| `projects:Dependency.successor` | step | only by `removeStep` (`guardDelete`), which checks the step | its dependencies, by design (a dependency itself is deleted directly only by the manager of its successor's project or an administrator of projects, `guardDelete`) |
 | `projects:AreaAccess.accessArea` | area | only by `removeArea` (`guardArea`), which unlinks the entries first and seats again | none left |
 | `projects:Folder.parent` (`base:Folder.parent`, `within`) | the project folder or a folder of the same project | the project folder never; a folder by its project's manager (`removeFolder`, a plain delete) | its sub-folders, by design |
 | `projects:Folder.of`, `projects:ProjectFolder.of`, `projects:ProjectFolder.parent` | | never linked (`module`) | |
@@ -250,7 +251,7 @@ every type the project carries: nobody but the module's accounts writes the stat
 `write` would refuse the manager of every project on hold, cancelled or archived. In their place a
 third rule (0.6.0): a cancelled project keeps its plan. No step is linked to or from it and none of
 its dependencies changes (`projects.state_conflict`); the plan of a project on hold stays open (the
-hold stops the work, not the planning). This is the module's assumption, to be confirmed. It covers
+hold stops the work, not the planning). It covers
 the links `guardPlan` sees; a step's own attributes (dates, status) follow the kernel's rights on
 the step.
 
@@ -405,7 +406,9 @@ sits, and only the difference is seated or unseated. Only accounts and groups si
 - **A step is linked to a later project or unlinked from one:** its lead takes or leaves the seat
   `participants` of that project. On the link, the step's own placements in other project rooms
   end, and its step room and read room hang below the new project's rooms with everything in them
-  (this is how `moveStep` moves it, 0.6.0).
+  (this is how `moveStep` moves it, 0.6.0). A step with a lead (or holders on its read room) is
+  linked to the new project only by someone who may name a step's lead there (`projects.not_permitted`,
+  `params.art: "appoint"`; [operations.md](operations.md#movestep)).
 - **A project is updated, or `Archived` is attached to it or taken off:** the block of the archive
   and the place of the project room follow whether the project is archived: while it is, the group
   `archived` ([below](#the-archive-block)) holds the block and the project room hangs directly
@@ -696,7 +699,10 @@ no other module's folders beyond hanging one below another.
   anew, so a move into another project needs whoever manages both (as `moveStep` for a step), and
   the folder and its sub-folders name no default area of the first (`projects.area_foreign`); a
   folder left without a parent at the end of the order is refused (`projects.folder_moves`,
-  `checkFolders`). Hanging a
+  `checkFolders`). In practice a move into another project cannot be done yet: a folder lies in a
+  room of its own only through a default area of its first project, which the new project refuses,
+  and without one it lies only through its parent; it becomes possible once the kernel replaces a
+  part's whole in one step (`link` with replace, planned for 0.13.0-beta.5). Hanging a
   new folder in, a move and an update need the project's manager or an administrator of projects
   (`projects.not_permitted`); a folder hung in lies of its own only in rooms its new parent lies
   in, of any origin (`projects.folder_room`, 409). The kernel ends those own placements when
@@ -707,7 +713,9 @@ no other module's folders beyond hanging one below another.
   all levels (`projects.too_many_folders`, 409), also one that got its type after its
   sub-folders; a link at `defaultArea` names an area of the same project (`projects.area_foreign`), and a link or unlink
   at `defaultArea` needs the manager or an administrator as well; detaching the type
-  `projects:Folder` is refused (`projects.folder_type_fixed`, 409), a delete passes.
+  `projects:Folder` is refused (`projects.folder_type_fixed`, 409); a delete of a folder of a
+  project needs the project's manager or an administrator of projects as well, or the module's
+  account (`projects.not_permitted`): a profile given directly at the project room is not enough.
 
 A folder is deleted directly or with `removeFolder`; its sub-folders go with it as parts, the
 items it files stay. The placement rule `folderInArea` puts a folder with a default area in that
@@ -744,8 +752,14 @@ of projects and the module's account appoint (0.8.0-alpha.3). For a step's lead,
 explicitly in that case, besides the write on the step. Neither an empty seat `manager` nor a
 missing project room opens a project (0.8.0-alpha.3): the rooms are the module's
 ([reference policies](#reference-policies)), and a manager who takes itself off the seat (the
-kernel lets every holder do that) still manages through its party: it hands over and appoints as
-before, and `repairAccess`, or the next change of the project's parties, seats it again. No order
+kernel lets every holder do that) still manages through its party, so nobody else claims the
+project. Its write on the project and its parties came from the seat, though: until `repairAccess`
+by an administrator of projects, or the next full settle of the project's seats, seats it again,
+`handOverProject` and the writes at the parties refuse it (`projects.not_permitted`). The other
+way round, a full settle of the seats (after a change of a party that names nobody, such as one
+moving into an area, which needs no right to appoint) never empties the seat `manager` while no
+manager party names anyone: whoever holds it keeps it, so that such a change does not open the
+project to anyone. Only `repairAccess` empties it then. No order
 empties the manager party on the way: unlinking the manager's `who` or the manager party's role is
 itself checked as an appointment, on the parties as they were (step 1 above); its project is set
 once and a filled party is not deleted; adding a manager party that replaces the default party is

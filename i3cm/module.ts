@@ -424,8 +424,9 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   operation's check; a party, step, dependency, folder, area or entry only with its project; a
  *   role of the catalog never.
  * - guardDelete refuses deleting a project, for everyone, a step by anyone but the module's account
- *   (removeStep), and a party that still names someone in a role with access (unlink `who` first,
- *   in the same order). guardArea refuses deleting an area by anyone but the module's account
+ *   (removeStep), a party that still names someone in a role with access (unlink `who` first,
+ *   in the same order), and a dependency by anyone but the manager of its successor's project, an
+ *   administrator of projects or the module's account. guardArea refuses deleting an area by anyone but the module's account
  *   (removeArea). The manager and administrators hold `delete` on steps and areas only for the
  *   check of these operations.
  * - upgradeAccess (lifecycle upgrade): the module's roles, then NeedsRepair on every project that
@@ -518,6 +519,7 @@ export const hooks: HookDef[] = [
   { type: "projects:Project", on: "delete", phase: "before", op: "guardDelete" },
   { type: "projects:Step", on: "delete", phase: "before", op: "guardDelete" },
   { type: "projects:Party", on: "delete", phase: "before", op: "guardDelete" },
+  { type: "projects:Dependency", on: "delete", phase: "before", op: "guardDelete" },
   { type: "projects:Party", on: "link", end: "partyProject", phase: "before", op: "guardParty" },
   { type: "projects:Party", on: "unlink", end: "partyProject", phase: "before", op: "guardParty" },
   { type: "projects:Party", on: "update", phase: "before", op: "guardParty" },

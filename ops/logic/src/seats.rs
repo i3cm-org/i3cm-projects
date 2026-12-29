@@ -287,18 +287,29 @@ pub(crate) fn leads_step_in(sys: &dyn Host, holder: &str, project: &str) -> Resu
 /// group alone (a change at one party's `who`), so that a change of one party reads its own
 /// parties only. Nothing at a closed project, nor at one whose rooms are not built yet. While the
 /// project is archived, the group `archived` follows.
+///
+/// A full settle (`only` is `None`) never empties the project room's seat `manager` while no
+/// manager party of the project names anyone: an empty seat then lets anyone appoint
+/// (`access::check_appoint`), and a full settle follows changes that need no right to appoint.
+/// Whoever still holds the seat keeps it; `repairAccess` clears it (`settle_project_repair`).
 pub(crate) fn settle_project(
     sys: &dyn Host,
     project: &str,
     only: Option<&str>,
 ) -> Result<(), String> {
-    settle_rooms(sys, project, only, false)
+    settle_rooms(sys, project, only, false, true)
+}
+
+/// As `settle_project` for every account, for `repairAccess` (an administrator's explicit
+/// repair): it also empties the seat `manager` of a project whose manager party names nobody.
+pub(crate) fn settle_project_repair(sys: &dyn Host, project: &str) -> Result<(), String> {
+    settle_rooms(sys, project, None, false, false)
 }
 
 /// As `settle_project`, for a change of an area or of an area's entry: it changes the seats of the
 /// area rooms only, so the project room, "General" and the read room are not read again.
 pub(crate) fn settle_areas(sys: &dyn Host, project: &str) -> Result<(), String> {
-    settle_rooms(sys, project, None, true)
+    settle_rooms(sys, project, None, true, true)
 }
 
 fn settle_rooms(
@@ -306,6 +317,7 @@ fn settle_rooms(
     project: &str,
     only: Option<&str>,
     areas_only: bool,
+    keep_manager: bool,
 ) -> Result<(), String> {
     let Some(p) = project_view(sys, project)? else {
         return Ok(());
@@ -322,14 +334,16 @@ fn settle_rooms(
     if !areas_only {
         let cur = seats_at(sys, &room)?;
         let at = |m: &BTreeMap<String, Vec<String>>, s: &str| m.get(s).cloned().unwrap_or_default();
-        diff(
-            &mut ops,
-            &room,
-            SEAT_MANAGER,
-            &at(&cur, SEAT_MANAGER),
-            &w.manager,
-            only,
-        );
+        let seated = at(&cur, SEAT_MANAGER);
+        // the seat `manager` stays with its holders while no manager party names anyone
+        let keep = keep_manager
+            && only.is_none()
+            && w.manager.is_empty()
+            && !seated.is_empty()
+            && !parties::manager_authority(sys, project, None)?.0;
+        if !keep {
+            diff(&mut ops, &room, SEAT_MANAGER, &seated, &w.manager, only);
+        }
         diff(
             &mut ops,
             &room,

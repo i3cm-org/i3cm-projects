@@ -299,7 +299,7 @@ fn manages(
     }
     Err(error(
         "projects.not_permitted",
-        "only the project's manager or an administrator of projects renames and moves its folders",
+        "only the project's manager or an administrator of projects renames, moves and deletes its folders",
         json!({ "id": id, "art": what }),
         "ask the project's manager or an administrator of projects",
     ))
@@ -483,7 +483,14 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": id }),
             "delete the folder instead (removeFolder), or move it within the project",
         )),
-        ("delete", _) => Ok(json!({})),
+        // a folder of a project goes by its manager or an administrator of projects (removeFolder
+        // deletes as the caller), not by a profile given directly at the project room
+        ("delete", _) => match current {
+            Some(project) if host.me() != sys.me() => {
+                manages(host, sys, &project, id, "delete").map(|_| json!({}))
+            }
+            _ => Ok(json!({})),
+        },
         ("link", "parent") => {
             let target = other_end(params)?;
             let Some(to) = project_of_folder(sys, target)? else {

@@ -13,7 +13,7 @@
 use super::memo::Memo;
 use super::seats::{
     self, KIND_ATTACHED, KIND_GENERAL, KIND_PROJECT, KIND_STEP, KIND_STEP_ATTACHED, SEAT_LEAD,
-    SEAT_MANAGER, SEAT_MEMBERS,
+    SEAT_MANAGER, SEAT_MEMBERS, SEAT_READERS,
 };
 use super::*;
 
@@ -572,7 +572,10 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 build_step(sys, id)?;
             } else {
                 // a step moved here: its rooms hang below this project's rooms, and its lead sits
-                // on this project's participants
+                // on this project's participants, an appointment in this project
+                if carries_seats(sys, &s)? {
+                    check_carry_lead(host, sys, project, id)?;
+                }
                 settle_moved_step(sys, id, &s, project)?;
                 seats::settle_step(sys, id)?;
             }
@@ -601,6 +604,22 @@ fn lone_copy(sys: &dyn Host, params: &Value, end: &str) -> Result<bool, String> 
     };
     let mine = one_end(sys, id, end)?;
     Ok(mine.is_some() && mine == one_end(sys, source, end)?)
+}
+
+/// Whether a step's rooms seat anyone: the step room's `lead` or the read room's `readers`, who
+/// a move would carry into the new project.
+pub(crate) fn carries_seats(sys: &dyn Host, step: &Value) -> Result<bool, String> {
+    if let Some(r) = one_ref(step, "room")
+        && !seats::holders(sys, &r, SEAT_LEAD)?.is_empty()
+    {
+        return Ok(true);
+    }
+    if let Some(r) = one_ref(step, "attachedRoom")
+        && !seats::holders(sys, &r, SEAT_READERS)?.is_empty()
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// A step that was linked to another project (`moveStep`): its own placements in other project
@@ -683,6 +702,30 @@ pub(crate) fn check_appoint_at(
     end: &str,
     change: Option<parties::Change<'_>>,
 ) -> Result<(), String> {
+    appoint(host, sys, project, step_id, end, change, true)
+}
+
+/// Whether the caller may carry a step's lead into `project` (a step moved there): seating the
+/// lead on the project's `participants` is an appointment there, as `check_appoint` for a step's
+/// lead, except that the step's own lead does not hand itself over into another project.
+pub(crate) fn check_carry_lead(
+    host: &dyn Host,
+    sys: &dyn Host,
+    project: &str,
+    step_id: &str,
+) -> Result<(), String> {
+    appoint(host, sys, project, Some(step_id), "stepLead", None, false)
+}
+
+fn appoint(
+    host: &dyn Host,
+    sys: &dyn Host,
+    project: &str,
+    step_id: Option<&str>,
+    end: &str,
+    change: Option<parties::Change<'_>>,
+    handover: bool,
+) -> Result<(), String> {
     let step = step_id.is_some();
     let me = host.me();
     if me == sys.me() {
@@ -723,7 +766,8 @@ pub(crate) fn check_appoint_at(
         }
     }
     // the current lead hands the step over, where the project allows it
-    if let Some(s) = step_id
+    if handover
+        && let Some(s) = step_id
         && peek(sys, project, PROJECT)?.is_some_and(|p| {
             attr(&p, PROJECT, "leadMayHandOver").and_then(Value::as_bool) == Some(true)
         })
@@ -751,7 +795,9 @@ pub(crate) fn check_appoint_at(
     ))
 }
 
-/// Hook `guardDelete` (phase `before`, delete of a project or step). A project is never deleted:
+/// Hook `guardDelete` (phase `before`, delete of a project, step, party or dependency). A
+/// dependency is deleted by the manager of its successor's project, an administrator of projects
+/// or the module's account, not by a profile given directly at the project room. A project is never deleted:
 /// it is archived instead, and the delete is refused for everyone, an administrator of projects and
 /// the module's own account included (`projects.not_deletable`). A step is deleted only by the
 /// module's account (in `removeStep`). Anyone else deleting a step directly would leave rooms and
@@ -788,6 +834,29 @@ pub fn guard_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 ));
             }
             Ok(json!({}))
+        }
+        Some(DEPENDENCY) => {
+            let sys = host.system()?;
+            let sys = sys.as_ref();
+            if host.me() == sys.me() {
+                return Ok(json!({}));
+            }
+            let Some(project) = one_end(sys, id, "successor")?
+                .map(|s| one_end(sys, &s, "stepProject"))
+                .transpose()?
+                .flatten()
+            else {
+                return Ok(json!({}));
+            };
+            if role_or_right(sys, host, &project, &format!("write@{PROJECT}"), false)? {
+                return Ok(json!({}));
+            }
+            Err(error(
+                "projects.not_permitted",
+                "only the project's manager or an administrator of projects deletes a dependency",
+                json!({ "id": id, "art": "delete" }),
+                "ask the project's manager or an administrator of projects",
+            ))
         }
         _ => Ok(json!({})),
     }

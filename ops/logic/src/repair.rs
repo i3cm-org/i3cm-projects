@@ -687,7 +687,7 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
     // writing; these writes are outside the budget (one per seat that changes). At an archived
     // project `settle_project` settles the group itself; at any other a group left over is ended.
     if !rec.dry {
-        seats::settle_project(rec.sys, id, None)?;
+        seats::settle_project_repair(rec.sys, id)?;
         if !state::archived(&p) {
             seats::settle_archive(rec.sys, id, None)?;
         }
