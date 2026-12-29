@@ -189,7 +189,7 @@ party of a role with access takes the seats its access gives.
 | `from`, `until` | calendar days, optional | describe only; they change no rights. Deleting the party ends the access |
 | `note` | Markdown text, optional | describes only |
 | `area` | reference to `projects:Area`, end `areaParties`, optional | an area of the same project: the party takes its role in this area only, not in the project (`projects.area_foreign` for another project's area). Never for the manager (`projects.area_manager`). It counts for no cardinality or minimum of the project |
-| `byDefault` | boolean, optional | set by the module on the manager party it gives the creator of a project that names no manager; a manager party added to the project later replaces it rather than standing beside it |
+| `byDefault` | boolean, optional | set by the module on the manager party it gives the creator of a project that names no manager; a manager party added to the project later replaces it rather than standing beside it, which needs the right to appoint; setting it needs the module's account or the right to appoint (`guardParty`), clearing it is free |
 
 A party lies in the project room. The manager creates, writes and deletes parties (profile
 `manager`), administrators of projects in every project (profile `admin`), the archived one

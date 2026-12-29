@@ -299,17 +299,26 @@ directly at one of these rooms or at a room below the project room or the read r
 objects of any kind in these rooms are looked through for that, and at most 500 child rooms of the
 project room and of the read room (as many as the kernel lists at once); beyond either the archive
 is refused with `projects.too_large` (409) rather than leave rooms out. The archive is refused the
-same way where making the members and looking through the rooms would take longer than one order
-may run (0.8.0-alpha.3): the module weighs each member still to make (about 250 statements of the
-kernel: a membership with its two links) and each room looked through (about 90) and refuses above
-26 000, before the group exists. With the order's other work that keeps the call within the
-kernel's time limit; a project of 60 member parties and 20 steps led by others (81 members, 43
-rooms) passes, one of 60 parties and 50 steps does not. A direct holder the module's account
-cannot read (an agent a person invited, for example) cannot be made a member and is left out; the
-block reaches it only through the person's own seat or assignment. Taking `Archived` off deletes
-the group, and the kernel ends its memberships and assignments with it: one delete, whatever the
-number of members, so reopening costs less than archiving and every archived project can be
-reopened. A closed project keeps the group.
+same way, before the group exists, where the block would take longer than one call may run. The
+module estimates the work in statements of the kernel, fitted to measurements of `archiveProject`
+(within 3 % for 10 to 61 members and 4 to 104 rooms): 4 000 for the rest of the archiving order,
+counted where the group is made; 250 for each member still to make (a membership with its two
+links) and for each assignment of the block still to make; 90 for each room looked at; 3 for each
+object looked through. It allows 20 000, checked on the seats before the objects are looked
+through, every page while they are, and on everyone found; at 0.3 to 0.4 ms per statement that is
+6 to 8 seconds, within the kernel's limit of 10 seconds. About 60 people on the seats of a project
+with few steps fit, or 30 people with 25 steps; 60 member parties with 20 steps led by others (81
+members) do not. Only work that is done counts: a block set already that adds nobody and misses no
+assignment passes whatever its size, so `repairAccess` is never refused at an archived project for
+its rooms alone. A member added to the block of an archived project (by `settleAccess` for a seat
+that changes, or by `repairAccess`) is checked as well, and also the whole group as it would then
+be, so that the group stays small enough to take apart in one call. A direct holder the module's
+account cannot read (an agent a person invited, for example) cannot be made a member and is left
+out; the block reaches it only through the person's own seat or assignment. Taking `Archived` off
+deletes the group, and the kernel ends its memberships and assignments with it: one delete by the
+module, but the kernel checks each membership it ends, so reopening also grows with the group.
+Reopening is expected to cost less than archiving, which looks through the rooms as well; the
+runtime checks measure it. A closed project keeps the group.
 
 A direct holder of `projects:manager` at an archived project is blocked like any seat holder, and
 it cannot reopen the project either: `reopenProject` asks whether the caller is named in a
@@ -336,25 +345,40 @@ Parties named for an area (`area`) are not counted here: they sit in their area 
 **`settleAccess` on a party** (a link or unlink at `partyProject`, `role` or `who`):
 
 1. Once the party has a project and a role with access and names someone, the caller's right to
-   appoint is checked ([below](#who-may-appoint)): naming someone in a role with access grants
+   appoint is checked ([below](#who-may-appoint)). A role has access here where it gives access in
+   the project (`read`, `write`, the manager), where the party is named for an area, or where an
+   entry of one of the project's areas opens an area to it: its filled parties sit in that area's
+   room, so they are appointed, taken out, kept in the project and deleted as any party of a role
+   with access (0.8.0-alpha.3). Naming someone in a role with access grants
    rights through the module's account. Taking someone out needs the same right: unlinking `who`
    of a party in a role with access, and unlinking or replacing the role of a filled party whose
    role gives access (0.8.0-alpha.3). The check runs on the seats as the order found them, before
    this change moves any seat: unlinking the manager's `who` is checked while the seat `manager`
    still holds the manager, so an order cannot empty the seat and then claim the project as an
-   empty seat allows. An unfilled party, or one in a role without access, needs no such right. A
+   empty seat allows. Unlinking a filled party of such a role from its project is checked the
+   same way, behind `guardParty`. An unfilled party, or one in a role without access in the
+   project and in its areas, needs no such right. A
    party names one `who`: a link at `who` while it names someone already replaces that one. The
    check runs first, in the caller's identity; then the module's account unlinks the earlier `who`
    (0.6.0).
 2. A manager party that is not a default party replaces the project's default manager party: the
-   hook unlinks its `who` and deletes it.
+   hook unlinks its `who` and deletes it. That empties the seat `manager`, so where a default party
+   is found the caller's right to appoint is checked first, whether or not the new party names
+   anyone yet (0.8.0-alpha.3): a writer without the seat cannot add an empty manager party, let it
+   delete the default party and then claim the empty seat. `createProject` writes its parties as
+   the module's account, so a manager named there still replaces the creator's default party.
 3. The seats of the party's project are brought in step for the one it names (or named before);
    on an unlink at `partyProject` or a link at `role`, for everyone in the project.
 
-**`guardParty`** (phase `before`, a link or unlink at `partyProject`) keeps a filled party of a role
-with access in its project: unlinking it from its project or linking it to another one is refused
-(`projects.party_filled`, 409). Unlink `who` first, in the same order; then the party moves and
-takes no access along. Linking a new party to its first project is free.
+**`guardParty`** (phase `before`, a link or unlink at `partyProject`, or an update) keeps a filled
+party of a role with access (in the project or one of its areas, as above) in its project:
+unlinking it from its project or linking it to another one is refused (`projects.party_filled`,
+409). Unlink `who` first, in the same order; then the party moves and takes no access along.
+Linking a new party to its first project is free. On an update it guards the default mark: setting
+`byDefault` on a party needs the module's account or the right to appoint at the party's project
+(`projects.not_permitted`, `params.art: "appoint"`), since the next manager party would replace a
+party so marked; clearing it is free (0.8.0-alpha.3). The guard on `delete` (`guardDelete`) uses
+the same notion of a role with access for a filled party.
 
 **The creator becomes the manager.** A project created by a person (not by the module's own
 account) that names no manager yet gets a manager party for its creator, marked `byDefault`, in the
@@ -431,7 +455,9 @@ the area parties the module seats, at every area room of a project:
 
 Whoever writes in an area also sits among its readers, as the project's writers sit on `members`
 of the project room and on `writers` of "General" (0.8.0-alpha.3; before, a writer sat on
-`writers` only). An entry that turns a role's access from read to write, or back, then seats or
+`writers` only). So `readers` of an area room now means everyone with access to the area: a task
+or a share addressed to that seat's group reaches the writers as well; address `writers` for the
+writers alone. An entry that turns a role's access from read to write, or back, then seats or
 unseats each of its people once, on `writers`, rather than moving everyone between the two seats.
 
 A party named for an area counts in that area only, the project's parties in every area. Only plus
@@ -529,8 +555,15 @@ manager rule then checks the creator at the end of the order. For a step's lead,
 for write on the project explicitly in that case, besides the write on the step. It also means that
 a project left without a manager can be claimed by anyone who writes it: when the last manager
 leaves, an administrator should name a new one. No order empties the seat on the way: unlinking
-the manager's `who` is itself checked as an appointment, on the seat as it was (step 1 above), and
-taking oneself off the seat (the kernel lets every holder do that) is the manager's own act.
+the manager's `who` is itself checked as an appointment, on the seat as it was (step 1 above);
+adding a manager party that replaces the default party is checked before the default party goes
+(step 2), and marking a party `byDefault` needs the right to appoint (`guardParty`); taking oneself
+off the seat (the kernel lets every holder do that) is the manager's own act.
+
+An agent a person invited holds the person's profiles only as a copy of their assignments; it
+holds no seat. The check of who may appoint asks for the seat or `projects:admin` without a mask,
+so such an agent never appoints, also where it may write the parties: naming and taking out
+people stays with the persons themselves, as granting rights does in the kernel.
 
 A seat change that alters a derived reference (`projectManager`, `projectMembers`, `stepLead`)
 writes the project or step; while another order holds a lock on it, the kernel refuses the change

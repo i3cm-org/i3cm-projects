@@ -47,6 +47,26 @@ impl Role {
     }
 }
 
+/// Whether a filled party of `role` gives access: in the project (the role's own access, the
+/// manager always), in the area it is named for (`for_area`), or in one of the project's areas
+/// through an entry (`areas::reaches_area`, read only when the first two do not answer). Naming
+/// someone in such a party, and taking them out of it, needs the right to appoint; a filled party
+/// of it does not leave its project and is emptied before it is deleted.
+pub(crate) fn party_gives_access(
+    sys: &dyn Host,
+    project: Option<&str>,
+    role: &Role,
+    for_area: bool,
+) -> Result<bool, String> {
+    if role.gives_access() || for_area {
+        return Ok(true);
+    }
+    match project {
+        Some(p) => Ok(areas::reaches_area(&areas::areas(sys, p)?, &role.id)),
+        None => Ok(false),
+    }
+}
+
 pub(crate) fn read_role(sys: &dyn Host, id: &str) -> Result<Option<Role>, String> {
     // by type, not with `get`: a role's view lists its parties in every project
     let Some(v) = peek(sys, id, ROLE_KIND)? else {
@@ -238,13 +258,18 @@ pub(crate) fn give_creator(host: &dyn Host, sys: &dyn Host, project: &str) -> Re
 }
 
 /// A manager named at the project other than through a default party (`keep`) replaces the default
-/// party: its `who` is unlinked first, then it is deleted.
+/// party: its `who` is unlinked first, then it is deleted. Deleting the default party empties the
+/// seat `manager`, so the caller needs the right to appoint (`check_appoint`), checked once a
+/// default party is found and before it goes, whether or not the new party names anyone yet: an
+/// empty seat would let anyone name the next manager.
 pub(crate) fn replace_default(
+    host: &dyn Host,
     sys: &dyn Host,
     project: &str,
     manager: &str,
     keep: Option<&str>,
 ) -> Result<(), String> {
+    let mut checked = false;
     for (id, r, who) in parties(sys, project)? {
         if Some(id.as_str()) == keep || r.as_deref() != Some(manager) {
             continue;
@@ -254,6 +279,10 @@ pub(crate) fn replace_default(
             == Some(true);
         if !by_default {
             continue;
+        }
+        if !checked {
+            check_appoint(host, sys, project, None, "role")?;
+            checked = true;
         }
         let mut ops = vec![];
         if let Some(w) = who {
@@ -324,18 +353,26 @@ pub(crate) fn settle_party(
         None => None,
     };
     let for_area = view.as_ref().is_some_and(|v| one_ref(v, "area").is_some());
-    let gives_access = role.as_ref().is_some_and(|r| r.gives_access() || for_area);
+    // the project the party's access is read in: its own, or the one it was just unlinked from
+    let scope = project
+        .clone()
+        .or_else(|| (on == "unlink" && end == "partyProject").then(|| other.to_string()));
+    let gives_access = match &role {
+        Some(r) => party_gives_access(sys, scope.as_deref(), r, for_area)?,
+        None => false,
+    };
     // Taking someone out of a role with access ends a seating just as naming someone starts one:
     // unlinking `who` of a party of such a role, or unlinking or replacing the role of a filled
     // party, needs the right to appoint as well. Checked first, on the seats as the order found
     // them: the seats follow only below, so a seat `manager` this very change empties does not let
     // the caller through as an empty seat would.
-    if let Some(p) = &project
+    if let Some(p) = &scope
         && view.is_some()
         && ends_access(
             sys,
             id,
             view.as_ref(),
+            p,
             on,
             end,
             other,
@@ -377,7 +414,7 @@ pub(crate) fn settle_party(
             .and_then(|v| attr(v, PARTY, "byDefault").and_then(Value::as_bool))
             == Some(true);
         if role.key == KEY_MANAGER && !by_default && !for_area {
-            replace_default(sys, project, &role.id, Some(id))?;
+            replace_default(host, sys, project, &role.id, Some(id))?;
         }
     }
     // the projects whose seats change: the party's and, on unlink or relink, the earlier one
@@ -415,14 +452,17 @@ pub(crate) fn settle_party(
 }
 
 /// Whether a link or unlink at a party (`view`, read after it) takes someone out of a role with
-/// access (`gives_access` and `for_area` for the party as it is now): `who` unlinked from a party
-/// of such a role; the role unlinked from, or another one linked beside, such a role of a filled
-/// party. Linking `who` or a role with access is checked where it names someone.
+/// access (`gives_access` and `for_area` for the party as it is now, access read as
+/// `party_gives_access` in `project`): `who` unlinked from a party of such a role; the role
+/// unlinked from, or another one linked beside, such a role of a filled party; a filled party of
+/// such a role unlinked from its project (`guardParty` refuses that before, this is the second
+/// line). Linking `who` or a role with access is checked where it names someone.
 #[allow(clippy::too_many_arguments)]
 fn ends_access(
     sys: &dyn Host,
     id: &str,
     view: Option<&Value>,
+    project: &str,
     on: &str,
     end: &str,
     other: &str,
@@ -431,10 +471,14 @@ fn ends_access(
 ) -> Result<bool, String> {
     let filled = view.is_some_and(|v| one_ref(v, "who").is_some());
     let access = |r: &str| -> Result<bool, String> {
-        Ok(read_role(sys, r)?.is_some_and(|x| x.gives_access() || for_area))
+        match read_role(sys, r)? {
+            Some(x) => party_gives_access(sys, Some(project), &x, for_area),
+            None => Ok(false),
+        }
     };
     match (on, end) {
         ("unlink", "who") => Ok(gives_access),
+        ("unlink", "partyProject") if filled => Ok(gives_access),
         ("unlink", "role") if filled => access(other),
         ("link", "role") if filled => {
             for r in all_ends(sys, id, "role")? {
@@ -748,22 +792,53 @@ pub fn guard_role(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({}))
 }
 
-/// Hook `guardParty` (phase `before`, a link or unlink at `partyProject` of a party): a party that
-/// names someone in a role with access does not leave its project, nor move to another one
+/// Hook `guardParty` (phase `before`, a link or unlink at `partyProject` of a party, or its
+/// update): a party that names someone in a role with access (`party_gives_access`: in the
+/// project or in one of its areas) does not leave its project, nor move to another one
 /// (`projects.party_filled`); unlink `who` first. Linking a party to its first project is free.
+///
+/// On an update it guards the default mark: `byDefault` set on a party (a manager party marked so
+/// is replaced, and so emptied, by the next manager party added to the project) needs the module's
+/// account or the right to appoint at the party's project (`check_appoint`); a party of no project
+/// is marked by the module's account only. Clearing the mark is free.
 pub fn guard_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let sys = host.system()?;
     let Some(v) = get_live(sys.as_ref(), id)? else {
         return Ok(json!({}));
     };
+    if params["on"] == "update" {
+        let marks = params["op"]["types"][PARTY]["byDefault"] == json!(true)
+            && attr(&v, PARTY, "byDefault").and_then(Value::as_bool) != Some(true);
+        if !marks || host.me() == sys.me() {
+            return Ok(json!({}));
+        }
+        return match one_ref(&v, "partyProject") {
+            Some(p) => {
+                check_appoint(host, sys.as_ref(), &p, None, "byDefault")?;
+                Ok(json!({}))
+            }
+            None => Err(error(
+                "projects.not_permitted",
+                "only the module marks a party as the default manager",
+                json!({ "id": id, "art": "appoint", "end": "byDefault" }),
+                "leave byDefault out; the module sets it on the creator's manager party",
+            )),
+        };
+    }
     if params["on"] == "link" && one_ref(&v, "partyProject").is_none() {
         return Ok(json!({}));
     }
     let (Some(r), Some(who)) = (one_ref(&v, "role"), one_ref(&v, "who")) else {
         return Ok(json!({}));
     };
-    if read_role(sys.as_ref(), &r)?.is_some_and(|role| role.gives_access()) {
+    let project = one_ref(&v, "partyProject");
+    let for_area = one_ref(&v, "area").is_some();
+    let access = match read_role(sys.as_ref(), &r)? {
+        Some(role) => party_gives_access(sys.as_ref(), project.as_deref(), &role, for_area)?,
+        None => false,
+    };
+    if access {
         return Err(error(
             "projects.party_filled",
             "a party that gives access stays in its project",
@@ -774,8 +849,9 @@ pub fn guard_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({}))
 }
 
-/// Part of hook `guardDelete`: a party that still names someone in a role with access is not
-/// deleted directly; unlinking `who` first ends the membership (`projects.party_filled`).
+/// Part of hook `guardDelete`: a party that still names someone in a role with access
+/// (`party_gives_access`) is not deleted directly; unlinking `who` first ends the membership
+/// (`projects.party_filled`).
 pub(crate) fn guard_party_delete(sys: &dyn Host, id: &str) -> Result<(), String> {
     let Some(v) = get_live(sys, id)? else {
         return Ok(());
@@ -783,7 +859,13 @@ pub(crate) fn guard_party_delete(sys: &dyn Host, id: &str) -> Result<(), String>
     let (Some(r), Some(who)) = (one_ref(&v, "role"), one_ref(&v, "who")) else {
         return Ok(());
     };
-    if read_role(sys, &r)?.is_some_and(|role| role.gives_access()) {
+    let project = one_ref(&v, "partyProject");
+    let for_area = one_ref(&v, "area").is_some();
+    let access = match read_role(sys, &r)? {
+        Some(role) => party_gives_access(sys, project.as_deref(), &role, for_area)?,
+        None => false,
+    };
+    if access {
         return Err(error(
             "projects.party_filled",
             "a party that gives access is emptied before it is deleted",

@@ -2539,6 +2539,10 @@ impl Handle<'_> {
                 "guardParty",
                 json!({ "phase": "before", "on": "unlink", "type": PARTY, "id": op["id"], "end": "partyProject", "other": op["target"] }),
             )),
+            "update" if op["types"].get(PARTY).is_some() => Some((
+                "guardParty",
+                json!({ "phase": "before", "on": "update", "type": PARTY, "id": op["id"], "op": op }),
+            )),
             "update" if op["types"].get(ROLE_KIND).is_some() => Some((
                 "guardRole",
                 json!({ "phase": "before", "on": "update", "type": ROLE_KIND, "id": op["id"], "op": op }),
@@ -7929,6 +7933,32 @@ fn every_operation_of_the_manifest_is_known_and_none_removes_a_project() {
             assert_ne!(error_id(&e), "projects.unknown_operation", "{name}");
         }
     }
+}
+
+/// A copy of a project (the kernel's `clone`) creates its parts with the caller's rights, the
+/// project folder among them: every profile that creates projects creates project folders too.
+#[test]
+fn every_profile_that_creates_projects_creates_project_folders() {
+    let manifest = include_str!("../../../i3cm/module.ts");
+    let start = manifest.find("export const profiles").unwrap();
+    let section = &manifest[start..start + manifest[start..].find("\n];").unwrap()];
+    let mut checked = 0;
+    for profile in section.split("\n  { name: \"").skip(1) {
+        let name = profile.split('"').next().unwrap();
+        let creates = |t: &str| {
+            profile.lines().any(|l| {
+                l.contains("sign: \"+\"")
+                    && l.contains("\"create\"")
+                    && l.contains(&format!("\"{t}\""))
+            })
+        };
+        if creates("projects:Project") {
+            checked += 1;
+            assert!(creates("projects:ProjectFolder"), "{name}");
+        }
+    }
+    // planner, admin and the module's account `system`
+    assert_eq!(checked, 3);
 }
 
 // ---------- checks before placing, failures, sections ----------
@@ -14276,6 +14306,307 @@ fn set_step_lead_by_a_caller_who_does_not_read_the_project_is_not_permitted() {
     assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
 }
 
+/// A caller who does not read the project learns neither its ID nor its closed state from
+/// `setStepLead`: every refusal names the step only.
+#[test]
+fn set_step_lead_refusals_name_the_step_only_for_a_caller_who_does_not_read_the_project() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    person(&f, "bob");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    f.state.borrow_mut().hidden.insert(p.clone());
+    let params = |e: &str| serde_json::from_str::<Value>(e).unwrap()["params"].clone();
+    let e = set_lead(&f, &s, Some("ann")).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert_eq!(params(&e)["id"], json!(s), "{e}");
+    assert!(!e.contains(&p), "{e}");
+    // closed: still not permitted, with the step's ID
+    f.state.borrow_mut().objects.get_mut(&p).unwrap().frozen = true;
+    let e = set_lead(&f, &s, Some("ann")).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert_eq!(params(&e)["id"], json!(s), "{e}");
+    assert!(!e.contains(&p), "{e}");
+    // a caller who reads the project is told it is closed
+    f.state.borrow_mut().caller_as = None;
+    f.state.borrow_mut().hidden.remove(&p);
+    let e = set_lead(&f, &s, Some("ann")).unwrap_err();
+    assert_eq!(error_id(&e), "projects.closed", "{e}");
+}
+
+// ---------- the default manager party is replaced only by whoever may appoint ----------
+
+/// The four steps of a takeover in one order by a writer without the seat `manager` (as with the
+/// profile `projects:manager` assigned directly at the project room): a new party, linked to the
+/// project, given the manager role (which would delete the default party and empty the seat), then
+/// filled with the writer. Refused when the default party would go, before anything is deleted.
+#[test]
+fn a_writer_without_the_seat_manager_does_not_replace_the_default_manager_party() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    person(&f, "bob");
+    let manager = role_of(&f, KEY_MANAGER);
+    let default = f
+        .refs(&p, "parties")
+        .into_iter()
+        .find(|x| f.attr(x, PARTY, "byDefault") == json!(true))
+        .unwrap();
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let e = f
+        .caller()
+        .order(&party(&f, &p, &manager, Some("bob")))
+        .unwrap_err();
+    f.state.borrow_mut().caller_as = None;
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert!(e.contains("\"art\":\"appoint\""), "{e}");
+    assert!(f.exists(&default));
+    assert_eq!(f.refs(&default, "who"), vec!["me"]);
+    assert_eq!(f.seat_holders_of(&room, "manager"), vec!["me"]);
+    // the manager replaces the default party with a party of its own, as before (on a project of
+    // its own: a refused order is not taken back by the stand-in)
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let manager = role_of(&f, KEY_MANAGER);
+    let default = f
+        .refs(&p, "parties")
+        .into_iter()
+        .find(|x| f.attr(x, PARTY, "byDefault") == json!(true))
+        .unwrap();
+    f.caller()
+        .order(&party(&f, &p, &manager, Some("me")))
+        .unwrap();
+    assert!(!f.exists(&default));
+    check_parties_of(&f, &p).unwrap();
+    assert_eq!(f.seat_holders_of(&room, "manager"), vec!["me"]);
+}
+
+/// After a hand-over the manager party is no default; marking it so again, to have it replaced,
+/// is refused to whoever may not appoint, and the takeover after it as well.
+#[test]
+fn a_writer_without_the_seat_manager_does_not_mark_the_manager_party_default() {
+    let f = Fake::new();
+    let (p, _) = built_named(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    person(&f, "bob");
+    let manager = role_of(&f, KEY_MANAGER);
+    let mgr_party = f
+        .refs(&p, "parties")
+        .into_iter()
+        .find(|x| f.refs(x, "role") == vec![manager.clone()])
+        .unwrap();
+    assert_eq!(f.attr(&mgr_party, PARTY, "byDefault"), Value::Null);
+    let mut ops =
+        vec![json!({ "op": "update", "id": mgr_party, "types": { PARTY: { "byDefault": true } } })];
+    ops.extend(
+        party(&f, &p, &manager, Some("bob"))
+            .as_array()
+            .unwrap()
+            .clone(),
+    );
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let e = f.caller().order(&Value::Array(ops)).unwrap_err();
+    f.state.borrow_mut().caller_as = None;
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert_eq!(f.attr(&mgr_party, PARTY, "byDefault"), Value::Null);
+    assert_eq!(f.refs(&mgr_party, "who"), vec!["me"]);
+    assert_eq!(f.seat_holders_of(&room, "manager"), vec!["me"]);
+    // the manager may mark it, clearing it is free, and the module's account marks it anyway
+    f.caller()
+        .order(&json!([{ "op": "update", "id": mgr_party, "types": { PARTY: { "byDefault": true } } }]))
+        .unwrap();
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    f.caller()
+        .order(&json!([{ "op": "update", "id": mgr_party, "types": { PARTY: { "byDefault": null } } }]))
+        .unwrap();
+    f.state.borrow_mut().caller_as = None;
+    let caller = f.caller();
+    caller
+        .system()
+        .unwrap()
+        .order(&json!([{ "op": "update", "id": mgr_party, "types": { PARTY: { "byDefault": true } } }]))
+        .unwrap();
+}
+
+// ---------- a role without access in the project that reaches an area ----------
+
+/// A role with access `none` and an entry that opens an area to it: its filled parties sit in the
+/// area room, so naming someone there, taking them out and deleting or moving such a party are
+/// checked as for a role with access in the project.
+#[test]
+fn a_role_reaching_an_area_through_an_entry_is_appointed_like_a_role_with_access() {
+    // each case on a project of its own: a refused order is not taken back by the stand-in
+    let setup = |f: &Fake| -> (String, String, String) {
+        let (p, _) = built(f);
+        person(f, "bob");
+        person(f, "kim");
+        let costs = area(f, &p, "Costs");
+        let costs_room = f.refs(&costs, "room")[0].clone();
+        let auditor = tenant_role(f, "tenant:auditor", "none", json!({}));
+        entry(f, &costs, &auditor, "read").unwrap();
+        (p, costs_room, auditor)
+    };
+    let kim_reads = |f: &Fake, room: &str| {
+        f.seat_holders_of(room, "readers")
+            .contains(&"kim".to_string())
+    };
+    // (a) naming someone needs the right to appoint
+    let f = Fake::new();
+    let (p, costs_room, auditor) = setup(&f);
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    let e = f
+        .caller()
+        .order(&party(&f, &p, &auditor, Some("kim")))
+        .unwrap_err();
+    f.state.borrow_mut().caller_as = None;
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert!(!kim_reads(&f, &costs_room));
+    // (b) taking kim out needs it as well, and a filled party is not deleted directly; (c) nor
+    // does it leave its project
+    type Case = (&'static str, fn(&str, &str) -> Value, &'static str);
+    let cases: [Case; 3] = [
+        (
+            "unlink who",
+            |x, _| json!([{ "op": "unlink", "id": x, "end": "who", "target": "kim" }]),
+            "projects.not_permitted",
+        ),
+        (
+            "delete",
+            |x, _| json!([{ "op": "delete", "id": x }]),
+            "projects.party_filled",
+        ),
+        (
+            "unlink partyProject",
+            |x, p| json!([{ "op": "unlink", "id": x, "end": "partyProject", "target": p }]),
+            "projects.party_filled",
+        ),
+    ];
+    for (name, ops, want) in cases {
+        let f = Fake::new();
+        let (p, costs_room, auditor) = setup(&f);
+        // the manager names kim: kim reads the area
+        f.caller()
+            .order(&party(&f, &p, &auditor, Some("kim")))
+            .unwrap();
+        assert!(kim_reads(&f, &costs_room), "{name}");
+        let x = party_id(&f, &p, "tenant:auditor", "kim");
+        f.state.borrow_mut().caller_as = Some("bob".into());
+        let e = f.caller().order(&ops(&x, &p)).expect_err(name);
+        f.state.borrow_mut().caller_as = None;
+        assert_eq!(error_id(&e), want, "{name}: {e}");
+        assert!(f.exists(&x), "{name}");
+        assert!(kim_reads(&f, &costs_room), "{name}");
+        // the manager takes kim out, which ends the seat
+        if name != "unlink who" {
+            f.caller()
+                .order(&json!([{ "op": "unlink", "id": x, "end": "who", "target": "kim" }]))
+                .unwrap();
+            assert!(!kim_reads(&f, &costs_room), "{name}");
+        }
+    }
+    // a role reaching no area stays free to name
+    let f = Fake::new();
+    let (p, _, _) = setup(&f);
+    let client = tenant_role(&f, "tenant:client", "none", json!({}));
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    f.caller()
+        .order(&party(&f, &p, &client, Some("kim")))
+        .unwrap();
+    f.state.borrow_mut().caller_as = None;
+}
+
+/// Linking `area` on the manager party (the manager in an area only) is refused at the end of
+/// the order.
+#[test]
+fn linking_an_area_on_the_manager_party_is_refused() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = area(&f, &p, "Costs");
+    let manager = role_of(&f, KEY_MANAGER);
+    let mgr_party = f
+        .refs(&p, "parties")
+        .into_iter()
+        .find(|x| f.refs(x, "role") == vec![manager.clone()])
+        .unwrap();
+    f.caller()
+        .order(&json!([{ "op": "link", "reference": "projects:Party.area", "from": mgr_party, "to": costs }]))
+        .unwrap();
+    let e = check_parties_of(&f, &p).unwrap_err();
+    assert_eq!(error_id(&e), "projects.area_manager");
+}
+
+// ---------- the budget of the block of an archived project ----------
+
+#[test]
+fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done() {
+    use super::seats::{BLOCK_BUDGET, BlockCost, check_block_cost};
+    let people = |n: usize| -> BTreeSet<String> { (0..n).map(|i| format!("m{i}")).collect() };
+    let members = |n: usize| -> Vec<(String, String)> {
+        (0..n)
+            .map(|i| (format!("gm{i}"), format!("m{i}")))
+            .collect()
+    };
+    let fresh = BlockCost {
+        fresh: true,
+        assignments: 1,
+        rooms: 4,
+        looked: 0,
+    };
+    // archiving: the base, 61 people and 4 rooms fit, 64 do not
+    check_block_cost("p", &people(61), &[], &fresh).unwrap();
+    let e = check_block_cost("p", &people(64), &[], &fresh).unwrap_err();
+    assert_eq!(error_id(&e), "projects.too_large");
+    // the objects looked through count: 5 000 of them with 10 people are past the budget
+    check_block_cost("p", &people(10), &[], &fresh).unwrap();
+    let e = check_block_cost(
+        "p",
+        &people(10),
+        &[],
+        &BlockCost {
+            looked: 5_000,
+            ..fresh
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.too_large");
+    // the 60 x 20 project of the measurements (81 people, 44 rooms) no longer fits
+    let e = check_block_cost("p", &people(81), &[], &BlockCost { rooms: 44, ..fresh }).unwrap_err();
+    assert!(e.contains(&format!("\"max\":{BLOCK_BUDGET}")), "{e}");
+    // a repair of a block set already, nobody new: passes whatever its rooms and objects
+    let repair = BlockCost {
+        fresh: false,
+        assignments: 0,
+        rooms: 450,
+        looked: 4_900,
+    };
+    check_block_cost("p", &people(70), &members(70), &repair).unwrap();
+    // one member more to a group that large: refused, it could not be reopened in one call
+    let e = check_block_cost(
+        "p",
+        &people(71),
+        &members(70),
+        &BlockCost {
+            rooms: 0,
+            looked: 0,
+            ..repair
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.too_large");
+    // one member more to a small group passes
+    check_block_cost(
+        "p",
+        &people(11),
+        &members(10),
+        &BlockCost {
+            rooms: 0,
+            looked: 0,
+            ..repair
+        },
+    )
+    .unwrap();
+}
+
 // ---------- cost of the large calls, as the stand-in counts it ----------
 
 /// Runs `call` and answers its reads, the reference targets its views listed (`State::touched`)
@@ -14353,10 +14684,10 @@ fn cost_report() {
             .unwrap();
         }),
     );
-    // 60 members, 20 steps with a lead each: archive and reopen
+    // 30 members, 10 steps with a lead each: archive and reopen (larger is refused by the budget)
     let f = Fake::new();
-    let members = uuid_people(&f, 2, 60);
-    let leads = uuid_people(&f, 3, 20);
+    let members = uuid_people(&f, 2, 30);
+    let leads = uuid_people(&f, 3, 10);
     let p = project_with(&f, "Big", &members);
     for (i, l) in leads.iter().enumerate() {
         dispatch(
@@ -14367,13 +14698,13 @@ fn cost_report() {
         .unwrap();
     }
     print(
-        "archiveProject 60x20",
+        "archiveProject 30x10",
         cost_of(&f, || {
             op(&f, "archiveProject", json!({ "project": p })).unwrap();
         }),
     );
     print(
-        "reopenProject 60x20",
+        "reopenProject 30x10",
         cost_of(&f, || {
             op(&f, "reopenProject", json!({ "project": p })).unwrap();
         }),

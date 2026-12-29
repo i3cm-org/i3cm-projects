@@ -106,23 +106,26 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read"], types: ["projects:RoleKind"], room: "projects/roles" } ] },
   /**
    * Creates projects. Whoever creates a project without naming a manager becomes its manager; the
-   * module refuses a new project whose manager is not the caller or one of its groups.
+   * module refuses a new project whose manager is not the caller or one of its groups. Creating a
+   * project folder goes with it: a copy of a project (the kernel's clone) creates the copy's
+   * project folder, a part of the project, with the caller's rights.
    */
   { name: "planner", includes: ["projects:directory"], rights: [
-    { sign: "+", art: ["create"], types: ["projects:Project"], room: "projects" } ] },
+    { sign: "+", art: ["create"], types: ["projects:Project", "projects:ProjectFolder"], room: "projects" } ] },
   /**
    * Administers every project of the tenant. Deletes steps and areas only through the operations
    * (removeStep, removeArea); projects are archived, never deleted. Attaches and takes off the
    * state types and NeedsRepair (Cancelled is never taken off). Names the parties of every project,
    * also of an archived one, and keeps the tenant's roles in the catalog: `create` on RoleKind in
    * `projects/roles` is the right repairAccess asks for, since no other profile of people holds it.
-   * Holds `freeze` on projects for closeProject, as the manager does.
+   * Holds `freeze` on projects for closeProject, as the manager does. Creates project folders, as
+   * it creates projects, for a copy of a project (the kernel's clone).
    */
   { name: "admin", includes: ["projects:directory"], rights: [
     { sign: "+", art: ["read", "write", "create"], types: ["projects:Project", "projects:Step", "projects:Dependency"], room: "projects" },
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["projects:Party"], room: "projects" },
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["projects:Folder", "projects:Area", "projects:AreaAccess"], room: "projects" },
-    { sign: "+", art: ["read", "write"], types: ["projects:ProjectFolder"], room: "projects" },
+    { sign: "+", art: ["read", "write", "create"], types: ["projects:ProjectFolder"], room: "projects" },
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["projects:RoleKind"], room: "projects/roles" },
     { sign: "+", art: ["read", "create"], types: ["projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
@@ -352,11 +355,13 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   attached, who attached it (`heldBy`, `cancelledBy`, `archivedBy`); with a step linked to
  *   another project, its placement in the old project room ends and its rooms move along. A project created
  *   by a person gets a manager party for its creator (byDefault), which a manager party added
- *   later replaces. A party linked or unlinked brings the seats its role gives in step with the
+ *   later replaces (which needs the right to grant at the project, as it empties the seat
+ *   manager). A party linked or unlinked brings the seats its role gives in step with the
  *   project's parties of that role; naming someone in a role with access needs the right to grant
  *   at the project (its manager, an administrator of projects).
- * - guardParty (phase before): a party that names someone in a role with access does not leave
- *   its project or move to another one.
+ * - guardParty (phase before): a party that names someone in a role with access (in the project
+ *   or in one of its areas) does not leave its project or move to another one; only the module or
+ *   whoever may grant at the project marks a party byDefault.
  * - settleAccess on areas, entries and a party's area: an area gets its room below
  *   projects/folders; the seats of every area room of the project follow the roles, the
  *   entries and the parties named for an area (plus rights only, nothing inherited from another
@@ -483,6 +488,7 @@ export const hooks: HookDef[] = [
   { type: "projects:Party", on: "delete", phase: "before", op: "guardDelete" },
   { type: "projects:Party", on: "link", end: "partyProject", phase: "before", op: "guardParty" },
   { type: "projects:Party", on: "unlink", end: "partyProject", phase: "before", op: "guardParty" },
+  { type: "projects:Party", on: "update", phase: "before", op: "guardParty" },
   // on base:Folder only hanging a folder below another: so that no other folder hangs in a
   // project (every folder of a project stays a projects:Folder, which the profiles' rights reach
   // at every level); every other hook on the module's own folder types, which no other module's

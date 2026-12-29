@@ -1108,7 +1108,8 @@ fn seat_lead(sys: &dyn Host, step: &str, lead: Option<&str>) -> Result<(), Strin
 /// kernel passes for a seat's operation (`room`, `seat`, `holder`, `change` `seat` or `unseat`):
 /// `seat` needs a `holder` (the operation picks nobody itself); an `unseat` of someone who is not
 /// the step's lead changes nothing and checks nothing, one without `holder` clears the lead.
-/// Returns `{step, lead}`.
+/// A caller who does not read the project is refused with the step's ID only
+/// (`projects.not_permitted`), also at a closed project. Returns `{step, lead}`.
 pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys_box = host.system()?;
     let sys = sys_box.as_ref();
@@ -1163,16 +1164,36 @@ pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
         None => one_end(sys, &step, "stepProject")?
             .ok_or_else(|| bad_params("step", "the step belongs to no project"))?,
     };
-    state::refuse_closed(&project, &view)?;
+    // a caller who does not read the project learns neither its ID nor whether it is closed: the
+    // refusals that name the project answer with the step alone
+    let hidden = host.me() != sys.me() && peek(host, &project, PROJECT)?.is_none();
+    let conceal = |r: Result<(), String>| -> Result<(), String> {
+        match r {
+            Err(e)
+                if hidden
+                    && (e.contains("\"projects.closed\"")
+                        || e.contains("\"projects.not_permitted\"")) =>
+            {
+                Err(error(
+                    "projects.not_permitted",
+                    "the caller may not name this step's lead",
+                    json!({ "id": step, "art": "appoint", "end": "stepLead" }),
+                    "ask the project's manager to name the step's lead",
+                ))
+            }
+            r => r,
+        }
+    };
+    conceal(state::refuse_closed(&project, &view))?;
     if let Some(p) = peek(sys, &project, PROJECT)? {
-        state::refuse_closed(&project, &p)?;
+        conceal(state::refuse_closed(&project, &p))?;
         if archived(&p) {
-            require(
+            conceal(require(
                 host,
                 &step,
                 "write",
                 "reopen the project first, or ask an administrator of projects",
-            )?;
+            ))?;
         }
     }
     if let Some(l) = &lead
@@ -1180,8 +1201,14 @@ pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
     {
         return Err(bad_params("lead", "name an account or group you can read"));
     }
-    access::check_appoint(host, sys, &project, Some(&step), "stepLead")?;
-    lead_writes(host, sys, &project, &step)?;
+    conceal(access::check_appoint(
+        host,
+        sys,
+        &project,
+        Some(&step),
+        "stepLead",
+    ))?;
+    conceal(lead_writes(host, sys, &project, &step))?;
     seat_lead(sys, &step, lead.as_deref())?;
     Ok(json!({ "step": step, "lead": lead }))
 }

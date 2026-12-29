@@ -1065,12 +1065,14 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   holder, `archived` is assigned at the project room and every area room; nobody taking part
   writes. Then `reopenProject`, timed → the group is gone. Record the size at which the call
   meets the kernel's time limit, if it does. From 0.8.0-alpha.3: a project whose block would take
-  longer than one order (members still to make × 250 + rooms looked through × 90 above 26 000) →
+  longer than one call (the estimate of [hooks.md](hooks.md), at most 20 000) →
   `archiveProject` answers `projects.too_large` with `params.cost` and `params.max` at once,
-  nothing archived; expected for (a) and (b), accepted for 60 × 20 (each step led by an account of
-  its own), 30 × 25 and 10 × 50. For every size that was accepted, `reopenProject` works, by the
-  manager and by `padmin`, and costs less than the archive (one delete of the group; record the
-  statements).
+  nothing archived; expected for (a), (b) and 60 × 20 (each step led by an account of its own),
+  accepted for 30 × 25, 10 × 50 and 60 × 0. Record `params.cost` beside the statements measured
+  for each accepted size: the estimate should lie within a few percent above them, and no accepted
+  archive should go past about 21 000 statements. For every size that was accepted,
+  `reopenProject` works, by the manager and by `padmin`, within the time limit; record its
+  statements against the archive's (expected below them).
 - C154. The limits of the block: a project room with more than 5000 objects in the project's
   rooms, or with more than 500 child rooms → `archiveProject` answers `projects.too_large` and
   nothing is archived.
@@ -1093,6 +1095,30 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `repairAccess` runs for the project; afterwards `outsider` is a member of the group `archived`.
   The same for an agent invited by `owner`: it is left out of the group (the module cannot read
   it), with no error.
+- C158. Taking over through the default party (0.8.0-alpha.3): `outsider` holds `projects:manager`
+  directly at the project room of a project whose manager party is the creator's default party,
+  and holds no seat. In one order: create a party in the project room, link `partyProject` to the
+  project, link `role` to `projects:manager`, link `who` to `outsider` → `projects.not_permitted`
+  (`params.art: "appoint"`), the default party and the seat `manager` unchanged. The same after a
+  hand-over, with `update byDefault: true` on the manager party first in the order → refused at
+  that update. The manager adding a manager party of its own, and `createProject` with another
+  `projectManager`, still replace the default party.
+- C159. A role without access that reaches an area (0.8.0-alpha.3): a tenant role with access
+  `none` and an entry giving it `read` in an area. `outsider` (as in C158) names someone in such a
+  party → `projects.not_permitted`; the manager names `ann` → `ann` on `readers` of the area room.
+  `outsider` unlinking `who` → `projects.not_permitted`; deleting the filled party, or unlinking it
+  from the project → `projects.party_filled`; the seat unchanged each time.
+- C160. `setStepLead` by a caller who writes the step but cannot read the project (the profile
+  `projects:lead` assigned directly at the step room): refused with `projects.not_permitted` and
+  `params.id` the step, also once the project is closed; the project's ID appears nowhere in the
+  answer.
+- C161. A direct copy of a project with the kernel's `clone` (room `projects`) by `padmin` and by
+  `owner` (a planner) → works: the copy has its project folder, nothing is masked as
+  `room.unknown`.
+- C162. The block's budget after archiving (0.8.0-alpha.3): on an archived project near the limit
+  (C153's largest accepted size), `repairAccess` with nobody new → works, whatever the number of
+  rooms. `padmin` names a further party there until the group would pass the limit → that change is
+  refused with `projects.too_large`; `reopenProject` still works.
 
 ### Package and user interface
 

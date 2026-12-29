@@ -430,7 +430,9 @@ keep). In every case the caller must also write the step (`write@projects:Step`)
 project's seat `manager` is empty, where anyone may appoint, the caller must write the project as
 well. Otherwise the call is refused with `projects.not_permitted`. At an archived project the block
 stops everyone who takes part, since it takes away the write on the step. A closed project refuses
-with `projects.closed`. A project or step another order holds a lock on refuses the change with the
+with `projects.closed`. A caller who reads the step but not its project learns neither the
+project's ID nor whether it is closed: every such refusal is `projects.not_permitted` with
+`params.id` the step (0.8.0-alpha.3). A project or step another order holds a lock on refuses the change with the
 kernel's `lock.held`, since the seat changes the derived `stepLead`.
 
 The module's account seats the new lead and unseats the others; in the same call the lead takes
@@ -934,7 +936,11 @@ for gets `projects.not_permitted`, as a person does.
   caller.
 - Archiving a project looks through at most 5000 objects in its rooms, of any kind, and refuses a
   project room or read room with more than 500 child rooms (`projects.too_large`). It also refuses
-  a project whose block would take longer than one order may run (`projects.too_large` with
-  `params.cost` and `params.max`: about 250 per member of the group `archived` still to make and
-  90 per room looked through, at most 26 000). `reopenProject` deletes the group in one operation
-  and is not limited.
+  a project whose block would take longer than one call may run (`projects.too_large` with
+  `params.cost` and `params.max`: 4 000 for the archiving order, 250 per member of the group
+  `archived` and per assignment of the block still to make, 90 per room looked at, 3 per object
+  looked through, at most 20 000; see [hooks.md](hooks.md)). A block that adds nobody is not
+  refused, and adding a member to the block of an archived project is refused where the whole
+  group would no longer fit. `reopenProject` deletes the group in one operation; the kernel still
+  checks each of its memberships, so its cost grows with the group, expected below that of
+  archiving.

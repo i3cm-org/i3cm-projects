@@ -616,7 +616,8 @@ fn scanned_rooms(
 /// project's rooms (seat groups, the group itself and holders the module's account cannot read
 /// aside). Refused with `projects.too_large` past `MAX_SCANNED` objects of any kind in those
 /// rooms, and where the block would take more than one order may (`check_block_cost`): checked on
-/// the seats before the objects are looked through, and again on everyone found.
+/// the seats before the objects are looked through, while they are (the objects alone may cost
+/// past the budget), and again on everyone found.
 fn all_blocked(
     sys: &dyn Host,
     p: &Value,
@@ -624,6 +625,7 @@ fn all_blocked(
     rooms: &[String],
     group: Option<&str>,
     current: &[(String, String)],
+    mut cost: BlockCost,
 ) -> Result<BTreeSet<String>, String> {
     let mut out = BTreeSet::new();
     let scan = scanned_rooms(sys, p, project, rooms)?;
@@ -632,8 +634,11 @@ fn all_blocked(
             out.extend(hs);
         }
     }
-    check_block_cost(project, &out, current, scan.len())?;
+    cost.rooms = scan.len();
+    check_block_cost(project, &out, current, &cost)?;
     let mut looked = 0usize;
+    // the holders found by their seats, for the cost while the objects are looked through
+    let seated = out.clone();
     for r in &scan {
         let mut cursor = String::new();
         loop {
@@ -647,6 +652,10 @@ fn all_blocked(
                         json!({ "project": project, "max": MAX_SCANNED }),
                         "move content out of the project's rooms, then archive it again",
                     ));
+                }
+                if looked.is_multiple_of(PAGE as usize) {
+                    cost.looked = looked;
+                    check_block_cost(project, &seated, current, &cost)?;
                 }
                 let is_assignment = o["types"].as_array().is_some_and(|a| {
                     a.iter().any(|t| {
@@ -690,41 +699,87 @@ fn all_blocked(
     if let Some(g) = group {
         out.remove(g);
     }
-    check_block_cost(project, &out, current, scan.len())?;
+    cost.looked = looked;
+    check_block_cost(project, &out, current, &cost)?;
     Ok(out)
 }
 
-/// What the kernel takes, in statements, to make one member of the group `archived` (a
-/// membership and its two links, with the checks of granting), and to look at one room of the
-/// project for the block (its seats and what lies there); measured on the kernel of the seats.
+/// What the kernel takes, in statements, for the block of an archived project, fitted to the
+/// measurements of archiveProject on the kernel of the seats (10 to 61 members, 4 to 104 rooms:
+/// the estimate below lies within 3 % of what was measured):
+/// - the rest of the order that archives a project (its state, the project room's move, the
+///   hooks): about 4 000, counted only where the group is made;
+/// - one new member of the group (a membership and its two links, with the checks of granting):
+///   250; the same for one assignment of the block at a room (alone in its order);
+/// - one room looked at (its seats and the list of what lies there): 90;
+/// - one object looked through in those rooms: 3 (an object that is not an assignment is listed
+///   only; measured: 12 813 statements for a refusal after 5 001 documents).
+const BLOCK_COST_BASE: usize = 4_000;
 const BLOCK_COST_MEMBER: usize = 250;
 const BLOCK_COST_ROOM: usize = 90;
-/// Most statements the block may take in the order that archives a project: about 26 000, with
-/// what the order does besides well within the kernel's limit of one order (10 seconds). Taking
-/// the block off costs less (`end_group`), so whatever was archived can be reopened.
-const BLOCK_BUDGET: usize = 26_000;
+const BLOCK_COST_OBJECT: usize = 3;
+/// Most statements the block may take, the rest of the order that sets it included: 20 000. At
+/// the 0.3 to 0.4 ms the kernel takes per statement that is 6 to 8 seconds, below its limit of 10
+/// seconds for one call with room for the estimate's error. The size it allows (about 60 people
+/// on the seats of a project with few steps, or about 170 rooms with nobody on their seats) also
+/// bounds what reopening has to take apart: the group is deleted as one, but the kernel still
+/// checks each of its memberships.
+pub(crate) const BLOCK_BUDGET: usize = 20_000;
 
-/// Refuses the block of an archived project with `projects.too_large` where making the members
-/// still missing (`want` less `current`) and looking through `rooms` rooms would take longer than
-/// one order may run: the order would fail on the kernel's limit, without saying why.
-fn check_block_cost(
+/// The work besides the new members that the block in hand will do (`check_block_cost`).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BlockCost {
+    /// whether the group is made now, in the order that archives the project
+    pub fresh: bool,
+    /// the assignments of the block still to make (the project room and the area rooms)
+    pub assignments: usize,
+    /// the rooms looked at
+    pub rooms: usize,
+    /// the objects looked through so far
+    pub looked: usize,
+}
+
+/// Refuses the block of an archived project with `projects.too_large` where the work it does
+/// (`BlockCost`, and the members still missing: `want` less `current`) would take longer than one
+/// call may run: the order would fail on the kernel's limit, without saying why. Only a block that
+/// writes is refused: one set already, with nobody new and no assignment missing, passes whatever
+/// its rooms, so an archived project can always be repaired; the base of the archiving order
+/// counts only where the group is made. Where members are added, the whole group (as it will
+/// be) must fit the budget as well, so that reopening the project, which takes the group apart,
+/// stays within one call.
+pub(crate) fn check_block_cost(
     project: &str,
     want: &BTreeSet<String>,
     current: &[(String, String)],
-    rooms: usize,
+    work: &BlockCost,
 ) -> Result<(), String> {
     let new = want
         .iter()
         .filter(|w| !current.iter().any(|(_, m)| m == *w))
         .count();
-    let cost = new * BLOCK_COST_MEMBER + rooms * BLOCK_COST_ROOM;
+    // nothing to write: the reads alone leave nothing half done
+    if new == 0 && work.assignments == 0 && !work.fresh {
+        return Ok(());
+    }
+    let mut cost = (new + work.assignments) * BLOCK_COST_MEMBER
+        + work.rooms * BLOCK_COST_ROOM
+        + work.looked * BLOCK_COST_OBJECT;
+    if work.fresh {
+        cost += BLOCK_COST_BASE;
+    }
+    if new > 0 {
+        // the group as it will be, as reopening takes it apart
+        let mut members: BTreeSet<&str> = current.iter().map(|(_, m)| m.as_str()).collect();
+        members.extend(want.iter().map(String::as_str));
+        cost = cost.max(BLOCK_COST_BASE + members.len() * BLOCK_COST_MEMBER);
+    }
     if cost <= BLOCK_BUDGET {
         return Ok(());
     }
     Err(error(
         "projects.too_large",
         "the project has too many people and rooms to set the block of an archived project in one order",
-        json!({ "project": project, "holders": new, "rooms": rooms, "cost": cost, "max": BLOCK_BUDGET }),
+        json!({ "project": project, "holders": new, "rooms": work.rooms, "objects": work.looked, "cost": cost, "max": BLOCK_BUDGET }),
         "remove steps or parties the project no longer needs, or split it, then archive it again",
     ))
 }
@@ -760,15 +815,37 @@ pub(crate) fn settle_archive(
         Some(g) => access::memberships(sys, g)?,
         None => vec![],
     };
+    // the assignments of the block the group has already (none where it is made now)
+    let have: Vec<String> = match &group {
+        Some(g) if only.is_none() => access::assignments(sys, g)?
+            .into_iter()
+            .filter(|(_, profile, _)| profile == PROFILE_ARCHIVED)
+            .map(|(_, _, r)| r)
+            .collect(),
+        _ => vec![],
+    };
+    let block_at: Vec<&String> = std::iter::once(&room).chain(area_rooms.iter()).collect();
+    let cost = BlockCost {
+        fresh: group.is_none(),
+        assignments: if only.is_none() || group.is_none() {
+            block_at.iter().filter(|r| !have.contains(**r)).count()
+        } else {
+            0
+        },
+        ..BlockCost::default()
+    };
     let want: BTreeSet<String> = match only {
         Some(w) => {
-            if group.as_deref() != Some(w) && blocked(sys, w, project, &rooms)? {
+            let want = if group.as_deref() != Some(w) && blocked(sys, w, project, &rooms)? {
                 BTreeSet::from([w.to_string()])
             } else {
                 BTreeSet::new()
-            }
+            };
+            // a member added to the block: the group must still fit one call to reopen it
+            check_block_cost(project, &want, &current, &cost)?;
+            want
         }
-        None => all_blocked(sys, &p, project, &rooms, group.as_deref(), &current)?,
+        None => all_blocked(sys, &p, project, &rooms, group.as_deref(), &current, cost)?,
     };
     let (g, fresh) = match group {
         Some(g) => (g, false),
@@ -791,17 +868,8 @@ pub(crate) fn settle_archive(
         sys.order(&Value::Array(ops))?;
     }
     if only.is_none() || fresh {
-        let have: Vec<String> = if fresh {
-            vec![]
-        } else {
-            access::assignments(sys, &g)?
-                .into_iter()
-                .filter(|(_, profile, _)| profile == PROFILE_ARCHIVED)
-                .map(|(_, _, r)| r)
-                .collect()
-        };
         // the kernel takes an assignment only alone in its order, with its holder link
-        for r in std::iter::once(&room).chain(area_rooms.iter()) {
+        for r in block_at {
             if !have.contains(r) {
                 sys.order(&Value::Array(access::assignment_ops(
                     PROFILE_ARCHIVED,
@@ -814,10 +882,11 @@ pub(crate) fn settle_archive(
     Ok(())
 }
 
-/// Ends the group `archived`: deleting the group ends its memberships and assignments with it, as
-/// the kernel ends them (one delete, not one per member, and none of them read first). So taking
-/// a project out of the archive costs less than putting it in, and every project the block was
-/// set on can be reopened.
+/// Ends the group `archived`: deleting the group ends its memberships and assignments with it (one
+/// delete, not one per member, none of them read first by the module). The kernel still checks
+/// each membership it ends, so the cost grows with the group; reopening is expected to cost less
+/// than archiving, which also looks through the rooms, and the group is held to the budget
+/// whenever it grows (`check_block_cost`).
 fn end_group(sys: &dyn Host, g: &str) -> Result<(), String> {
     sys.order(&json!([{ "op": "delete", "id": g }]))?;
     Ok(())

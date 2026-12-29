@@ -53,8 +53,8 @@ The tenant administrator assigns these three:
 | Profile | Assign to | Grants |
 |---|---|---|
 | `directory` | everyone who works with projects | read accounts and groups (`base:Carrier`) in the root room, so that people can be named as manager, member or lead; without it nobody can link a member |
-| `planner` | people who start projects; includes `directory` | create projects in `projects`. A planner must name itself or one of its groups (also through groups) as manager, or the module refuses the project; the rest follows from `manager` |
-| `admin` | the people who look after all projects; includes `directory` | read, write and create projects, steps and dependencies in the module room, delete steps, folders, areas and dependencies, freeze projects, read the rooms there; name anyone as manager, member or lead; keep the catalog of roles, which is also the right `repairAccess` asks for; reopen and close any project with `reopenProject` and `closeProject`; steps and areas are deleted only through `removeStep` and `removeArea`, projects never, and a project is frozen only through `closeProject`; tasks and documents in the project rooms only as far as other profiles allow |
+| `planner` | people who start projects; includes `directory` | create projects in `projects`, and their project folders (a direct copy of a project with the kernel's clone creates the copy's project folder with the caller's rights). A planner must name itself or one of its groups (also through groups) as manager, or the module refuses the project; the rest follows from `manager` |
+| `admin` | the people who look after all projects; includes `directory` | read, write and create projects, steps and dependencies in the module room, create project folders (for a direct copy of a project), delete steps, folders, areas and dependencies, freeze projects, read the rooms there; name anyone as manager, member or lead; keep the catalog of roles, which is also the right `repairAccess` asks for; reopen and close any project with `reopenProject` and `closeProject`; steps and areas are deleted only through `removeStep` and `removeArea`, projects never, and a project is frozen only through `closeProject`; tasks and documents in the project rooms only as far as other profiles allow |
 
 The others belong to the seats of the module's rooms. Every room the module makes has a kind
 (project room, "General", step room, read rooms, area room), and each kind has seats; the module's
@@ -286,13 +286,28 @@ Archiving looks through at most 5000 objects of any kind in the project's rooms 
 "General", read room, area rooms, step rooms and their read rooms), and the project room and the
 read room may have at most 500 child rooms. Beyond either, `archiveProject` is refused with
 `projects.too_large` rather than leave anyone out of the block: move content out of the project's
-rooms, or split the project, then archive again. The same answer comes for a project with so many
-people taking part and rooms that setting the block would take longer than one call may run (about
-80 people and 40 rooms fit; 60 people and 50 steps led by others do not): remove the steps or
-parties it no longer needs, or split it. Reopening always works for a project that could be
-archived: it ends the block in one step. Archiving, a change of a project's areas and
-`repairAccess` write the seats of all the project's rooms at once; the time they take grows with
-the number of steps, areas and people taking part.
+rooms, or split the project, then archive again. The same answer comes, before anything is
+written, where setting the block would take longer than one call may run. The module estimates
+the work in the kernel's statements and allows 20 000:
+
+- 4 000 for the rest of the archiving call;
+- 250 for each account or group that joins the block (everyone on a seat of the project's rooms,
+  step leads included, and every direct holder of a seat profile there), and 250 for the block's
+  assignment at the project room and at each area room;
+- 90 for each room looked at (3 for the project, 1 per area, 2 per step);
+- 3 for each object found in those rooms.
+
+In practice: about 60 people in a project with few steps, or 30 people with 25 steps, fit; the
+child-room bound of 500 is no longer the one that counts. Remove the steps or parties the project
+no longer needs, or split it. The same bound holds while the project is archived: adding someone
+to the block (a lead or party named by an administrator, a direct assignment found by
+`repairAccess`) is refused where the block would then be too large to take apart again in one
+call. `repairAccess` on an archived project that adds nobody is never refused for its size.
+Reopening ends the block in one step: the group is deleted with its memberships, which the kernel
+still checks one by one, so reopening also takes longer with more people; it is expected to take
+less than archiving and is measured in the runtime checks. Archiving, a change of a project's
+areas and `repairAccess` write the seats of all the project's rooms at once; the time they take
+grows with the number of steps, areas and people taking part.
 
 ## Repairing access
 
