@@ -1098,16 +1098,24 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   whose block would take longer than one call (the estimate of [hooks.md](hooks.md), at most
   12 000) → `archiveProject` answers `projects.too_large` with `params.cost` and `params.max` at
   once, nothing archived. Expected: accepted for 60 × 0, 60 × 20, 30 × 25, 10 × 50, 30 × 50,
-  120 × 0, 130 × 0, 60 × 35 and 10 × 65; refused for 60 × 50, 60 × 100 and 140 × 0 (10 of the 60
-  in a contributor role). Record `params.cost` (or the estimate, for an accepted size, with 1 per
-  object looked through) beside the statements measured: the estimate should lie at or a little
-  above them (without the objects 2 to 3 % above in an earlier build, with them about 5 to 10 %), and no
-  accepted archive should go past about 11 000 statements, or 6 seconds on an idle server. For every
+  120 × 0, 139 × 0, 60 × 35 and 10 × 60; refused for 60 × 40, 60 × 50, 60 × 100, 10 × 65 and
+  140 × 0 (10 of the 60 in a contributor role). Record `params.cost` (or the estimate, for an
+  accepted size, with 35 per room and 5 per assignment found at the rooms) beside the statements
+  measured, and the statements of the query by room alone (`query` of `base:Assignment` with
+  `room`) per room: the weights of a room and of an assignment found are estimates for the query
+  by room, which replaced listing every object in the rooms (an earlier build: estimate without
+  the objects 2 to 3 % above). The estimate should lie at or a little above the statements
+  measured, and no accepted archive should go past about 11 500 statements, or 6 seconds on an
+  idle server; where it lies far above, the weights may come down. For every
   size that was accepted, `reopenProject` works, by the manager and by `padmin`, within the time
   limit; record its statements against the archive's (expected about half).
-- C154. The limits of the block: a project room with more than 5000 objects in the project's
-  rooms, or with more than 500 child rooms → `archiveProject` answers `projects.too_large` and
-  nothing is archived.
+- C154. No bound on what lies in the rooms (kernel feature `query-room`): a project with 6 000
+  documents in its project room and in a step room, and `tadmin` assigning `projects:lead`
+  directly to an account at that step room → `archiveProject` works, the direct holder is a
+  member of the group `archived`; record the time and the statements against the same project
+  without the documents (expected nearly the same). A project with 150 accounts holding
+  `projects:member` directly at its project room → `archiveProject` answers `projects.too_large`
+  (`params.assignments`, `params.cost`, `params.max` 12 000) and nothing is archived.
 - C155. Areas at size, timed: a project with N parties (N = 20, 40, 60) creates an area and an
   entry that gives the member role access write → the seats of the area room follow in the same
   call; record the time for each N, and for `removeArea`. From 0.8.0-alpha.3 a writer in an area
@@ -1179,8 +1187,8 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   10.3 s with little load for the first twelve, the 11th past the limit under load; about 2.5 s of
   each was the module reading each person by type, which it no longer does): no accepted area
   should take more than about 6 s with little load. `reopenProject` works after the last accepted
-  one. On a project with more than 5000 objects in its rooms and nothing to repair, `repairAccess`
-  answers `projects.too_large` (documented: the module cannot tell then that nobody is missing).
+  one. On an archived project with more than 5000 objects in its rooms and nothing to repair,
+  `repairAccess` works (no bound on the objects since the query by room).
 - C163. A party has one role (0.8.0-alpha.3): `outsider` (as in C158) creates a party in the
   project room with `partyProject` the project, `role` a tenant role with access `none` and no area
   entry, `who` itself → works, no seat. Then, in one order, link `role` `projects:manager`, unlink
@@ -1240,7 +1248,8 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   room to each of these and to `attachedRoom` and an area's `room`. Unlinking the project's or a
   step's `attachedRoom`, or an area's `room`, which `outsider` does not read → the kernel's
   `unlink.refused` (409; a hook refused over a room the caller cannot read, so the answer does
-  not name it). Then, in one order, `outsider` links `who` of the manager party to itself with
+  not name it); the same unlink naming the room as `target` → 404 `reference.not_found` (kernel
+  0.13.0-beta.5: an unreadable target answers as one not linked), nothing changed. Then, in one order, `outsider` links `who` of the manager party to itself with
   `replace` → `projects.not_permitted` (`params.art: "appoint"`; a plain link beside the filled
   one: the kernel's `cardinality.violated`).
 - C168. An empty seat `manager` (0.8.0-alpha.3): `owner` takes itself off the seat

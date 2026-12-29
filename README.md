@@ -77,8 +77,8 @@ German and English (`de`, `en`).
 Version 0.8.0-alpha.3 on a development branch, not released. It follows the kernel's
 new model of structures, rooms, folders and seats and is built against a development commit of the
 kernel that brings folders (`base:Folder`, kernel feature `folders`), room kinds and seats
-(`room-kinds`, `seats`), `link` with `replace` (`link-replace`) and reads with a choice of
-reference ends (`get-with`). Only new data is covered:
+(`room-kinds`, `seats`), `link` with `replace` (`link-replace`), reads with a choice of
+reference ends (`get-with`) and `query` by room (`query-room`). Only new data is covered:
 there is no upgrade from 0.7.0 or 0.8.0-alpha.1 yet.
 
 **Do not install 0.8.0 on an instance whose tenants have project data from 0.7.0 or earlier, or
@@ -151,7 +151,9 @@ that converts existing projects.
   `projects.not_permitted` to a caller who reads the step but not its project. A writer in an area
   sits among its readers as well, so an entry from read to write seats each person once.
   Reopening deletes the group `archived` in one operation; archiving refuses with
-  `projects.too_large` a project whose block would not fit into one order. Hooks read a project,
+  `projects.too_large` a project whose block would not fit into one order. Archiving finds the
+  direct holders of seat profiles with the kernel's `query` by room (`query-room`), so neither the
+  objects in the project's rooms nor their child rooms are bounded any more. Hooks read a project,
   role or account through a query without its references where they need no reference, which
   makes `createProject`, `cloneProject` and the hooks on parties cheaper for people and roles
   with many references.
@@ -170,8 +172,9 @@ that converts existing projects.
   with `moveFolder` (written by the module's account, for whoever manages both projects) into rooms
   it does not lie in yet, since no profile of people holds `place`. The guards take a link with `replace` as its unlink and link, judge the new object
   of a create or copy (hook parameter `new`) from the other end, refuse a link at an object the
-  module's account does not read, and judge a part deleted with a foreign whole (`deletedWith`) as
-  a direct delete.
+  module's account does not read, and judge a part deleted with a whole of another module
+  (`deletedWith`) as a direct delete; a sub-folder deleted with its folder of projects passes
+  after one read, since that folder's delete was judged already.
 - Not yet: an upload operation for folders (the kernel carries the declaration but has no upload
   route yet); a conversion of projects of earlier builds to seats.
 

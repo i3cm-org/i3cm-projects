@@ -200,11 +200,16 @@ the `delete` hooks of such a part for every module whose type it carries (`id` t
 delete over part references of that module only: a cascade within the module's own wholes runs
 no hooks for the parts, by design. The kernel's references (`base:Folder.parent`,
 `base:Folder.of`) and other modules' references count as foreign. So a sub-folder deleted with its
-folder runs `guardFolder`; where the whole deleted (`deletedWith`, the hook's `op` a delete) is a
-folder of projects or a project folder, its own `guardFolder` judged the delete already, in the
-same identity and before the hooks of its parts, and every sub-folder below it lies in the same
-project: the hook passes after reading that whole alone (without it, each sub-folder walked the
-chain above it and asked for the manager again, about 140 statements and 0.1 s each). A party, step,
+folder runs `guardFolder`; where the hook runs on `projects:Folder` for a sub-folder and the whole
+deleted (`deletedWith`, the hook's `op` a delete) is a folder of projects or a project folder, its
+own `guardFolder` judged the delete already, in the same identity and before the hooks of its
+parts, and every sub-folder below it lies in the same project: the hook passes after reading that
+whole alone (without it, each sub-folder walked the chain above it and asked for the manager
+again, about 140 statements and 0.1 s each). This leans on `guardTypes`, which keeps a folder of
+projects free of the module's other main types and out of other modules' wholes, so the shortcut
+skips no judgement of a project, step or project folder carried by the same object. The hook on
+`projects:ProjectFolder` never takes it: a project folder is deleted by the module's account only,
+also when it hangs below a folder deleted. A party, step,
 dependency, area, entry or folder deleted with a whole of another module passes the same guards
 as a direct delete (`guardDelete`, `guardArea`, `guardFolder`; a refusal refuses the whole delete,
 and the kernel answers 409 `delete.part_refused` where the caller cannot read the part). Kernels
@@ -470,30 +475,34 @@ project needs a group of the module's own: `projects:<project id>:archived` in t
 holds `archived` at the project room and at every area room of the project, one order per
 assignment, and its members are every holder of a seat of the project's rooms (project room,
 "General", read room, step rooms, step read rooms, area rooms) and whoever holds a seat profile
-directly at one of these rooms or at a room below the project room or the read room. At most 5000
-objects of any kind in these rooms are looked through for that, and at most 500 child rooms of the
-project room and of the read room (as many as the kernel lists at once); beyond either the archive
-is refused with `projects.too_large` (409) rather than leave rooms out. The archive is refused the
-same way, before the group exists, where the block would take longer than one call may run. The
-module estimates the work in statements of the kernel, fitted to measurements of `archiveProject`
-and `reopenProject` on the kernel of the seats and of rooms and seats (members × steps, every step
-led by a person of its own; without the objects the estimate lies 2 to 3 % above each archive
-measured: 60 × 20 8 427 statements, 30 × 25 6 838, 10 × 50 8 914, 30 × 50 10 456, 120 × 0
-10 204): 500 for the rest of the archiving order, counted where the group is made; 80 for each
-member still to make (a membership with its two links); 150 for each assignment of the block
-still to make; 35 for each room looked at; 1 for each object looked through (about four to six
-per holder, which adds the margin for the fit's error). It allows 12 000, checked on the seats
-before the objects are looked through, every page while they are, and on everyone found. A block
-that passes takes at most about 11 000 statements, 5 to 7 seconds measured on a loaded server,
-which leaves the kernel's limit of 10 seconds for one call some room. With every step led by a
-person of its own, about 130 people on the seats of a project with few steps fit, 60 people with
-35 steps, 30 with 50 or 10 with 65 (estimated: 60 × 35 with 569 objects 11 454, 10 × 65 with 500
-objects 11 885); 60 people with 50 steps and 140 people do not. Only work that is done counts toward this budget: a block set already that adds nobody and misses
-no assignment passes the budget whatever its size. The two bounds on what is looked through still
-hold for it: past 5000 objects in the rooms or past the child rooms the kernel lists at once,
-`repairAccess` on an archived project is refused with `projects.too_large` even where it would
-write nothing, since the module cannot tell then that nobody is missing (a block that skipped what
-it did not look at would let a direct holder through). A member added to the block of an archived
+directly at one of these rooms. The step rooms and step read rooms are read from the project's
+steps (each step's `room` and `attachedRoom`), not from the child rooms the kernel lists, so no cap
+on child rooms applies. The direct holders are found with the kernel's query by room (feature
+`query-room`): `query("base:Assignment", {"room": r, "references": true})` per room, in pages of
+500, gives the assignments at that room with their holders, read from the room's placements without
+the rest of what lies there; what else lies in the rooms does not matter, and there is no bound on
+it. The archive is refused with `projects.too_large` (409), before the group exists, where the
+block would take longer than one call may run. The module estimates the work in statements of the
+kernel, fitted to measurements of `archiveProject` and `reopenProject` on the kernel of the seats
+and of rooms and seats (members × steps, every step led by a person of its own; the estimate below
+lies 2 to 3 % above each archive measured: 60 × 20 8 427 statements, 30 × 25 6 838, 10 × 50 8 914,
+30 × 50 10 456, 120 × 0 10 204), measured while the module still listed every object in the rooms
+and read each assignment there on its own: 500 for the rest of the archiving order, counted where
+the group is made; 80 for each member still to make (a membership with its two links); 150 for each
+assignment of the block still to make; 35 for each room looked at (its seats, the step's room end
+and the query of its assignments); 5 for each assignment found there (one to three of the seat
+groups per room, besides the direct ones). The weights of a room and of an assignment found are
+estimates for the query by room, still to be measured: a room now costs less than the 35 measured
+with the listing, so the estimate stays above what the new scan reads. It allows 12 000, checked on
+the seats before the assignments are read, after every page of them, and on everyone found. A block
+that passes takes at most about 11 000 to 11 500 statements (the most where nearly all of it is new
+members), 5 to 7 seconds measured on a loaded server, which leaves the kernel's limit of 10 seconds
+for one call some room. With every step led by a person of its own, about 140 people (the manager
+included) on the seats of a project with few steps fit, 60 people with 35 steps, 30 with 50 or 10
+with 60 (estimated: 60 × 35 11 260, 10 × 60 11 260); 60 people with 40 steps, 10 with 65 and 141
+people do not. Only work that is done counts toward this budget: a block set already that adds
+nobody and misses no assignment passes whatever its size, so `repairAccess` on an archived project
+that writes nothing is never refused. A member added to the block of an archived
 project (by `settleAccess` for a seat that changes, or by `repairAccess`), or an assignment added
 (an area added to an archived project), is checked as well, and also the whole group as it would
 then be, as reopening takes it apart: 950, plus 30 for each membership and 150 for each assignment
@@ -503,7 +512,7 @@ account cannot read (an agent a person invited, for example) cannot be made a me
 out; the block reaches it only through the person's own seat or assignment. Taking `Archived` off
 deletes the group, and the kernel ends its memberships and assignments with it: one delete by the
 module, but the kernel checks each membership it ends, so reopening also grows with the group.
-Reopening costs about half of archiving, which looks through the rooms as well. A closed project keeps the group.
+Reopening costs about half of archiving, which reads the rooms' seats and assignments as well. A closed project keeps the group.
 
 A direct holder of `projects:manager` at an archived project is blocked like any seat holder, and
 it cannot reopen the project either: `reopenProject` asks whether the caller is named in a
@@ -808,7 +817,10 @@ items it files stay. `removeFolder` refuses a folder with more than 200 sub-fold
 (`projects.too_large`, 409): remove some of them first. Each sub-folder runs `guardFolder`, which
 passes after one read when its folder is the one deleted ([Parts and wholes](#parts-and-wholes));
 before, each took about 140 statements and 0.1 s, and 50 sub-folders ran past the kernel's limit
-on a loaded server. The kernel's own work for each sub-folder deleted stays. The placement rule `folderInArea` puts a folder with a default area in that
+on a loaded server. The kernel's own work for each sub-folder deleted stays, so a direct `delete`
+of a folder with more than 200 sub-folders, which no bound of the module stops, may run past the
+kernel's limit of 10 seconds for one call and be refused as a whole: delete large trees with
+`removeFolder`, part by part. The placement rule `folderInArea` puts a folder with a default area in that
 area's room, and its sub-folders with it.
 
 ### Who may appoint

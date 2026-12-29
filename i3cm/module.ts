@@ -32,10 +32,12 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * names the object not made yet) and delete hooks for parts deleted with a whole of another module
  * (`deletedWith`); the hooks below handle both, and older kernels pass them by. `get-with`: the
  * code reads objects without their references, or with the few ends it needs (i3cm:module
- * 0.13.0), rather than listing every reference with its read checks.
+ * 0.13.0), rather than listing every reference with its read checks. `query-room`: the block of an
+ * archived project finds the direct holders of seat profiles with `query` by room (the
+ * assignments at each room of the project), without listing what else lies there.
  */
 export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.8.0-alpha.3",
-  minKernel: "0.13.0-beta.3", kernelFeatures: ["folders", "room-kinds", "seats", "blockers", "clone", "weak-references", "link-replace", "get-with"] };
+  minKernel: "0.13.0-beta.3", kernelFeatures: ["folders", "room-kinds", "seats", "blockers", "clone", "weak-references", "link-replace", "get-with", "query-room"] };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
 
 /*

@@ -434,19 +434,27 @@ fn other_end(params: &Value) -> Result<&str, String> {
         .ok_or_else(|| bad_params("other", "hooks on links are called with the other end"))
 }
 
-/// Whether the hook runs for a folder deleted along with the folder the order deletes
-/// (`deletedWith`, a delete, not a detach): a sub-folder of a folder of projects (or of a project
-/// folder) is one of its parts, below it in the same project, and `guardFolder` judged the delete
-/// of that folder already, in the same identity, before the kernel runs the hooks of its parts.
-/// Judging every sub-folder again would walk the chain above it and ask for the manager once per
-/// sub-folder (about 140 statements and 0.1 s each, beyond the time of one call at 50 to 100
-/// sub-folders). Reads the deleted folder alone; a part deleted with anything else (a project, an
-/// object of another type) is judged as usual.
+/// Whether the hook runs on a folder of projects (`projects:Folder`, the hook on that type) deleted
+/// along with the folder the order deletes (`deletedWith`, a delete, not a detach): a sub-folder of
+/// a folder of projects (or of a project folder) is one of its parts, below it in the same
+/// project, and `guardFolder` judged the delete of that folder already, in the same identity,
+/// before the kernel runs the hooks of its parts. Judging every sub-folder again would walk the
+/// chain above it and ask for the manager once per sub-folder (about 140 statements and 0.1 s
+/// each, beyond the time of one call at 50 to 100 sub-folders). Reads the deleted folder alone; a
+/// part deleted with anything else (a project, an object of another type) is judged as usual, and
+/// so is the hook on `projects:ProjectFolder`: a project folder is deleted by the module's account
+/// only, also when it hangs below another folder. This leans on `guardTypes`: a folder of
+/// projects carries no other main type of the module and is a part of no object of another
+/// module, so skipping this hook skips no judgement of a project, step or project folder carried
+/// by the same object (their own hooks run for those types).
 fn deleted_with_its_folder(sys: &dyn Host, params: &Value) -> Result<bool, String> {
     let Some(whole) = params["deletedWith"].as_str() else {
         return Ok(false);
     };
-    if params["op"]["op"] != "delete" || params["id"].as_str() == Some(whole) {
+    if params["type"] != FOLDER
+        || params["op"]["op"] != "delete"
+        || params["id"].as_str() == Some(whole)
+    {
         return Ok(false);
     }
     Ok(bare(sys, whole)?.is_some_and(|w| carries(&w, FOLDER) || carries(&w, PROJECT_FOLDER)))
@@ -685,7 +693,9 @@ pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
 pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id =
         param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the folder"))?;
-    get_kind(host, id, FOLDER, "id")?;
+    // the folder alone: its full view lists its sub-folders and what it files, each checked for
+    // read
+    peek_kind(host, id, FOLDER, "id")?;
     let expect = expected(params, &[id])?;
     if !host.may(id, "delete")? {
         return Err(error(
@@ -715,7 +725,8 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// `moveFolder`: `folder` (a `projects:Folder`), `parent` (the project folder or a folder of a
-/// project, the new parent); optional `expectVersions` (the folder). Moves the folder with its
+/// project, the new parent); optional `expectVersions` (the folder, the new parent). Moves the
+/// folder with its
 /// sub-folders below `parent`, within its project or into another one. No profile of people holds
 /// `place`, which the kernel asks for in every room the new parent lies in that the folder does
 /// not lie in yet (another project's room, an area's room): the operation checks the caller and
@@ -723,8 +734,9 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// which `guardFolder` lets through. Checked as the caller: it reads the folder and the new
 /// parent, manages the folder's project and the new parent's project (the seat `manager`, also
 /// through groups, or an administrator of projects; `projects.not_permitted`), neither project
-/// archived; the folder does not come below itself (`projects.folder_cycle`) and brings at most
-/// [`MAX_SUB_FOLDERS`] sub-folders along (`projects.too_large`). Into another project, as hanging
+/// archived or closed (`projects.closed`); the folder does not come below itself
+/// (`projects.folder_cycle`) and brings at most [`MAX_SUB_FOLDERS`] sub-folders along
+/// (`projects.too_many_folders`, as `guardFolder`). Into another project, as hanging
 /// a folder in: it lies of its own only in rooms its new parent lies in
 /// (`projects.folder_room`), has only `projects:Folder`s below it (`projects.folder_plain`), and
 /// neither it nor a folder below it names a default area of the old project
@@ -739,9 +751,15 @@ pub fn move_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "give the ID of the new parent: the project folder or a folder of a project",
         )
     })?;
-    // the caller reads both; the project folder is no `projects:Folder` and never moves
-    get_kind(host, id, FOLDER, "folder")?;
-    let target = host.get(parent)?;
+    // the caller reads both, each without its references (a folder's full view lists its
+    // sub-folders and what it files, each checked for read); the project folder is no
+    // `projects:Folder` and never moves
+    peek_kind(host, id, FOLDER, "folder")?;
+    let target = match bare(host, parent)? {
+        Some(v) => v,
+        // as the kernel answers an object the caller does not read
+        None => host.get(parent)?,
+    };
     if !carries(&target, FOLDER) && !carries(&target, PROJECT_FOLDER) {
         return Err(error(
             "projects.wrong_type",
@@ -750,7 +768,7 @@ pub fn move_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "pass the ID of the project folder or of a folder of a project",
         ));
     }
-    let expect = expected(params, &[id])?;
+    let expect = expected(params, &[id, parent])?;
     let boxed = host.system()?;
     let memo = super::memo::Memo::new(boxed.as_ref());
     let sys: &dyn Host = &memo;
@@ -764,9 +782,14 @@ pub fn move_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if to != from {
         manages(host, sys, &to, id, "move")?;
     }
+    // a closed project (frozen with its parts) answers so before the kernel would refuse the
+    // link with `object.frozen`; an archived one keeps its folders where they are
     for p in [&from, &to] {
-        if bare(sys, p)?.is_some_and(|v| state::archived(&v)) {
-            return Err(moving_archived(p));
+        if let Some(v) = bare(sys, p)? {
+            state::refuse_closed(p, &v)?;
+            if state::archived(&v) {
+                return Err(moving_archived(p));
+            }
         }
     }
     let Some(v) = live_with(sys, id, &["parent", "defaultArea"])? else {
@@ -783,15 +806,12 @@ pub fn move_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "name a parent that is not the folder and does not hang below it",
         ));
     }
-    if more_below(sys, id, MAX_SUB_FOLDERS)? {
-        return Err(error(
-            "projects.too_large",
-            "the folder has more sub-folders than one call moves along",
-            json!({ "id": id, "max": MAX_SUB_FOLDERS }),
-            "move its sub-folders in smaller parts first, then the folder",
-        ));
-    }
-    if to != from {
+    // at most `MAX_SUB_FOLDERS` sub-folders come along, as `guardFolder` bounds a move and a
+    // folder hung in (`projects.too_many_folders`): within the project counted alone, into
+    // another project while each sub-folder is judged as hung in
+    if to == from {
+        count_below(sys, id)?;
+    } else {
         area_fits(sys, id, &v, &to)?;
         in_parent_rooms(sys, id, &v, parent)?;
         only_folders_below(sys, id, &to)?;

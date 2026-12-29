@@ -66,10 +66,6 @@ pub(crate) const SEAT_PROFILES: [&str; 6] = [
     PROFILE_ATTACHED_READER,
 ];
 
-/// Most objects the search for direct holders of seat profiles looks at in the rooms of one
-/// project, when the project is archived.
-const MAX_SCANNED: usize = 5000;
-
 /// The direct holders of each seat of `room`, by seat. A room without a kind has no seats.
 pub(crate) fn seats_at(
     sys: &dyn Host,
@@ -647,51 +643,47 @@ fn blocked(sys: &dyn Host, holder: &str, project: &str, rooms: &[String]) -> Res
     holds_directly(sys, holder, project)
 }
 
-/// The rooms whose objects the search for direct holders looks at: the block's rooms and the rooms
-/// and read rooms of every step (the child rooms of the project room and the read room). Refused
-/// with `projects.too_large` where the kernel lists only part of a room's child rooms
-/// (`roomsMore`): the block would miss the rooms left out.
-fn scanned_rooms(
-    sys: &dyn Host,
-    p: &Value,
-    project: &str,
-    block: &[String],
-) -> Result<Vec<String>, String> {
+/// The rooms the search for holders looks at: the block's rooms and the room and read room of
+/// every step of the project, read from the steps (`steps`, then each step's `room` and
+/// `attachedRoom`), not from the child rooms of the project's rooms, so no cap of the kernel's
+/// lists of child rooms applies.
+fn scanned_rooms(sys: &dyn Host, project: &str, block: &[String]) -> Result<Vec<String>, String> {
     let mut out = block.to_vec();
-    for end in ["room", "attachedRoom"] {
-        let Some(r) = one_ref(p, end) else {
-            continue;
-        };
-        let page = sys.room_children(&r, 1, "")?;
-        if page["roomsMore"].as_bool() == Some(true) {
-            return Err(error(
-                "projects.too_large",
-                "the project has more step rooms than the kernel lists at once, so the block of an archived project would miss some",
-                json!({ "project": project, "room": r }),
-                "split the project or remove steps, then archive it again",
-            ));
-        }
-        for c in page["rooms"].as_array().into_iter().flatten() {
-            if let Some(id) = c["id"].as_str()
-                && !out.iter().any(|x| x == id)
+    for step in all_ends(sys, project, "steps")? {
+        for end in ["room", "attachedRoom"] {
+            if let Some(r) = one_end(sys, &step, end)?
+                && !out.contains(&r)
             {
-                out.push(id.to_string());
+                out.push(r);
             }
         }
     }
     Ok(out)
 }
 
+/// The assignments at `room` (kernel feature `query-room`), page by page after `after`: `(page,
+/// next)`, each item the assignment's view with its references (`holder`).
+fn assignments_at(sys: &dyn Host, room: &str, after: &str) -> Result<(Vec<Value>, String), String> {
+    let mut filter = json!({ "room": room, "references": true, "limit": PAGE });
+    if !after.is_empty() {
+        filter["after"] = json!(after);
+    }
+    let found = sys.query(access::ASSIGNMENT, &filter)?;
+    let items = found["items"].as_array().cloned().unwrap_or_default();
+    let next = found["next"].as_str().unwrap_or("").to_string();
+    Ok((items, next))
+}
+
 /// Everyone who belongs in the group `archived` of the project: the holders of every seat of its
-/// block rooms and step rooms, and the holders of a seat profile assigned directly at one of the
-/// project's rooms (seat groups, the group itself and holders the module's account cannot read
-/// aside). Refused with `projects.too_large` past `MAX_SCANNED` objects of any kind in those
-/// rooms, and where the block would take more than one order may (`check_block_cost`): checked on
-/// the seats before the objects are looked through, while they are (the objects alone may cost
-/// past the budget), and again on everyone found.
+/// block rooms and step rooms, and the holders of a seat profile assigned directly at one of those
+/// rooms (seat groups, the group itself and holders the module's account cannot read aside). The
+/// direct holders are found with the kernel's query by room: the assignments at each room, with
+/// their holders, read from the room's placements without the rest of what lies there, so the
+/// number of objects in the project's rooms does not matter. Refused where the block would take
+/// more than one order may (`check_block_cost`): checked on the seats before the assignments are
+/// read, after each page of them, and again on everyone found.
 fn all_blocked(
     sys: &dyn Host,
-    p: &Value,
     project: &str,
     rooms: &[String],
     group: Option<&str>,
@@ -699,7 +691,7 @@ fn all_blocked(
     mut cost: BlockCost,
 ) -> Result<BTreeSet<String>, String> {
     let mut out = BTreeSet::new();
-    let scan = scanned_rooms(sys, p, project, rooms)?;
+    let scan = scanned_rooms(sys, project, rooms)?;
     for r in &scan {
         for hs in seats_at(sys, r)?.into_values() {
             out.extend(hs);
@@ -707,70 +699,49 @@ fn all_blocked(
     }
     cost.rooms = scan.len();
     check_block_cost(project, &out, current, &cost)?;
-    let mut looked = 0usize;
-    // the holders found by their seats, for the cost while the objects are looked through
-    let seated = out.clone();
+    // holders looked at and left out (seat groups, holders the module's account cannot read):
+    // each is read once
+    let mut passed: BTreeSet<String> = BTreeSet::new();
     for r in &scan {
-        let mut cursor = String::new();
+        let mut after = String::new();
         loop {
-            let page = sys.room_children(r, PAGE, &cursor)?;
-            for o in page["objects"].as_array().into_iter().flatten() {
-                looked += 1;
-                if looked > MAX_SCANNED {
-                    return Err(error(
-                        "projects.too_large",
-                        "the project's rooms hold more objects than the module looks through for the block of an archived project",
-                        json!({ "project": project, "max": MAX_SCANNED }),
-                        "move content out of the project's rooms, then archive it again",
-                    ));
-                }
-                if looked.is_multiple_of(PAGE as usize) {
-                    cost.looked = looked;
-                    check_block_cost(project, &seated, current, &cost)?;
-                }
-                let is_assignment = o["types"].as_array().is_some_and(|a| {
-                    a.iter().any(|t| {
-                        t.as_str().or_else(|| t["type"].as_str()) == Some("base:Assignment")
-                    })
-                });
-                let Some(id) = o["id"].as_str().filter(|_| is_assignment) else {
-                    continue;
-                };
-                let Some(v) = get_live(sys, id)? else {
-                    continue;
-                };
-                if !attr_str(&v, "base:Assignment", "profile")
+            let (items, next) = assignments_at(sys, r, &after)?;
+            cost.found += items.len();
+            for a in &items {
+                if !attr_str(a, access::ASSIGNMENT, "profile")
                     .is_some_and(|x| SEAT_PROFILES.contains(&x))
                 {
                     continue;
                 }
-                let Some(h) = one_ref(&v, "holder") else {
+                let Some(h) = one_ref(a, "holder") else {
                     continue;
                 };
-                if Some(h.as_str()) == group || out.contains(&h) {
+                if Some(h.as_str()) == group || out.contains(&h) || passed.contains(&h) {
                     continue;
                 }
                 // a holder the module's account cannot read (an invited agent, say) cannot be
                 // made a member of the group; it is left out rather than failing the whole block.
                 // Read by type: an account's or a group's view lists all its memberships
-                match peek(sys, &h, access::GROUP)? {
-                    Some(gv) if is_seat_group(&gv) => continue,
-                    Some(_) => {}
-                    None if super::carrier(sys, &h)? => {}
-                    None => continue,
+                let take = match peek(sys, &h, access::GROUP)? {
+                    Some(gv) => !is_seat_group(&gv),
+                    None => super::carrier(sys, &h)?,
+                };
+                if take {
+                    out.insert(h);
+                } else {
+                    passed.insert(h);
                 }
-                out.insert(h);
             }
-            match page["next"].as_str() {
-                Some(n) if !n.is_empty() => cursor = n.to_string(),
-                _ => break,
+            check_block_cost(project, &out, current, &cost)?;
+            if next.is_empty() || items.is_empty() {
+                break;
             }
+            after = next;
         }
     }
     if let Some(g) = group {
         out.remove(g);
     }
-    cost.looked = looked;
     check_block_cost(project, &out, current, &cost)?;
     Ok(out)
 }
@@ -778,46 +749,56 @@ fn all_blocked(
 /// What the kernel takes, in statements, for the block of an archived project. Fitted to the
 /// measurements of archiveProject and reopenProject on the kernel of the seats with its bundled
 /// reads (`pg_stat_statements`, every step led by an account of its own; holders = members, leads
-/// and the manager; rooms = the rooms looked at):
+/// and the manager; rooms = the rooms looked at), taken while the module still found the direct
+/// holders by listing everything in the project's rooms and reading each assignment there:
 ///
 /// | members × steps | holders | rooms | archive measured | estimate | reopen measured | estimate |
 /// |---|---|---|---|---|---|---|
 /// | 10 × 10 | 21 | 23 | 3 089 | about 3 300 | 1 513–1 568 | 1 730 |
-/// | 20 × 20 | 41 | 43 | 5 288 | about 5 800 | 1 987–2 161 | 2 330 |
-/// | 50 × 0 | 51 | 3 | 4 671 | about 5 250 | 2 245–2 500 | 2 630 |
-/// | 55 × 0 | 56 | 3 | 5 068 | about 5 700 | 2 365–2 627 | 2 780 |
+/// | 20 × 20 | 41 | 43 | 5 288 | about 5 750 | 1 987–2 161 | 2 330 |
+/// | 50 × 0 | 51 | 3 | 4 671 | about 4 850 | 2 245–2 500 | 2 630 |
+/// | 55 × 0 | 56 | 3 | 5 068 | about 5 250 | 2 365–2 627 | 2 780 |
 /// | 55 × 0, 7 parties more | 63 | | | | 2 851 | 2 990 |
 /// | 55 × 0, 7 areas more | 56 (8 assignments) | | | | 3 682 | 3 830 |
 ///
 /// The archive grows by about 80 statements per holder (50 × 0 to 55 × 0: 397 for 5) and 35 per
-/// room (the step rooms of 10 × 10 and 20 × 20 once the holders are taken off); the objects that
-/// are not assignments are listed only, about 1 each. Without the objects the estimate lies 2 to
-/// 3 % above every archive measured on the kernel of rooms and seats (60 × 20: 8 427 measured;
-/// 30 × 25: 6 838; 10 × 50: 8 914; 30 × 50: 10 456; 120 × 0: 10 204); the objects, about four to
-/// six per holder, add the margin for the fit's error.
+/// room (the step rooms of 10 × 10 and 20 × 20 once the holders are taken off). Without the
+/// objects listed then the estimate lies 2 to 3 % above every archive measured on the kernel of
+/// rooms and seats (60 × 20: 8 427 measured; 30 × 25: 6 838; 10 × 50: 8 914; 30 × 50: 10 456;
+/// 120 × 0: 10 204). The module now reads the assignments at each room with the kernel's query by
+/// room (`query-room`), one page with their holders, instead of listing every object there and
+/// reading each assignment on its own: the objects of the rooms no longer count, and each room
+/// costs less than the 35 measured. The weight of a room is kept and a small one per assignment
+/// found added, as estimates to be measured on the new scan; until then they keep the estimate
+/// above what the new scan reads.
 /// - the rest of the order that archives a project (its state, the project room's move, the
 ///   hooks): 500, counted only where the group is made;
 /// - one new member of the group (a membership and its two links): 80;
 /// - one assignment of the block at a room (alone in its order): 150;
-/// - one room looked at (its seats and the list of what lies there): 35;
-/// - one object looked through in those rooms: 1.
+/// - one room looked at (its seats, its step's room end and the query of its assignments): 35,
+///   an estimate;
+/// - one assignment found at those rooms (its row and holder in the query's page, a direct
+///   holder's type): 5, an estimate (a room holds one to three assignments of its seat groups
+///   besides the direct ones).
 const BLOCK_COST_BASE: usize = 500;
 const BLOCK_COST_MEMBER: usize = 80;
 const BLOCK_COST_ASSIGNMENT: usize = 150;
 const BLOCK_COST_ROOM: usize = 35;
-const BLOCK_COST_OBJECT: usize = 1;
+const BLOCK_COST_FOUND: usize = 5;
 /// Reopening deletes the group as one, and the kernel ends each of its memberships (about 30
 /// statements each) and each assignment it holds (about 150, the area rooms' included), after a
 /// base of about 950 (55 × 0: 2 365–2 627 measured, 2 780 estimated).
 const REOPEN_COST_BASE: usize = 950;
 const REOPEN_COST_MEMBER: usize = 30;
 const REOPEN_COST_HELD: usize = 150;
-/// Most statements the estimate of one order may reach: 12 000. With the estimate above the
-/// measurements, a block that passes takes at most about 11 000 statements, 5 to 7 seconds
-/// measured on a loaded server (30 × 50: 10 456 in 6.6 to 6.9 s), which leaves the kernel's limit
-/// of 10 seconds for one call some room. It allows about 130 people on the seats of a project with
-/// few steps, 60 people with 35 steps, 30 with 50 or 10 with 65 (every step led by a person of its
-/// own); not 60 people with 50 steps or 140 people. Reopening stays far below it: its group would
+/// Most statements the estimate of one order may reach: 12 000. With the estimate 2 to 3 % above
+/// the archives measured, and the new scan reading less than the one measured, a block that passes
+/// takes at most about 11 000 to 11 500 statements (the most where nearly all of it is new members:
+/// 140 people on a project with few steps), 5 to 7 seconds measured on a loaded server (30 × 50:
+/// 10 456 in 6.6 to 6.9 s), which leaves the kernel's limit of 10 seconds for one call some room.
+/// It allows about 140 people (the manager included) on the seats of a project with few steps, 60
+/// people with 35 steps, 30 with 50 or 10 with 60 (every step led by a person of its own); not 60
+/// people with 40 steps, 10 with 65 or 141 people. Reopening stays far below it: its group would
 /// need about 350 members to reach it.
 pub(crate) const BLOCK_BUDGET: usize = 12_000;
 
@@ -830,8 +811,8 @@ pub(crate) struct BlockCost {
     pub assignments: usize,
     /// the rooms looked at
     pub rooms: usize,
-    /// the objects looked through so far
-    pub looked: usize,
+    /// the assignments found at those rooms so far (the query by room)
+    pub found: usize,
     /// the assignments of the block the group holds once it is done (the project room and every
     /// area room): deleting the group ends them as well
     pub held: usize,
@@ -863,7 +844,7 @@ pub(crate) fn check_block_cost(
     let mut cost = new * BLOCK_COST_MEMBER
         + work.assignments * BLOCK_COST_ASSIGNMENT
         + work.rooms * BLOCK_COST_ROOM
-        + work.looked * BLOCK_COST_OBJECT;
+        + work.found * BLOCK_COST_FOUND;
     if work.fresh {
         cost += BLOCK_COST_BASE;
     }
@@ -882,7 +863,7 @@ pub(crate) fn check_block_cost(
     Err(error(
         "projects.too_large",
         "the project has too many people and rooms to set the block of an archived project in one order",
-        json!({ "project": project, "holders": new, "rooms": work.rooms, "objects": work.looked, "cost": cost, "max": BLOCK_BUDGET }),
+        json!({ "project": project, "holders": new, "rooms": work.rooms, "assignments": work.found, "cost": cost, "max": BLOCK_BUDGET }),
         "remove steps or parties the project no longer needs, or split it, then archive it again",
     ))
 }
@@ -949,7 +930,7 @@ pub(crate) fn settle_archive(
             check_block_cost(project, &want, &current, &cost)?;
             want
         }
-        None => all_blocked(sys, &p, project, &rooms, group.as_deref(), &current, cost)?,
+        None => all_blocked(sys, project, &rooms, group.as_deref(), &current, cost)?,
     };
     let (g, fresh) = match group {
         Some(g) => (g, false),

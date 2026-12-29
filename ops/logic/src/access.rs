@@ -18,7 +18,7 @@ use super::seats::{
 use super::*;
 
 pub(crate) const GROUP: &str = "base:Group";
-const ASSIGNMENT: &str = "base:Assignment";
+pub(crate) const ASSIGNMENT: &str = "base:Assignment";
 const MEMBERSHIP: &str = "base:GroupMembership";
 /// The types that make up access; they are structure, not content of a room.
 pub(crate) const ACCESS_TYPES: [&str; 3] = [GROUP, MEMBERSHIP, ASSIGNMENT];

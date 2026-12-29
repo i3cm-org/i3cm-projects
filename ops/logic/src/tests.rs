@@ -3792,10 +3792,40 @@ impl Host for Handle<'_> {
             None => BTreeSet::new(),
         };
         let s = self.fake.state.borrow();
+        // as the kernel (feature `query-room`): `room` keeps the objects placed in that room (of
+        // their own, by a rule or through a whole); a room the handle does not read, or none,
+        // finds nothing; a `room` that is no ID, or one beside `equals`, is refused
+        let room: Option<String> = match filter.get("room") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(r)) if !filter["equals"].is_object() => Some(r.clone()),
+            Some(r) => {
+                return Err(kernel_error(
+                    "query.bad_filter",
+                    json!({ "room": r.to_string() }),
+                ));
+            }
+        };
         let Some(want) = filter["equals"].as_object() else {
             // by ID, from after `after`, at most `limit`
             let after = filter["after"].as_str().unwrap_or("");
             let limit = filter["limit"].as_u64().unwrap_or(100) as usize;
+            let with_references = filter["references"].as_bool() == Some(true);
+            let wholes = if room.is_some() {
+                s.wholes()
+            } else {
+                BTreeMap::new()
+            };
+            let in_room = |id: &str| {
+                room.as_deref().is_none_or(|r| {
+                    let unread = (self.carrier && s.park.contains(r))
+                        || (!self.carrier && s.hidden.contains(r));
+                    !unread
+                        && s.objects.get(r).is_some_and(Obj::is_room)
+                        && s.rooms_with(id, &wholes, WHOLE_DEPTH)
+                            .iter()
+                            .any(|x| x == r)
+                })
+            };
             // as the kernel: a supertype lists its subtypes' objects (`base:Carrier` accounts and
             // groups), and each item is the object's view without its references, as far as the
             // handle reads it
@@ -3811,6 +3841,7 @@ impl Host for Handle<'_> {
                 .iter()
                 .filter(|(id, o)| is_a(o) && id.as_str() > after)
                 .filter(|(id, _)| named.is_none() || matching.contains(id.as_str()))
+                .filter(|(id, _)| in_room(id))
                 .map(|(id, _)| id.clone())
                 .collect();
             drop(s);
@@ -3828,7 +3859,9 @@ impl Host for Handle<'_> {
                     more = true;
                     break;
                 }
-                if let Some(o) = v.as_object_mut() {
+                if let Some(o) = v.as_object_mut()
+                    && !with_references
+                {
                     o.remove("references");
                     o.remove("referencesTruncated");
                 }
@@ -9813,10 +9846,11 @@ fn archive_sets_the_block_and_moves_the_room_below_archive() {
 }
 
 #[test]
-fn archive_refuses_a_project_too_large_to_look_through() {
-    // past the objects the block looks through, any kind of object counted
+fn archive_finds_direct_holders_by_the_query_by_room_whatever_lies_there() {
+    // the objects in the project's rooms do not count: the direct holders are read with the
+    // kernel's query by room (`query-room`), not by listing the rooms
     let f = Fake::new();
-    let (p, _) = built(&f);
+    let (p, s) = built(&f);
     let room = f.refs(&p, "room")[0].clone();
     for i in 0..5001 {
         f.put(
@@ -9824,22 +9858,65 @@ fn archive_refuses_a_project_too_large_to_look_through() {
             obj("other:Note", &room, json!({ "text": "x" })),
         );
     }
-    let e = op(&f, "archiveProject", json!({ "project": p })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.too_large");
-    assert!(!blocked(&f, &p));
-    // more child rooms than the kernel lists at once: refused, not skipped
+    // more child rooms than the kernel lists at once (the project room holds "General" and the
+    // step room): the step rooms are read from the steps, nothing is left out
+    f.state.borrow_mut().rooms_cap = Some(1);
+    // past a page of assignments at the step room: 600 of another profile, then a direct holder
+    // of a seat profile whose assignment sorts last
+    let step_room = f.refs(&s, "room")[0].clone();
+    for i in 0..600 {
+        let a = format!("asg-other-{i:04}");
+        f.put(
+            &a,
+            obj(
+                "base:Assignment",
+                &step_room,
+                json!({ "profile": "other:viewer" }),
+            ),
+        );
+        f.link("base:Assignment.holder", &a, "me");
+    }
+    person(&f, "dan");
+    f.put(
+        "asg-zz-dan",
+        obj(
+            "base:Assignment",
+            &step_room,
+            json!({ "profile": "projects:lead" }),
+        ),
+    );
+    f.link("base:Assignment.holder", "asg-zz-dan", "dan");
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    assert!(blocked(&f, &p));
+    let g = f.find(&p, "archived").expect("group archived");
+    assert!(f.members(&g).contains(&"dan".to_string()));
+}
+
+#[test]
+fn archive_refuses_a_block_too_large_for_one_order() {
+    // 150 people holding a seat profile directly at the project room: past the budget, refused
+    // before the group exists
     let f = Fake::new();
     let (p, _) = built(&f);
-    dispatch(
-        &f.caller(),
-        "addStep",
-        &json!({ "project": p, "name": "Test", "start": "2026-12-01", "finish": "2026-12-02" }),
-    )
-    .unwrap();
-    f.state.borrow_mut().rooms_cap = Some(1);
+    let room = f.refs(&p, "room")[0].clone();
+    for i in 0..150 {
+        let h = format!("direct{i:03}");
+        person(&f, &h);
+        let a = format!("asg-direct-{i:03}");
+        f.put(
+            &a,
+            obj(
+                "base:Assignment",
+                &room,
+                json!({ "profile": "projects:member" }),
+            ),
+        );
+        f.link("base:Assignment.holder", &a, &h);
+    }
     let e = op(&f, "archiveProject", json!({ "project": p })).unwrap_err();
     assert_eq!(error_id(&e), "projects.too_large");
     assert!(!blocked(&f, &p));
+    assert!(f.find(&p, "archived").is_none());
 }
 
 #[test]
@@ -15578,7 +15655,7 @@ fn linking_an_area_on_the_manager_party_is_refused() {
 // ---------- the budget of the block of an archived project ----------
 
 #[test]
-fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done() {
+fn block_cost_counts_the_base_the_assignments_found_and_the_group_only_where_work_is_done() {
     use super::seats::{BLOCK_BUDGET, BlockCost, check_block_cost};
     let people = |n: usize| -> BTreeSet<String> { (0..n).map(|i| format!("m{i}")).collect() };
     let members = |n: usize| -> Vec<(String, String)> {
@@ -15590,7 +15667,7 @@ fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done(
         fresh: true,
         assignments: 1,
         rooms: 4,
-        looked: 0,
+        found: 0,
         held: 1,
     };
     // archiving: the base, 140 people and 4 rooms fit (500 + 150 + 140 x 80 + 4 x 35 = 11 990),
@@ -15600,16 +15677,17 @@ fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done(
     assert_eq!(error_id(&e), "projects.too_large");
     assert!(e.contains(&format!("\"max\":{BLOCK_BUDGET}")), "{e}");
     assert_eq!(BLOCK_BUDGET, 12_000);
-    // the sizes of the measurements, every step led by a person of its own, with four objects per
-    // holder (1 each): 60 x 0 to 130 x 0, 60 x 20, 30 x 25, 10 x 50, 60 x 35 and 10 x 65 fit;
-    // 60 x 50, 140 x 0, 60 x 40 and 10 x 70 do not
+    // the sizes of the measurements, every step led by a person of its own, with the assignments
+    // of the seat groups found at the rooms (5 at the three rooms of the project, 1 at each step
+    // room and step read room; 5 each): 60 x 0 to 139 x 0, 60 x 20, 30 x 25, 10 x 50, 30 x 50,
+    // 60 x 35 and 10 x 60 fit; 60 x 50, 140 x 0, 60 x 40, 10 x 65 and 10 x 70 do not
     let size = |m: usize, s: usize| {
         let holders = m + s + 1;
         (
             people(holders),
             BlockCost {
                 rooms: 3 + 2 * s,
-                looked: 4 * holders,
+                found: 5 + 2 * s,
                 ..fresh
             },
         )
@@ -15619,38 +15697,39 @@ fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done(
         (60, 20),
         (30, 25),
         (10, 50),
+        (30, 50),
         (120, 0),
-        (130, 0),
+        (139, 0),
         (60, 35),
-        (10, 65),
+        (10, 60),
     ] {
         let (w, c) = size(m, s);
         check_block_cost("p", &w, &[], &c).unwrap_or_else(|e| panic!("{m} x {s}: {e}"));
     }
-    for (m, s) in [(60, 50), (140, 0), (60, 40), (10, 70)] {
+    for (m, s) in [(60, 50), (140, 0), (60, 40), (10, 65), (10, 70)] {
         let (w, c) = size(m, s);
         let e = check_block_cost("p", &w, &[], &c).unwrap_err();
         assert_eq!(error_id(&e), "projects.too_large", "{m} x {s}");
     }
-    // the objects looked through count: 5 000 of them with 80 people are past the budget
+    // the assignments found count: 1 000 of them with 80 people are past the budget
     check_block_cost("p", &people(80), &[], &fresh).unwrap();
     let e = check_block_cost(
         "p",
         &people(80),
         &[],
         &BlockCost {
-            looked: 5_000,
+            found: 1_000,
             ..fresh
         },
     )
     .unwrap_err();
     assert_eq!(error_id(&e), "projects.too_large");
-    // a repair of a block set already, nobody new: passes whatever its rooms and objects
+    // a repair of a block set already, nobody new: passes whatever its rooms and assignments
     let repair = BlockCost {
         fresh: false,
         assignments: 0,
         rooms: 450,
-        looked: 4_900,
+        found: 4_900,
         held: 1,
     };
     check_block_cost("p", &people(400), &members(400), &repair).unwrap();
@@ -15658,7 +15737,7 @@ fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done(
     // (950 + 364 x 30 + 150 = 12 020): refused
     let one_more = BlockCost {
         rooms: 0,
-        looked: 0,
+        found: 0,
         ..repair
     };
     let e = check_block_cost("p", &people(364), &members(363), &one_more).unwrap_err();
@@ -15672,7 +15751,7 @@ fn block_cost_counts_the_base_the_objects_and_the_group_only_where_work_is_done(
         fresh: false,
         assignments: 1,
         rooms: 0,
-        looked: 0,
+        found: 0,
         held: 61,
     };
     check_block_cost("p", &people(60), &members(60), &area_added).unwrap();
@@ -17142,17 +17221,38 @@ fn move_folder_moves_within_a_project_and_refuses_cycles_and_large_trees() {
     folder_shape(&mut o);
     f.put("extra", o);
     f.link("base:Folder.parent", "extra", &format!("big-{max}"));
+    // as guardFolder bounds a move: the same error
     let e = op(&f, "moveFolder", json!({ "folder": "big", "parent": top })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.too_large", "{e}");
+    assert_eq!(error_id(&e), "projects.too_many_folders", "{e}");
     assert_eq!(
         serde_json::from_str::<Value>(&e).unwrap()["params"]["max"],
         json!(max)
     );
     assert_eq!(f.refs("big", "parent"), vec![costs.clone()]);
+    // expectVersions names the folder and the new parent, nothing else
+    let e = op(
+        &f,
+        "moveFolder",
+        json!({ "folder": offers, "parent": top, "expectVersions": { p.clone(): 1 } }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.bad_params", "{e}");
+    let out = op(
+        &f,
+        "moveFolder",
+        json!({ "folder": offers, "parent": g, "expectVersions": { g.clone(): 1, offers.clone(): 1 } }),
+    )
+    .unwrap();
+    assert_eq!(out["moved"], json!(false));
     // an archived project keeps its folders where they are
     op(&f, "archiveProject", json!({ "project": p })).unwrap();
     let e = op(&f, "moveFolder", json!({ "folder": offers, "parent": top })).unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert_eq!(f.refs(&offers, "parent"), vec![g.clone()]);
+    // a closed one answers so
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    let e = op(&f, "moveFolder", json!({ "folder": offers, "parent": top })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.closed", "{e}");
     assert_eq!(f.refs(&offers, "parent"), vec![g]);
 }
 
@@ -17478,7 +17578,8 @@ fn every_main_type_and_foreign_part_end_has_its_guard_and_its_row() {
 
 /// A sub-folder deleted along with its folder (`deletedWith` a folder of projects, the hook's `op`
 /// the delete) is judged by that folder's own delete: one read, without the chain above it or the
-/// question who manages the project. A sub-folder deleted with anything else is judged as usual.
+/// question who manages the project. A sub-folder deleted with anything else, and the hook on a
+/// project folder, are judged as usual.
 #[test]
 fn a_sub_folder_deleted_with_its_folder_passes_after_one_read() {
     let f = Fake::new();
@@ -17497,6 +17598,17 @@ fn a_sub_folder_deleted_with_its_folder_passes_after_one_read() {
     // deleted with the project (not a folder): judged as a delete of its own
     let e = dispatch(&f.caller(), "guardFolder", &hook(&p)).unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    // the hook on a project folder never takes the shortcut: it is deleted by the module only,
+    // also deleted with a folder it hangs below
+    let top = f.refs(&p, "projectFolder")[0].clone();
+    let e = dispatch(
+        &f.caller(),
+        "guardFolder",
+        &json!({ "phase": "before", "on": "delete", "type": folders::PROJECT_FOLDER, "id": top,
+            "deletedWith": costs, "op": { "op": "delete", "id": costs } }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.folder_fixed", "{e}");
     // the folder deleted itself: its own hook refuses bob, so its parts never get that far
     let e = f
         .caller()

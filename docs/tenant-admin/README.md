@@ -289,34 +289,34 @@ project was archived does not block its holder at once, since the module sees no
 kernel: run `repairAccess` for the project, which closes that gap. A direct holder the module's
 account cannot read (an agent a person invited) is left out of the block.
 
-Archiving looks through at most 5000 objects of any kind in the project's rooms (project room,
-"General", read room, area rooms, step rooms and their read rooms), and the project room and the
-read room may have at most 500 child rooms. Beyond either, `archiveProject` is refused with
-`projects.too_large` rather than leave anyone out of the block: move content out of the project's
-rooms, or split the project, then archive again. The same answer comes, before anything is
-written, where setting the block would take longer than one call may run. The module estimates
-the work in the kernel's statements and allows 12 000 (a block that passes takes at most about
-11 000, 5 to 7 seconds measured on a loaded test server, under the kernel's limit of 10 seconds):
+Archiving finds the direct holders of seat profiles by asking the kernel for the assignments at
+each of the project's rooms (project room, "General", read room, area rooms, step rooms and their
+read rooms); what else lies in those rooms does not matter, and the step rooms are read from the
+steps, so there is no bound on the objects in the rooms or on child rooms. `archiveProject` is
+refused with `projects.too_large`, before anything is written, where setting the block would take
+longer than one call may run. The module estimates the work in the kernel's statements and allows
+12 000 (a block that passes takes at most about 11 000 to 11 500, 5 to 7 seconds measured on a
+loaded test server, under the kernel's limit of 10 seconds):
 
 - 500 for the rest of the archiving call;
 - 80 for each account or group that joins the block (everyone on a seat of the project's rooms,
   step leads included, and every direct holder of a seat profile there), and 150 for the block's
   assignment at the project room and at each area room;
 - 35 for each room looked at (3 for the project, 1 per area, 2 per step);
-- 1 for each object found in those rooms.
+- 5 for each assignment found at those rooms (those of the seats, one to three per room, and the
+  direct ones).
 
-In practice, with every step led by a person of its own: about 130 people in a project with few
-steps, 60 people with 35 steps, 30 people with 50 steps or 10 people with 65 steps fit; 60 people
-with 50 steps and 140 people do not. Measured, archiving 55 people took about 5 000 statements and 4 seconds on a
-loaded test server. The child-room bound of 500 is not the one that counts. Remove the steps or
-parties the project no longer needs, or split it. The same bound holds while the project is
-archived: adding someone to the block (a lead or party named by an administrator, a direct
-assignment found by `repairAccess`, an area added by an administrator) is refused where the block
-would then be too large to take apart again in one call (950 plus 30 per member and 150 per area
-room of the block: about 350 members).
-`repairAccess` on an archived project that adds nobody is not refused for the time the block
-would take; it is still refused past 5000 objects or 500 child rooms in the project's rooms, where
-the module cannot look through everything to be sure that nobody is missing.
+The last two are estimates still to be measured with the kernel's query by room. In practice, with
+every step led by a person of its own: about 140 people (the manager included) in a project with
+few steps, 60 people with 35 steps, 30 people with 50 steps or 10 people with 60 steps fit; 60
+people with 40 steps, 10 people with 65 steps and 141 people do not. Measured, archiving 55 people
+took about 5 000 statements and 4 seconds on a loaded test server. Remove the steps or parties the
+project no longer needs, or split it. The same bound holds while the project is archived: adding
+someone to the block (a lead or party named by an administrator, a direct assignment found by
+`repairAccess`, an area added by an administrator) is refused where the block would then be too
+large to take apart again in one call (950 plus 30 per member and 150 per area room of the block:
+about 350 members). `repairAccess` on an archived project that adds nobody is never refused for
+its size.
 Reopening ends the block in one step: the group is deleted with its memberships, which the kernel
 still checks one by one, so reopening also takes longer with more people; it takes about half as
 long as archiving. Archiving, a change of a project's areas and `repairAccess` write the seats of
@@ -328,8 +328,10 @@ This bound is lower than the archive's for now, since areas took longer per stat
 measurements; it may rise once new measurements allow it. An order that creates an area together
 with an entry counts as two such changes; for more than about 50 people, add the entry in an
 order of its own. Folders: a folder hung into a project or moved takes at most 200 sub-folders
-along (`projects.too_many_folders`; `moveFolder`: `projects.too_large`), `removeFolder` deletes at most 200 with a folder
-(`projects.too_large`: remove some of them first); create at most about 50 folders in one order.
+along (`projects.too_many_folders`, `moveFolder` as well), `removeFolder` deletes at most 200 with a folder
+(`projects.too_large`: remove some of them first); a folder with more than 200 sub-folders deleted
+directly may run past the kernel's limit of 10 seconds for one call, so delete large trees with
+`removeFolder`; create at most about 50 folders in one order.
 
 ## Repairing access
 
