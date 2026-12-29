@@ -16209,21 +16209,25 @@ fn remove_area_cost_counts_parties_seats_items_and_named_parties() {
         seats,
         ..RemoveAreaCost::default()
     };
-    // an area without entries: 950 + 2 per party + 32 per seat; 207 parties with the manager fit
-    // in one order (7 988), 208 do not (8 022): one seat must end first
-    assert_eq!(work(207, 207).cost(), 7_988);
-    assert_eq!(work(207, 207).seats_over(1), Some(0));
-    assert_eq!(work(208, 208).cost(), 8_022);
-    assert_eq!(work(208, 208).seats_over(1), Some(1));
-    // a write entry for all of them seats each twice: 107 fit, 108 do not
-    assert_eq!(work(107, 213).cost(), 7_980);
-    assert_eq!(work(107, 213).seats_over(1), Some(0));
-    assert_eq!(work(108, 215).cost(), 8_046);
+    // the budget: the final delete within about 4.5 s at 0.75 ms a statement
+    assert_eq!(REMOVE_AREA_BUDGET, 6_000);
+    // an area without entries: 950 + 2 per party + 32 per seat; 148 parties with the manager fit
+    // in one order (5 982), 149 do not (6 016): one seat must end first
+    assert_eq!(work(148, 148).cost(), 5_982);
+    assert_eq!(work(148, 148).seats_over(1), Some(0));
+    assert_eq!(work(149, 149).cost(), 6_016);
+    assert_eq!(work(149, 149).seats_over(1), Some(1));
+    // a write entry for all of them seats each twice: 77 fit, 78 do not
+    assert_eq!(work(77, 153).cost(), 6_000);
+    assert_eq!(work(77, 153).seats_over(1), Some(0));
+    assert_eq!(work(78, 155).cost(), 6_066);
+    assert_eq!(work(78, 155).seats_over(1), Some(3));
     // 131 parties with a write entry (measured 9 698 statements in 7.24 s before the bound):
-    // 9 630, so 51 seats must end first (to 212: 7 998)
+    // 9 630, so 114 seats must end first (to 149: 5 982)
     assert_eq!(work(132, 263).cost(), 9_630);
-    assert_eq!(work(132, 263).seats_over(1), Some(51));
-    assert!(work(132, 212).cost() <= REMOVE_AREA_BUDGET);
+    assert_eq!(work(132, 263).seats_over(1), Some(114));
+    assert!(work(132, 149).cost() <= REMOVE_AREA_BUDGET);
+    assert!(work(132, 150).cost() > REMOVE_AREA_BUDGET);
     // the measurements: each estimate 6 to 12 % above
     for (w, measured) in [
         (work(11, 11), 1_180),
@@ -16255,39 +16259,41 @@ fn remove_area_cost_counts_parties_seats_items_and_named_parties() {
     check_remove_area_cost("a", "p", &work(132, 263), 1).unwrap();
     check_remove_area_cost("a", "p", &work(400, 800), 1).unwrap();
     // content and the parties named for the area count, and no part takes them away: in a
-    // project of 11 parties 74 items fit in one order (7 984); 75 to 77 go once seats are off
-    // (the parts take readers off until the rest fits), 78 are refused (950 + 22 + 32 + 7 020 =
-    // 8 024 with the manager's seat alone)
+    // project of 11 parties 51 items fit in one order (5 914); 52 to 55 go once seats are off
+    // (the parts take readers off until the rest fits), 56 are refused (950 + 22 + 32 + 5 040 =
+    // 6 044 with the manager's seat alone)
     let items = |n| RemoveAreaCost {
         items: n,
         ..work(11, 11)
     };
-    assert_eq!(items(74).cost(), 7_984);
-    assert_eq!(items(74).seats_over(1), Some(0));
-    assert_eq!(items(77).seats_over(1), Some(8));
-    check_remove_area_cost("a", "p", &items(77), 1).unwrap();
-    let e = check_remove_area_cost("a", "p", &items(78), 1).unwrap_err();
+    assert_eq!(items(51).cost(), 5_914);
+    assert_eq!(items(51).seats_over(1), Some(0));
+    assert_eq!(items(52).seats_over(1), Some(1));
+    assert_eq!(items(55).seats_over(1), Some(9));
+    check_remove_area_cost("a", "p", &items(55), 1).unwrap();
+    let e = check_remove_area_cost("a", "p", &items(56), 1).unwrap_err();
     assert_eq!(error_id(&e), "projects.too_large");
     let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
-    assert_eq!(params["cost"], json!(8_344));
+    assert_eq!(params["cost"], json!(6_364));
     assert_eq!(params["max"], json!(REMOVE_AREA_BUDGET));
-    assert_eq!(params["items"], json!(78));
+    assert_eq!(params["items"], json!(56));
     assert_eq!(params["id"], json!("a"));
-    // named parties with 10 members: 15 fit in one order (7 834), 17 once their seats are off,
-    // 18 are refused (9 136)
+    // named parties with 10 members: 10 fit in one order (5 664), 11 and 12 once their seats are
+    // off, 13 are refused (6 966)
     let named = |n| RemoveAreaCost {
         named: n,
         ..work(11 + n, 11 + n)
     };
-    assert_eq!(named(15).cost(), 7_834);
-    assert_eq!(named(15).seats_over(1), Some(0));
-    check_remove_area_cost("a", "p", &named(17), 1).unwrap();
-    let e = check_remove_area_cost("a", "p", &named(18), 1).unwrap_err();
-    assert_eq!(cost_param(&e), json!(9_136));
-    // with seats to take off as well, only what no part takes away counts: 70 items and 300
-    // seats go in parts (950 + 22 + 6 300 + 32 = 7 304 without the seats but the manager's)
+    assert_eq!(named(10).cost(), 5_664);
+    assert_eq!(named(10).seats_over(1), Some(0));
+    assert_eq!(named(11).cost(), 6_098);
+    check_remove_area_cost("a", "p", &named(12), 1).unwrap();
+    let e = check_remove_area_cost("a", "p", &named(13), 1).unwrap_err();
+    assert_eq!(cost_param(&e), json!(6_966));
+    // with seats to take off as well, only what no part takes away counts: 50 items and 300
+    // seats go in parts (950 + 22 + 4 500 + 32 = 5 504 without the seats but the manager's)
     let both = RemoveAreaCost {
-        items: 70,
+        items: 50,
         ..work(11, 300)
     };
     check_remove_area_cost("a", "p", &both, 1).unwrap();
@@ -16347,25 +16353,32 @@ fn remove_area_takes_a_large_area_apart_in_parts() {
             .unwrap_err();
         assert_eq!(error_id(&e), "projects.too_large", "{e}");
     }
-    // removeArea: 263 seats, 9 630 estimated; the first call takes 51 writers off (to 7 998)
+    // removeArea: 263 seats, 9 630 estimated, 114 must end; the first call takes 60 writers off
+    // (to 7 710)
     let n = f.orders().len();
     let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
     assert_eq!(out["done"], json!(false), "{out}");
-    assert_eq!(out["unseated"], json!(51));
-    assert_eq!(out["seats"], json!(212));
+    assert_eq!(out["unseated"], json!(60));
+    assert_eq!(out["seats"], json!(203));
     assert!(out["unseated"].as_u64().unwrap() as usize <= REMOVE_AREA_PART);
     // one order of the module: the mark and the unseats, nothing deleted
     let written: Vec<Value> = f.orders()[n..].iter().map(|(_, o)| o.clone()).collect();
     assert_eq!(written.len(), 1, "{written:?}");
     assert!(f.exists(&a) && f.exists(&r));
     assert_eq!(f.attr(&a, AREA, "removing"), json!(true));
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 80);
+    assert_eq!(f.seat_holders_of(&r, "writers").len(), 71);
     assert_eq!(f.seat_holders_of(&r, "readers").len(), 131);
     // meanwhile the hooks seat nobody new in its room: a settle of the areas leaves it as it is
     let other = area(&f, &p, "Other");
     assert_eq!(f.refs(&other, "room").len(), 1);
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 80);
-    // the second call fits: the area and its room go, with every seat
+    assert_eq!(f.seat_holders_of(&r, "writers").len(), 71);
+    // the second call takes the 54 that still must end (to 149 seats: 5 982)
+    let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
+    assert_eq!(out["done"], json!(false), "{out}");
+    assert_eq!(out["unseated"], json!(54));
+    assert_eq!(out["seats"], json!(149));
+    assert_eq!(f.seat_holders_of(&r, "writers").len(), 17);
+    // the third call fits: the area and its room go, with every seat
     let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
     assert_eq!(out["done"], json!(true), "{out}");
     assert!(!f.exists(&a) && !f.exists(&r) && !f.exists(&x));
@@ -16415,9 +16428,9 @@ fn remove_area_in_parts_unseats_at_most_a_part_per_call() {
         assert_eq!(before - after, n);
         assert!(calls < 10);
     }
-    // 401 seats, 14 184 estimated: 194 must end first, in four parts (60, 60, 60, 14), then the
-    // call that deletes
-    assert_eq!(calls, 5);
+    // 401 seats, 14 184 estimated: 256 must end first, in five parts (60, 60, 60, 60, 16), then
+    // the call that deletes
+    assert_eq!(calls, 6);
     assert!(!f.exists(&a) && !f.exists(&r));
     assert_eq!(f.refs(&p, "parties").len(), 201);
 }
@@ -18452,8 +18465,8 @@ fn remove_area_cancel_gives_the_seats_back() {
     let f = Fake::new();
     let (p, a, r) = crowded_area(&f, 23);
     let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
-    assert_eq!(out["unseated"], json!(51), "{out}");
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 80);
+    assert_eq!(out["unseated"], json!(60), "{out}");
+    assert_eq!(f.seat_holders_of(&r, "writers").len(), 71);
     // without the right to appoint: refused, the mark stays
     person(&f, "bob");
     let room = f.refs(&p, "room")[0].clone();
@@ -18476,7 +18489,7 @@ fn remove_area_cancel_gives_the_seats_back() {
     // the manager takes it back
     let out = op(&f, "removeArea", json!({ "id": a, "cancel": true })).unwrap();
     assert_eq!(out["cancelled"], json!(true), "{out}");
-    assert_eq!(out["seated"], json!(51), "{out}");
+    assert_eq!(out["seated"], json!(60), "{out}");
     assert_eq!(out["pending"], json!(0), "{out}");
     assert_ne!(f.attr(&a, AREA, "removing"), json!(true));
     assert_eq!(f.seat_holders_of(&r, "writers").len(), 131);
@@ -19692,7 +19705,7 @@ fn a_part_and_a_cancel_follow_the_time_of_the_call() {
     assert_eq!(out["cancelled"], json!(true), "{out}");
     assert_eq!(out["seated"], json!(13), "{out}");
     assert_eq!(out["pending"], json!(0), "{out}");
-    // more to give back than fits: one part of 51
+    // more to give back than fits: one part of 60
     let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
     assert_eq!(out["done"], json!(false), "{out}");
     let gone = 131 - f.seat_holders_of(&r, "writers").len();
@@ -19816,7 +19829,7 @@ fn a_value_given_differently_under_two_keys_is_refused() {
 fn each_part_of_a_removal_expects_the_area_as_it_read_it() {
     let f = Fake::new();
     let (p, a, _) = crowded_area(&f, 26);
-    // more members: the removal takes three parts
+    // more members: the removal takes five parts
     let member = role_of(&f, KEY_MEMBER);
     for chunk in uuid_people(&f, 28, 69).chunks(10) {
         let ops: Vec<Value> = chunk

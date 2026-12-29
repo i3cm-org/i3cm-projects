@@ -388,14 +388,14 @@ seconds for 100 people and 6.7 seconds for 131 people on a server with little lo
 busier server could push past the limit. Do not create an area and its entries for more than
 about 60 people in one order; add the entries in an order of their own. Removing an area ends its
 seats with its room, which is the cheap way (about a third of unseating). In one order it removes
-an area without entries for up to 207 people, an area whose entry lets all of them write for up
-to 107 (with 99 people it took 4.8 seconds). A larger area is removed in parts: call `removeArea`
+an area without entries for up to 148 people, an area whose entry lets all of them write for up
+to 77 (at most about 4.5 seconds). A larger area is removed in parts: call `removeArea`
 again while it answers `done: false`. Each such call marks the area for removal and takes up to 60
 seats of its room off (about 5 seconds, fewer seats where the call is slow; whoever writes there loses that first), and from then on
 nobody new is seated there and nothing new is linked into it (`projects.area_removing`: no new
 entry, party, default folder or filed item); the call that fits deletes the area. Each call needs
 the right to name people (the project's manager or an administrator of projects). An area with a
-write entry for 131 people goes in two calls. What would stop the removal at its end (a protecting
+write entry for 131 people goes in three or four calls. What would stop the removal at its end (a protecting
 link of another module to the area, a task on it with subtasks) is refused before anything is
 taken apart; a link to the area's room or groups only shows at the last call. To stop a removal
 begun, call `removeArea` with `cancel: true`: the mark goes and the seats come back, up to 132 at

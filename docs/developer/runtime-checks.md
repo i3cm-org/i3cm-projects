@@ -1437,35 +1437,41 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   link at `partyProject` that the kernel would refuse with `partOf.kernel_object` is not reached;
   record which answer comes.
 - C182. `removeArea` at size (0.8.0-alpha.3): estimate and parts. Weights (refitted to
-  the removals measured on the kernel image of 0.13.0-beta.5): 950, 2 per party, 32 per seat, 90 per item, 400 per named party, budget 8 000.
-  1. A project with 107 member parties, an area for all of them and an entry giving the member role
-     write (in an order of its own; with the manager 108 parties and 215 seats: 8 046) → `removeArea` answers `done: false` (`unseated` 2); with 106 members (107
-     parties, 213 seats: 7 980) → `done: true` at once. Time the removal at 106: expected 5 to 6 s at
-     little load. Each part and each refusal: nothing deleted that the answer does not name.
+  the removals measured on the kernel image of 0.13.0-beta.5): 950, 2 per party, 32 per seat, 90 per item, 400 per named party, budget 6 000 (the final delete at most about 4.5 s at 0.75 ms a statement).
+  1. A project with 77 member parties, an area for all of them and an entry giving the member role
+     write (in an order of its own; with the manager 78 parties and 155 seats: 6 066) → `removeArea` answers `done: false` (`unseated` 3); with 76 members (77
+     parties, 153 seats: 6 000) → `done: true` at once. Time the removal at 76: expected about 3 to
+     4.5 s at little load. Without entries: 147 members (148 parties and seats: 5 982) → `done: true`
+     at once; 148 members (6 016) → `done: false` (`unseated` 1), then `done: true`. Each part and each refusal: nothing deleted that the answer does not name.
   2. Without entries, 131 members (132 seats, estimate 5 438; measured 4 889 and 4 936 statements
      in 3.8 to 4.2 s) → `done: true` at once.
   3. Weights: in a project of 10 members, an area with 50 documents and `moveContent` (estimate
      5 824, measured before 5 495) and one with 10 parties named for it (estimate 5 664, measured
-     before 5 323): record the statements; expected 5 to 15 % below the estimate. 74 documents →
-     `done: true` at once (7 984); 77 → `done: false` first (8 readers unseated), then `done: true`;
-     78 → `projects.too_large` (`params.items` 78, `params.cost` 8 344), nothing moved or
-     unseated; 18 parties named for the area → `projects.too_large` (`params.cost` 9 136).
-  Expected: no accepted call takes more than about 6 s at little load; record the time and the
+     before 5 323): record the statements; expected 5 to 15 % below the estimate. 51 documents →
+     `done: true` at once (5 914); 55 → `done: false` first (9 readers unseated), then `done: true`;
+     56 → `projects.too_large` (`params.items` 56, `params.cost` 6 364, `params.max` 6 000),
+     nothing moved or unseated; 10 parties named for the area → `done: true` at once (5 664); 12
+     → `done: false` first, then `done: true`; 13 → `projects.too_large` (`params.cost` 6 966).
+  Expected: no accepted call takes more than about 4.5 s at little load; record the time and the
   statements of each call.
 - C183. `removeArea` in parts (0.8.0-alpha.3): a project with 131 member parties, an
   area for all of them and an entry giving the member role write (263 seats: estimate 9 630) →
-  first `removeArea` by `owner` → `done: false`, `unseated` 51, `seats` 212; the area carries
-  `removing: true`, 80 holders left on `writers`, 131 on `readers`, nothing deleted; record its
-  time (expected about 4.5 s: 51 × 78 ms and the reads). Between the calls: `owner` creates a
-  second area in the project (132 seats) → accepted, and the first area's room seats nobody new
-  (still 80 writers); `tadmin` updates the first area with `removing: false` →
-  `projects.use_operation`. Second `removeArea` → `done: true`, the area, its entry and its room
-  gone (7 998 estimated, expected 5 to 6 s). Then a project with 200 members whose area seats
+  114 seats must end before the delete fits (to 149 seats: 5 982). First `removeArea` by `owner`
+  → `done: false`, `unseated` as many as end within 4 s of the call (about 40, at most 60),
+  `seats` 263 less that; the area carries `removing: true`, the unseated taken off `writers`, 131
+  on `readers`, nothing deleted; record its time (expected at most about 4 s). Between the calls:
+  `owner` creates a second area in the project (132 seats) → accepted, and the first area's room
+  seats nobody new (`writers` unchanged); `tadmin` updates the first area with `removing: false`
+  → `projects.use_operation`. Further calls → `done: false` until 114 are off (`seats` 149), so
+  two or three parts; the next → `done: true`, the area, its entry and its room gone (5 982
+  estimated, expected about 4 to 4.5 s, where all 263 seats in one call took 7.24 s
+  before the parts). Then a project with 200 members whose area seats
   them all on `readers` and `writers` (the last 69 members added after the entry, as parties one
   order of ten at a time): `removeArea` until `done: true` → a part takes as many as end within
   4 s of its start (about 40; measured with the earlier 6 s: 57 to 60, 7.0 to 7.2 s at moderate
-  load), so six or seven calls, each part at most about 4.5 s at little load, then the delete
-  (measured 7.2 s at moderate load), no seat left (`GET /v1/rooms/{id}/seats` of the room
+  load); 256 seats must end (401 seats: 14 184, to 145: 5 992), so seven or eight parts, each at
+  most about 4.5 s at little load, then the delete (at most about 4.5 s; measured 7.2 s at moderate
+  load with the earlier budget of 8 000), no seat left (`GET /v1/rooms/{id}/seats` of the room
   answers `object.not_found`). Record each call's time and statements.
   Obstacles first and the way back (same build): in a fresh project of 131 members with the
   write entry, the area made the template of a series: `owner` attaches `tasks:Task` to the area

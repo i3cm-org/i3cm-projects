@@ -912,15 +912,21 @@ each seat), 90 per item that moves to "General" or leaves the area and per folde
 its default (measured 86 per document moved), and 400 per party named for the area (measured
 about 380 besides its party and its seat). The estimate lies 6 to 12 % above every removal
 measured (10 to 131 parties, with and without a write entry, 50 documents, 10 named parties).
-The budget is 8 000; the removals took 0.46 to 0.87 ms per statement at little load (the most where
-seats end), so an accepted removal runs about 4 to 6 s. In one order that removes an area without
-entries for up to 207 parties (the manager's included; 7 988), an area whose entry gives all of
-them write for up to 107 (7 980; 108: 8 046), and in a project of 11 parties an area with up to 74
-items to move (7 984) or 15 parties named for it (7 834).
+The budget is 6 000; the removals took 0.46 to 0.87 ms per statement at little load (the most where
+seats end); the delete of 131 parties with a write entry in one call (9 698 statements) took
+7.24 s, about 0.75 ms each, and the last call of a removal in parts 7.2 s at moderate load. At
+0.75 ms an accepted removal (about 5 500 statements
+measured at the budget) runs about 4.1 s, at most about 4.5 s, near the 4 s every other seat
+change of a caller keeps to, so that a wait of up to about 3 s for a run of the repair queue before
+the hooks still leaves it within the kernel's 10 s. In one order that removes an area without
+entries for up to 148 parties (the manager's included; 5 982), an area whose entry gives all of
+them write for up to 77 (6 000; 78: 6 066), and in a project of 11 parties an area with up to 51
+items to move (5 914) or 10 parties named for it (5 664).
 
 **A larger area is removed in parts.** Where only the seats are too many, `removeArea` does not
 refuse: the call marks the area `removing` (an attribute only the module sets, `guardArea`) and
-unseats as many holders of the room as must go before the rest fits, at most 60 per call (about
+unseats as many holders of the room as must go before the rest fits (against the same budget of
+6 000), at most 60 per call (about
 4.7 s at 78 ms each, besides the call's reads; 750 + 60 × 160 = 10 350 by the weights of an area
 change), and only as many as end within 4 s of the call's start by the estimate of the time per
 unseat (above; at least one, so that every part gets on): about 40 at little load, so that a part
@@ -964,12 +970,13 @@ attaches `NeedsRepair` to the project, and the repair queue's next run gives bac
 further call with `cancel: true` gives back the next 132 at once). Until they are back, a change of
 the area's entries settles them all and may meet `projects.too_large`. It answers `{area, project,
 cancelled, seated, pending}`; on an area without the mark it only gives back missing seats. An area whose write entry covers 131 people (263 seats, 9 630)
-goes in two calls: 51 writers unseated, then the area with its 212 seats (7 998). Every state
+loses 114 seats in parts first: 60 and 54 where no clock bounds the part, then the area with its
+149 seats (5 982), three calls; with about 40 a part at little load, four. Every state
 between two calls is a valid one: the area exists, marked, with fewer seats; its content stays in
 its room until the last call moves it. What a part does not take away is refused at once with
 `projects.too_large`, before anything is written: content to move and parties named for the area
 that are too many even with the room's seats gone but the manager's (in a project of 11 parties:
-78 items, 8 024 that way, or 18 parties named for the area; up to 77 items or 17 named parties go
+56 items, 6 044 that way, or 13 parties named for the area; up to 55 items or 12 named parties go
 once the parts have taken readers off). Move the content out and unname those parties first, a few
 at a time, then call `removeArea` again.
 

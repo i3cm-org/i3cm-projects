@@ -1067,14 +1067,19 @@ const REMOVE_AREA_COST_PARTY: usize = 2;
 const REMOVE_AREA_COST_SEAT: usize = 32;
 const REMOVE_AREA_COST_ITEM: usize = 90;
 const REMOVE_AREA_COST_NAMED: usize = 400;
-/// Most statements the estimate of `removeArea` may reach: 8 000. The removals took 0.46 to
+/// Most statements the estimate of `removeArea` may reach: 6 000. The removals took 0.46 to
 /// 0.87 ms per statement at little load (the most where seats end: 132 seats, 4 889 statements in
-/// 4.24 s), so the most an accepted removal takes, about 7 300 statements, runs about 4 to 6 s,
-/// which leaves the kernel's limit of 10 seconds for one call some room under load. In one order
-/// it removes an area without entries for up to 207 parties (the manager's included; 7 988), an
-/// area whose entry gives all of them write for up to 107 (7 980; 108: 8 046), and in a project of
-/// 11 parties an area with 74 items to move (7 984) or with 15 parties named for it (7 834).
-pub(crate) const REMOVE_AREA_BUDGET: usize = 8_000;
+/// 4.24 s); the delete of 131 parties with a write entry in one call (9 698 statements) took
+/// 7.24 s, about 0.75 ms each, and the last call of a removal in parts 7.2 s at moderate load. At
+/// 0.75 ms an accepted removal, about 5 500 statements measured (the estimate lies 6 to 12 %
+/// above), runs about 4.1 s and at most about 4.5 s, near the 4 s every other seat change of a caller keeps to (`ORDER_SEAT_TIME_MS`), so that a wait of
+/// up to about 3 s for a run of the repair queue before the hooks still leaves it within the
+/// kernel's limit of 10 seconds for one call. In one order it removes an area without entries for
+/// up to 148 parties (the manager's included; 5 982), an area whose entry gives all of them write
+/// for up to 77 (6 000; 78: 6 066), and in a project of 11 parties an area with 51 items to move
+/// (5 914) or with 10 parties named for it (5 664). A larger area goes in parts that take seats
+/// off first (`seats_over`, against the same budget) until the delete fits.
+pub(crate) const REMOVE_AREA_BUDGET: usize = 6_000;
 /// Most holders one call of `removeArea` unseats while it takes a large area's seats off in parts:
 /// 60, about 4.7 s at 78 ms each besides the reads of the call (a refusal of `removeArea` at 132
 /// parties read 1 162 statements in 0.46 to 0.65 s), so a part stays at about 5.3 s at little
