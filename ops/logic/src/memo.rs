@@ -182,6 +182,7 @@ mod tests {
         gets: Cell<usize>,
         ends: Cell<usize>,
         rooms: Cell<usize>,
+        seats: Cell<usize>,
         orders: Cell<usize>,
         fail_reads: Cell<bool>,
         fail_orders: Cell<bool>,
@@ -239,7 +240,8 @@ mod tests {
             Ok(json!({ "items": [] }))
         }
         fn seat_holders(&self, _: &str) -> Result<Value, String> {
-            Ok(json!({ "seats": [] }))
+            self.0.read(&self.0.seats)?;
+            Ok(json!({ "seats": [], "n": self.0.seats.get() }))
         }
         fn system(&self) -> Result<Box<dyn Host + '_>, String> {
             Ok(Box::new(Handle(self.0)))
@@ -329,6 +331,32 @@ mod tests {
         read_all(&m);
         assert_eq!(stub.reads(), (6, 4, 4));
         assert_eq!(stub.orders.get(), 3);
+    }
+
+    #[test]
+    fn the_seat_holders_are_remembered_until_an_order() {
+        let stub = Stub::default();
+        let h = Handle(&stub);
+        let m = Memo::new(&h);
+        let first = m.seat_holders("r").unwrap();
+        assert_eq!(m.seat_holders("r").unwrap(), first);
+        assert_eq!(stub.seats.get(), 1);
+        // another room is a read of its own
+        m.seat_holders("q").unwrap();
+        assert_eq!(stub.seats.get(), 2);
+        // an order through the memo forgets them
+        m.order(&json!([])).unwrap();
+        assert_ne!(m.seat_holders("r").unwrap(), first);
+        assert_eq!(stub.seats.get(), 3);
+        // so does one through a carrier handle, which reads without remembering
+        {
+            let sys = m.system().unwrap();
+            sys.seat_holders("r").unwrap();
+            sys.order(&json!([])).unwrap();
+        }
+        m.seat_holders("r").unwrap();
+        m.seat_holders("r").unwrap();
+        assert_eq!(stub.seats.get(), 5);
     }
 
     #[test]

@@ -251,7 +251,7 @@ pub fn guard_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "projects.use_operation",
             "areas are deleted through the module's operation",
             json!({ "id": id, "operation": "projects:removeArea" }),
-            "call removeArea; it removes the area's room and groups as well",
+            "call removeArea; it removes the area's room and its seats as well",
         )),
         (AREA_ACCESS, "delete") if !carrier && one_ref(&v, "accessArea").is_some() => Err(error(
             "projects.entry_linked",

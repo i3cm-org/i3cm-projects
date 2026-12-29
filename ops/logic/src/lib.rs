@@ -1028,10 +1028,37 @@ pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if let Some(l) = lead {
         let sys = host.system()?;
         access::check_appoint(host, sys.as_ref(), project_id, Some(&step), "stepLead")?;
+        lead_writes(host, sys.as_ref(), project_id, &step)?;
         seat_lead(sys.as_ref(), &step, Some(l))?;
     }
     let room = get_live(host, &step)?.and_then(|v| one_ref(&v, "room"));
     Ok(json!({ "step": step, "room": room }))
+}
+
+/// Besides `access::check_appoint`, whoever names a step's lead must write the step, as linking
+/// `stepLead` did before the seats; while the project's seat `manager` is empty (where the
+/// appointment check lets anyone through) also the project. The module's account is not asked.
+fn lead_writes(host: &dyn Host, sys: &dyn Host, project: &str, step: &str) -> Result<(), String> {
+    if host.me() == sys.me() {
+        return Ok(());
+    }
+    require(
+        host,
+        step,
+        "write",
+        "ask the project's manager or the step's lead to name the lead",
+    )?;
+    if let Some(room) = get_live(sys, project)?.and_then(|p| one_ref(&p, "room"))
+        && seats::holders(sys, &room, seats::SEAT_MANAGER)?.is_empty()
+    {
+        require(
+            host,
+            project,
+            "write",
+            "the project has no manager: ask an administrator of projects to name one",
+        )?;
+    }
+    Ok(())
 }
 
 /// Seats `lead` (or nobody) on the step room's seat `lead`, as the module's carrier; refused with
@@ -1054,10 +1081,12 @@ fn seat_lead(sys: &dyn Host, step: &str, lead: Option<&str>) -> Result<(), Strin
 /// Sets the seat `lead` of the step's room, which the module alone fills; the kernel derives
 /// `stepLead` from it. Who may: the module's account, the project's manager, an administrator of
 /// projects, a member of the project and, where the project has `leadMayHandOver`, the step's
-/// current lead (`access::check_appoint`). The caller reads the step. Refused at a closed project
+/// current lead (`access::check_appoint`); besides, the caller must write the step, and while the
+/// project's seat `manager` is empty the project as well. Refused at a closed project
 /// (`projects.closed`) and, at an archived one, for anyone the block stops writing the step. The
 /// step's read room and the project's `participants` follow in the same call. Also takes what the
-/// kernel passes for a seat's operation (`room`, `seat`, `holder`, `change` `add` or `remove`).
+/// kernel passes for a seat's operation (`room`, `seat`, `holder`, `change` `add` or `remove`);
+/// a `remove` of someone who is not the step's lead changes nothing and checks nothing.
 /// Returns `{step, lead}`.
 pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys_box = host.system()?;
@@ -1074,7 +1103,16 @@ pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
             };
             let holder = param_str(params, "holder").map(String::from);
             let lead = match params["change"].as_str() {
-                Some("remove") => None,
+                Some("remove") => {
+                    // removing someone who does not lead the step changes nothing
+                    let current = seats::holders(sys, room, seats::SEAT_LEAD)?;
+                    if let Some(h) = &holder
+                        && !current.contains(h)
+                    {
+                        return Ok(json!({ "step": s, "lead": current.first() }));
+                    }
+                    None
+                }
                 _ => holder,
             };
             (s, lead)
@@ -1107,6 +1145,7 @@ pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Err(bad_params("lead", "name an account or group you can read"));
     }
     access::check_appoint(host, sys, &project, Some(&step), "stepLead")?;
+    lead_writes(host, sys, &project, &step)?;
     seat_lead(sys, &step, lead.as_deref())?;
     Ok(json!({ "step": step, "lead": lead }))
 }

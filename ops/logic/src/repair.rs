@@ -623,6 +623,25 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
     if let Some(r) = rec.first_out_of_reach(&mine)? {
         return Err(out_of_reach(id, None, id, &r));
     }
+    // a room of an earlier build has no kind and so no seats: the kernel would refuse the first
+    // seat with a bare `seat.unknown`; left out before anything is written, and reported
+    for (end, kind) in [
+        ("room", KIND_PROJECT),
+        ("attachedRoom", KIND_ATTACHED),
+        ("generalRoom", KIND_GENERAL),
+    ] {
+        if let Some(r) = one_ref(&p, end)
+            && let Some(v) = rec.view(&r)?
+            && attr_str(&v, "base:Room", "kind") != Some(kind)
+        {
+            return Err(error(
+                "projects.room_without_kind",
+                "a room of the project has no kind, or another one, so it has no seats; it comes from a build before the seats",
+                json!({ "project": id, "room": r, "end": end, "kind": kind }),
+                "projects from builds before 0.8.0-alpha.2 are not converted yet; recreate the project",
+            ));
+        }
+    }
     // linking a room end runs the room check on the end state of the order, which also wants the
     // project in its room: rooms and placement land in the same call
     let room_now = one_ref(&p, "room").unwrap_or_default();
@@ -665,10 +684,13 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
         KIND_GENERAL,
     )?;
     // the seats of the project's rooms and area rooms, and the group `archived`: only when
-    // writing; these writes are outside the budget (one per seat that changes)
+    // writing; these writes are outside the budget (one per seat that changes). At an archived
+    // project `settle_project` settles the group itself; at any other a group left over is ended.
     if !rec.dry {
         seats::settle_project(rec.sys, id, None)?;
-        seats::settle_archive(rec.sys, id, None)?;
+        if !state::archived(&p) {
+            seats::settle_archive(rec.sys, id, None)?;
+        }
     }
     Ok(Some(Ctx { room, read }))
 }
@@ -977,7 +999,10 @@ fn reconcile_project(
                     Ok(())
                 }) {
                     // left out before anything of it was written, and reported
-                    Err(e) if is_error(&e, "projects.out_of_reach") => {
+                    Err(e)
+                        if is_error(&e, "projects.out_of_reach")
+                            || is_error(&e, "projects.room_without_kind") =>
+                    {
                         rec.fail(id, None, &e);
                         return Ok(None);
                     }

@@ -558,14 +558,29 @@ fn blocked(sys: &dyn Host, holder: &str, project: &str, rooms: &[String]) -> Res
 }
 
 /// The rooms whose objects the search for direct holders looks at: the block's rooms and the rooms
-/// and read rooms of every step (the child rooms of the project room and the read room).
-fn scanned_rooms(sys: &dyn Host, p: &Value, block: &[String]) -> Result<Vec<String>, String> {
+/// and read rooms of every step (the child rooms of the project room and the read room). Refused
+/// with `projects.too_large` where the kernel lists only part of a room's child rooms
+/// (`roomsMore`): the block would miss the rooms left out.
+fn scanned_rooms(
+    sys: &dyn Host,
+    p: &Value,
+    project: &str,
+    block: &[String],
+) -> Result<Vec<String>, String> {
     let mut out = block.to_vec();
     for end in ["room", "attachedRoom"] {
         let Some(r) = one_ref(p, end) else {
             continue;
         };
         let page = sys.room_children(&r, 1, "")?;
+        if page["roomsMore"].as_bool() == Some(true) {
+            return Err(error(
+                "projects.too_large",
+                "the project has more step rooms than the kernel lists at once, so the block of an archived project would miss some",
+                json!({ "project": project, "room": r }),
+                "split the project or remove steps, then archive it again",
+            ));
+        }
         for c in page["rooms"].as_array().into_iter().flatten() {
             if let Some(id) = c["id"].as_str()
                 && !out.iter().any(|x| x == id)
@@ -579,8 +594,9 @@ fn scanned_rooms(sys: &dyn Host, p: &Value, block: &[String]) -> Result<Vec<Stri
 
 /// Everyone who belongs in the group `archived` of the project: the holders of every seat of its
 /// block rooms and step rooms, and the holders of a seat profile assigned directly at one of the
-/// project's rooms (seat groups and the group itself aside). Refused with `projects.too_large`
-/// past `MAX_SCANNED` objects.
+/// project's rooms (seat groups, the group itself and holders the module's account cannot read
+/// aside). Refused with `projects.too_large` past `MAX_SCANNED` objects of any kind in those
+/// rooms.
 fn all_blocked(
     sys: &dyn Host,
     p: &Value,
@@ -589,7 +605,7 @@ fn all_blocked(
     group: &str,
 ) -> Result<BTreeSet<String>, String> {
     let mut out = BTreeSet::new();
-    let scan = scanned_rooms(sys, p, rooms)?;
+    let scan = scanned_rooms(sys, p, project, rooms)?;
     for r in &scan {
         for hs in seats_at(sys, r)?.into_values() {
             out.extend(hs);
@@ -629,8 +645,14 @@ fn all_blocked(
                 let Some(h) = one_ref(&v, "holder") else {
                     continue;
                 };
-                if h == group || get_live(sys, &h)?.is_some_and(|hv| is_seat_group(&hv)) {
+                if h == group {
                     continue;
+                }
+                // a holder the module's account cannot read (an invited agent, say) cannot be
+                // made a member of the group; it is left out rather than failing the whole block
+                match get_live(sys, &h)? {
+                    Some(hv) if !is_seat_group(&hv) => {}
+                    _ => continue,
                 }
                 out.insert(h);
             }

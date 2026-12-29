@@ -6093,9 +6093,23 @@ fn only_the_manager_or_an_admin_names_members_and_manager_and_members_name_leads
         ("projects.not_permitted".into(), 404)
     );
     assert_eq!(f.members(&manager), vec!["me"]);
-    // but a member names a step's lead
+    // but a member who writes the step names a step's lead
     set_lead(&f, &s, Some("eve")).unwrap();
     assert_eq!(f.members(&lead), vec!["eve"]);
+    // a member who only reads the step does not, neither through setStepLead nor the seat
+    f.state.borrow_mut().read_only.insert(s.clone());
+    let e = set_lead(&f, &s, Some("ann")).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    let step_room = f.refs(&s, "room")[0].clone();
+    let e = dispatch(
+        &f.caller(),
+        "setStepLead",
+        &json!({ "room": step_room, "seat": "lead", "holder": "ann", "change": "add" }),
+    )
+    .unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert_eq!(f.members(&lead), vec!["eve"]);
+    f.state.borrow_mut().read_only.remove(&s);
     // someone outside the project does not, not even through a new step
     f.put("bob", obj("base:PersonAccount", "room-root", json!({})));
     f.state.borrow_mut().caller_as = Some("bob".into());
@@ -6212,6 +6226,58 @@ fn a_project_whose_manager_seat_is_empty_takes_a_manager_from_anyone_who_writes_
         .unwrap();
     assert_eq!(f.seat_holders_of(&room, "manager"), vec!["ann"]);
     assert_eq!(f.refs(&p, "projectManager"), vec!["ann"]);
+}
+
+#[test]
+fn removing_someone_who_does_not_lead_the_step_changes_nothing() {
+    let f = Fake::new();
+    let (_, s) = built(&f);
+    let lead = f.find(&s, "lead").unwrap();
+    let room = f.refs(&s, "room")[0].clone();
+    let out = dispatch(
+        &f.caller(),
+        "setStepLead",
+        &json!({ "room": room, "seat": "lead", "holder": "ann", "change": "remove" }),
+    )
+    .unwrap();
+    assert_eq!(out, json!({ "step": s, "lead": "lee" }));
+    assert_eq!(f.members(&lead), vec!["lee"]);
+    // the lead itself is removed
+    dispatch(
+        &f.caller(),
+        "setStepLead",
+        &json!({ "room": room, "seat": "lead", "holder": "lee", "change": "remove" }),
+    )
+    .unwrap();
+    assert!(f.members(&lead).is_empty());
+}
+
+#[test]
+fn with_the_manager_seat_empty_only_who_writes_the_project_and_the_step_names_a_lead() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let lead = f.find(&s, "lead").unwrap();
+    f.state.borrow_mut().caller_as = Some("me".into());
+    f.caller()
+        .order(&json!([{ "op": "unseat", "room": room, "seat": "manager", "holder": "me" }]))
+        .unwrap();
+    assert!(f.seat_holders_of(&room, "manager").is_empty());
+    // bob takes no part: the empty seat lets the appointment through, the rights do not
+    f.put("bob", obj("base:PersonAccount", "room-root", json!({})));
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    f.state.borrow_mut().read_only.insert(p.clone());
+    let e = set_lead(&f, &s, Some("bob")).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    f.state.borrow_mut().read_only.remove(&p);
+    f.state.borrow_mut().read_only.insert(s.clone());
+    let e = set_lead(&f, &s, Some("bob")).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert_eq!(f.members(&lead), vec!["lee"]);
+    // who writes both may, as the documentation of the empty seat says
+    f.state.borrow_mut().read_only.remove(&s);
+    set_lead(&f, &s, Some("bob")).unwrap();
+    assert_eq!(f.members(&lead), vec!["bob"]);
 }
 
 // ---------- sections and the write budget ----------
@@ -6775,6 +6841,31 @@ fn repair_access_seats_parties_made_past_the_hooks() {
         ),
         (json!(0), json!(0), json!(0))
     );
+}
+
+#[test]
+fn repair_access_leaves_out_a_project_whose_room_has_no_kind() {
+    let f = Fake::new();
+    f.admin();
+    f.project(&[]);
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut("room-p")
+        .unwrap()
+        .attrs
+        .get_mut("base:Room")
+        .unwrap()
+        .remove("kind");
+    let out = repair(&f, json!({ "project": "p" })).unwrap();
+    assert_eq!(out["failed"], json!(1));
+    assert_eq!(
+        out["failedItems"][0]["errorId"],
+        json!("projects.room_without_kind")
+    );
+    // left out before anything was written: the room has no kind still, no room "General"
+    assert_eq!(f.room_kind("room-p"), None);
+    assert!(f.refs("p", "generalRoom").is_empty());
 }
 
 #[test]
@@ -9041,6 +9132,36 @@ fn archive_sets_the_block_and_moves_the_room_below_archive() {
     f.caller().order(&attach(ARCHIVED, &p)).unwrap();
     assert!(blocked(&f, &p));
     assert_eq!(f.refs(&room, "parent"), vec!["room-archive"]);
+}
+
+#[test]
+fn archive_refuses_a_project_too_large_to_look_through() {
+    // past the objects the block looks through, any kind of object counted
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    for i in 0..5001 {
+        f.put(
+            &format!("note{i:04}"),
+            obj("other:Note", &room, json!({ "text": "x" })),
+        );
+    }
+    let e = op(&f, "archiveProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.too_large");
+    assert!(!blocked(&f, &p));
+    // more child rooms than the kernel lists at once: refused, not skipped
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    dispatch(
+        &f.caller(),
+        "addStep",
+        &json!({ "project": p, "name": "Test", "start": "2026-12-01", "finish": "2026-12-02" }),
+    )
+    .unwrap();
+    f.state.borrow_mut().rooms_cap = Some(1);
+    let e = op(&f, "archiveProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.too_large");
+    assert!(!blocked(&f, &p));
 }
 
 #[test]
