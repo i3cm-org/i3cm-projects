@@ -1472,6 +1472,13 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return tenant_counts(sys.as_ref(), cursor).and_then(|v| v.ok_or_else(bad_cursor));
     };
     may_repair(host, sys.as_ref(), project)?;
+    // every call that writes holds the project before it reads anything of it (`lock_project`):
+    // a change that leaves seats for the queue waits for this call, or this call for it, and
+    // `NeedsRepair` goes only under this hold. A project the module's account may not write (out
+    // of reach) is not held; nothing of it is written either
+    if !count && sys.may(project, &format!("write@{PROJECT}"))? {
+        lock_project(sys.as_ref(), project)?;
+    }
     // a cursor starting with `!`: an earlier call of this run left something out
     let (left_out, cursor) = match cursor.and_then(|c| c.strip_prefix('!')) {
         Some(rest) => (true, (!rest.is_empty()).then_some(rest)),
@@ -1488,24 +1495,20 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // as the queue: a project the upgrade from before 0.5.0 queued links what `concerns` names
     let view = sys.get(project)?;
     let relink = relinks(&view);
-    // as a run of the queue: the project held with the version read before any seat is computed,
-    // so that seats a change leaves for the queue meanwhile are not lost with `NeedsRepair`
     let queued = !count
         && carries(&view, NEEDS_REPAIR)
         && sys.may(project, &format!("write@{NEEDS_REPAIR}"))?;
-    if queued {
-        hold_project(sys.as_ref(), project, &view)?;
-    }
     let from_core = pos == Pos::Core;
     let mut rec = Rec::new(sys.as_ref(), count);
     let next = reconcile_project(&mut rec, project, pos, None, true, relink)?;
-    let left_out = left_out || !rec.failed.is_empty();
-    if queued && from_core {
+    if queued && from_core && rec.failed.is_empty() {
         mark_core_done(sys.as_ref(), project, next.as_ref())?;
     }
+    let left_out = left_out || !rec.failed.is_empty();
     // the run is complete and no call of it left anything out: the project needs no repair any
-    // more, unless a change left seats for the queue after this run's core (a call before this
-    // one): the queue settles them and then takes `NeedsRepair` off
+    // more, unless a change left seats for the queue after this run's core (between an earlier
+    // call and this one, which held the project only from its start): the queue settles them and
+    // then takes `NeedsRepair` off
     if !count && next.is_none() && !left_out {
         let late = !from_core && get_live(sys.as_ref(), project)?.is_some_and(|v| seats_queued(&v));
         if !late {
@@ -2175,9 +2178,9 @@ fn queue_pos(view: &Value) -> (Pos, Option<Pos>) {
 /// one past its core goes back to the core and keeps its position for afterwards (`core>…`), and
 /// one the queue gave up on goes back into it (failures, mark, last error and finding state
 /// cleared, as `retryRepair` clears them); any other keeps counting its failures. The operation
-/// always writes `NeedsRepair`, also where nothing changes: the project gets a new version, so
-/// that a run of the queue that read the project before refuses (`hold_project`) instead of
-/// writing over it. Its order expects the version of `p` (`queue_order`).
+/// always writes `NeedsRepair`, also where nothing changes. The change that sends it held the
+/// project before it read `p` (`lock_project`), so no run of the queue or `repairAccess` works on
+/// the project between that read and its commit.
 pub(crate) fn queue_op(p: &Value, project: &str) -> Value {
     if !carries(p, NEEDS_REPAIR) {
         return json!({ "op": "attach", "id": project, "type": NEEDS_REPAIR,
@@ -2201,29 +2204,17 @@ pub(crate) fn queue_op(p: &Value, project: &str) -> Value {
     json!({ "op": "update", "id": project, "types": { NEEDS_REPAIR: values } })
 }
 
-/// An order of `ops` that ends with `queue_op` of the project viewed as `p`: it expects the
-/// version of `p` where the view shows one, so that a run of the queue that committed meanwhile
-/// (and may have settled the seats as they stood before, or taken `NeedsRepair` off) refuses it
-/// with `version.changed` (409) instead of the seats being lost; the caller calls again.
-pub(crate) fn queue_order(ops: Vec<Value>, p: &Value, project: &str) -> Value {
-    match p.get("_version").filter(|v| !v.is_null()) {
-        Some(v) => json!({ "ops": ops, "expectVersions": { project: v } }),
-        None => Value::Array(ops),
-    }
-}
-
-/// Holds the project at the start of the work of a repair (`hold`, no new version) and expects
-/// the version of `view`, read before any seat is computed: a change that left seats for the
-/// queue meanwhile (`queue_op`) refuses the run with `version.changed`, and the next run starts
-/// from what it wrote. From here on such a change waits for this run and is refused in turn
-/// (it expects the version it read before), so no seat it leaves is lost.
-fn hold_project(sys: &dyn Host, id: &str, view: &Value) -> Result<(), String> {
-    let ops = json!([{ "op": "hold", "id": id }]);
-    let order = match view.get("_version").filter(|v| !v.is_null()) {
-        Some(v) => json!({ "ops": ops, "expectVersions": { id: v } }),
-        None => ops,
-    };
-    sys.order(&order).map(|_| ())
+/// Holds the project (`hold`: a row lock until the request commits, no new version) before
+/// anything of it is read. Every order of a request runs in one database transaction, so the
+/// lock lasts for the rest of the request, also when the hold is an order of its own. The
+/// repair (`repairAccess`, a run of the queue) and every change that may leave seats for the
+/// queue (`queue_op`) hold first and read after: one of them waits for the other (at most the
+/// kernel's lock wait, then `order.retry`) and reads what it committed, so no seat left for the
+/// queue is lost and `NeedsRepair` never goes while seats are open. No expected version: inside
+/// an explicit transaction the kernel checks those only at its end, against the version before
+/// the transaction's first write, which a change of the same transaction would never match.
+pub(crate) fn lock_project(sys: &dyn Host, id: &str) -> Result<(), String> {
+    sys.order(&json!([{ "op": "hold", "id": id }])).map(|_| ())
 }
 
 /// Whether the repair of the project links what `concerns` names at `attachments`: only for a
@@ -2426,8 +2417,7 @@ fn first_reachable(
 ///   work: the conversion and the full reconciliation, as far as the budget goes. Done, it takes
 ///   `NeedsRepair` off and the point `repair` out of the finding; not done, it keeps the position
 ///   in `position` for the next attempt, and the failures halve (`seats::RepairLimit` grows back
-///   step by step). The work begins with `hold_project`, so that seats a change leaves for the
-///   queue meanwhile are never lost. After a failure
+///   step by step). After a failure
 ///   it works in smaller pieces (one party per unit, a fifth of the budget), so that a slow project
 ///   is not given up for its size;
 /// - a run that finds an older mark counts the attempt as failed (its run was taken back), and
@@ -2442,7 +2432,12 @@ fn first_reachable(
 /// run (`seats::RepairLimit`): the kernel's 10 s hold for the whole run of a schedule; while seats
 /// are left the position stays at the core (`core>…` where the repair goes on past it afterwards,
 /// `queue_pos`), and such a section is progress, not a failure; after `SEAT_TURNS` such sections
-/// in a row the rest of the queue gets a run. Refused, writing nothing, for an account that may not create rooms in `projects`
+/// in a row the rest of the queue gets a run. The run holds its project before it reads it
+/// (`lock_project`) and keeps the hold until it commits: at most `REPAIR_SEAT_TIME` (6 s) from
+/// the start of the run for the seats, and the few writes that end it. A change of the project
+/// meanwhile waits for the run (the kernel's lock wait is 5 s; past it the change is refused with
+/// `order.retry` and is repeated), and a run waits for a change the same way, which costs it no
+/// failure. Refused, writing nothing, for an account that may not create rooms in `projects`
 /// as the module's account may: a request of a person runs nothing here.
 ///
 /// Answers `{project, phase}` (`phase`: `marked`, `section`, `done`, `failed`, `given_up`,
@@ -2480,6 +2475,8 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
             && get_live(sys, &x)?.is_some_and(|v| turns(&v) >= SEAT_TURNS)
             && let Some(y) = other_waiting(sys, &x, &mut look)?
         {
+            // the project of this run is held before anything else is written
+            lock_project(sys, &y)?;
             sys.order(
                 &json!([{ "op": "update", "id": x, "types": { NEEDS_REPAIR: { "turns": null } } }]),
             )?;
@@ -2493,6 +2490,10 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
         return Ok(json!({ "project": null, "outOfReach": look.listed,
             "outOfReachCount": look.count, "more": look.more }));
     };
+    // held before its view is read (`lock_project`; a second hold in the same request is free):
+    // a change that leaves seats for the queue waits for this run, or this run for it, and every
+    // write of the run below follows the state the change committed
+    lock_project(sys, &id)?;
     let Some(view) = get_live(sys, &id)? else {
         return Ok(json!({ "project": null }));
     };
@@ -2519,9 +2520,6 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
         }
         Attempt::Work => {}
     }
-    // the version read with the view, before any seat is computed: a change that leaves seats to
-    // the queue meanwhile refuses the run, and one after this waits for it and is refused
-    hold_project(sys, &id, &view)?;
     let relink = relinks(&view);
     let (pos, resume) = queue_pos(&view);
     parties::ensure_roles(sys)?;
@@ -2622,25 +2620,29 @@ fn other_waiting(sys: &dyn Host, id: &str, look: &mut Look) -> Result<Option<Str
     })
 }
 
-/// After a call of `repairAccess` that settled the core of a project the queue has seats of open
-/// and goes on past it (`next`): the queue's position follows (the seats are settled), so that the
-/// seats open again only when a change leaves some for the queue later (`queue_op`).
+/// After a call of `repairAccess` that settled the core of a project the queue has seats of open,
+/// left nothing out and goes on past the core (`next`): the queue's position follows (the seats
+/// are settled) to where the queue itself goes on after the core (`core>X`: `X`), or to the
+/// project's attachments, never to the call's own cursor; so the seats open again only when a
+/// change leaves some for the queue later (`queue_op`). Runs under the call's hold.
 fn mark_core_done(sys: &dyn Host, id: &str, next: Option<&Pos>) -> Result<(), String> {
-    let Some(p) = next.filter(|p| **p != Pos::Core) else {
-        return Ok(());
-    };
-    if !get_live(sys, id)?.is_some_and(|v| seats_queued(&v)) {
+    if next.is_none_or(|p| *p == Pos::Core) {
         return Ok(());
     }
+    let Some(view) = get_live(sys, id)?.filter(seats_queued) else {
+        return Ok(());
+    };
+    let resume = queue_pos(&view).1.unwrap_or(Pos::Attach(None));
     sys.order(
         &json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: {
-        "position": p.encode(), "turns": null } } }]),
+        "position": resume.encode(), "turns": null } } }]),
     )?;
     Ok(())
 }
 
 /// After a complete `repairAccess` that left nothing out: `NeedsRepair` off, the point `repair`
-/// out of the finding. Nothing at a closed project (it carries no `NeedsRepair`).
+/// out of the finding. Only under the hold the call took first (`lock_project`). Nothing at a
+/// closed project (it carries no `NeedsRepair`).
 fn repaired(sys: &dyn Host, id: &str) -> Result<(), String> {
     let Some(view) = get_live(sys, id)? else {
         return Ok(());

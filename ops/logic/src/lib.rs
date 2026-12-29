@@ -1871,6 +1871,9 @@ pub(crate) fn op_value<'a>(
         if t == owner || skip.contains(&t.as_str()) {
             continue;
         }
+        // assumed: no other module declares a subtype of a type of this module, so a key outside
+        // `projects:` never carries the owner's attribute; where the owner's key gives it, such a
+        // key's attribute of the same name is that type's own and the owner's value wins
         if owned.is_some() && !t.starts_with("projects:") {
             continue;
         }

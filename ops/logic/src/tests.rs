@@ -487,6 +487,22 @@ struct State {
     /// the object's ID and what that order does, as a concurrent writer would between the read
     /// and the order of the module.
     meanwhile: Option<(String, Meanwhile)>,
+    /// `meanwhile` runs only once the running request holds the object (`held`).
+    meanwhile_held: bool,
+    /// Objects the running request holds (`hold`): another request (`other`) that holds or writes
+    /// one waits for the running request; the fake runs one request at a time, so it answers as
+    /// the kernel does once its lock wait (5 s) runs out, `order.retry`. A request boundary
+    /// (`op`, a run of `drain_until`) forgets them.
+    held: BTreeSet<String>,
+    /// While another request runs (`Fake::as_other`): what the running request holds.
+    foreign: BTreeSet<String>,
+    /// An object another request holds: an order of the running request that holds or writes it
+    /// waits. With what that request still does before it commits, the wait ends with it and the
+    /// order goes on; without, the kernel's lock wait runs out (`order.retry`).
+    held_by_other: Option<(String, Option<Meanwhile>)>,
+    /// An explicit transaction: the version of each object before its first write in it. As the
+    /// kernel at the end of the transaction, an expected version is compared with that one.
+    tx: Option<BTreeMap<String, u64>>,
 }
 
 /// What another order does in `State::meanwhile`.
@@ -889,11 +905,35 @@ fn room_obj(parent: &str) -> Obj {
 impl Fake {
     /// Runs the order set with `State::meanwhile` once `id` was read.
     fn meanwhile(&self, id: &str) {
-        let due = matches!(&self.state.borrow().meanwhile, Some((x, _)) if x == id);
+        let due = {
+            let st = self.state.borrow();
+            matches!(&st.meanwhile, Some((x, _)) if x == id)
+                && (!st.meanwhile_held || st.held.contains(id))
+        };
         if due {
             let (_, f) = self.state.borrow_mut().meanwhile.take().unwrap();
-            f(self);
+            self.as_other(f);
         }
+    }
+
+    /// Runs `f` as another request: what it holds is its own, and the running request's holds
+    /// stop it.
+    fn as_other(&self, f: Meanwhile) {
+        let held = {
+            let mut st = self.state.borrow_mut();
+            let held = std::mem::take(&mut st.held);
+            st.foreign = held.clone();
+            held
+        };
+        f(self);
+        let mut st = self.state.borrow_mut();
+        st.foreign.clear();
+        st.held = held;
+    }
+
+    /// The end of a request: its holds go.
+    fn commit(&self) {
+        self.state.borrow_mut().held.clear();
     }
 
     /// The module rooms: `projects` below the root, `archive` and `attached` below it.
@@ -2503,6 +2543,7 @@ impl Handle<'_> {
                 if !self.fake.exists(&id) {
                     return Err(kernel_error("object.not_found", json!({ "id": id })));
                 }
+                self.fake.state.borrow_mut().held.insert(id);
             }
             other => panic!("unknown op {other}"),
         }
@@ -3346,6 +3387,46 @@ impl Handle<'_> {
 }
 
 impl Handle<'_> {
+    /// As the kernel's row locks: an order that holds or writes an object another request holds
+    /// waits. A wait with an end (`held_by_other` with what that request still does) runs it as
+    /// the other request's commit and goes on; one without (`held_by_other` alone, or a hold of
+    /// the running request while another runs, `foreign`) runs out with `order.retry`, as after
+    /// the kernel's lock wait of 5 s. Nothing of the order is written then.
+    fn wait_for_locks(&self, ops: &Value) -> Result<(), String> {
+        let list = if ops.is_object() { &ops["ops"] } else { ops };
+        let ids: BTreeSet<String> = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|o| o["op"] != "create")
+            .filter_map(|o| o["id"].as_str().map(String::from))
+            .collect();
+        let retry = |x: &str| {
+            self.fake.state.borrow_mut().refused_orders += 1;
+            Err(
+                json!({ "error_id": "order.retry", "status": 409, "params": { "id": x } })
+                    .to_string(),
+            )
+        };
+        let waits =
+            matches!(&self.fake.state.borrow().held_by_other, Some((x, _)) if ids.contains(x));
+        if waits {
+            let (x, then) = self.fake.state.borrow_mut().held_by_other.take().unwrap();
+            match then {
+                Some(f) => self.fake.as_other(f),
+                None => {
+                    self.fake.state.borrow_mut().held_by_other = Some((x.clone(), None));
+                    return retry(&x);
+                }
+            }
+        }
+        let foreign = self.fake.state.borrow().foreign.clone();
+        if let Some(x) = ids.iter().find(|i| foreign.contains(*i)) {
+            return retry(x);
+        }
+        Ok(())
+    }
+
     fn tick(&self) {
         let mut st = self.fake.state.borrow_mut();
         st.reads += 1;
@@ -3545,6 +3626,7 @@ impl Host for Handle<'_> {
     }
 
     fn order(&self, ops: &Value) -> Result<Value, String> {
+        self.wait_for_locks(ops)?;
         let level = Level::enter();
         let out = (|| -> Result<Value, String> {
             self.fake
@@ -3610,13 +3692,12 @@ impl Host for Handle<'_> {
                 })
                 .unwrap_or_default();
             for (id, want) in &expect {
-                let current = self
-                    .fake
-                    .state
-                    .borrow()
-                    .objects
-                    .get(id)
-                    .and_then(|o| o.version);
+                let current = {
+                    let st = self.fake.state.borrow();
+                    let now = st.objects.get(id).and_then(|o| o.version);
+                    // in an explicit transaction: the version before its first write
+                    st.tx.as_ref().and_then(|t| t.get(id).copied()).or(now)
+                };
                 if let Some(c) = current
                     && want.as_u64() != Some(c)
                 {
@@ -3696,7 +3777,12 @@ impl Host for Handle<'_> {
                 }
             }
             for id in &written {
-                if let Some(o) = self.fake.state.borrow_mut().objects.get_mut(id)
+                let mut st = self.fake.state.borrow_mut();
+                let before = st.objects.get(id).and_then(|o| o.version);
+                if let (Some(t), Some(b)) = (st.tx.as_mut(), before) {
+                    t.entry(id.clone()).or_insert(b);
+                }
+                if let Some(o) = st.objects.get_mut(id)
                     && let Some(v) = o.version.as_mut()
                 {
                     *v += 1;
@@ -7048,16 +7134,13 @@ fn mark(f: &Fake) -> (usize, usize) {
     (f.orders().len(), f.state.borrow().cascade)
 }
 
-/// The writes since `mark`: one per operation of the carrier's orders, and every object and
-/// placement the kernel ended with what those deleted.
+/// The writes since `mark`: one per operation of the carrier's orders but a `hold` (it writes
+/// nothing), and every object and placement the kernel ended with what those deleted.
 fn writes(f: &Fake, mark: (usize, usize)) -> usize {
     let ops: usize = f.orders()[mark.0..]
         .iter()
         .filter(|(carrier, _)| *carrier)
-        .map(|(_, ops)| {
-            let list = if ops.is_object() { &ops["ops"] } else { ops };
-            list.as_array().map_or(0, Vec::len)
-        })
+        .map(|(_, ops)| ops_of(ops).iter().filter(|o| o["op"] != "hold").count())
         .sum();
     ops + f.state.borrow().cascade - mark.1
 }
@@ -7741,7 +7824,9 @@ fn drain_until(
         };
         let refused = f.state.borrow().refused_orders;
         let calls = f.state.borrow().reads;
+        f.commit();
         let out = dispatch(&sys, "repairQueue", &json!({}));
+        f.commit();
         // a refused order aborts the run, whatever the module answers; a run past the time limit
         // ends with module.timeout
         let out = match out {
@@ -8751,7 +8836,7 @@ fn repair_leaves_out_a_project_whose_room_hangs_outside_projects() {
     let room = f.refs(&p, "room")[0].clone();
     f.put("room-out", room_obj("room-root"));
     f.rehang(&room, "room-out");
-    let n = f.orders().len();
+    let n = mark(&f);
     // an administrator of all projects may run it, but the module's account cannot move the room
     let out = repair(&f, json!({ "project": p })).unwrap();
     assert_eq!(out["done"], json!(true));
@@ -8760,7 +8845,7 @@ fn repair_leaves_out_a_project_whose_room_hangs_outside_projects() {
         out["failedItems"][0]["errorId"],
         json!("projects.out_of_reach")
     );
-    assert_eq!(f.orders().len(), n, "nothing written");
+    assert_eq!(writes(&f, n), 0, "nothing written");
     assert_eq!(f.refs(&room, "parent"), vec!["room-out"]);
 }
 
@@ -9260,9 +9345,9 @@ fn the_upgrade_links_what_concerns_a_project_or_step_at_its_attachments() {
     assert!(f.placed("call").contains(&read_s2));
     // a second run changes nothing
     f.admin();
-    let n = f.orders().len();
+    let n = mark(&f);
     repair(&f, json!({ "project": "q" })).unwrap();
-    assert_eq!(f.orders().len(), n);
+    assert_eq!(writes(&f, n), 0);
 }
 
 #[test]
@@ -9696,7 +9781,10 @@ fn state_types(f: &Fake, id: &str) -> Vec<&'static str> {
 }
 
 fn op(f: &Fake, name: &str, params: Value) -> Result<Value, String> {
-    dispatch(&f.caller(), name, &params)
+    f.commit();
+    let out = dispatch(&f.caller(), name, &params);
+    f.commit();
+    out
 }
 
 /// Whether the project's group `archived` holds the block at the project room.
@@ -18790,7 +18878,8 @@ fn seats_left_over_reset_a_repair_past_its_core() {
 }
 
 /// A change that leaves seats for the queue always writes `NeedsRepair`, also where the seats are
-/// open in the queue already: the project gets a new version.
+/// open in the queue already: the project gets a new version. It holds the project before it
+/// reads it, and its order expects no version.
 #[test]
 fn seats_left_over_always_write_needs_repair() {
     let f = Fake::new();
@@ -18801,35 +18890,58 @@ fn seats_left_over_always_write_needs_repair() {
         json!({ "repairReason": super::repair::REASON_SEATS, "position": "core" }),
     );
     f.state.borrow_mut().objects.get_mut(&p).unwrap().version = Some(3);
+    let before = f.orders().len();
     remove_kim(&f, &x);
     let v = f.obj(&p).version.unwrap();
     assert!(v > 3, "{v}");
-    let order = f
+    let orders: Vec<Value> = f
         .orders()
         .into_iter()
+        .skip(before)
         .map(|(_, o)| o)
-        .rfind(|o| {
-            o["ops"]
-                .as_array()
-                .is_some_and(|ops| ops.iter().any(|x| x["types"].get(NEEDS_REPAIR).is_some()))
+        .collect();
+    let queues = orders
+        .iter()
+        .position(|o| {
+            ops_of(o)
+                .iter()
+                .any(|x| x["types"].get(NEEDS_REPAIR).is_some())
         })
         .expect("the order that queues");
-    assert_eq!(order["expectVersions"][&p], json!(3), "{order}");
-    assert!(
-        order["ops"]
-            .as_array()
-            .unwrap()
+    let order = &orders[queues];
+    assert_eq!(order.get("expectVersions"), None, "{order}");
+    assert!(ops_of(order).iter().any(|x| x["op"] == "unseat"), "{order}");
+    // held before: the first order of the settle holds the project
+    let held = orders[..queues].iter().any(|o| {
+        ops_of(o)
             .iter()
-            .any(|x| x["op"] == "unseat"),
-        "{order}"
-    );
+            .any(|x| x["op"] == "hold" && x["id"] == json!(p))
+    });
+    assert!(held, "{orders:?}");
 }
 
-/// The race of a change that leaves seats for the queue with a run of the queue: the run reads
-/// the project, the change commits, the run holds the project with the version it read and is
-/// refused (`version.changed`), writing nothing; the next run settles what the change left.
+/// The module's account as a handle of its own, as another request's hook acts.
+fn carrier(f: &Fake) -> Handle<'_> {
+    Handle {
+        fake: f,
+        carrier: true,
+        clerk: false,
+        made: Default::default(),
+    }
+}
+
+/// The operations of an order, given as a list or with `ops`.
+fn ops_of(o: &Value) -> Vec<Value> {
+    let list = if o.is_object() { &o["ops"] } else { o };
+    list.as_array().cloned().unwrap_or_default()
+}
+
+/// The race of a change that leaves seats for the queue with a run of the queue: the run holds the
+/// project before it reads it; a change that comes meanwhile waits for the run and, past the
+/// kernel's lock wait, is refused (`order.retry`), writing nothing. The run is not refused and
+/// counts no failure; the change repeated goes through, and the queue settles what it left.
 #[test]
-fn a_run_of_the_queue_is_refused_when_seats_are_left_meanwhile() {
+fn a_change_that_leaves_seats_waits_for_a_run_of_the_queue() {
     let f = Fake::new();
     let (p, rooms, x) = kim_in_areas(&f, "Crowd", 110);
     remove_kim(&f, &x);
@@ -18841,27 +18953,21 @@ fn a_run_of_the_queue_is_refused_when_seats_are_left_meanwhile() {
         json!("marked"),
         "{out:?}"
     );
-    f.state.borrow_mut().objects.get_mut(&p).unwrap().version = Some(1);
-    // a change that leaves seats commits right after the run read the project
-    let q = p.clone();
-    f.state.borrow_mut().meanwhile = Some((
-        p.clone(),
-        Box::new(move |f: &Fake| {
-            let sys = Handle {
-                fake: f,
-                carrier: true,
-                clerk: false,
-                made: Default::default(),
-            };
-            let view = sys.get(&q).unwrap();
-            sys.order(&super::repair::queue_order(
-                vec![super::repair::queue_op(&view, &q)],
-                &view,
-                &q,
-            ))
-            .unwrap();
-        }),
-    ));
+    // a change that may leave seats comes while the run holds the project
+    let tried = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let (q, t) = (p.clone(), tried.clone());
+    {
+        let mut st = f.state.borrow_mut();
+        st.meanwhile_held = true;
+        st.meanwhile = Some((
+            p.clone(),
+            Box::new(move |f: &Fake| {
+                let out = super::seats::settle_project(&carrier(f), &q, None);
+                *t.borrow_mut() = Some(out);
+            }),
+        ));
+    }
+    let refused = f.state.borrow().refused_orders;
     next_minute(&f, 5);
     let sys = Handle {
         fake: &f,
@@ -18869,54 +18975,217 @@ fn a_run_of_the_queue_is_refused_when_seats_are_left_meanwhile() {
         clerk: false,
         made: Default::default(),
     };
-    let e = dispatch(&sys, "repairQueue", &json!({})).unwrap_err();
-    assert_eq!(error_id(&e), "version.changed", "{e}");
-    assert!(f.state.borrow().meanwhile.is_none(), "the change ran");
-    assert_eq!(f.obj(&p).version, Some(2));
-    // the run wrote nothing: every seat as before, the repair at its core
-    assert_eq!(kim_seats(&f, &rooms), 154);
-    assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), Value::Null);
-    // the next runs settle the seats
-    drain_until(&f, |_| false);
+    f.commit();
+    let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    f.commit();
+    f.state.borrow_mut().meanwhile_held = false;
+    let e = tried
+        .borrow_mut()
+        .take()
+        .expect("the change ran")
+        .unwrap_err();
+    assert_eq!(error_id(&e), "order.retry", "{e}");
+    assert_eq!(status(&e), 409);
+    // only the change's hold was refused, not an order of the run
+    assert_eq!(f.state.borrow().refused_orders, refused + 1);
+    assert_eq!(out["phase"], json!("section"), "{out}");
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "failures"), Value::Null);
+    assert!(kim_seats(&f, &rooms) < 154);
+    // the change again: nothing of kim's is its own any more; the queue settles the rest
+    let caller = f.caller();
+    super::seats::settle_project(caller.system().unwrap().as_ref(), &p, None).unwrap();
+    f.commit();
+    let runs = drain_until(&f, |_| false);
+    assert!(runs.iter().all(Result::is_ok), "{runs:?}");
     assert_eq!(kim_seats(&f, &rooms), 0);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
-/// The other side of the race: a run of the queue commits after the change read the project; the
-/// change expects the version it read and is refused (`version.changed`) instead of leaving its
-/// unseats to a repair that is past them. Called again, it goes through.
+/// The other side of the race: a change that leaves seats for the queue holds the project when a
+/// run of the queue starts. The run waits for it at its hold, then reads what the change
+/// committed: it takes the seats the change left, and counts no failure (before, it was refused
+/// with `version.changed` and the next run counted the attempt as failed).
 #[test]
-fn a_change_that_leaves_seats_is_refused_when_the_queue_ran_meanwhile() {
+fn a_run_of_the_queue_waits_for_a_change_and_counts_no_failure() {
     let f = Fake::new();
     let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    set_needs_repair(&f, &p, json!({}));
+    f.state.borrow_mut().objects.get_mut(&p).unwrap().version = Some(1);
+    // the run that marks
+    let out = drain_until(&f, |_| true);
+    assert_eq!(out[0].as_ref().unwrap()["phase"], json!("marked"));
+    // kim's party emptied without its hooks; the change that settles it holds the project and
+    // commits while the run waits
+    f.state.borrow_mut().hooks = false;
+    remove_kim(&f, &x);
+    f.state.borrow_mut().hooks = true;
+    assert_eq!(kim_seats(&f, &rooms), 80);
+    let q = p.clone();
+    f.state.borrow_mut().held_by_other = Some((
+        p.clone(),
+        Some(Box::new(move |f: &Fake| {
+            super::seats::settle_project(&carrier(f), &q, Some("kim")).unwrap();
+        })),
+    ));
+    let runs = drain_until(&f, |_| false);
+    assert!(f.state.borrow().held_by_other.is_none(), "the change ran");
+    assert!(runs.iter().all(Result::is_ok), "{runs:?}");
+    assert!(
+        runs.iter().all(|r| !matches!(
+            r.as_ref().unwrap()["phase"].as_str(),
+            Some("failed" | "given_up")
+        )),
+        "{runs:?}"
+    );
+    assert_eq!(kim_seats(&f, &rooms), 0);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// A run of the queue whose hold runs past the kernel's lock wait (a change holds the project
+/// longer than 5 s) is refused with `order.retry` and taken back: it writes nothing.
+#[test]
+fn a_run_of_the_queue_whose_hold_runs_out_writes_nothing() {
+    let f = Fake::new();
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    remove_kim(&f, &x);
+    assert_eq!(kim_seats(&f, &rooms), 14);
+    let out = drain_until(&f, |_| true);
+    assert_eq!(out[0].as_ref().unwrap()["phase"], json!("marked"));
+    let before = f.obj(&p).attrs[NEEDS_REPAIR].clone();
+    f.state.borrow_mut().held_by_other = Some((p.clone(), None));
+    let out = drain_until(&f, |_| true);
+    let e = out[0].as_ref().unwrap_err();
+    assert_eq!(error_id(e), "order.retry", "{e}");
+    assert_eq!(kim_seats(&f, &rooms), 14);
+    assert_eq!(f.obj(&p).attrs[NEEDS_REPAIR], before);
+    f.state.borrow_mut().held_by_other = None;
+    drain_until(&f, |_| false);
+    assert_eq!(kim_seats(&f, &rooms), 0);
+}
+
+/// A change in an explicit transaction that wrote the project before (its version moved within
+/// the transaction) and then leaves seats for the queue: no expected version of the project, so
+/// the kernel's check at the end of the transaction (against the version before its first write)
+/// does not refuse the module's own order.
+#[test]
+fn seats_left_over_inside_an_explicit_transaction_are_not_refused() {
+    let f = Fake::new();
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    f.state.borrow_mut().objects.get_mut(&p).unwrap().version = Some(1);
+    f.state.borrow_mut().tx = Some(BTreeMap::new());
+    f.caller()
+        .order(&json!([{ "op": "update", "id": p, "types": { PROJECT: { "name": "Crowd 2" } } }]))
+        .unwrap();
+    assert_eq!(f.obj(&p).version, Some(2));
+    let before = f.orders().len();
+    remove_kim(&f, &x);
+    f.state.borrow_mut().tx = None;
+    assert_eq!(kim_seats(&f, &rooms), 14);
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    for (_, o) in f.orders().into_iter().skip(before) {
+        assert!(o["expectVersions"].get(&p).is_none(), "{o}");
+    }
+}
+
+/// `repairAccess` holds the project in every call that writes, also where it carries no
+/// `NeedsRepair`: a change that would leave seats for the queue while the call runs waits and is
+/// refused (`order.retry`), so it cannot leave seats between the call's core and the end of its
+/// run, and `NeedsRepair` is never taken off with seats open.
+#[test]
+fn repair_access_holds_the_project_so_no_seats_are_left_while_it_runs() {
+    let f = Fake::new();
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    f.admin();
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
     // kim's party emptied without its hooks: the seats are not settled yet
     f.state.borrow_mut().hooks = false;
     remove_kim(&f, &x);
     f.state.borrow_mut().hooks = true;
-    set_needs_repair(
-        &f,
-        &p,
-        json!({ "repairReason": super::repair::REASON_SEATS, "position": "core" }),
-    );
-    f.state.borrow_mut().objects.get_mut(&p).unwrap().version = Some(1);
-    // a run of the queue commits right after the settle read the project: past the core
-    let q = p.clone();
-    f.state.borrow_mut().meanwhile = Some((
-        p.clone(),
-        Box::new(move |f: &Fake| set_needs_repair(f, &q, json!({ "position": "s:" }))),
-    ));
-    let caller = f.caller();
-    let sys = caller.system().unwrap();
-    let e = super::seats::settle_project(sys.as_ref(), &p, Some("kim")).unwrap_err();
-    assert_eq!(error_id(&e), "version.changed", "{e}");
-    assert_eq!(kim_seats(&f, &rooms), 80);
-    assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), json!("s:"));
-    // again: the unseats that do not fit go to the queue, which goes back to the core for them
-    super::seats::settle_project(sys.as_ref(), &p, Some("kim")).unwrap();
-    assert_eq!(kim_seats(&f, &rooms), 14);
-    assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), json!("core>s:"));
-    drain_until(&f, |_| false);
+    let tried = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let (q, t) = (p.clone(), tried.clone());
+    {
+        let mut st = f.state.borrow_mut();
+        st.meanwhile_held = true;
+        st.meanwhile = Some((
+            p.clone(),
+            Box::new(move |f: &Fake| {
+                let caller = f.caller();
+                let sys = caller.system().unwrap();
+                *t.borrow_mut() = Some(super::seats::settle_project(sys.as_ref(), &q, Some("kim")));
+            }),
+        ));
+    }
+    let mut cursor = Value::Null;
+    for _ in 0..20 {
+        let out = op(
+            &f,
+            "repairAccess",
+            json!({ "project": p, "cursor": cursor }),
+        )
+        .unwrap();
+        if out["done"] == true {
+            break;
+        }
+        cursor = out["cursor"].clone();
+    }
+    f.state.borrow_mut().meanwhile_held = false;
+    let e = tried
+        .borrow_mut()
+        .take()
+        .expect("the change ran")
+        .unwrap_err();
+    assert_eq!(error_id(&e), "order.retry", "{e}");
     assert_eq!(kim_seats(&f, &rooms), 0);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    // and every call held the project first
+    let holds = f
+        .orders()
+        .iter()
+        .filter(|(_, o)| {
+            ops_of(o)
+                .iter()
+                .any(|x| x["op"] == "hold" && x["id"] == json!(p))
+        })
+        .count();
+    assert!(holds > 0);
+}
+
+/// `repairAccess` that settles the core of a project whose seats the queue has open moves the
+/// queue's position to where the queue goes on after its core, not to the call's cursor, and only
+/// where it left nothing out.
+#[test]
+fn repair_access_past_the_core_gives_the_queue_its_own_resume() {
+    use super::repair::{HARD_UP_AT, TIME_UP_AT};
+    let f = Fake::new();
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    f.admin();
+    set_needs_repair(&f, &p, json!({ "position": "s:" }));
+    remove_kim(&f, &x);
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), json!("core>s:"));
+    // the call settles the seats and stops right after the core
+    TIME_UP_AT.with(|c| c.set(Some(0)));
+    HARD_UP_AT.with(|c| c.set(Some(0)));
+    let out = op(&f, "repairAccess", json!({ "project": p }));
+    TIME_UP_AT.with(|c| c.set(None));
+    HARD_UP_AT.with(|c| c.set(None));
+    let out = out.unwrap();
+    assert_eq!(out["done"], json!(false), "{out}");
+    assert_ne!(out["cursor"], json!("core"), "{out}");
+    assert_eq!(kim_seats(&f, &rooms), 0);
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), json!("s:"));
+    // a bare core goes on at the attachments
+    let f = Fake::new();
+    let (p, _, x) = kim_in_areas(&f, "Crowd", 40);
+    f.admin();
+    remove_kim(&f, &x);
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), Value::Null);
+    TIME_UP_AT.with(|c| c.set(Some(0)));
+    HARD_UP_AT.with(|c| c.set(Some(0)));
+    let out = op(&f, "repairAccess", json!({ "project": p }));
+    TIME_UP_AT.with(|c| c.set(None));
+    HARD_UP_AT.with(|c| c.set(None));
+    assert_eq!(out.unwrap()["done"], json!(false));
+    assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), json!("a:"));
 }
 
 /// A project with seats open gets at most `SEAT_TURNS` sections in a row while the rest of the

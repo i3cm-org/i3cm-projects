@@ -425,6 +425,12 @@ fn settle_rooms(
 ) -> Result<Settled, String> {
     let areas_only = mode == Mode::Areas;
     let keep_manager = !matches!(mode, Mode::Repair(_));
+    // a change that may leave seats for the queue holds the project before it reads it, so that
+    // a run of the queue or `repairAccess` either committed before (and this reads what it wrote)
+    // or waits for this change (`repair::lock_project`); the repair holds it itself
+    if !matches!(mode, Mode::Repair(_)) && !hold_live(sys, project)? {
+        return Ok(Settled::default());
+    }
     let Some(p) = project_view(sys, project)? else {
         return Ok(Settled::default());
     };
@@ -589,11 +595,10 @@ fn settle_rooms(
     }
     let seated = ops.iter().filter(|o| o["op"] == "seat").count();
     if queued {
-        // the unseats left out go to the queue in the same order, which expects the project as
-        // read here: a run of the queue that committed meanwhile refuses it
+        // the unseats left out go to the queue in the same order, under the hold taken above
         ops.push(super::repair::queue_op(&p, project));
-        sys.order(&super::repair::queue_order(ops, &p, project))?;
-    } else if !ops.is_empty() {
+    }
+    if !ops.is_empty() {
         sys.order(&Value::Array(ops))?;
     }
     if archived(&p) {
@@ -606,8 +611,8 @@ fn settle_rooms(
 /// from `ops` the unseats of holders whom no party of the project seats anywhere any more (`w`),
 /// such as someone removed from more area rooms than one change unseats. The queue takes those
 /// off, so that a change made meanwhile counts its own seats only. Answers whether it dropped
-/// any: then the same order writes the project's `NeedsRepair` (`repair::queue_op`), so that a run
-/// of the queue that computed the seats before refuses instead of leaving them.
+/// any: then the same order writes the project's `NeedsRepair` (`repair::queue_op`), under the
+/// hold `settle_rooms` took before it read the project.
 fn leave_to_queue(ops: &mut Vec<Value>, p: &Value, w: &Wanted) -> bool {
     if !super::repair::seats_queued(p) {
         return false;
@@ -734,6 +739,16 @@ fn spill_unseats(ops: &mut Vec<Value>, seated: usize, areas: &BTreeSet<&str>) ->
     before - ops.len()
 }
 
+/// Holds the live project `project` (`repair::lock_project`); `false`, holding nothing, where it
+/// is gone or no project.
+fn hold_live(sys: &dyn Host, project: &str) -> Result<bool, String> {
+    if !bare(sys, project)?.is_some_and(|v| carries(&v, PROJECT)) {
+        return Ok(false);
+    }
+    super::repair::lock_project(sys, project)?;
+    Ok(true)
+}
+
 /// Gives the seats of area `area`'s room back after `removeArea` took some off in parts and its
 /// mark was taken back (`removeArea` with `cancel`): seats and unseats there as a settle of the
 /// areas would, as many as one change takes (`AREA_BUDGET`: 132 seats at most), and answers
@@ -745,6 +760,9 @@ pub(crate) fn reseat_area(
     project: &str,
     area: &str,
 ) -> Result<(usize, usize), String> {
+    if !hold_live(sys, project)? {
+        return Ok((0, 0));
+    }
     let Some(p) = project_view(sys, project)? else {
         return Ok((0, 0));
     };
@@ -793,8 +811,8 @@ pub(crate) fn reseat_area(
     let pending = all.len() - ops.len();
     if pending > 0 {
         ops.push(super::repair::queue_op(&p, project));
-        sys.order(&super::repair::queue_order(ops, &p, project))?;
-    } else if !ops.is_empty() {
+    }
+    if !ops.is_empty() {
         sys.order(&Value::Array(ops))?;
     }
     Ok((seated + unseated, pending))
