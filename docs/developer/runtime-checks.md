@@ -1401,7 +1401,8 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `projects:manager` and `projects:admin`: they hold `freeze` on projects, which only
   `closeProject` uses as its check (the hook `guardFreeze` lets only the clerk freeze; see
   [decision 0021](../decisions/0021-projects-are-frozen-only-when-closed.md)), and no carrier
-  holds those profiles. The right `freeze` of
+  holds those profiles; from 0.8.0-alpha.3 they also hold `place` on `projects:Folder` and
+  `projects:Dependency`, for moves that follow a new whole into its rooms. The right `freeze` of
   the clerk on the `@noFreeze` type `projects:NeedsRepair` brings no warning (checked with
   0.13.0-alpha.1; record whether the kernel's own check at sync warns), nor does the schedule
   `repairQueue`. The warning
