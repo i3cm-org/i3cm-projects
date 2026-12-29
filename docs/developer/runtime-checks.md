@@ -1041,7 +1041,7 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   (a party of a role with access `read`) → `projects.not_permitted`, also through the kernel's
   seat route (`seat` with `room` the step room, `seat` `lead`). (c) Project R whose seat `manager`
   is empty: `outsider` with read on R's plan only → `projects.not_permitted`; with write on the
-  step but not on R → `projects.not_permitted`; with write on both → works. (d) A `remove` of
+  step but not on R → `projects.not_permitted`; with write on both → works. (d) An `unseat` of
   someone who does not lead the step changes nothing. (e) Another order holds a lock on S1 →
   the seat change is refused with `lock.held`.
 - C153. Archiving at size, timed: a project with 60 member parties and (a) 50, (b) 100 steps, each

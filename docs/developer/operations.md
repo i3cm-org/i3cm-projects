@@ -436,10 +436,11 @@ kernel's `lock.held`, since the seat changes the derived `stepLead`.
 The module's account seats the new lead and unseats the others; in the same call the lead takes
 `readers` of the step's read room and `participants` of the project room, and a former lead who
 leads no other step of the project leaves `participants`. Anything but an account or group is
-refused with `projects.party_needs_account`. The seat names the operation, so the kernel's own
-route for a seat's operation (`room`, `seat`, `holder`, `change`) reaches it as well; a `remove`
-of a `holder` who does not lead the step changes nothing, checks nothing and answers the current
-lead. Answers `{step, lead}`.
+refused with `projects.party_needs_account`. The seat names the operation, so the browser frame
+calls it for the seat as well, with `{room, seat, holder, change}` and `change` `seat` or
+`unseat`. `seat` needs a `holder` (the operation picks nobody itself; without one, or with another
+`change`, it refuses with `projects.bad_params`); an `unseat` of a `holder` who does not lead the
+step changes nothing, checks nothing and answers the current lead. Answers `{step, lead}`.
 
 ## `removeStep`
 

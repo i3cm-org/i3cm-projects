@@ -6104,7 +6104,7 @@ fn only_the_manager_or_an_admin_names_members_and_manager_and_members_name_leads
     let e = dispatch(
         &f.caller(),
         "setStepLead",
-        &json!({ "room": step_room, "seat": "lead", "holder": "ann", "change": "add" }),
+        &json!({ "room": step_room, "seat": "lead", "holder": "ann", "change": "seat" }),
     )
     .unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
@@ -6237,7 +6237,7 @@ fn removing_someone_who_does_not_lead_the_step_changes_nothing() {
     let out = dispatch(
         &f.caller(),
         "setStepLead",
-        &json!({ "room": room, "seat": "lead", "holder": "ann", "change": "remove" }),
+        &json!({ "room": room, "seat": "lead", "holder": "ann", "change": "unseat" }),
     )
     .unwrap();
     assert_eq!(out, json!({ "step": s, "lead": "lee" }));
@@ -6246,10 +6246,41 @@ fn removing_someone_who_does_not_lead_the_step_changes_nothing() {
     dispatch(
         &f.caller(),
         "setStepLead",
-        &json!({ "room": room, "seat": "lead", "holder": "lee", "change": "remove" }),
+        &json!({ "room": room, "seat": "lead", "holder": "lee", "change": "unseat" }),
     )
     .unwrap();
     assert!(f.members(&lead).is_empty());
+}
+
+#[test]
+fn a_seat_operation_call_needs_a_holder_to_seat_and_a_known_change() {
+    let f = Fake::new();
+    let (_, s) = built(&f);
+    let lead = f.find(&s, "lead").unwrap();
+    let room = f.refs(&s, "room")[0].clone();
+    // the frame leaves `holder` out when the operation would pick one; setStepLead picks nobody
+    let e = dispatch(
+        &f.caller(),
+        "setStepLead",
+        &json!({ "room": room, "seat": "lead", "change": "seat" }),
+    )
+    .unwrap_err();
+    assert!(
+        e.contains("projects.bad_params") && e.contains("holder"),
+        "{e}"
+    );
+    // `change` is `seat` or `unseat`, nothing else
+    let e = dispatch(
+        &f.caller(),
+        "setStepLead",
+        &json!({ "room": room, "seat": "lead", "holder": "ann", "change": "add" }),
+    )
+    .unwrap_err();
+    assert!(
+        e.contains("projects.bad_params") && e.contains("change"),
+        "{e}"
+    );
+    assert_eq!(f.members(&lead), vec!["lee"]);
 }
 
 #[test]
@@ -8291,14 +8322,14 @@ fn set_step_lead_is_refused_at_a_closed_project_and_checks_its_parameters() {
     dispatch(
         &f.caller(),
         "setStepLead",
-        &json!({ "room": room, "seat": "lead", "holder": "bo", "change": "add" }),
+        &json!({ "room": room, "seat": "lead", "holder": "bo", "change": "seat" }),
     )
     .unwrap();
     assert_eq!(f.refs(&s, "stepLead"), vec!["bo"]);
     dispatch(
         &f.caller(),
         "setStepLead",
-        &json!({ "room": room, "seat": "lead", "holder": "bo", "change": "remove" }),
+        &json!({ "room": room, "seat": "lead", "holder": "bo", "change": "unseat" }),
     )
     .unwrap();
     assert!(f.refs(&s, "stepLead").is_empty());

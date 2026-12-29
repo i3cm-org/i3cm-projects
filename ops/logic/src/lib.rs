@@ -1085,8 +1085,9 @@ fn seat_lead(sys: &dyn Host, step: &str, lead: Option<&str>) -> Result<(), Strin
 /// project's seat `manager` is empty the project as well. Refused at a closed project
 /// (`projects.closed`) and, at an archived one, for anyone the block stops writing the step. The
 /// step's read room and the project's `participants` follow in the same call. Also takes what the
-/// kernel passes for a seat's operation (`room`, `seat`, `holder`, `change` `add` or `remove`);
-/// a `remove` of someone who is not the step's lead changes nothing and checks nothing.
+/// kernel passes for a seat's operation (`room`, `seat`, `holder`, `change` `seat` or `unseat`):
+/// `seat` needs a `holder` (the operation picks nobody itself); an `unseat` of someone who is not
+/// the step's lead changes nothing and checks nothing, one without `holder` clears the lead.
 /// Returns `{step, lead}`.
 pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys_box = host.system()?;
@@ -1103,7 +1104,7 @@ pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
             };
             let holder = param_str(params, "holder").map(String::from);
             let lead = match params["change"].as_str() {
-                Some("remove") => {
+                Some("unseat") => {
                     // removing someone who does not lead the step changes nothing
                     let current = seats::holders(sys, room, seats::SEAT_LEAD)?;
                     if let Some(h) = &holder
@@ -1113,7 +1114,16 @@ pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     }
                     None
                 }
-                _ => holder,
+                Some("seat") => match holder {
+                    Some(h) => Some(h),
+                    None => {
+                        return Err(bad_params(
+                            "holder",
+                            "name the account or group that leads the step",
+                        ));
+                    }
+                },
+                _ => return Err(bad_params("change", "give `seat` or `unseat`")),
             };
             (s, lead)
         }

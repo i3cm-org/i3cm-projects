@@ -1,4 +1,4 @@
-// Copy of wit/module.wit from i3cm-org/i3cm-base at the commit 175b6e3e of its branch for rooms and seats (i3cm:module 0.13.0, with `blockers`, `seat-holders`, `seats-of` and `may-caller`). Do not edit here.
+// Copy of wit/module.wit from i3cm-org/i3cm-base at the commit 7e312284 of its branch for rooms and seats (i3cm:module 0.13.0, with `blockers`, `seat-holders`, `seats-of` and `may-caller`). Do not edit here.
 
 package i3cm:module@0.13.0;
 
