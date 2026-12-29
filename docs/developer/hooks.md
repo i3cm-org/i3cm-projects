@@ -228,7 +228,7 @@ against the guard of its whole:
 | `projects:ProjectFolder.project` | project | never | none |
 | `projects:Dependency.successor` | step | only by `removeStep` (`guardDelete`), which checks the step | its dependencies, by design (a dependency itself is deleted directly only by the manager of its successor's project or an administrator of projects, `guardDelete`) |
 | `projects:AreaAccess.accessArea` | area | only by `removeArea` (`guardArea`), which unlinks the entries first and seats again | none left |
-| `projects:Folder.parent` (`base:Folder.parent`, `within`) | the project folder or a folder of the same project | the project folder never; a folder by its project's manager (`removeFolder`, at most 200 sub-folders, or a plain delete) | its sub-folders, by design; each runs `guardFolder` (the kernel's reference is foreign), which passes after one read when its folder is the one deleted |
+| `projects:Folder.parent` (`base:Folder.parent`, `within`) | the project folder or a folder of the same project | the project folder never; a folder by its project's manager (`removeFolder`, at most 150 sub-folders, or a plain delete) | its sub-folders, by design; each runs `guardFolder` (the kernel's reference is foreign), which passes after one read when its folder is the one deleted |
 | `projects:Folder.of`, `projects:ProjectFolder.of`, `projects:ProjectFolder.parent` | | never linked (`module`) | |
 
 A project has no part end of its own, so every chain of wholes ends at a project, which is never
@@ -492,24 +492,38 @@ holder. The direct holders are found with the kernel's query by room (feature
 the rest of what lies there; what else lies in the rooms does not matter, and there is no bound on
 it. The archive is refused with `projects.too_large` (409), before the group exists, where the
 block would take longer than one call may run. The module estimates the work in statements of the
-kernel, fitted to measurements of `archiveProject` and `reopenProject` on the kernel of the seats
-and of rooms and seats (members × steps, every step led by a person of its own; the estimate below
-lies 2 to 3 % above each archive measured: 60 × 20 8 427 statements, 30 × 25 6 838, 10 × 50 8 914,
-30 × 50 10 456, 120 × 0 10 204), measured while the module still listed every object in the rooms
-and read each assignment there on its own: 500 for the rest of the archiving order, counted where
-the group is made; 80 for each member still to make (a membership with its two links); 150 for each
-assignment of the block still to make; 35 for each room looked at (its seats, the step's room end
-and the query of its assignments; a room lying directly in the project room or the read room that
-is no step's counts the same); 5 for each assignment found there (one to three of the seat
-groups per room, besides the direct ones). The weights of a room and of an assignment found are
-estimates for the query by room, still to be measured: a room now costs less than the 35 measured
-with the listing, so the estimate stays above what the new scan reads. It allows 12 000, checked on
-the seats before the assignments are read, after every page of them, and on everyone found. A block
-that passes takes at most about 11 000 to 11 500 statements (the most where nearly all of it is new
-members), 5 to 7 seconds measured on a loaded server, which leaves the kernel's limit of 10 seconds
-for one call some room. With every step led by a person of its own, about 140 people (the manager
-included) on the seats of a project with few steps fit, 60 people with 35 steps, 30 with 50 or 10
-with 60 (estimated: 60 × 35 11 260, 10 × 60 11 260); 60 people with 40 steps, 10 with 65 and 141
+kernel, with weights measured on the kernel image of 0.13.0-beta.5 with the query by room
+(members × steps, every step led by a person of its own): about 70 to 72 statements for each
+holder, about 27 for each room with the assignment found there (the query is one SQL statement per
+room), and a base of about 650. The estimate: 500 for the rest of the archiving order, counted
+where the group is made; 75 for each member still to make (a membership with its two links); 150
+for each assignment of the block still to make; 25 for each room looked at (its seats, the step's
+room end and the query of its assignments; a room lying directly in the project room or the read
+room that is no step's counts the same); 5 for each assignment found there (one to three of the
+seat groups per room, besides the direct ones). It lies 5 to 8 % above every archive measured:
+
+| members × steps | archive measured | estimate |
+|---|---|---|
+| 60 × 0 | 5 069 | 5 320 |
+| 60 × 20 | 7 534 | 8 020 |
+| 30 × 25 | 6 022 | 6 445 |
+| 10 × 50 | 7 699 | 8 320 |
+| 30 × 50 | 9 123 | 9 820 |
+| 60 × 35 | 9 398 | 10 045 |
+| 10 × 60 | 8 946 | 9 670 |
+| 120 × 0 | 9 329 | 9 820 |
+| 139 × 0 | 10 696 | 11 245 |
+
+The query by room takes longer the more objects lie in a room, whatever their type (about 0.6 ms a
+call in an empty room, about 23 ms at 5 000 objects): that adds time to the archive, not
+statements. It allows 12 000, checked on the seats before the assignments are read, after every page of
+them, and on everyone found. A block that passes takes at most about 11 100 to 11 400 statements
+(the most where nearly all of it is new members), about 4.5 to 7 seconds at the 0.4 to 0.6 ms per
+statement measured on a moderately loaded server (the largest archive measured, 120 × 0, took
+5.7 s), which leaves the kernel's limit of 10 seconds for one call some room. With every step led
+by a person of its own, 150 people (the manager included) on the seats of a project with few
+steps fit, 60 people with 49 steps, 30 with 66 or 10 with 77 (estimated: 60 × 49 11 945, 10 × 77
+11 970); 151 people, 60 people with 50 steps, 30 with 67 and 10 with 78
 people do not. Only work that is done counts toward this budget: a block set already that adds
 nobody and misses no assignment passes whatever its size, so `repairAccess` on an archived project
 that writes nothing is never refused. A refusal names `holders` (the members still to make),
@@ -715,19 +729,18 @@ until its role is linked, so that link settles the area rooms once. A change of 
 entry writes all its seat changes in one order of the module; the cost of each seat change is the
 kernel's (about 85 statements: a membership of the seat's group with its checks). The change is
 refused with `projects.too_large` (409; `params.seats`, `params.cost`, `params.max`) before any
-seat is written where its estimate passes the budget of one change, 10 000 statements: 750 plus 85
+seat is written where its estimate passes the budget of one change, 12 000 statements: 750 plus 85
 per seat change, and in an archived project 1 700 plus 320 per area room for the block that
 follows (fitted to the measurements: an area with 40 parties 4 132 statements, one with 131
 parties 11 610, an area of an archived project with 55 parties 7 263 to 9 174, with 66 parties
-8 495 to 12 443). The budget is below the archive block's 12 000, since an area's statements took
-longer: up to 9.4 s for 131 parties on a server with little load. Most of that time was a read of
-the module (each person read by type, about 18 ms a call over the accounts and groups of a tenant
-of 3 000, twice per person), which reads the object alone now; without it the largest areas
-allowed are expected to take about 4 to 6 seconds on such a server. The budget allows about 100
-seat changes at once: an area for about 100 people with access, or, in an archived project with
-55 people, 8 areas, with 66 people 6. It can rise again once measurements show the time per
-statement of an area near that of the archive block. An order that creates an area together with
-an entry that gives its role write makes two changes, each checked on its own (60 parties: 10 888
+8 495 to 12 443). The budget is that of the archive block. Measured on the kernel image of
+0.13.0-beta.5, an area took about 0.30 ms per statement, as the archive does, since the module
+reads each person as the object alone (not by type): an area for 107 parties took 2.9 s (9 614
+statements, estimate 3 % above), areas of an archived project with 66 people 2.4 to 2.9 s
+(7 391 to 8 409, estimate 13 to 19 % above; each further area room took about 204 statements, not
+320). The budget allows 132 seat changes at once, about 3.6 s by that rate: an area for 131
+parties and the manager, or, in an archived project with 55 people, 14 areas, with 66 people 12.
+An order that creates an area together with an entry that gives its role write makes two changes, each checked on its own (60 parties: 10 888
 statements, about 4 to 5 s on an idle server); for more than about 50 people, link the entries in
 an order of their own.
 
@@ -814,8 +827,8 @@ no other module's folders beyond hanging one below another.
   has only `projects:Folder`s below it (`projects.folder_plain`) and at most 200 sub-folders at
   all levels (`projects.too_many_folders`, 409), also one that got its type after its
   sub-folders; a folder moved within its project takes at most 200 sub-folders along as well
-  (`projects.too_many_folders`: the kernel moves the placements of each, 4.3 s and 6 881
-  statements for 200). Creating folders below a folder of a project cost about 250 statements each
+  (`projects.too_many_folders`: the kernel moves the placements of each, 4 to 5.7 s and 6 900 to
+  8 400 statements for 200). Creating folders below a folder of a project cost about 250 statements each
   with the hooks (50 in one order: 12 543 statements, 7.7 s), most of it for reading the folders
   above with every sub-folder they list and the writer by type; the hooks now read the chain
   above with its end `parent` only and the writer alone. Create at most about 50 in one order
@@ -826,12 +839,15 @@ no other module's folders beyond hanging one below another.
   account (`projects.not_permitted`): a profile given directly at the project room is not enough.
 
 A folder is deleted directly or with `removeFolder`; its sub-folders go with it as parts, the
-items it files stay. `removeFolder` refuses a folder with more than 200 sub-folders at all levels
-(`projects.too_large`, 409): remove some of them first. Each sub-folder runs `guardFolder`, which
-passes after one read when its folder is the one deleted ([Parts and wholes](#parts-and-wholes));
-before, each took about 140 statements and 0.1 s, and 50 sub-folders ran past the kernel's limit
-on a loaded server. The kernel's own work for each sub-folder deleted stays, so a direct `delete`
-of a folder with more than 200 sub-folders, which no bound of the module stops, may run past the
+items it files stay. `removeFolder` refuses a folder with more than 150 sub-folders at all levels
+(`projects.too_large`, 409, `params.max` 150): remove some of them first. Each sub-folder runs
+`guardFolder`, which passes after one read when its folder is the one deleted ([Parts and
+wholes](#parts-and-wholes)); before, each took about 140 statements and 0.1 s, and 50 sub-folders
+ran past the kernel's limit on a loaded server. Measured on the kernel image of 0.13.0-beta.5, a
+sub-folder deleted takes about 69 statements and 0.04 s: 200 took 8.0 to 8.3 s at moderate load,
+too near the limit, so the bound is 150 (about 6 s), below the 200 a move takes along (about 40
+statements and 0.02 s per sub-folder, 4 s for 200). The kernel's own work for each sub-folder
+deleted stays, so a direct `delete` of a large tree (well beyond 200 sub-folders), which no bound of the module stops, may run past the
 kernel's limit of 10 seconds for one call and be refused as a whole: delete large trees with
 `removeFolder`, part by part. The placement rule `folderInArea` puts a folder with a default area in that
 area's room, and its sub-folders with it.

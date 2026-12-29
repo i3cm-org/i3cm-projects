@@ -302,23 +302,30 @@ does not cover its holder. Assign seat profiles at the project's own rooms, or e
 assignments when a project is archived. `archiveProject` is
 refused with `projects.too_large`, before anything is written, where setting the block would take
 longer than one call may run. The module estimates the work in the kernel's statements and allows
-12 000 (a block that passes takes at most about 11 000 to 11 500, 5 to 7 seconds measured on a
-loaded test server, under the kernel's limit of 10 seconds):
+12 000 (the estimate lies 5 to 8 % above what was measured, so a block that passes takes at most
+about 11 100 to 11 400 statements, about 4.5 to 7 seconds on a moderately loaded test server, under
+the kernel's limit of 10 seconds):
 
 - 500 for the rest of the archiving call;
-- 80 for each account or group that joins the block (everyone on a seat of the project's rooms,
+- 75 for each account or group that joins the block (everyone on a seat of the project's rooms,
   step leads included, and every direct holder of a seat profile there), and 150 for the block's
   assignment at the project room and at each area room;
-- 35 for each room looked at (3 for the project, 1 per area, 2 per step, 1 per other room lying
+- 25 for each room looked at (3 for the project, 1 per area, 2 per step, 1 per other room lying
   directly in the project room or the read room);
 - 5 for each assignment found at those rooms (those of the seats, one to three per room, and the
   direct ones).
 
-The last two are estimates still to be measured with the kernel's query by room. In practice, with
-every step led by a person of its own: about 140 people (the manager included) in a project with
-few steps, 60 people with 35 steps, 30 people with 50 steps or 10 people with 60 steps fit; 60
-people with 40 steps, 10 people with 65 steps and 141 people do not. Measured, archiving 55 people
-took about 5 000 statements and 4 seconds on a loaded test server. Remove the steps or parties the
+The weights are measured with the kernel's query by room (kernel 0.13.0-beta.5). In practice, with
+every step led by a person of its own: 150 people (the manager included) in a project with few
+steps, 60 people with 49 steps, 30 people with 66 steps or 10 people with 77 steps fit; 151
+people, 60 people with 50 steps, 30 people with 67 steps and 10 people with 78 steps do not.
+Measured, archiving 60 people took about 5 000 statements and 2 seconds, 139 people about 10 700
+statements and 4.5 seconds, 60 people with 35 steps about 9 400 statements and 4 seconds on a
+moderately loaded test server. The number of objects in the project's rooms does not change the
+number of statements, but it does change the time: the kernel's query by room goes through
+everything lying in a room, so each room with many objects adds to the time of archiving (about
+23 ms per room at 5 000 objects in it, against under 1 ms for a room with little in it). A project
+with 100 step rooms of 5 000 objects each would take about 2 to 3 seconds longer to archive. Remove the steps or parties the
 project no longer needs, end direct assignments at the project's rooms (each direct holder joins
 the block), or split the project. The error names the people who would join (`holders`), the
 rooms looked at (`rooms`) and the assignments found there so far (`found`). The same bound holds while the project is archived: adding
@@ -332,14 +339,15 @@ still checks one by one, so reopening also takes longer with more people; it tak
 long as archiving. Archiving, a change of a project's areas and `repairAccess` write the seats of
 all the project's rooms at once; the time they take grows with the number of steps, areas and
 people taking part. A change of an area or of an area's entry that would seat or unseat more than
-about 100 people at once is refused with `projects.too_large` before anything is written (in an
-archived project fewer, as the block follows: with 55 people up to 8 areas, with 66 people 6).
-This bound is lower than the archive's for now, since areas took longer per statement in the
-measurements; it may rise once new measurements allow it. An order that creates an area together
+132 people at once (an area for 131 parties and the manager; about 3.6 seconds) is refused with
+`projects.too_large` before anything is written (in an archived project fewer, as the block
+follows: with 55 people up to 14 areas, with 66 people 12). It uses the archive's budget of
+12 000; measured, an area for 107 parties took 2.9 seconds. An order that creates an area together
 with an entry counts as two such changes; for more than about 50 people, add the entry in an
 order of its own. Folders: a folder hung into a project or moved takes at most 200 sub-folders
-along (`projects.too_many_folders`, `moveFolder` as well), `removeFolder` deletes at most 200 with a folder
-(`projects.too_large`: remove some of them first); a folder with more than 200 sub-folders deleted
+along (`projects.too_many_folders`, `moveFolder` as well; 200 took about 4 seconds), `removeFolder`
+deletes at most 150 with a folder (`projects.too_large`: remove some of them first; 200 took about 8
+seconds, too near the limit); a folder with many more sub-folders deleted
 directly may run past the kernel's limit of 10 seconds for one call, so delete large trees with
 `removeFolder`; create at most about 50 folders in one order.
 

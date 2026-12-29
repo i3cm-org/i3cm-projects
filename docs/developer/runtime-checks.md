@@ -927,14 +927,15 @@ project folder without a default area. The kernel lets a right on `projects:Fold
   from G1 to G2 (one link of `parent` to G2 with `"replace": true`) → works; time that order (the
   hook counts the folders below T, the kernel moves the placements of each) and record it next to
   the kernel's time limit. With a 201st folder below T, the same move →
-  `projects.too_many_folders` (`params.max: 200`), T stays below G1; `removeFolder` T with 201
-  folders below → `projects.too_large` (`params.max: 200`), nothing deleted. Then, the 201st
-  removed, `padmin` deletes T with its 200 folders (`removeFolder`) → works: the kernel runs
+  `projects.too_many_folders` (`params.max: 200`), T stays below G1; `removeFolder` T with 151
+  or more folders below → `projects.too_large` (`params.max: 150`), nothing deleted. Then, with
+  exactly 150 folders below T, `padmin` deletes T (`removeFolder`) → works: the kernel runs
   `guardFolder` for every sub-folder (`deletedWith` T, the kernel's `parent` is foreign to the
   module), which passes after reading T alone. Time it and record the statements next to the
-  kernel's time limit, also with 50 and 100 sub-folders and on a loaded server (0.8.0-alpha.3 at
-  an earlier build took about 140 statements and 0.1 s per sub-folder, 50 ran past the limit under load;
-  expected now well below, under 10 s for 200 on a loaded server). Creating folders below a
+  kernel's time limit, also with 50 and 100 sub-folders and on a loaded server (measured on the
+  kernel image of 0.13.0-beta.5 at moderate load: about 69 statements and 0.04 s per sub-folder,
+  200 in 8.0 to 8.3 s, 100 in 4.0 s; expected for 150 about 6 s, under 10 s on a loaded server).
+  A move of 200 took about 4 s, which is why a move keeps the bound of 200. Creating folders below a
   folder of the project in one order: record the statements and the time of orders of 50 and 100
   (documented: create at most about 50 in one order; 100 ran past the kernel's limit in an earlier build).
 - C151. An area "Offers" and a folder F6 below the project folder with `defaultArea` "Offers". A
@@ -943,9 +944,9 @@ project folder without a default area. The kernel lets a right on `projects:Fold
   `rights.denied` (`params.art: "place"`): hanging an existing folder below one that lies in rooms
   it does not lie in (here P's project room) places it there, for which the kernel asks `place` on
   `projects:Folder`, and no profile of people holds it (0.8.0-alpha.3 as finally built; an
-  earlier build of it gave `manager` and `admin` the right). `tadmin` → refused as well
-  (`projects.not_permitted` from `guardFolder`, or the kernel's `rights.denied`; record which
-  comes first). `moveFolder` H below F6 → `projects.folder_moves`: H is in no project yet, so
+  earlier build of it gave `manager` and `admin` the right). `tadmin` → refused as well with
+  `projects.not_permitted` (`params.art: "create"`) from `guardFolder`, whose check comes before
+  the kernel's `place` check. `moveFolder` H below F6 → `projects.folder_moves`: H is in no project yet, so
   the operation does not hang it in. A folder for the area is created below F6 instead (the
   kernel's route for sub-folders) → works, it lies in the area room through F6. H stays where it
   was made, of its own in the area room: `removeArea` "Offers" without `moveContent` →
@@ -1098,16 +1099,16 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   whose block would take longer than one call (the estimate of [hooks.md](hooks.md), at most
   12 000) → `archiveProject` answers `projects.too_large` with `params.cost` and `params.max` at
   once, nothing archived. Expected: accepted for 60 × 0, 60 × 20, 30 × 25, 10 × 50, 30 × 50,
-  120 × 0, 139 × 0, 60 × 35 and 10 × 60; refused for 60 × 40, 60 × 50, 60 × 100, 10 × 65 and
-  140 × 0 (10 of the 60 in a contributor role). Record `params.cost` (or the estimate, for an
-  accepted size, with 35 per room and 5 per assignment found at the rooms) beside the statements
-  measured, and the statements of the queries by room alone per room (`query` of
-  `base:Assignment` with `room` at every room looked at, and `query` of `base:Room` with `room` at
-  the project room and the read room): the weights of a room and of an assignment found are estimates for the query
-  by room, which replaced listing every object in the rooms (an earlier build: estimate without
-  the objects 2 to 3 % above). The estimate should lie at or a little above the statements
-  measured, and no accepted archive should go past about 11 500 statements, or 6 seconds on an
-  idle server; where it lies far above, the weights may come down. For every
+  120 × 0, 139 × 0, 149 × 0, 60 × 35, 60 × 40, 60 × 49, 10 × 60, 10 × 65 and 10 × 77; refused for
+  150 × 0, 60 × 50, 60 × 100 and 10 × 78 (10 of the 60 in a contributor role). Record
+  `params.cost` (or the estimate, for an accepted size, with 75 per holder, 25 per room and 5 per
+  assignment found at the rooms) beside the statements measured, and the statements of the
+  queries by room alone per room (`query` of `base:Assignment` with `room` at every room looked
+  at, and `query` of `base:Room` with `room` at the project room and the read room). The weights
+  were measured on the kernel image of 0.13.0-beta.5 (about 71 statements per holder, about 27 per
+  room with its assignment, the query one SQL statement per room); the estimate should lie 5 to
+  8 % above the statements measured, and no accepted archive should go past about 11 500
+  statements, or 7 seconds on an idle server. For every
   size that was accepted, `reopenProject` works, by the manager and by `padmin`, within the time
   limit; record its statements against the archive's (expected about half).
 - C154. No bound on what lies in the rooms (kernel feature `query-room`): a project with 6 000
@@ -1126,11 +1127,11 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   call; record the time for each N, and for `removeArea`. From 0.8.0-alpha.3 a writer in an area
   sits on `readers` and `writers`: the entry seats each member once on `writers` and unseats
   nobody from `readers`. Record the area and the entry as orders of their own as well (the
-  diagnosis of 0.8.0-alpha.2: N = 40 met the limit with the entry). A project with 108 member
-  parties creates an area → `projects.too_large` (`params.seats` 109, `params.max` 10 000), no
-  seat written; with 107 → works, timed: expected under about 6 s with little load (in an earlier build,
-  131 parties took 9.4 s, about 4.6 s of it the module reading each person by type, which it no
-  longer does). An entry linked to its area before its role seats once, at the link
+  diagnosis of 0.8.0-alpha.2: N = 40 met the limit with the entry). A project with 132 member
+  parties creates an area → `projects.too_large` (`params.seats` 133, `params.cost` 12 055,
+  `params.max` 12 000), no seat written; with 131 → works, timed: expected about 4 s with little
+  load (measured on the kernel image of 0.13.0-beta.5: 107 parties in 2.9 s and 9 614 statements,
+  about 0.30 ms per statement). An entry linked to its area before its role seats once, at the link
   of the role.
 - C156. Repair of a drifted project, timed: a project of 60 member parties and 100 steps, each
   with a lead (as in C153), not archived; `tadmin` unseats 30 holders
@@ -1185,13 +1186,12 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `padmin` names 10 further parties there → each works, its holder joins the group `archived`
   (the group would need about 350 members before reopening it passed the budget). `padmin` adds
   areas to the archived project one by one: each seats the project's people (66 with the manager)
-  at the new area room and brings an assignment of the block → accepted up to the 6th area; the
-  7th → `projects.too_large` (`params.seats` 66, `params.cost` 10 300, past 10 000), no seat
+  at the new area room and brings an assignment of the block → accepted up to the 12th area; the
+  13th → `projects.too_large` (`params.seats` 66, `params.cost` 12 220, past 12 000), no seat
   written. Record the statements and the time of each area, on a loaded server and on one with
-  little load (measured in an earlier build with a budget of 12 000: 8 495 to 12 443 statements, 7.3 to
-  10.3 s with little load for the first twelve, the 11th past the limit under load; about 2.5 s of
-  each was the module reading each person by type, which it no longer does): no accepted area
-  should take more than about 6 s with little load. `reopenProject` works after the last accepted
+  little load (measured on the kernel image of 0.13.0-beta.5 with a budget of 10 000: the 1st to
+  6th area 7 391 to 8 409 statements in 2.4 to 2.9 s, about 204 statements per further area room):
+  no accepted area should take more than about 6 s with little load. `reopenProject` works after the last accepted
   one. On an archived project with more than 5000 objects in its rooms and nothing to repair,
   `repairAccess` works (no bound on the objects since the query by room).
 - C163. A party has one role (0.8.0-alpha.3): `outsider` (as in C158) creates a party in the
@@ -1398,8 +1398,13 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   folder beside the old parent → `projects.folder_moves` (`guardFolder`, before the kernel's
   `cardinality.violated`). `moveFolder` of a folder of P with a default area of P, or with a
   sub-folder that names one → `projects.area_foreign`; below itself or one of its sub-folders →
-  `projects.folder_cycle`; with 201 sub-folders → `projects.too_large`; in an archived project →
-  `projects.not_permitted`. Nothing written in the refused calls. (A folder
+  `projects.folder_cycle`; with 201 sub-folders → `projects.too_many_folders` (`params.max` 200,
+  as `guardFolder` bounds a move; only `removeFolder` answers `projects.too_large`, from 151); out
+  of or into an archived project → `projects.not_permitted` (`params.art: "write"`). Out of, into
+  and within a closed project → `projects.closed`, also where the folder hangs below that parent
+  already: archive the project first and then close it (`closeProject` takes an archived project
+  only; on a running one it answers `projects.state_conflict`). Nothing written in the refused
+  calls. (A folder
   that lies of its own in P's project room as well, for `projects.folder_room`, cannot be made
   through the kernel: a `projects:Folder` created with `room` and `parent` lies through its whole
   only. Covered by the unit tests.)
@@ -1430,10 +1435,11 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   the clerk on the `@noFreeze` type `projects:NeedsRepair` brings no warning (checked with
   0.13.0-alpha.1; record whether the kernel's own check at sync warns), nor does the schedule
   `repairQueue`. The warning
-  `operation.grants_without_human` is expected for 0.5.0 and in 0.6.0 for the six operations that
-  act as `system` (`createProject`, `removeStep`, `removeFolder`, `repairAccess`, `retryRepair`,
-  `settleFinding`; see [building.md](building.md)), from 0.7.0 also for `cloneProject`, from
-  0.8.0-alpha.3 also for `moveFolder`. The 0.4.0
+  `operation.grants_without_human` is expected for the operations that act as `system`; from
+  0.8.0-alpha.3 these are ten: `createProject`, `cloneProject`, `addStep`, `setStepLead`,
+  `removeStep`, `moveFolder`, `removeArea`, `repairAccess`, `retryRepair` and `settleFinding` (see
+  [building.md](building.md)). `removeFolder` runs as the caller and brings no such warning (it
+  did in earlier versions). The 0.4.0
   package is refused by the kernel with `module.conditions_unsupported`. No right in
   `i3cm/module.ts` carries `when`.
 - C58. Pages per level, zoom as a personal setting, type icons and colours from the kernel's

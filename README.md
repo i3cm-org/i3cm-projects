@@ -180,6 +180,16 @@ that converts existing projects.
   module's account does not read, and judge a part deleted with a whole of another module
   (`deletedWith`) as a direct delete; a sub-folder deleted with its folder of projects passes
   after one read, since that folder's delete was judged already.
+- Bounds measured on the kernel image of 0.13.0-beta.5 (no seat changed in more than 850 attempts
+  of four accounts to gain or take access past the module): archiving estimates 75 statements per
+  member of the block, 25 per room looked at and 5 per assignment found there, 5 to 8 % above the
+  statements measured, within a budget of 12 000: 150 people with few steps, 60 people with 49
+  steps, 30 with 66, 10 with 77 (the largest archive measured, 10 696 statements, took 4.5 s). A
+  change of an area seats or unseats at most 132 people at once (budget 12 000, an area for 107
+  parties took 2.9 s). `moveFolder`, and a folder hung in or moved, take at most 200 sub-folders
+  along (`projects.too_many_folders`; 200 in about 4 s); `removeFolder` deletes at most 150
+  (`projects.too_large`; 200 took about 8 s). The kernel's query by room gets slower with many
+  objects in a room (about 23 ms a call at 5 000), which adds time to archiving, not statements.
 - Not yet: an upload operation for folders (the kernel carries the declaration but has no upload
   route yet); a conversion of projects of earlier builds to seats.
 
