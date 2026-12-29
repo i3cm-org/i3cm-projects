@@ -11,9 +11,9 @@
 //!   the manager's;
 //! - the project's read room: `readers` the holders of `manager` and `members`;
 //! - a step room: `lead`, set by `setStepLead`; the step's read room: `readers` the step's lead;
-//! - an area room: `manager` the project's manager, `readers` and `writers` by the access of the
-//!   roles in the area (`areas::access_in`), for the project's parties and the parties named for
-//!   the area.
+//! - an area room: `manager` the project's manager, `readers` whoever fills a role with access
+//!   read or write in the area (`areas::access_in`), `writers` those with access write, for the
+//!   project's parties and the parties named for the area.
 //!
 //! Only filled parties that name an account or a group the module's carrier reads sit: a party of
 //! a role with access names one (`checkParties`), and an invited agent, which the carrier does not
@@ -34,7 +34,7 @@ use super::access::{
     PROFILE_MEMBER, PROFILE_PLAN_READER,
 };
 use super::areas::{self, AreaRow};
-use super::parties::{self, KEY_MANAGER, PartyRow, Role, is_carrier, read_role};
+use super::parties::{self, KEY_MANAGER, PartyRow, Role, read_role};
 use super::*;
 use std::collections::BTreeMap;
 
@@ -174,12 +174,16 @@ fn parties_for(
     Ok((own, named))
 }
 
-/// The seat that holds the access `access` in an area: `readers` for read, `writers` for write.
-fn area_seat(access: &str) -> Option<&'static str> {
+/// The seats of an area room that hold the access `access` there: `readers` for read, `readers`
+/// and `writers` for write. As in the project's rooms (`members` and, for write, `writers` of
+/// "General"), whoever writes also sits among the readers: a change of an entry from read to
+/// write, or back, then seats or unseats each person once, on `writers`, instead of moving
+/// everyone from one seat to the other.
+fn area_seats(access: &str) -> &'static [&'static str] {
     match access {
-        "read" => Some(SEAT_READERS),
-        "write" => Some(SEAT_WRITERS),
-        _ => None,
+        "read" => &[SEAT_READERS],
+        "write" => &[SEAT_READERS, SEAT_WRITERS],
+        _ => &[],
     }
 }
 
@@ -199,7 +203,7 @@ fn wanted(sys: &dyn Host, project: &str, only: Option<&str>) -> Result<Wanted, S
         if let Some(x) = carriers.get(w) {
             return Ok(*x);
         }
-        let x = get_live(sys, w)?.is_some_and(|v| is_carrier(&v));
+        let x = super::carrier(sys, w)?;
         carriers.insert(w.to_string(), x);
         Ok(x)
     };
@@ -236,14 +240,12 @@ fn wanted(sys: &dyn Host, project: &str, only: Option<&str>) -> Result<Wanted, S
             if role.key == KEY_MANAGER {
                 return;
             }
-            match area_seat(&areas::access_in(&all, &f.id, role)) {
-                Some(SEAT_READERS) => {
+            for seat in area_seats(&areas::access_in(&all, &f.id, role)) {
+                if *seat == SEAT_READERS {
                     readers.insert(w.to_string());
-                }
-                Some(_) => {
+                } else {
                     writers.insert(w.to_string());
                 }
-                None => {}
             }
         };
         for (w, role) in &filled {
@@ -295,7 +297,22 @@ pub(crate) fn settle_project(
     project: &str,
     only: Option<&str>,
 ) -> Result<(), String> {
-    let Some(p) = get_live(sys, project)? else {
+    settle_rooms(sys, project, only, false)
+}
+
+/// As `settle_project`, for a change of an area or of an area's entry: it changes the seats of the
+/// area rooms only, so the project room, "General" and the read room are not read again.
+pub(crate) fn settle_areas(sys: &dyn Host, project: &str) -> Result<(), String> {
+    settle_rooms(sys, project, None, true)
+}
+
+fn settle_rooms(
+    sys: &dyn Host,
+    project: &str,
+    only: Option<&str>,
+    areas_only: bool,
+) -> Result<(), String> {
+    let Some(p) = project_view(sys, project)? else {
         return Ok(());
     };
     if state::closed(&p) {
@@ -306,62 +323,64 @@ pub(crate) fn settle_project(
     };
     let w = wanted(sys, project, only)?;
     let mut ops = vec![];
-    let cur = seats_at(sys, &room)?;
     let none: Vec<String> = vec![];
-    let at = |m: &BTreeMap<String, Vec<String>>, s: &str| m.get(s).cloned().unwrap_or_default();
-    diff(
-        &mut ops,
-        &room,
-        SEAT_MANAGER,
-        &at(&cur, SEAT_MANAGER),
-        &w.manager,
-        only,
-    );
-    diff(
-        &mut ops,
-        &room,
-        SEAT_MEMBERS,
-        &at(&cur, SEAT_MEMBERS),
-        &w.members,
-        only,
-    );
-    let readers: BTreeSet<String> = w.manager.union(&w.members).cloned().collect();
-    let mut part = readers.clone();
-    let current_part = at(&cur, SEAT_PARTICIPANTS);
-    for h in &current_part {
-        if only.is_none_or(|o| o == h) && !part.contains(h) && leads_step_in(sys, h, project)? {
-            part.insert(h.clone());
+    if !areas_only {
+        let cur = seats_at(sys, &room)?;
+        let at = |m: &BTreeMap<String, Vec<String>>, s: &str| m.get(s).cloned().unwrap_or_default();
+        diff(
+            &mut ops,
+            &room,
+            SEAT_MANAGER,
+            &at(&cur, SEAT_MANAGER),
+            &w.manager,
+            only,
+        );
+        diff(
+            &mut ops,
+            &room,
+            SEAT_MEMBERS,
+            &at(&cur, SEAT_MEMBERS),
+            &w.members,
+            only,
+        );
+        let readers: BTreeSet<String> = w.manager.union(&w.members).cloned().collect();
+        let mut part = readers.clone();
+        let current_part = at(&cur, SEAT_PARTICIPANTS);
+        for h in &current_part {
+            if only.is_none_or(|o| o == h) && !part.contains(h) && leads_step_in(sys, h, project)? {
+                part.insert(h.clone());
+            }
         }
-    }
-    diff(
-        &mut ops,
-        &room,
-        SEAT_PARTICIPANTS,
-        &current_part,
-        &part,
-        only,
-    );
-    if let Some(g) = one_ref(&p, "generalRoom") {
-        let cur = seats_at(sys, &g)?;
         diff(
             &mut ops,
-            &g,
-            SEAT_WRITERS,
-            cur.get(SEAT_WRITERS).unwrap_or(&none),
-            &w.writers,
+            &room,
+            SEAT_PARTICIPANTS,
+            &current_part,
+            &part,
             only,
         );
-    }
-    if let Some(a) = one_ref(&p, "attachedRoom") {
-        let cur = seats_at(sys, &a)?;
-        diff(
-            &mut ops,
-            &a,
-            SEAT_READERS,
-            cur.get(SEAT_READERS).unwrap_or(&none),
-            &readers,
-            only,
-        );
+        if let Some(g) = one_ref(&p, "generalRoom") {
+            let cur = seats_at(sys, &g)?;
+            diff(
+                &mut ops,
+                &g,
+                SEAT_WRITERS,
+                cur.get(SEAT_WRITERS).unwrap_or(&none),
+                &w.writers,
+                only,
+            );
+        }
+        if let Some(a) = one_ref(&p, "attachedRoom") {
+            let cur = seats_at(sys, &a)?;
+            diff(
+                &mut ops,
+                &a,
+                SEAT_READERS,
+                cur.get(SEAT_READERS).unwrap_or(&none),
+                &readers,
+                only,
+            );
+        }
     }
     for (r, manager, readers, writers) in &w.areas {
         let cur = seats_at(sys, r)?;
@@ -410,7 +429,7 @@ pub(crate) fn settle_step(sys: &dyn Host, step: &str) -> Result<(), String> {
     let (Some(project), Some(room)) = (one_ref(&s, "stepProject"), one_ref(&s, "room")) else {
         return Ok(());
     };
-    let Some(p) = get_live(sys, &project)? else {
+    let Some(p) = project_view(sys, &project)? else {
         return Ok(());
     };
     if state::closed(&p) {
@@ -596,13 +615,15 @@ fn scanned_rooms(
 /// block rooms and step rooms, and the holders of a seat profile assigned directly at one of the
 /// project's rooms (seat groups, the group itself and holders the module's account cannot read
 /// aside). Refused with `projects.too_large` past `MAX_SCANNED` objects of any kind in those
-/// rooms.
+/// rooms, and where the block would take more than one order may (`check_block_cost`): checked on
+/// the seats before the objects are looked through, and again on everyone found.
 fn all_blocked(
     sys: &dyn Host,
     p: &Value,
     project: &str,
     rooms: &[String],
-    group: &str,
+    group: Option<&str>,
+    current: &[(String, String)],
 ) -> Result<BTreeSet<String>, String> {
     let mut out = BTreeSet::new();
     let scan = scanned_rooms(sys, p, project, rooms)?;
@@ -611,6 +632,7 @@ fn all_blocked(
             out.extend(hs);
         }
     }
+    check_block_cost(project, &out, current, scan.len())?;
     let mut looked = 0usize;
     for r in &scan {
         let mut cursor = String::new();
@@ -645,14 +667,17 @@ fn all_blocked(
                 let Some(h) = one_ref(&v, "holder") else {
                     continue;
                 };
-                if h == group {
+                if Some(h.as_str()) == group || out.contains(&h) {
                     continue;
                 }
                 // a holder the module's account cannot read (an invited agent, say) cannot be
-                // made a member of the group; it is left out rather than failing the whole block
-                match get_live(sys, &h)? {
-                    Some(hv) if !is_seat_group(&hv) => {}
-                    _ => continue,
+                // made a member of the group; it is left out rather than failing the whole block.
+                // Read by type: an account's or a group's view lists all its memberships
+                match peek(sys, &h, access::GROUP)? {
+                    Some(gv) if is_seat_group(&gv) => continue,
+                    Some(_) => {}
+                    None if super::carrier(sys, &h)? => {}
+                    None => continue,
                 }
                 out.insert(h);
             }
@@ -662,8 +687,46 @@ fn all_blocked(
             }
         }
     }
-    out.remove(group);
+    if let Some(g) = group {
+        out.remove(g);
+    }
+    check_block_cost(project, &out, current, scan.len())?;
     Ok(out)
+}
+
+/// What the kernel takes, in statements, to make one member of the group `archived` (a
+/// membership and its two links, with the checks of granting), and to look at one room of the
+/// project for the block (its seats and what lies there); measured on the kernel of the seats.
+const BLOCK_COST_MEMBER: usize = 250;
+const BLOCK_COST_ROOM: usize = 90;
+/// Most statements the block may take in the order that archives a project: about 26 000, with
+/// what the order does besides well within the kernel's limit of one order (10 seconds). Taking
+/// the block off costs less (`end_group`), so whatever was archived can be reopened.
+const BLOCK_BUDGET: usize = 26_000;
+
+/// Refuses the block of an archived project with `projects.too_large` where making the members
+/// still missing (`want` less `current`) and looking through `rooms` rooms would take longer than
+/// one order may run: the order would fail on the kernel's limit, without saying why.
+fn check_block_cost(
+    project: &str,
+    want: &BTreeSet<String>,
+    current: &[(String, String)],
+    rooms: usize,
+) -> Result<(), String> {
+    let new = want
+        .iter()
+        .filter(|w| !current.iter().any(|(_, m)| m == *w))
+        .count();
+    let cost = new * BLOCK_COST_MEMBER + rooms * BLOCK_COST_ROOM;
+    if cost <= BLOCK_BUDGET {
+        return Ok(());
+    }
+    Err(error(
+        "projects.too_large",
+        "the project has too many people and rooms to set the block of an archived project in one order",
+        json!({ "project": project, "holders": new, "rooms": rooms, "cost": cost, "max": BLOCK_BUDGET }),
+        "remove steps or parties the project no longer needs, or split it, then archive it again",
+    ))
 }
 
 /// The group `archived` of the project while it is archived (see the module comment), none
@@ -674,7 +737,7 @@ pub(crate) fn settle_archive(
     project: &str,
     only: Option<&str>,
 ) -> Result<(), String> {
-    let Some(p) = get_live(sys, project)? else {
+    let Some(p) = project_view(sys, project)? else {
         return Ok(());
     };
     if state::closed(&p) {
@@ -690,26 +753,26 @@ pub(crate) fn settle_archive(
         }
         return Ok(());
     }
-    let (g, fresh) = match group {
-        Some(g) => (g, false),
-        None => access::ensure_group(sys, project, ARCHIVED_GROUP, &room)?,
-    };
     let (rooms, area_rooms) = block_rooms(sys, &p, project)?;
-    // the members first, then the block: whoever takes part is never without it once it is there
-    let current: Vec<(String, String)> = if fresh {
-        vec![]
-    } else {
-        access::memberships(sys, &g)?
+    // who belongs in the group, before anything is written: the block of a project too large for
+    // one order is refused before the group exists (`all_blocked`)
+    let current: Vec<(String, String)> = match &group {
+        Some(g) => access::memberships(sys, g)?,
+        None => vec![],
     };
     let want: BTreeSet<String> = match only {
         Some(w) => {
-            if w != g && blocked(sys, w, project, &rooms)? {
+            if group.as_deref() != Some(w) && blocked(sys, w, project, &rooms)? {
                 BTreeSet::from([w.to_string()])
             } else {
                 BTreeSet::new()
             }
         }
-        None => all_blocked(sys, &p, project, &rooms, &g)?,
+        None => all_blocked(sys, &p, project, &rooms, group.as_deref(), &current)?,
+    };
+    let (g, fresh) = match group {
+        Some(g) => (g, false),
+        None => access::ensure_group(sys, project, ARCHIVED_GROUP, &room)?,
     };
     let mine = |h: &str| only.is_none_or(|o| o == h);
     let mut ops = vec![];
@@ -751,18 +814,11 @@ pub(crate) fn settle_archive(
     Ok(())
 }
 
-/// Ends the group `archived` with its memberships and assignments, in one order.
+/// Ends the group `archived`: deleting the group ends its memberships and assignments with it, as
+/// the kernel ends them (one delete, not one per member, and none of them read first). So taking
+/// a project out of the archive costs less than putting it in, and every project the block was
+/// set on can be reopened.
 fn end_group(sys: &dyn Host, g: &str) -> Result<(), String> {
-    let mut ops: Vec<Value> = access::assignments(sys, g)?
-        .into_iter()
-        .map(|(a, _, _)| json!({ "op": "delete", "id": a }))
-        .collect();
-    ops.extend(
-        access::memberships(sys, g)?
-            .into_iter()
-            .map(|(m, _)| json!({ "op": "delete", "id": m })),
-    );
-    ops.push(json!({ "op": "delete", "id": g }));
-    sys.order(&Value::Array(ops))?;
+    sys.order(&json!([{ "op": "delete", "id": g }]))?;
     Ok(())
 }

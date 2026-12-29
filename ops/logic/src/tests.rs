@@ -2934,26 +2934,10 @@ impl Handle<'_> {
     }
 }
 
-impl Host for Handle<'_> {
-    fn seat_holders(&self, room: &str) -> Result<Value, String> {
-        self.fake.state.borrow_mut().reads += 1;
-        if !self.fake.exists(room) {
-            return Err(not_found(room));
-        }
-        // `seats:<room>` breaks only this read, not the room's own
-        if self
-            .fake
-            .state
-            .borrow()
-            .broken_reads
-            .contains(&format!("seats:{room}"))
-        {
-            return Err(kernel_error("store.unavailable", json!({ "id": room })));
-        }
-        Ok(self.fake.seats_json(room))
-    }
-    fn get(&self, id: &str) -> Result<Value, String> {
-        self.tick();
+impl Handle<'_> {
+    /// An object's view as `get` answers it, without counting the read, and how many reference
+    /// targets it answers.
+    fn view(&self, id: &str) -> Result<(Value, usize), String> {
         let s = self.fake.state.borrow();
         if (self.carrier && s.park.contains(id)) || (!self.carrier && s.hidden.contains(id)) {
             return Err(not_found(id));
@@ -2972,7 +2956,10 @@ impl Host for Handle<'_> {
             (None, Some(o)) => (o, s.all_rooms(id, WHOLE_DEPTH)),
             (None, None) => return Err(not_found(id)),
         };
-        let live = |t: &String| gone.is_none() || s.objects.contains_key(t);
+        // as the kernel: only the targets the handle reads are listed
+        let live = |t: &String| {
+            (gone.is_none() || s.objects.contains_key(t)) && (self.carrier || !s.hidden.contains(t))
+        };
         let refs: BTreeMap<String, Vec<String>> = o
             .refs
             .iter()
@@ -3021,7 +3008,31 @@ impl Host for Handle<'_> {
             view["deleted"] = json!(true);
         }
         let answered: usize = refs.values().map(|t| t.len().min(100)).sum();
-        drop(s);
+        Ok((view, answered))
+    }
+}
+
+impl Host for Handle<'_> {
+    fn seat_holders(&self, room: &str) -> Result<Value, String> {
+        self.fake.state.borrow_mut().reads += 1;
+        if !self.fake.exists(room) {
+            return Err(not_found(room));
+        }
+        // `seats:<room>` breaks only this read, not the room's own
+        if self
+            .fake
+            .state
+            .borrow()
+            .broken_reads
+            .contains(&format!("seats:{room}"))
+        {
+            return Err(kernel_error("store.unavailable", json!({ "id": room })));
+        }
+        Ok(self.fake.seats_json(room))
+    }
+    fn get(&self, id: &str) -> Result<Value, String> {
+        self.tick();
+        let (view, answered) = self.view(id)?;
         self.touch(answered);
         Ok(view)
     }
@@ -3335,19 +3346,45 @@ impl Host for Handle<'_> {
             // by ID, from after `after`, at most `limit`
             let after = filter["after"].as_str().unwrap_or("");
             let limit = filter["limit"].as_u64().unwrap_or(100) as usize;
-            let ids: Vec<&String> = s
+            // as the kernel: a supertype lists its subtypes' objects (`base:Carrier` accounts and
+            // groups), and each item is the object's view without its references, as far as the
+            // handle reads it
+            let is_a = |o: &Obj| {
+                o.has(t)
+                    || (t == "base:Carrier"
+                        && o.types.iter().any(|(x, _)| {
+                            x == "base:Group" || (x.starts_with("base:") && x.ends_with("Account"))
+                        }))
+            };
+            let ids: Vec<String> = s
                 .objects
                 .iter()
-                .filter(|(id, o)| o.has(t) && id.as_str() > after)
+                .filter(|(id, o)| is_a(o) && id.as_str() > after)
                 .filter(|(id, _)| named.is_none() || matching.contains(id.as_str()))
-                .map(|(id, _)| id)
+                .map(|(id, _)| id.clone())
                 .collect();
-            let page: Vec<Value> = ids
-                .iter()
-                .take(limit)
-                .map(|id| json!({ "id": id }))
-                .collect();
-            let next = (ids.len() > limit).then(|| ids[limit - 1].clone());
+            drop(s);
+            let mut page: Vec<Value> = vec![];
+            let mut more = false;
+            for id in &ids {
+                // an object the handle does not read is left out; one whose reading breaks is
+                // listed by its ID (its own read fails then)
+                let mut v = match self.view(id) {
+                    Ok((v, _)) => v,
+                    Err(e) if is_not_found(&e) => continue,
+                    Err(_) => json!({ "id": id }),
+                };
+                if page.len() == limit {
+                    more = true;
+                    break;
+                }
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("references");
+                    o.remove("referencesTruncated");
+                }
+                page.push(v);
+            }
+            let next = more.then(|| page[limit - 1]["id"].clone());
             return Ok(json!({ "items": page, "next": next }));
         };
         Ok(Value::Array(
@@ -10412,7 +10449,8 @@ fn area_access_narrows_and_widens_per_role_without_inheritance() {
     // plus rights only, and each area's own entry counts there
     entry(&f, &offers, &member, "read").unwrap();
     assert_eq!(f.seat_holders_of(&offers_room, "readers"), vec!["ann"]);
-    assert!(f.seat_holders_of(&costs_room, "readers").is_empty());
+    // whoever writes in an area reads there too: kim sits among the readers of the costs
+    assert_eq!(f.seat_holders_of(&costs_room, "readers"), vec!["kim"]);
     assert!(f.find(&p, "archived").is_none());
     // an entry changes through the hooks: unlinked and deleted, the access comes back
     f.caller()
@@ -10421,7 +10459,9 @@ fn area_access_narrows_and_widens_per_role_without_inheritance() {
             { "op": "delete", "id": narrow },
         ]))
         .unwrap();
-    assert_eq!(f.seat_holders_of(&costs_room, "readers"), vec!["ann"]);
+    let mut readers = f.seat_holders_of(&costs_room, "readers");
+    readers.sort();
+    assert_eq!(readers, vec!["ann", "kim"]);
 }
 
 #[test]
@@ -10891,7 +10931,7 @@ fn area_party_moved_to_another_area_leaves_the_old_seat() {
 }
 
 #[test]
-fn area_party_given_another_role_leaves_the_old_seat() {
+fn area_party_given_another_role_takes_the_seats_of_the_new_one() {
     let f = Fake::new();
     let (p, _) = built(&f);
     let costs = area(&f, &p, "Costs");
@@ -10913,11 +10953,24 @@ fn area_party_given_another_role_leaves_the_old_seat() {
             { "op": "unlink", "id": x, "end": "role", "target": auditor },
         ]))
         .unwrap();
+    // write in the area: kim writes and, as every writer, reads there
     assert!(
-        !f.seat_holders_of(&r, "readers")
+        f.seat_holders_of(&r, "readers")
             .contains(&"kim".to_string())
     );
     assert_eq!(f.seat_holders_of(&r, "writers"), vec!["kim"]);
+    // and back to read: the seat among the writers goes, the one among the readers stays
+    f.caller()
+        .order(&json!([
+            { "op": "link", "reference": "projects:Party.role", "from": x, "to": auditor },
+            { "op": "unlink", "id": x, "end": "role", "target": clerk },
+        ]))
+        .unwrap();
+    assert!(
+        f.seat_holders_of(&r, "readers")
+            .contains(&"kim".to_string())
+    );
+    assert!(f.seat_holders_of(&r, "writers").is_empty());
 }
 
 #[test]
@@ -14105,4 +14158,268 @@ fn a_second_dependency_is_found_from_both_lists_without_reading_the_dependencies
     )
     .unwrap_err();
     assert_eq!(error_id(&e), "projects.dependency_exists");
+}
+
+// ---------- taking someone out of a role needs the right to appoint ----------
+
+/// An account that may write the project's parties (here: through no seat, as with the profile
+/// `projects:manager` assigned directly at the project room) but holds no seat `manager` and does
+/// not administer projects: it may not name, and it may not take anyone out either.
+/// An order built from the stand-in, the member's party, the manager's party and the project.
+type OrderOf = fn(&Fake, &str, &str, &str) -> Value;
+
+#[test]
+fn a_writer_without_the_seat_manager_neither_unlinks_who_nor_takes_the_project_over() {
+    // each case on a project of its own: a refused order is not taken back by the stand-in
+    let cases: [(&str, OrderOf); 4] = [
+        // the member's party: unlinking who
+        (
+            "unlink who",
+            |_, member, _, _| json!([{ "op": "unlink", "id": member, "end": "who", "target": "ann" }]),
+        ),
+        // the manager's party: unlink the manager and name oneself in one order, refused at the
+        // unlink, while the seat `manager` still holds the manager
+        ("take over", |_, _, mgr, _| {
+            json!([
+                { "op": "unlink", "id": mgr, "end": "who", "target": "me" },
+                { "op": "link", "reference": "projects:Party.who", "from": mgr, "to": "bob" },
+            ])
+        }),
+        // naming oneself alone, as before
+        (
+            "link who",
+            |_, _, mgr, _| json!([{ "op": "link", "reference": "projects:Party.who", "from": mgr, "to": "bob" }]),
+        ),
+        // the role of a filled party, unlinked and another one linked
+        ("relink role", |f, member, _, _| {
+            json!([
+                { "op": "unlink", "id": member, "end": "role", "target": role_of(f, KEY_MEMBER) },
+                { "op": "link", "reference": "projects:Party.role", "from": member, "to": role_of(f, KEY_CONTRIBUTOR) },
+            ])
+        }),
+    ];
+    for (name, ops) in cases {
+        let f = Fake::new();
+        let (p, _) = built(&f);
+        let room = f.refs(&p, "room")[0].clone();
+        person(&f, "bob");
+        let member = party_id(&f, &p, KEY_MEMBER, "ann");
+        let mgr_party = f
+            .refs(&p, "parties")
+            .into_iter()
+            .find(|x| f.refs(x, "role") == vec![role_of(&f, KEY_MANAGER)])
+            .unwrap();
+        f.state.borrow_mut().caller_as = Some("bob".into());
+        let e = f
+            .caller()
+            .order(&ops(&f, &member, &mgr_party, &p))
+            .expect_err(name);
+        f.state.borrow_mut().caller_as = None;
+        assert_eq!(error_id(&e), "projects.not_permitted", "{name}: {e}");
+        assert!(e.contains("\"art\":\"appoint\""), "{name}: {e}");
+        // the seats as they were
+        assert_eq!(f.seat_holders_of(&room, "manager"), vec!["me"], "{name}");
+        assert_eq!(f.seat_holders_of(&room, "members"), vec!["ann"], "{name}");
+    }
+}
+
+#[test]
+fn the_manager_and_an_administrator_take_people_out_and_hand_over_in_one_order() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    let member = party_id(&f, &p, KEY_MEMBER, "ann");
+    // the manager takes the member out
+    f.caller()
+        .order(&json!([{ "op": "unlink", "id": member, "end": "who", "target": "ann" }]))
+        .unwrap();
+    assert!(f.seat_holders_of(&room, "members").is_empty());
+    // an administrator unlinks the manager and names another one in the same order
+    admin_person(&f, "bob");
+    person(&f, "kim");
+    let mgr_party = f
+        .refs(&p, "parties")
+        .into_iter()
+        .find(|x| f.refs(x, "role") == vec![role_of(&f, KEY_MANAGER)])
+        .unwrap();
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    f.caller()
+        .order(&json!([
+            { "op": "unlink", "id": mgr_party, "end": "who", "target": "me" },
+            { "op": "link", "reference": "projects:Party.who", "from": mgr_party, "to": "kim" },
+        ]))
+        .unwrap();
+    f.state.borrow_mut().caller_as = None;
+    assert_eq!(f.seat_holders_of(&room, "manager"), vec!["kim"]);
+}
+
+/// A caller who writes the step (the profile `projects:lead` assigned directly at the step room)
+/// but does not read the project: refused as one who may not name the lead, not as a broken step.
+#[test]
+fn set_step_lead_by_a_caller_who_does_not_read_the_project_is_not_permitted() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    person(&f, "bob");
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    f.state.borrow_mut().hidden.insert(p.clone());
+    let e = set_lead(&f, &s, Some("ann")).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    // with the seat `manager` empty as well: the project is not written either
+    f.state.borrow_mut().caller_as = Some("me".into());
+    let room = f.refs(&p, "room")[0].clone();
+    f.caller()
+        .order(&json!([{ "op": "unseat", "room": room, "seat": "manager", "holder": "me" }]))
+        .unwrap();
+    f.state.borrow_mut().caller_as = Some("bob".into());
+    f.state.borrow_mut().read_only.insert(p.clone());
+    let e = set_lead(&f, &s, Some("ann")).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+}
+
+// ---------- cost of the large calls, as the stand-in counts it ----------
+
+/// Runs `call` and answers its reads, the reference targets its views listed (`State::touched`)
+/// and the operations its orders wrote, by kind.
+fn cost_of(f: &Fake, call: impl FnOnce()) -> (usize, usize, BTreeMap<String, usize>) {
+    let (r0, t0) = f.cost();
+    let n0 = f.orders().len();
+    call();
+    let (r1, t1) = f.cost();
+    let mut ops: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, o) in &f.orders()[n0..] {
+        let list = if o.is_object() { &o["ops"] } else { o };
+        for x in list.as_array().into_iter().flatten() {
+            *ops.entry(x["op"].as_str().unwrap_or("?").to_string())
+                .or_default() += 1;
+        }
+    }
+    (r1 - r0, t1 - t0, ops)
+}
+
+/// `n` person accounts with IDs as the kernel gives them, as many projects' parties name.
+fn uuid_people(f: &Fake, tag: u32, n: usize) -> Vec<String> {
+    (0..n)
+        .map(|i| {
+            let id = format!("00000000-0000-4000-9{tag:03x}-{i:012x}");
+            person(f, &id);
+            id
+        })
+        .collect()
+}
+
+/// A project managed by the caller with `members` as member parties: ten named at creation, the
+/// others in orders of ten parties each.
+fn project_with(f: &Fake, name: &str, members: &[String]) -> String {
+    let first: Vec<&String> = members.iter().take(10).collect();
+    let p = dispatch(
+        &f.caller(),
+        "createProject",
+        &json!({ "name": name, "projectManager": "me", "projectMembers": first }),
+    )
+    .unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member = role_of(f, KEY_MEMBER);
+    for chunk in members[first.len()..].chunks(10) {
+        let ops: Vec<Value> = chunk
+            .iter()
+            .flat_map(|w| party(f, &p, &member, Some(w)).as_array().unwrap().clone())
+            .collect();
+        f.caller().order(&Value::Array(ops)).unwrap();
+    }
+    p
+}
+
+/// The figures of the large calls of the runtime checks C153 and C155, and of createProject and
+/// cloneProject, printed for the record (`cargo test -- --ignored --nocapture cost_report`).
+#[test]
+#[ignore]
+fn cost_report() {
+    let print = |name: &str, (r, t, ops): (usize, usize, BTreeMap<String, usize>)| {
+        println!("COST {name}: reads {r}, touched {t}, ops {ops:?}");
+    };
+    // createProject with 10 members
+    let f = Fake::new();
+    let people = uuid_people(&f, 1, 10);
+    print(
+        "createProject 10 members",
+        cost_of(&f, || {
+            dispatch(
+                &f.caller(),
+                "createProject",
+                &json!({ "name": "Ten", "projectManager": "me", "projectMembers": people }),
+            )
+            .unwrap();
+        }),
+    );
+    // 60 members, 20 steps with a lead each: archive and reopen
+    let f = Fake::new();
+    let members = uuid_people(&f, 2, 60);
+    let leads = uuid_people(&f, 3, 20);
+    let p = project_with(&f, "Big", &members);
+    for (i, l) in leads.iter().enumerate() {
+        dispatch(
+            &f.caller(),
+            "addStep",
+            &json!({ "project": p, "name": format!("S{i}"), "start": "2026-12-01", "finish": "2026-12-05", "stepLead": l }),
+        )
+        .unwrap();
+    }
+    print(
+        "archiveProject 60x20",
+        cost_of(&f, || {
+            op(&f, "archiveProject", json!({ "project": p })).unwrap();
+        }),
+    );
+    print(
+        "reopenProject 60x20",
+        cost_of(&f, || {
+            op(&f, "reopenProject", json!({ "project": p })).unwrap();
+        }),
+    );
+    // 40 members: an area, then an entry giving the members write there
+    let f = Fake::new();
+    let members = uuid_people(&f, 4, 40);
+    let p = project_with(&f, "Areas", &members);
+    let mut costs = String::new();
+    print(
+        "area, 40 parties",
+        cost_of(&f, || {
+            costs = area(&f, &p, "Costs");
+        }),
+    );
+    let member = role_of(&f, KEY_MEMBER);
+    print(
+        "entry member write, 40 parties",
+        cost_of(&f, || {
+            entry(&f, &costs, &member, "write").unwrap();
+        }),
+    );
+    // cloneProject of a project with 7 steps and 3 parties
+    let f = Fake::new();
+    let members = uuid_people(&f, 5, 2);
+    let p = dispatch(
+        &f.caller(),
+        "createProject",
+        &json!({ "name": "Seven", "projectManager": "me", "projectMembers": members }),
+    )
+    .unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for i in 0..7 {
+        dispatch(
+            &f.caller(),
+            "addStep",
+            &json!({ "project": p, "name": format!("S{i}"), "start": "2026-12-01", "finish": "2026-12-05", "stepLead": members[i % 2] }),
+        )
+        .unwrap();
+    }
+    print(
+        "cloneProject 7 steps",
+        cost_of(&f, || {
+            copy_of(&f, &p, json!({ "name": "Seven 2" })).unwrap();
+        }),
+    );
 }

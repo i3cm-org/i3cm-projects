@@ -48,7 +48,8 @@ impl Role {
 }
 
 pub(crate) fn read_role(sys: &dyn Host, id: &str) -> Result<Option<Role>, String> {
-    let Some(v) = get_live(sys, id)? else {
+    // by type, not with `get`: a role's view lists its parties in every project
+    let Some(v) = peek(sys, id, ROLE_KIND)? else {
         return Ok(None);
     };
     Ok(Some(Role {
@@ -300,8 +301,10 @@ pub(crate) fn settle_cloned_party(host: &dyn Host, sys: &dyn Host, id: &str) -> 
 
 /// `settleAccess` for a link or unlink at `partyProject`, `role` or `who` of a party: the seats of
 /// the projects involved (the party's current one and, on unlink or relink, the one named at
-/// `other`). Naming someone in a role with access, or giving a filled party such a role or
-/// project, needs the right to grant at the project (`check_appoint`). A party names one `who`:
+/// `other`). Naming someone in a role with access, giving a filled party such a role or
+/// project, and taking someone out of such a role (unlinking `who`, unlinking or replacing the
+/// role) need the right to grant at the project (`check_appoint`), checked on the seats as they
+/// were before this change. A party names one `who`:
 /// linking another one replaces it, the module's account unlinking the earlier one once the check
 /// passed (so a manager hands over in its own order, `handOverProject`). A manager party that is
 /// not the default replaces the default party.
@@ -322,6 +325,26 @@ pub(crate) fn settle_party(
     };
     let for_area = view.as_ref().is_some_and(|v| one_ref(v, "area").is_some());
     let gives_access = role.as_ref().is_some_and(|r| r.gives_access() || for_area);
+    // Taking someone out of a role with access ends a seating just as naming someone starts one:
+    // unlinking `who` of a party of such a role, or unlinking or replacing the role of a filled
+    // party, needs the right to appoint as well. Checked first, on the seats as the order found
+    // them: the seats follow only below, so a seat `manager` this very change empties does not let
+    // the caller through as an empty seat would.
+    if let Some(p) = &project
+        && view.is_some()
+        && ends_access(
+            sys,
+            id,
+            view.as_ref(),
+            on,
+            end,
+            other,
+            gives_access,
+            for_area,
+        )?
+    {
+        check_appoint(host, sys, p, None, end)?;
+    }
     let mut appointed = false;
     if on == "link" && end == "who" && view.is_some() {
         let earlier: Vec<String> = all_ends(sys, id, "who")?
@@ -389,6 +412,40 @@ pub(crate) fn settle_party(
         }
     }
     Ok(())
+}
+
+/// Whether a link or unlink at a party (`view`, read after it) takes someone out of a role with
+/// access (`gives_access` and `for_area` for the party as it is now): `who` unlinked from a party
+/// of such a role; the role unlinked from, or another one linked beside, such a role of a filled
+/// party. Linking `who` or a role with access is checked where it names someone.
+#[allow(clippy::too_many_arguments)]
+fn ends_access(
+    sys: &dyn Host,
+    id: &str,
+    view: Option<&Value>,
+    on: &str,
+    end: &str,
+    other: &str,
+    gives_access: bool,
+    for_area: bool,
+) -> Result<bool, String> {
+    let filled = view.is_some_and(|v| one_ref(v, "who").is_some());
+    let access = |r: &str| -> Result<bool, String> {
+        Ok(read_role(sys, r)?.is_some_and(|x| x.gives_access() || for_area))
+    };
+    match (on, end) {
+        ("unlink", "who") => Ok(gives_access),
+        ("unlink", "role") if filled => access(other),
+        ("link", "role") if filled => {
+            for r in all_ends(sys, id, "role")? {
+                if r != other && access(&r)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Whether the object is an account or a group: only these hold rights.
@@ -468,7 +525,7 @@ pub(crate) fn check_project_parties(
                     continue;
                 }
                 if let Some(w) = who
-                    && !get_live(sys, w)?.is_some_and(|v| is_carrier(&v))
+                    && !carrier(sys, w)?
                 {
                     return Err(error(
                         "projects.party_needs_account",
@@ -759,7 +816,7 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
     let view = get_kind(host, project, PROJECT, "project")?;
     state::refuse_closed(project, &view)?;
     let expect = expected(params, &[project])?;
-    if get_live(host, to)?.is_none() {
+    if !reads(host, to)? {
         return Err(bad_params("to", "name an account or group you can read"));
     }
     if !host.may(project, &format!("write@{PROJECT}"))? {
@@ -772,7 +829,7 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
     }
     let clerk = host.clerk()?;
     let sys = clerk.as_ref();
-    if !get_live(sys, to)?.is_some_and(|v| is_carrier(&v)) {
+    if !carrier(sys, to)? {
         return Err(error(
             "projects.party_needs_account",
             "a role with access is filled by an account or a group",

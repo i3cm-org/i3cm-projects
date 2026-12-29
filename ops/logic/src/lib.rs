@@ -609,6 +609,17 @@ fn write_art(host: &dyn Host, id: &str) -> Result<String, String> {
     })
 }
 
+/// A step whose project the caller does not read (its view names no `stepProject`): the caller
+/// may not change the project's plan through it. A step always has a project.
+fn project_unseen(step: &str, art: &str) -> String {
+    error(
+        "projects.not_permitted",
+        "the caller does not read the step's project",
+        json!({ "id": step, "art": art }),
+        "ask the project's manager",
+    )
+}
+
 /// The optional `expectVersions` of an operation, limited to the objects the operation writes
 /// (only those the kernel checks); any other entry is refused rather than ignored.
 fn expected(params: &Value, checked: &[&str]) -> Result<Option<Map<String, Value>>, String> {
@@ -648,6 +659,15 @@ fn with_versions(ops: Value, expect: Option<Map<String, Value>>) -> Value {
     match expect {
         Some(m) => json!({ "ops": ops, "expectVersions": m }),
         None => ops,
+    }
+}
+
+/// As `get_kind`, without the references (`peek`), for a call that needs the object's attributes
+/// and types only; an object the query does not answer is read with `get`, for its error.
+fn peek_kind(host: &dyn Host, id: &str, t: &str, param: &str) -> Result<Value, String> {
+    match peek(host, id, t)? {
+        Some(v) => Ok(v),
+        None => get_kind(host, id, t, param),
     }
 }
 
@@ -1006,7 +1026,7 @@ pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     )?;
     let lead = param_str(params, "stepLead");
     if let Some(l) = lead
-        && get_live(host, l)?.is_none()
+        && !reads(host, l)?
     {
         return Err(bad_params(
             "stepLead",
@@ -1048,7 +1068,7 @@ fn lead_writes(host: &dyn Host, sys: &dyn Host, project: &str, step: &str) -> Re
         "write",
         "ask the project's manager or the step's lead to name the lead",
     )?;
-    if let Some(room) = get_live(sys, project)?.and_then(|p| one_ref(&p, "room"))
+    if let Some(room) = one_end(sys, project, "room")?
         && seats::holders(sys, &room, seats::SEAT_MANAGER)?.is_empty()
     {
         require(
@@ -1065,7 +1085,7 @@ fn lead_writes(host: &dyn Host, sys: &dyn Host, project: &str, step: &str) -> Re
 /// `projects.party_needs_account` for anything but an account or a group the carrier reads.
 fn seat_lead(sys: &dyn Host, step: &str, lead: Option<&str>) -> Result<(), String> {
     if let Some(l) = lead
-        && !get_live(sys, l)?.is_some_and(|v| parties::is_carrier(&v))
+        && !carrier(sys, l)?
     {
         return Err(error(
             "projects.party_needs_account",
@@ -1136,9 +1156,15 @@ pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     let view = get_kind(host, &step, STEP, "step")?;
-    let project = one_ref(&view, "stepProject").ok_or("step has no project")?;
+    // read as the module's account: a caller who writes the step but does not read its project
+    // sees no `stepProject`, and is answered by the check of who may name the lead below
+    let project = match one_ref(&view, "stepProject") {
+        Some(p) => p,
+        None => one_end(sys, &step, "stepProject")?
+            .ok_or_else(|| bad_params("step", "the step belongs to no project"))?,
+    };
     state::refuse_closed(&project, &view)?;
-    if let Some(p) = get_live(sys, &project)? {
+    if let Some(p) = peek(sys, &project, PROJECT)? {
         state::refuse_closed(&project, &p)?;
         if archived(&p) {
             require(
@@ -1150,7 +1176,7 @@ pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
     }
     if let Some(l) = &lead
-        && get_live(host, l)?.is_none()
+        && !reads(host, l)?
     {
         return Err(bad_params("lead", "name an account or group you can read"));
     }
@@ -1181,7 +1207,8 @@ pub fn add_dependency(host: &dyn Host, params: &Value) -> Result<Value, String> 
         ));
     }
     let succ = get_kind(host, succ_id, STEP, "successor")?;
-    let project_id = one_ref(&succ, "stepProject").ok_or("successor has no project")?;
+    let project_id =
+        one_ref(&succ, "stepProject").ok_or_else(|| project_unseen(succ_id, "write"))?;
     require(
         host,
         &project_id,
@@ -1284,7 +1311,7 @@ pub fn move_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let new_id = param_str(params, "project")
         .ok_or_else(|| bad_params("project", "give the ID of the project the step moves to"))?;
     let step = get_kind(host, step_id, STEP, "step")?;
-    let old_id = one_ref(&step, "stepProject").ok_or("step has no project")?;
+    let old_id = one_ref(&step, "stepProject").ok_or_else(|| project_unseen(step_id, "write"))?;
     let new_project = get_kind(host, new_id, PROJECT, "project")?;
     let hint = "moving a step to another project needs write on both projects";
     require(host, &old_id, "write", hint)?;
@@ -1679,6 +1706,68 @@ fn get_live(sys: &dyn Host, id: &str) -> Result<Option<Value>, String> {
     }
 }
 
+/// The view of `id` as an object of type `t` the handle reads, without its references; `None`
+/// where the query does not answer it (not of that type, not readable, gone). `get` lists every
+/// reference end with up to 100 targets, each checked for read: for an object many others point
+/// at (an account with its memberships and parties, a role with its parties in every project) that
+/// costs hundreds of statements. A query by ID (`after` the ID just below, one object) reads the
+/// object alone. An ID that is no UUID, or a query that fails, is read with `get`.
+pub(crate) fn peek(host: &dyn Host, id: &str, t: &str) -> Result<Option<Value>, String> {
+    let Some(before) = uuid_before(id) else {
+        return Ok(get_live(host, id)?.filter(|v| carries(v, t)));
+    };
+    let found = match host.query(t, &json!({ "after": before, "limit": 1 })) {
+        Ok(f) => f,
+        Err(_) => return Ok(get_live(host, id)?.filter(|v| carries(v, t))),
+    };
+    let item = found["items"]
+        .as_array()
+        .and_then(|a| a.first())
+        .filter(|v| v["id"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(id)));
+    Ok(item.cloned())
+}
+
+/// The project's view for the hooks that keep its rooms and seats: its attributes, types and state
+/// (`peek`), and of its references only its rooms (`room`, `generalRoom`, `attachedRoom`, read
+/// with `ends`). A project's full view lists its steps, parties, areas and the holders of its
+/// seats, each checked for read, and the hooks read it again after every write of theirs.
+pub(crate) fn project_view(sys: &dyn Host, project: &str) -> Result<Option<Value>, String> {
+    let Some(mut v) = peek(sys, project, PROJECT)? else {
+        return Ok(None);
+    };
+    if v.get("references").is_some() {
+        // read with `get` (an ID that is no UUID): the full view
+        return Ok(Some(v));
+    }
+    let mut refs = Map::new();
+    for end in ["room", "generalRoom", "attachedRoom"] {
+        if let Some(r) = one_end(sys, project, end)? {
+            refs.insert(end.to_string(), json!([r]));
+        }
+    }
+    v["references"] = Value::Object(refs);
+    Ok(Some(v))
+}
+
+/// Whether `id` is an account or a group the handle reads (`parties::is_carrier`), asked by type
+/// (`peek` on `base:Carrier`) rather than with `get`. Where the query does not answer it, the view
+/// decides, so a kernel that lists a supertype differently is only slower, never wrong.
+pub(crate) fn carrier(host: &dyn Host, id: &str) -> Result<bool, String> {
+    if peek(host, id, "base:Carrier")?.is_some() {
+        return Ok(true);
+    }
+    Ok(get_live(host, id)?.is_some_and(|v| parties::is_carrier(&v)))
+}
+
+/// Whether the handle reads `id` at all: an account or group by type (`carrier`), anything else by
+/// its view.
+pub(crate) fn reads(host: &dyn Host, id: &str) -> Result<bool, String> {
+    if peek(host, id, "base:Carrier")?.is_some() {
+        return Ok(true);
+    }
+    Ok(get_live(host, id)?.is_some())
+}
+
 /// An item was linked at or unlinked from `attachments` of a project or step (phase `after`): as
 /// the carrier, the hook places the item in the read room of the project or step, a placement of
 /// the module's own (origin `own`). On unlink it ends that placement, and only once `attachments`
@@ -1846,7 +1935,7 @@ fn room_in_place(
 /// project is archived; its read room lies directly below `projects/attached`. Each is the room of
 /// this project only, and the project lies of its own in its project room only.
 fn check_project_rooms(sys: &dyn Host, project: &str) -> Result<(), String> {
-    let Some(p) = get_live(sys, project)? else {
+    let Some(p) = project_view(sys, project)? else {
         return Ok(());
     };
     if let Some(room) = one_ref(&p, "room") {
@@ -1896,7 +1985,7 @@ fn check_step_rooms(sys: &dyn Host, step_id: &str) -> Result<(), String> {
     let Some(project) = one_ref(&step, "stepProject") else {
         return Ok(());
     };
-    let Some(p) = get_live(sys, &project)? else {
+    let Some(p) = project_view(sys, &project)? else {
         return Ok(());
     };
     if let Some(project_room) = one_ref(&p, "room")
@@ -2170,7 +2259,7 @@ pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     // the module's account created many objects (parties, roles, parts of
                     // copies), and attaching `projects:Project` to one of them stays checked
                     let made_by_module = c.has("create")
-                        && get_live(sys, &c.id)?
+                        && peek(sys, &c.id, PROJECT)?
                             .is_some_and(|v| v["created_by"].as_str() == Some(own.as_str()));
                     if !made_by_module {
                         for account in c.by.iter().filter(|a| **a != own) {
@@ -2189,7 +2278,7 @@ pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                         .iter()
                         .chain(&c.detached)
                         .any(|t| t == NEEDS_REPAIR)
-                        || get_live(sys, &c.id)?.is_some_and(|v| carries(&v, NEEDS_REPAIR)));
+                        || peek(sys, &c.id, PROJECT)?.is_some_and(|v| carries(&v, NEEDS_REPAIR)));
                 if !repairing {
                     check_project_rooms(sys, &c.id)?;
                 }

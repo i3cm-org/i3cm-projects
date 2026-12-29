@@ -303,7 +303,7 @@ pub(crate) fn build_step(sys: &dyn Host, id: &str) -> Result<usize, String> {
     let Some(project) = one_ref(&s, "stepProject") else {
         return Ok(0);
     };
-    let Some(p) = get_live(sys, &project)? else {
+    let Some(p) = project_view(sys, &project)? else {
         return Ok(0);
     };
     let (Some(project_room), Some(project_read)) =
@@ -343,7 +343,7 @@ pub(crate) fn build_step(sys: &dyn Host, id: &str) -> Result<usize, String> {
 /// directly below `projects` otherwise; a project room that hangs elsewhere (moved there by hand)
 /// is left to `repairAccess`. Nothing for a project without its room yet.
 fn settle_archive_room(sys: &dyn Host, id: &str) -> Result<(), String> {
-    let Some(p) = get_live(sys, id)? else {
+    let Some(p) = project_view(sys, id)? else {
         return Ok(());
     };
     let Some(room) = one_ref(&p, "room") else {
@@ -367,7 +367,7 @@ fn settle_archive_room(sys: &dyn Host, id: &str) -> Result<(), String> {
 /// its `removal` goes, so that no cursor of that removal goes on, also once the project is
 /// archived again.
 fn end_removal(sys: &dyn Host, id: &str) -> Result<(), String> {
-    let Some(p) = get_live(sys, id)? else {
+    let Some(p) = peek(sys, id, PROJECT)? else {
         return Ok(());
     };
     if archived(&p) || attr(&p, PROJECT, "removal").is_none() {
@@ -484,7 +484,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             // project of an earlier build is archived by its status): its members follow the
             // seats in the hooks that change them
             let settle = on != "update" || {
-                let is = get_live(sys, id)?.is_some_and(|p| archived(&p));
+                let is = peek(sys, id, PROJECT)?.is_some_and(|p| archived(&p));
                 is != find_group(sys, id, seats::ARCHIVED_GROUP)?.is_some()
             };
             if settle {
@@ -604,7 +604,7 @@ pub(crate) fn check_appoint(
         return Ok(());
     }
     // the cheap answers first: a project being built, a seat `manager` without holders
-    let Some(room) = get_live(sys, project)?.and_then(|p| one_ref(&p, "room")) else {
+    let Some(room) = one_end(sys, project, "room")? else {
         return Ok(());
     };
     let managers = seats::holders(sys, &room, SEAT_MANAGER)?;
@@ -628,7 +628,7 @@ pub(crate) fn check_appoint(
     }
     // the current lead hands the step over, where the project allows it
     if let Some(s) = step_id
-        && get_live(sys, project)?.is_some_and(|p| {
+        && peek(sys, project, PROJECT)?.is_some_and(|p| {
             attr(&p, PROJECT, "leadMayHandOver").and_then(Value::as_bool) == Some(true)
         })
         && let Some(step_room) = one_end(sys, s, "room")?
@@ -704,7 +704,7 @@ pub(crate) fn carriers_of(sys: &dyn Host, account: &str) -> Result<Vec<String>, 
     // an account the module's carriers cannot read (an invited agent's lies in the park room of
     // `base`): no group adds it (the kernel refuses that for a delegated account), and its
     // assignments are not read here; the callers ask `may` for it instead (`role_or_right`)
-    if get_live(sys, account)?.is_none() {
+    if !reads(sys, account)? {
         return Ok(seen);
     }
     let mut queue = VecDeque::from([account.to_string()]);
@@ -756,12 +756,11 @@ pub(crate) fn member_of(sys: &dyn Host, account: &str, holder: &str) -> Result<b
     if account == holder {
         return Ok(true);
     }
-    if get_live(sys, account)?.is_none() {
+    if !reads(sys, account)? {
         return Ok(false);
     }
-    let is_group = |id: &str| -> Result<bool, String> {
-        Ok(get_live(sys, id)?.is_some_and(|v| carries(&v, GROUP)))
-    };
+    // by type, not with `get`: a group's or an account's view lists all its memberships
+    let is_group = |id: &str| -> Result<bool, String> { Ok(peek(sys, id, GROUP)?.is_some()) };
     if !is_group(holder)? {
         return Ok(false);
     }
@@ -893,7 +892,7 @@ pub(crate) fn role_or_right(
     admin_only: bool,
 ) -> Result<bool, String> {
     let me = host.me();
-    if get_live(sys, &me)?.is_none() {
+    if !reads(sys, &me)? {
         return host.may(project, art);
     }
     if admin_only {
@@ -905,7 +904,7 @@ pub(crate) fn role_or_right(
 
 /// Whether `account` holds `projects:admin` so that it acts at the project.
 pub(crate) fn administers(sys: &dyn Host, account: &str, project: &str) -> Result<bool, String> {
-    let room = get_live(sys, project)?.and_then(|v| one_ref(&v, "room"));
+    let room = one_end(sys, project, "room")?;
     holds_profile(sys, account, PROFILE_ADMIN, room)
 }
 
@@ -918,7 +917,7 @@ pub(crate) fn manager_or_admin(
     project: &str,
 ) -> Result<bool, String> {
     // read from the seat's and the profile's side: the account's groups are not read
-    if let Some(room) = get_live(sys, project)?.and_then(|p| one_ref(&p, "room")) {
+    if let Some(room) = one_end(sys, project, "room")? {
         for m in seats::holders(sys, &room, SEAT_MANAGER)? {
             if member_of(sys, account, &m)? {
                 return Ok(true);
@@ -936,7 +935,7 @@ pub(crate) fn check_manager_rule(
     account: &str,
     project: &str,
 ) -> Result<(), String> {
-    if get_live(sys, project)?.is_none() || manages(sys, account, project)? {
+    if peek(sys, project, PROJECT)?.is_none() || manages(sys, account, project)? {
         return Ok(());
     }
     Err(error(

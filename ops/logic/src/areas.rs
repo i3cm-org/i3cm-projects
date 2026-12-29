@@ -12,8 +12,9 @@
 //! An area room has the kind `projects:area` with the seats `manager`, `readers` and `writers`,
 //! which the module fills on each change (`seats::settle_project`):
 //! - `manager`: whoever holds the project room's `manager` (the manager reaches every area);
-//! - `readers` and `writers`: whoever fills a role of the project with access read or write there:
-//!   the area's entry for the role, else the role's own access; nothing for none;
+//! - `readers`: whoever fills a role of the project with access read or write there, `writers`:
+//!   those with access write (they sit on both, as members and writers of "General" do): the
+//!   access is the area's entry for the role, else the role's own access; nothing for none;
 //! - the parties named for an area in a role the same, in that area only.
 //!
 //! While the project is archived, the module's group `archived` holds the block at every area
@@ -21,7 +22,7 @@
 
 use super::access::{ACCESS_SUPERTYPES, GROUP, new_room};
 use super::folders;
-use super::parties::{self, KEY_MANAGER, Role, is_carrier, read_role};
+use super::parties::{self, KEY_MANAGER, Role, read_role};
 use super::*;
 
 pub const AREA: &str = "projects:Area";
@@ -159,7 +160,7 @@ pub(crate) fn check_area_parties(
         if let Some(w) = who
             && let Some(role) = read_role(sys, &r)?
             && access_in(all, &area, &role) != "none"
-            && !get_live(sys, &w)?.is_some_and(|v| is_carrier(&v))
+            && !carrier(sys, &w)?
         {
             return Err(error(
                 "projects.party_needs_account",
@@ -218,7 +219,13 @@ pub(crate) fn settle_area_change(
     if t == AREA_ACCESS || named {
         access::check_appoint(host, sys, &project, None, end)?;
     }
-    seats::settle_project(sys, &project, None)
+    // an area or an entry changes the seats of the area rooms only; a party moving into or out of
+    // an area changes its seats in the project's rooms as well
+    if t == parties::PARTY {
+        seats::settle_project(sys, &project, None)
+    } else {
+        seats::settle_areas(sys, &project)
+    }
 }
 
 /// Hook `guardArea` (phase `before`): an area stays in its project and an entry at its area

@@ -152,7 +152,8 @@ pub(crate) fn refuse_closed(id: &str, project: &Value) -> Result<(), String> {
 fn begin(host: &dyn Host, params: &Value) -> Result<(String, Value), String> {
     let id = param_str(params, "project")
         .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
-    let p = get_kind(host, id, PROJECT, "project")?;
+    // its state only: the project's full view lists every step and party
+    let p = peek_kind(host, id, PROJECT, "project")?;
     Ok((id.to_string(), p))
 }
 
@@ -266,13 +267,13 @@ pub(crate) fn settle_by(host: &dyn Host, sys: &dyn Host, t: &str, id: &str) -> R
     if writer == sys.me() || writer == host.clerk()?.me() {
         return Ok(());
     }
-    let Some(p) = get_live(sys, id)? else {
+    let Some(p) = peek(sys, id, PROJECT)? else {
         return Ok(());
     };
     if !carries(&p, t) || !all_ends(sys, id, end)?.is_empty() {
         return Ok(());
     }
-    if get_live(sys, &writer)?.is_none() {
+    if !reads(sys, &writer)? {
         return Ok(());
     }
     sys.order(
@@ -455,7 +456,7 @@ pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     refuse_closed(&id, &p)?;
     let clerk = clerk_for(host, &id, "reopens", ARCHIVED)?;
     // the clerk reads every part, also a removal the caller may not see
-    let p = clerk.get(&id)?;
+    let p = peek_kind(clerk.as_ref(), &id, PROJECT, "project")?;
     let mut ops = vec![];
     if carries(&p, ARCHIVED) {
         ops.extend(detach_ops(ARCHIVED, &id));
@@ -663,7 +664,7 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // a closed project is frozen: the kernel refuses the change; the answer says why, but only to
     // a writer who reads the project (read with the writer's own handle): to anyone else it would
     // tell whether the ID names a closed project, so the rights check below answers them
-    if let Some(p) = get_live(host, id)? {
+    if let Some(p) = peek(host, id, PROJECT)? {
         refuse_closed(id, &p)?;
     }
     // the module's carriers: `system`, and `clerk` in the operations that checked the caller
@@ -714,7 +715,7 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
     }
     if on == "create" {
-        let Some(p) = get_live(sys.as_ref(), id)? else {
+        let Some(p) = peek(sys.as_ref(), id, PROJECT)? else {
             return Ok(json!({}));
         };
         let st = states(&p);
