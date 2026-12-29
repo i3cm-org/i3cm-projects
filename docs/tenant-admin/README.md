@@ -346,7 +346,11 @@ refused with `projects.too_large` before anything is written where it would take
 seat up to 132 people at once (an area for 131 parties and the manager; about 3.6 seconds), but
 unseat only up to 70 (5.6 seconds measured in a project with one area; the time of each unseat
 grows with the project's areas), and less where it does both (in an archived project
-fewer, as the block follows: with 55 people up to 14 areas, with 66 people 12). It uses the
+fewer, as the block follows: with 55 people up to 14 areas, with 66 people 12). While the repair
+queue still has seats of the project to settle (an area for many people seats only part of them
+at once), seats past 132 are left to the queue instead, so that an entry right after its area is
+not refused for the seats the queue has yet to give; only the seats taken away still count then
+(the refusal says `queued: true`, and waiting for the queue does not help). It uses the
 archive's budget of 12 000; measured, an area for 107 parties took 2.9 seconds, and removing an
 entry that let 99 people write took 7.9 seconds, for 131 people longer than the server allows.
 So an entry, or a change of its access or its role, that takes the access away from more than
@@ -358,13 +362,15 @@ go (a writer in 34 areas or more, the manager handing over in 68 or more), or mo
 into about 3.5 seconds from the start of the change (in a project with many areas: some 15 to 20
 area seats go at once at 110 areas, some 30 at 40), the project's rooms and the first area seats
 go at once and the rest with the repair queue (`handOverProject` says `pending: true`). The queue
-takes access away before it seats anyone. Where it still has seats of the project to settle, a
-further removal takes only about one second of area seats at once and leaves the rest to it, so
-that several removals in one order stay within the server's limit; in a large project, remove
-one person per order all the same: that is the fastest way. Adding people works the same way, after any seats taken
+takes access away before it seats anyone: within a few minutes it goes through every area for
+the seats a removal left, however many seats of people added are still waiting. Where it still
+has seats of the project to settle, a further removal looks only at the area rooms that person
+sits in, takes about half a second of area seats at once and leaves the rest to it (about one
+second per removal, some seven removals in one order); in a large project, remove one person per
+order all the same: that is the fastest way. Adding people works the same way, after any seats taken
 away: a member or contributor gets a seat in every area room their role reaches (areas inherit
 nothing from the project), so adding one to a project of 110 areas means some 110 to 220 seats.
-The project's own rooms are seated at once, the area rooms as far as the same 3.5 seconds go, and
+The project's own rooms are seated at once, the area rooms as far as 3 seconds go, and
 the queue seats the rest within the next few minutes; where the queue already has seats of the
 project to settle, a newly added person's area seats are all left to it. So adding several
 people in one order to a large project no longer runs out of time (three members at 111 areas

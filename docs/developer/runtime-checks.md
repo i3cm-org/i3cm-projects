@@ -1460,6 +1460,12 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   cores; record the time and the statements of each call.
 - C183. `removeArea` in parts (0.8.0-alpha.3): a project with 131 member parties, an
   area for all of them and an entry giving the member role write (263 seats: estimate 9 630) →
+  the area seats only as many readers at once as end within 3 s of its hook's start and leaves
+  the rest to the queue (`NeedsRepair`); the entry right after it → accepted, its seats past 132
+  left to the queue as well (before: `projects.too_large` with `seats` 176, the 45 readers the
+  queue still held open counted); wait until the queue has seated the area (no `NeedsRepair`,
+  131 `readers` and 131 `writers`) before the first `removeArea`, so that the parts below start
+  from 263 seats →
   151 seats must end before the delete fits (to 112 seats: 4 798). First `removeArea` by `owner`
   → `done: false`, `unseated` as many as end within 3.5 s of the call (at most 60; the number
   depends on the host and its load: with the earlier 4 s a host of two cores took 40, 38 and 36,
@@ -1520,8 +1526,13 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   and the load. A project of 80 areas → `handOverProject` → `pending:
   true` (the earlier manager's 83 unseats pass 70; each settle bounds its own seats, so the next
   manager's seats no longer count toward the earlier manager's: from 68 areas on, fewer where the
-  3.5 s are short), the earlier manager's last area `manager` seats go with the queue's next run;
-  one of 10 areas → no `pending`. Record each time and the seats left.
+  3.5 s are short; between about 40 and 68 areas `pending` depends on the host and its load: a
+  host of two cores gave `pending: true` already at 50 areas, 21 area seats left), the earlier
+  manager's last area `manager` seats go with the queue's next runs; the next manager holds the
+  project's rooms at once and, where the queue was opened by the earlier manager's settle, no area
+  seat yet: watch the queue until `NeedsRepair` is gone, then the next manager sits on `manager` in
+  every area room and the earlier one in none; one of 10 areas → no `pending`. Record each time
+  and the seats left.
 - C186. Seats left over always finish (0.8.0-alpha.3): a contributor in 110 areas (224 seats) →
   unlink `who` → accepted at once (record the time; expected about 4 to 4.5 s, under 5 s;
   measured with the 4 s bound: 1.58 s on a fast host, 4.56 s on a host of two cores; with the
@@ -1530,8 +1541,9 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   reason "seats left for the queue", `position` `core>.`. Watch the queue's runs (`GET
   /v1/generators`, the project's `NeedsRepair`): one run marks, then one work run a minute, each
   with `phase: section` and `position: core>.` while seats remain, each taking the seats that end
-  within 2.3 s of its hold (about 20 to 28 a run, fewer in the late runs, which read the settled
-  areas again; the number depends on the host: measured 20 to 22 a run on a host of two cores
+  within 2.3 s of its hold (about 20 to 28 a run; the unseats go in a sweep that reads on from
+  where the last run stopped, `unseatsFrom` and `unseatsLeft` in `NeedsRepair`; the number depends
+  on the host: measured 20 to 22 a run on a host of two cores
   with holds of 2.5 to 2.8 s, 25 to 26 on a faster one with holds of 0.9 to 1.0 s; with the
   earlier 6 s from the run's start: 55 to 57 a run in 6.0 to 6.3 s); record each run's seats
   taken and its time (expected about 2.5 to 3.5 s on a host of two cores, less on a faster one;
@@ -1594,16 +1606,31 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   and three members in one order ran into `module.timeout` after 10.08 s (`projects:checkParties`).
   1. One member added (a party with role, project and `who` in one order) → accepted, under
      about 4.5 s also on a host of two cores; the project room, "General" (for a contributor) and
-     the read room seat the person at once, the area rooms only as many as end within 3.5 s of the
-     hook's start at 30 ms each (record the number: some 60 to 70 on a host of two cores, more on
-     a faster one); where seats are left, the project carries `NeedsRepair` (reason "seats left
-     for the queue", `position` `core>.`), and the queue seats the rest within the next one or two
-     work runs (up to about 54 seats a run), then takes `NeedsRepair` off. Record the statements.
-  2. Three members in one order (three parties) → accepted, well below 10 s (expected about 4 to
-     5 s on a host of two cores); the first seated in as many area rooms as fit, the other two at
-     the project's rooms only, no area seat of theirs in that order; the queue seats all three in
-     the area rooms within a few minutes (about 113 + 2 × 110 seats left, some six to eight work
-     runs). Ten members in one order → the same, accepted.
+     the read room seat the person at once, the area rooms only as many as end within 3 s of the
+     hook's start at 30 ms each (record the number: some 60 on a host of two cores, where 3.5 s
+     gave 77 and 4.93 s in all, more on a faster one); where seats are left, the project carries
+     `NeedsRepair` (reason "seats left for the queue", `position` `core>.`), and the queue seats
+     the rest within the next one or two work runs (up to about 60 to 70 seats a run: a run reads
+     on from the first area with seats open, `seatsFrom`, instead of from the first area, which
+     gave 26 to 27 a run on a host of two cores), then takes `NeedsRepair` off. Record the
+     statements and the seats of each run.
+  2. Three members in one order (three parties) → accepted, well below 10 s (expected about 2 to
+     5 s on a host of two cores); where the queue has no seats of the project open yet, the first
+     seated in as many area rooms as fit, the other two at the project's rooms only; where it has
+     (after 1. while the queue is still at work), none of the three gets an area seat in that
+     order. The queue seats all three in the area rooms within a few minutes (about 3 × 110 seats,
+     some five to six work runs at 60 to 70). Ten members in one order → the same, accepted
+     (1 100 seats, some 16 to 18 work runs).
+  2a. Unseats ahead of seats: right after 2., while the queue seats them, remove the contributor
+     (unlink `who`) → accepted at about 1 s on a host of two cores (the removal reads only the
+     rooms the person sits in), the project's rooms and about 4 area seats at once, `NeedsRepair`
+     with `unseatsLeft`; from the next work run on the queue sweeps the areas for that person's
+     seats ahead of the new members' seats: record after each run where the removed person still
+     sits (`GET /v1/carriers/{id}/seats`); expected: out of every area room within about
+     `ceil(S / 22)` work runs for S seats left (some ten for 220), never sitting in the last areas
+     while runs only give seats, and the members' seats follow. Seven removals of members holding
+     few area seats in one order → accepted below 10 s (record the time; before: `module.timeout`
+     after 10.09 s, each alone 2.7 to 3.1 s).
   3. While the project's seats are still open in the queue (after 2.), one more member → accepted
      in about 1 s, project rooms only, the queue seats the areas.
   4. A contributor's role changed to member (unlink the role, link the other one, one order) in

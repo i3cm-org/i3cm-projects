@@ -191,8 +191,9 @@ that converts existing projects.
   any other change that unseats many people is bounded the same way, while one person's access
   always goes (the seats of the project's rooms at once, the area seats as far as 3.5 s from the
   start of the change go, the rest with the repair queue, which takes such projects first, unseats
-  before seats, one run a minute of up to about 28 unseats or 54 seats; in a large project, remove one
-  person per order: the queue then takes the area seats off fastest); an area and its entries for more than
+  before seats in a sweep over every area within a few runs, one run a minute of up to about 28
+  unseats or 60 to 70 seats; in a large project, remove one person per order: the queue then takes
+  the area seats off fastest); an area and its entries for more than
   about 60 people go in orders of their own. `moveFolder`, and a folder hung in or moved, take at most 200 sub-folders
   along (`projects.too_many_folders`; 200 in about 4 s); `removeFolder` deletes at most 150
   (`projects.too_large`; 200 took about 8 s). `removeArea` removes an area in one call

@@ -791,17 +791,20 @@ nothing, so each area room seats them: a reader 3 + 1 seats per area, a writer 4
 added to a project of 111 areas meant 114 seats and took 5.23 s (14 953 statements) on a host of
 two cores, three members in one order ran into `module.timeout`. Every settle but the repair's
 (a party linked or relinked, its role changed, an area or an entry changed, a hand-over) now
-seats in the area rooms only as many as end within the 3.5 s beside the unseats it keeps,
-at 30 ms each: taking access away goes first, seating gets the time that is left. The rest goes
+seats in the area rooms only as many as end within 3 s of the call's start beside the unseats it
+keeps (`ORDER_SEAT_ADD_MS`, half a second below the bound of the unseats, as a seat left to the
+queue only delays someone's access), at 30 ms each: taking access away goes first, seating gets
+the time that is left. The rest goes
 to the repair queue (the same order attaches `NeedsRepair`, `core>.`), whose next runs seat them
-as they take seats off (about 20 to 28 changes a run, one a minute): the person reads the
-project at once and reaches the remaining area rooms within a few minutes (114 seats: some 60 to 70 at
-once on a host of two cores, the rest in one or two runs). Where the queue still has seats of the project to settle
+as they take seats off (one run a minute, below): the person reads the project at once and
+reaches the remaining area rooms within a few minutes (114 seats: some 60 at once on a host of
+two cores, where 3.5 s gave 77 and 4.93 s for the whole order, the rest in one or two runs). Where the queue still has seats of the project to settle
 when a person is linked to a party (`who`) or a filled party to the project, which only adds to
 that person's access, the settle does not even read the area rooms and leaves all of that
 person's area seats to the queue: so in an order that adds several people to a project of many
 areas, the first spends the time on area seats and the others seat the project's rooms only
-(some 0.3 s each). A new project seats all its people at its own rooms at once; it has no areas
+(some 0.3 s each). The same holds for the first person added once the queue has seats of the
+project open from an earlier change: no area seat at once, all from the queue. A new project seats all its people at its own rooms at once; it has no areas
 yet.
 
 The kernel counts the wait for a lock against the same 10 s of the order as the hooks, and it
@@ -820,16 +823,23 @@ three tries of three. Hooks that ran before this one in the same order are not s
 either, so a large order of several changes can still reach the limit; `module.timeout` takes the
 whole order back, and the caller may repeat it. Where the queue already has seats of the project
 open when the order reaches a removal (an earlier removal of the same order, or of an earlier
-one, left some), that removal takes the unseats at the project's rooms and only about 1 s of area
-unseats (`QUEUED_UNSEAT_MS`: 8 at 110 areas, 10 at 40) and leaves the rest to the queue, so that
-several removals in one order stay within the 10 s; one person removed per order is still the
-fastest way in a large project. A hand-over unseats the earlier manager from the project room's
+one, left some), that removal reads only the area rooms the person sits in (the kernel's
+`seats-of` for the person, the list of the project's areas, and as many of those rooms as its
+share takes: some 35 reads at 110 areas against some 350 for reading every area room), takes the
+unseats at the project's rooms and about 0.5 s of area unseats (`QUEUED_UNSEAT_MS`: 4 at 110
+areas, 5 at 40), leaves the rest to the queue's sweep, and leaves any area seat the person may
+gain (another role still naming them) to the queue as well. Such a removal took 2.7 to 3.1 s on a
+host of two cores while it read every area room (seven in one order: `module.timeout`); with the
+reads bounded it is expected at about 1 s, so some seven fit into one order at little load. One
+person removed per order is still the fastest way in a large project. A hand-over unseats the earlier manager from the project room's
 `manager` and `participants`, the read room and each area room's `manager`, 3 + 1 per area, and
 the same order seats the next manager on as many; each settle bounds its own seats and unseats
 by its own clock, so the earlier manager's area unseats are left to the queue past 70 (from 68
-areas on) or where the 3.5 s are short, the next manager's area seats where their own 3.5 s
-are, and `handOverProject` answers `pending: true` where the project's seats are open in the
-queue after its order.
+areas on) or where the 3.5 s are short (on a host of two cores already at 50 areas), and
+`handOverProject` answers `pending: true` where the project's seats are open in the queue after
+its order. Once the earlier manager's settle left seats to the queue, the next manager's settle in
+the same order finds the queue open and leaves all of the next manager's area seats to it (the
+project's rooms at once); the queue's next runs seat them.
 
 The order that leaves seats over attaches `NeedsRepair` (reason "seats left for the queue") with
 `position` `core>.`: queued for its seats alone, the repair ends with the project's core, and the
@@ -897,30 +907,47 @@ The repair settles the seats in parts (`settle_project_repair`, bounded by `Repa
 kernel's 10 s hold for the whole run of a schedule, its reads and every order of it included, as
 for an operation (the kernel sets the same deadline for both), and a change of the project waits
 for the run's hold (above). The seat changes of a run may take it up to 2.3 s from its hold
-(`REPAIR_SEAT_TIME`), its reads after the hold included, weighed as above without the rest of the
-order (whose time the clock counts): about two weights a millisecond, so a run that begins its
-seats at once writes up to 4 600, 28 unseats or 54 seats; one whose reads took 1.15 s half of
-that; after failed attempts a share of `1 / (1 + failures)`; always at least one change. The
-project's rooms come first, then the area rooms, read one by one: taking access away goes first,
-so the unseats found stop the reading only once they fill the run, and the seats found only once
-the reads took half of its time (1.15 s); the run writes the changes at the project's rooms, then
-every unseat at the area rooms, then the seats there, as far as its time goes. So a person
-removed while people added to a large project left thousands of seats to the queue loses the
-remaining area seats in the next runs, not after every seat before them: an area whose seats are
-settled adds nothing, the next run reads on past it, and the areas after the last one the run
-read wait for the next run. Where seats are left, the run
-keeps `position` at `core` (`core>.`, `core>…`) and marks the next attempt (`phase: section`), a
-partial part being progress, not a failure; the next run (the minute after) goes on. The earlier
-bound (6 s from the run's start) took 55 to 57 unseats a run at 110 areas in 6.0 to 6.3 s, and a
-change that met such a run timed out (above); now a run takes about 20 to 28 unseats, fewer where
-it reads many settled areas first (late runs in a large project) or under load, and holds the
-project about 2.5 to 3 s. How many depends on the host: on kernel 0.13.0-beta.5 a host of two
-cores took 20 to 22 a run and held 2.5 to 2.8 s, a faster host 25 to 26 and held 0.9 to 1.0 s. So
-a person removed from A areas loses the last area seat after about `ceil(S / 22)` work runs on the
-slower host (`ceil(S / 25)` on the faster) for S seats left, one a minute after the run that marks
-the project: 110 areas, 181 seats left, about nine work runs, about ten minutes; 40 areas, 45
-seats left, two work runs, about three minutes. Seats left by a person added go the same way
-(a run takes up to about 54 of them). Other projects with seats open share the queue in rounds (above). The queue gives a project up only after five failed attempts, each taking a
+(`REPAIR_SEAT_TIME`), its reads after the hold included, weighed by their time: about two weights
+a millisecond, an unseat 160 (about 80 ms), a seat 60 (30 ms; a run writes its seats in one
+order, about 26 ms each on a host of two cores), so a run that begins its seats at once writes
+up to 4 600, 28 unseats or 76 seats, less by what its reads took; after failed attempts a share
+of `1 / (1 + failures)`; always at least one change. The project's rooms come first, then the
+area rooms, read one by one from where the queue's reading stands, kept in `NeedsRepair` by area
+ID:
+
+- **Sweep for unseats** (`unseatsFrom`, `unseatsLeft`): a change that leaves unseats to the queue
+  (a person removed from a large project, a hand-over, an entry narrowed) starts a round over
+  every area from where the sweep stands. While a round is on, a run reads around the areas from
+  `unseatsFrom` until the unseats found fill the run or its reads took half of its time (1.15 s),
+  writes those unseats first and seats only with the time left, and notes where the round goes on
+  (the first area with an unseat it had no time for, else the first area it did not read). So a
+  person removed loses every area seat within a few runs, whatever seats are open before them:
+  at about 25 ms an area a run reads some 46 areas, and the round over 110 areas takes three
+  runs, plus a run for every 20 to 28 unseats beyond what those runs write. A further removal
+  during a round starts it anew from where it stands.
+- **Reading of seats** (`seatsFrom`): without a round on, a run reads from the first area whose
+  seats it has not yet settled, until the changes found fill the run, and notes where it goes on
+  (the first area with a change it had no time for, else the first area it did not read). A
+  change that leaves seats to the queue (a person added, an area) takes `seatsFrom` back to the
+  first area. A run that reads to the last area and writes everything it found settles the
+  project's seats, as does a round that reads every area in one run and writes everything.
+
+The run writes the changes at the project's rooms, then the unseats at the area rooms, then the
+seats there, as far as its time goes. Where seats are left, the run keeps `position` at `core`
+(`core>.`, `core>…`) and marks the next attempt (`phase: section`), a partial part being progress,
+not a failure; the next run (the minute after) goes on. An unseat that no change left to the queue
+(someone seated by hand) waits for the reading of seats to reach its area. The earlier bound (6 s
+from the run's start) took 55 to 57 unseats a run at 110 areas in 6.0 to 6.3 s, and a change that
+met such a run timed out (above); now a run takes about 20 to 28 unseats and holds the project
+about 2.5 to 3 s. How many depends on the host: on kernel 0.13.0-beta.5 a host of two cores took
+20 to 22 a run and held 2.5 to 2.8 s, a faster host 25 to 26 and held 0.9 to 1.0 s. So a person
+removed from A areas loses the last area seat after about `ceil(S / 22)` work runs on the slower
+host (`ceil(S / 25)` on the faster) for S seats left, one a minute after the run that marks the
+project, and at least the runs of one round: 110 areas, 181 seats left, about nine work runs,
+about ten minutes; 40 areas, 45 seats left, two work runs, about three minutes. Seats left by a
+person added go the same way: a run writes up to about 60 to 70 of them where it reads only the
+areas with seats open (`seatsFrom`); the earlier reading from the first area every run, until
+half of its time, gave 26 to 27 a run on a host of two cores. Other projects with seats open share the queue in rounds (above). The queue gives a project up only after five failed attempts, each taking a
 smaller share; an attempt that ends well halves the count (so the share grows back step by step,
 not at once); the next change that leaves seats over puts a given-up project back, as does
 `retryRepair` or `repairAccess`. `repairAccess` holds the project as a run does, call by call
