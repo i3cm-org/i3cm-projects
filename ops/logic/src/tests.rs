@@ -19663,6 +19663,154 @@ fn a_sweep_takes_unseats_in_the_last_areas_within_a_few_runs() {
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
+/// kim's seats open in the first 100 of 110 area rooms (200 seats, several runs) and lee, whom no
+/// party names, seated in the last ten, with a sweep for unseats on: as a removal leaves them.
+fn sweep_with_open_seats(f: &Fake) -> (String, Vec<String>) {
+    let (p, rooms, _) = kim_in_areas(f, "Crowd", 110);
+    person(f, "lee");
+    let mut ops: Vec<Value> = rooms[..100]
+        .iter()
+        .flat_map(|r| {
+            ["readers", "writers"]
+                .map(|s| json!({ "op": "unseat", "room": r, "seat": s, "holder": "kim" }))
+        })
+        .collect();
+    for r in &rooms[100..] {
+        for s in ["readers", "writers"] {
+            ops.push(json!({ "op": "seat", "room": r, "seat": s, "holder": "lee" }));
+        }
+    }
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&Value::Array(ops))
+        .unwrap();
+    set_needs_repair(
+        f,
+        &p,
+        json!({ "repairReason": super::repair::REASON_SEATS,
+            "position": super::repair::SEATS_ONLY, "unseatsLeft": super::seats::SWEEP_ALL }),
+    );
+    (p, rooms)
+}
+
+/// Runs the queue until its next work run (`section` or `done`).
+fn one_work_run(f: &Fake) {
+    drain_until(f, |out| {
+        out.as_ref()
+            .is_ok_and(|o| o["phase"] == "section" || o["phase"] == "done")
+    });
+}
+
+/// The area where a sweep stands is removed halfway through its round (`removeArea` deletes
+/// without a settle): the sweep cannot tell which areas it still owes, so it goes round every
+/// area anew from the first, and lee loses every area seat before the round ends. Read from the
+/// first area with the count it had left, it would end before the last areas.
+#[test]
+fn a_sweep_whose_area_was_removed_goes_round_every_area() {
+    use super::seats::{REPAIR_ELAPSED_MS, REPAIR_READ_MS};
+    let f = Fake::new();
+    let (p, rooms) = sweep_with_open_seats(&f);
+    assert_eq!(area_seats_of(&f, &rooms, "lee"), 20);
+    // 46 areas a sweep run (25 ms an area, half of 2.3 s)
+    REPAIR_READ_MS.with(|c| c.set(Some(25)));
+    one_work_run(&f);
+    let at = f.attr(&p, NEEDS_REPAIR, "unseatsFrom");
+    let left = f.attr(&p, NEEDS_REPAIR, "unseatsLeft");
+    assert_eq!(left, json!(110 - 46), "{at} {left}");
+    let area = at.as_str().unwrap().to_string();
+    REPAIR_READ_MS.with(|c| c.set(None));
+    REPAIR_ELAPSED_MS.with(|c| c.set(None));
+    op(&f, "removeArea", json!({ "id": area })).unwrap();
+    assert!(!f.exists(&area));
+    let rooms: Vec<String> = rooms.into_iter().filter(|r| f.exists(r)).collect();
+    assert_eq!(rooms.len(), 109);
+    REPAIR_READ_MS.with(|c| c.set(Some(25)));
+    // until the round ends: lee is out of every area by then
+    drain_until(&f, |_| f.attr(&p, NEEDS_REPAIR, "unseatsLeft").is_null());
+    REPAIR_READ_MS.with(|c| c.set(None));
+    REPAIR_ELAPSED_MS.with(|c| c.set(None));
+    assert_eq!(area_seats_of(&f, &rooms, "lee"), 0);
+    drain_until(&f, |_| false);
+    assert_eq!(kim_seats(&f, &rooms), 218);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// A run whose start took long (2 s of its 2.3 s seat time before it reads the areas: rooms
+/// brought in step, the parties read) still moves the sweep on by 20 areas at least, instead of
+/// stopping after the first area because its reads, counted from the hold, took half of the time.
+#[test]
+fn a_sweep_reads_twenty_areas_after_a_slow_start() {
+    use super::seats::{REPAIR_ELAPSED_MS, REPAIR_READ_MS, REPAIR_START_MS};
+    let f = Fake::new();
+    let (p, rooms) = sweep_with_open_seats(&f);
+    REPAIR_START_MS.with(|c| c.set(Some(2_000)));
+    REPAIR_READ_MS.with(|c| c.set(Some(10)));
+    one_work_run(&f);
+    REPAIR_START_MS.with(|c| c.set(None));
+    REPAIR_READ_MS.with(|c| c.set(None));
+    REPAIR_ELAPSED_MS.with(|c| c.set(None));
+    let left = f.attr(&p, NEEDS_REPAIR, "unseatsLeft");
+    assert!(
+        left.as_u64()
+            .is_some_and(|n| n <= (110 - super::seats::SWEEP_MIN_AREAS) as u64),
+        "{left}"
+    );
+    drain_until(&f, |_| false);
+    assert_eq!(area_seats_of(&f, &rooms, "lee"), 0);
+    assert_eq!(kim_seats(&f, &rooms), 220);
+}
+
+/// A removal while the queue has seats of the project open reads the rooms `seats-of` names, and
+/// that names kim's area seats in another project as well (60 areas): only a lookup of each room
+/// tells them apart, and the removal looks up 24 rooms at most, whatever the order they come in.
+/// The other project keeps every seat; the queue ends kim's seats in this one.
+#[test]
+fn a_removal_while_seats_are_queued_bounds_its_lookups_of_other_projects() {
+    // alone: kim in this project only
+    let f = Fake::new();
+    let (p, _, x) = kim_in_areas(&f, "Crowd", 110);
+    set_needs_repair(
+        &f,
+        &p,
+        json!({ "repairReason": super::repair::REASON_SEATS,
+            "position": super::repair::SEATS_ONLY }),
+    );
+    let before = f.reads();
+    remove_kim(&f, &x);
+    let alone = f.reads() - before;
+    // kim also a contributor in a project of 60 areas
+    let f = Fake::new();
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 110);
+    let other = project_with(&f, "Other", &[]);
+    let contributor = role_of(&f, KEY_CONTRIBUTOR);
+    f.caller()
+        .order(&party(&f, &other, &contributor, Some("kim")))
+        .unwrap();
+    let other_rooms: Vec<String> = (0..60)
+        .map(|i| {
+            let a = area(&f, &other, &format!("B{i}"));
+            f.refs(&a, "room")[0].clone()
+        })
+        .collect();
+    assert_eq!(kim_seats(&f, &other_rooms), 120);
+    set_needs_repair(
+        &f,
+        &p,
+        json!({ "repairReason": super::repair::REASON_SEATS,
+            "position": super::repair::SEATS_ONLY }),
+    );
+    let before = f.reads();
+    remove_kim(&f, &x);
+    let both = f.reads() - before;
+    assert!(both <= alone + 24 + 10, "{both} reads against {alone}");
+    assert_eq!(kim_seats(&f, &other_rooms), 120);
+    drain_until(&f, |_| false);
+    assert_eq!(kim_seats(&f, &rooms), 0);
+    assert_eq!(kim_seats(&f, &other_rooms), 120);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
 /// The reading of seats goes on where the last run left (`seatsFrom`): a run reads the areas from
 /// the first one with seats open, not from the first area, so its time goes into seats (here
 /// 25 ms an area: the 200 seats at about 60 weights each go in four or five runs instead of
@@ -20447,4 +20595,26 @@ fn a_part_is_refused_for_a_foreign_party_at_the_area() {
     f.link("projects:Party.area", "stray", &a);
     let e = op(&f, "removeArea", json!({ "id": a })).unwrap_err();
     assert_eq!(error_id(&e), "projects.referenced", "{e}");
+}
+
+/// A refusal for size while the queue has seats of the project open says whether waiting helps:
+/// not where the unseats counted are the change's own, but where the queue is still sweeping the
+/// project for unseats, some of which the change counted (`params.sweeping`).
+#[test]
+fn a_refusal_for_size_says_whether_waiting_for_the_queue_helps() {
+    use super::seats::check_area_cost_queued;
+    let parse = |e: String| serde_json::from_str::<Value>(&e).unwrap();
+    let own = parse(check_area_cost_queued("p", 0, 80, None, true, false).unwrap_err());
+    assert_eq!(own["params"]["queued"], json!(true));
+    assert!(own["params"].get("sweeping").is_none());
+    assert!(own["hint"].as_str().unwrap().contains("does not help"));
+    let swept = parse(check_area_cost_queued("p", 0, 80, None, true, true).unwrap_err());
+    assert_eq!(swept["params"]["sweeping"], json!(true));
+    let hint = swept["hint"].as_str().unwrap();
+    assert!(hint.contains("wait a few minutes"), "{hint}");
+    assert!(!hint.contains("does not help"), "{hint}");
+    let plain = parse(check_area_cost_queued("p", 0, 80, None, false, false).unwrap_err());
+    assert!(plain["params"].get("queued").is_none());
+    assert!(!plain["hint"].as_str().unwrap().contains("queue"));
+    assert!(check_area_cost_queued("p", 0, 60, None, true, true).is_ok());
 }

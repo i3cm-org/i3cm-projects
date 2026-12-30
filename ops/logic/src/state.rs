@@ -699,13 +699,14 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
             // stand under another type key of the operation (`op_value`)
             let fresh = super::repair::fresh_needs_repair("");
             let mut missing: Vec<&String> = vec![];
-            // `turns` and `yieldedAt` only share the runs of the queue out: a value that comes
-            // back with the type does no harm, so they need not be named
+            // `turns` and `yieldedAt` only share the runs of the queue out, and a cursor that
+            // comes back with the type only moves where the queue's reading of areas starts: they
+            // need not be named (`repair::NEEDS_REPAIR_OPTIONAL`)
             for k in fresh
                 .as_object()
                 .into_iter()
                 .flat_map(|o| o.keys())
-                .filter(|k| *k != "turns" && *k != "yieldedAt")
+                .filter(|k| !super::repair::NEEDS_REPAIR_OPTIONAL.contains(&k.as_str()))
             {
                 if op_value(params, NEEDS_REPAIR, k, &[TASK])?.is_none() {
                     missing.push(k);

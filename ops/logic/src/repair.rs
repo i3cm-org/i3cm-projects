@@ -2188,11 +2188,24 @@ pub const FAILURE_LIMIT: i64 = 5;
 /// and the kernel never sees three failed runs in a row (it lets the generator rest then).
 pub const ATTEMPT_MINUTE_SECS: i64 = 60;
 /// Every attribute of a fresh `NeedsRepair`: the kernel brings back the values of a type that
-/// was attached to the object before, so an attachment names them all.
+/// was attached to the object before, so an attachment names them all, the cursor of the queue's
+/// reading of areas (`seatsFrom`, `unseatsFrom`, `unseatsLeft`, `seats::Cursor`) included.
 pub(crate) fn fresh_needs_repair(reason: &str) -> Value {
     json!({ "repairReason": reason, "failures": null, "lastError": null, "attemptAt": null,
-        "position": null, "findingState": null, "turns": null, "yieldedAt": null })
+        "position": null, "findingState": null, "turns": null, "yieldedAt": null,
+        "seatsFrom": null, "unseatsFrom": null, "unseatsLeft": null })
 }
+
+/// The attributes of `fresh_needs_repair` an attachment by hand need not name (`guardState`):
+/// they only share the runs of the queue out (`turns`, `yieldedAt`) or say where its reading of
+/// areas stands (the cursor), which the module's own attachments clear.
+pub(crate) const NEEDS_REPAIR_OPTIONAL: [&str; 5] = [
+    "turns",
+    "yieldedAt",
+    "seatsFrom",
+    "unseatsFrom",
+    "unseatsLeft",
+];
 
 /// `repairReason` of the upgrade; the second also links what `concerns` names at `attachments`
 /// (an upgrade from before 0.5.0).
