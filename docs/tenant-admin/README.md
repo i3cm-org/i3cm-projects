@@ -62,8 +62,14 @@ account seats the parties there, and the kernel keeps a group per seat in the ro
 seat's profiles assigned. You do not set up these groups; you can see them, and who holds each
 seat, at the room. A seat is a role at a room, not a right: it carries every profile its role
 needs, and a person sits on the one seat of their role there. In an area room, whoever writes sits
-on "Editors" (`editors`) only and whoever reads on "Informed" (`informed`) only; when a role's
-access in an area changes between read and write, its people move from one seat to the other. The
+on "Editors" (`editors`) only, whoever reads on "Informed" (`informed`) only, and the manager on
+"Manager" (`manager`) only. The rule is per account or group a party names: someone named directly
+by a party that reads and through a group by a party that writes sits on both. When a role's
+access in an area changes between read and write, its people move from one seat to the other:
+from write to read the write seat goes first and the read seat may follow a minute or two later
+with the repair queue; from read to write each person's old and new seat change together, so
+nobody is without a seat of the area meanwhile, and such a promotion is never refused for its
+size (the people past what one change takes are moved by the queue within a few minutes). The
 profiles are ordinary profiles: someone who may grant can also assign one at a room by hand,
 which gives its rights but no seat, and the module neither makes nor ends such an assignment.
 
@@ -119,11 +125,17 @@ archived project the block reaches every area.
 ### Folders (from 0.8.0)
 
 **Do not install 0.8.0 on an instance whose tenants have project data from 0.7.0 or earlier, or
-from 0.8.0-alpha.1.** 0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's folders and
-access areas, and the module's groups by the seats of room kinds (from 0.8.0-alpha.2), and it
+from any 0.8.0 pre-release build.** 0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's
+folders and access areas, and the module's groups by the seats of room kinds; the seats
+themselves changed during the 0.8.0 pre-releases (earlier pre-release builds seated `readers`
+and `writers`). The kernel does not bring the kind of an existing room up to date on an update,
+`GET /rooms/{id}/seats` lists only the seats its kind declares, and the module cannot empty a
+seat that is no longer declared: whoever held an old seat would keep its rights unseen. 0.8.0
 cannot take over existing projects yet. Its upgrade hook (`upgradeAccess`) therefore fails for an
-upgrade from a version before 0.8.0-alpha.2 while the tenant has any project
-(`projects.upgrade_unsupported`). The kernel does not take the new package back: the module's sync
+upgrade from any version before 0.8.0, every 0.8.0 pre-release included (also from one
+pre-release to the next, and from the last pre-release to 0.8.0), while the tenant has any project
+(`projects.upgrade_unsupported`); the same version installed again is no upgrade and is not
+refused. The kernel does not take the new package back: the module's sync
 of that tenant stays undone, retried at every start, and until it succeeds the module is held
 there. Its operations and schedules answer `module.upgrade_pending` (409), and so do other
 modules' orders that would run its hooks: in that tenant projects cannot be used, and hanging any

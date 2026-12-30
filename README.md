@@ -74,20 +74,26 @@ German and English (`de`, `en`).
 
 ### Changes in 0.8.0 (in development)
 
-Version 0.8.0-alpha.3 on a development branch, not released. It follows the kernel's
+Version 0.8.0-alpha.4 on a development branch, not released. It follows the kernel's
 new model of structures, rooms, folders and seats and is built against the kernel's tag
 v0.13.0-beta.5, which brings folders (`base:Folder`, kernel feature `folders`), room kinds and seats
 (`room-kinds`, `seats`), `link` with `replace` (`link-replace`), reads with a choice of
 reference ends (`get-with`) and `query` by room (`query-room`); the package needs kernel
 0.13.0-beta.5 or later (`minKernel`), the first to list `query-room`. Only new data is covered:
-there is no upgrade from 0.7.0 or 0.8.0-alpha.1 yet.
+there is no upgrade from 0.7.0 or from an earlier 0.8.0 pre-release yet.
 
 **Do not install 0.8.0 on an instance whose tenants have project data from 0.7.0 or earlier, or
-from 0.8.0-alpha.1.** 0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's folders and
-access areas, and the module's groups by the seats of room kinds (from 0.8.0-alpha.2), and it
+from any 0.8.0 pre-release build.** 0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's
+folders and access areas, and the module's groups by the seats of room kinds; the seats
+themselves changed during the 0.8.0 pre-releases (earlier pre-release builds seated `readers`
+and `writers`). The kernel does not bring the kind of an existing room up to date on an update,
+`GET /rooms/{id}/seats` lists only the seats its kind declares, and the module cannot empty a
+seat that is no longer declared: whoever held an old seat would keep its rights unseen. 0.8.0
 cannot take over existing projects yet. Its upgrade hook (`upgradeAccess`) therefore fails for an
-upgrade from a version before 0.8.0-alpha.2 while the tenant has any project
-(`projects.upgrade_unsupported`). The kernel does not take the new package back: the module's sync
+upgrade from any version before 0.8.0, every 0.8.0 pre-release included (also from one
+pre-release to the next, and from the last pre-release to 0.8.0), while the tenant has any project
+(`projects.upgrade_unsupported`); the same version installed again is no upgrade and is not
+refused. The kernel does not take the new package back: the module's sync
 of that tenant stays undone, retried at every start, and until it succeeds the module is held
 there. Its operations and schedules answer `module.upgrade_pending` (409), and so do other
 modules' orders that would run its hooks: in that tenant projects cannot be used, and hanging any
@@ -151,7 +157,7 @@ that converts existing projects.
   the manager profile without the seat no longer empties the seat `manager` and takes the project
   over in the same order. `setStepLead`, `addDependency`, `moveStep` and `removeStep` answer
   `projects.not_permitted` to a caller who reads the step but not its project. A writer in an area
-  sat among its readers as well (replaced after 0.8.0-alpha.3, below).
+  sat among its readers as well (replaced in 0.8.0-alpha.4, below).
   Reopening deletes the group `archived` in one operation; archiving refuses with
   `projects.too_large` a project whose block would not fit into one order. Archiving finds the
   direct holders of seat profiles with the kernel's `query` by room (`query-room`) at the project's
@@ -171,7 +177,7 @@ that converts existing projects.
   guards. A project whose manager party names nobody lets anyone assign roles only while its seat
   `manager` is empty as well. An area coming to its project, and a party created marked
   `byDefault`, need the right to assign roles.
-- After 0.8.0-alpha.3, for a kernel that checks the maximum of an end at the link, runs link hooks
+- 0.8.0-alpha.4, for a kernel that checks the maximum of an end at the link, runs link hooks
   for the links of `sameWholeAs` and copies and delete hooks for parts deleted with a whole of
   another module: `handOverProject` and `moveStep` relink with `link` and `replace: true`; a
   folder moves with a link of its new parent with `replace: true` within the rooms it lies in, and
@@ -206,27 +212,39 @@ that converts existing projects.
   `cancel: true` takes a removal begun back). Content and parties named for the area beyond what fits are refused
   (`projects.too_large`): move them out first. The kernel's query by room gets slower with many
   objects in a room (about 23 ms a call at 5 000), which adds time to archiving, not statements.
-- After 0.8.0-alpha.3: **a seat is a role, not a right.** Each seat carries every profile its
+- 0.8.0-alpha.4: **a seat is a role, not a right.** Each seat carries every profile its
   role needs, and a person sits on exactly the seat of their role: in an area room `informed`
   ("Informed", profile `member`) for access read and `editors` ("Editors", profile `contributor`,
   which reads everything there as well) for access write, never both; "General" has `editors`
-  (formerly `writers`), the read rooms `informed` (formerly `readers`). A role whose access in an
-  area changes between read and write moves its people from one seat to the other, unseat first,
-  in the same order; a change of an area or an entry leaves its seats past the budget to the
-  repair queue and is refused with `projects.too_large` only where it unseats more than about 70
-  people (a role change in an area of 40 people: 40 unseats and 40 seats, accepted; on a host of
-  two cores the unseats take 3.1 to 4.6 s, so the seats, and past 3.5 s some unseats, go with the
-  queue's next one or two runs). Where an area unseat of one person is left to the queue, the
-  seat of that person in that room waits with it. An editor now holds 4 + 1 seats per area, and
+  (formerly `writers`), the read rooms `informed` (formerly `readers`). The rule holds per holder:
+  a person who sits directly on a read seat and through a group on a write seat holds both. The
+  manager sits on `manager` of an area room only, also where another party names the manager
+  (earlier pre-release builds seated the manager on `informed` or `editors` there as well). A
+  role whose access in an area goes from write to read moves its people down: the unseat from
+  `editors` first, and the seat on `informed` may follow with the repair queue; where an area
+  unseat of one person is left to the queue, that person's seat in that room waits with it. Such a
+  change is refused with `projects.too_large` where more than about 70 people lose a seat at once
+  (as is any change that takes access away), and its seats past the budget go to the queue. From
+  read to write a role moves its people up: each person's unseat from `informed` and seat on
+  `editors` go in the same order, or both with the repair queue, never the unseat alone, so that
+  nobody is without a seat of the room meanwhile. A move up takes nobody's access and is never
+  refused for its size: it counts against the weight of one change as a seat and an unseat (245,
+  about 45 moves in one change) and against the call's time as both (about 110 ms by the
+  estimates, so about 27 moves within the 3 s for seats), and the rest goes with the queue, about
+  20 moves a run (estimated, not measured yet). An editor now holds 4 seats and one per area, and
   an area of up to 113 parties is removed in one call with or without a write entry. A removal
   while the queue has seats open took 2.2 s on a host of two cores for a person in 110 areas,
   about 0.8 s per person with few seats; adding a member then 1.6 s. While the queue sweeps a
   project for unseats it seats nobody as long as the unseats fill its runs: people added meanwhile
   get their area seats after the sweep; `NeedsRepair.unseatsLeft` 1000 means a full round.
-- After 0.8.0-alpha.3: the permission to assign, change and remove roles is "assign roles"
+- 0.8.0-alpha.4: the permission to assign, change and remove roles is "assign roles"
   (`params.art: "assignRoles"` in `projects.not_permitted`, formerly `appoint`). A cloned step is
   a create like any other: it gets its rooms and seats as a new step and no lead (it no longer
   takes over the first lead of the source step); set it with `setStepLead`.
+- 0.8.0-alpha.4: the upgrade hook refuses an upgrade from every version before 0.8.0, every 0.8.0
+  pre-release included, while the tenant has a project (`projects.upgrade_unsupported`; see the
+  warning above): the seats `readers` and `writers` of earlier pre-release builds are no longer
+  declared, and their holders would keep their rights unseen.
 - Not yet: an upload operation for folders (the kernel carries the declaration but has no upload
   route yet); a conversion of projects of earlier builds to seats.
 

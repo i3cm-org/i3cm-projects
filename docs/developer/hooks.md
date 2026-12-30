@@ -705,17 +705,25 @@ the area parties the module seats, at every area room of a project:
 | `informed` | `member` | the parties whose role reads there: the area's entry for the role, else the role's own access, is `read` |
 | `editors` | `contributor` | the parties whose role writes there (`contributor` reads everything in the room as `member` does, so they sit here only) |
 
-A seat is a role, not a right (0.8.0; 0.8.0-alpha.3 seated an editor among the readers as well):
-whoever writes in an area sits on `editors` only, whoever reads there on `informed` only, and
-someone in a read role and a write role there sits on `editors`. A task or a share addressed to
-`informed` reaches the readers alone; address both seats' groups for everyone with access to the
-area. An entry that turns a role's access from read to write, or back, moves each of its people
-from one seat to the other: an unseat and a seat per person, the unseat first, in the same order
-(a change of a role's access in an area of 40 people unseats 40 and seats 40). Where the seats of
-such a change pass what one change takes, they go to the repair queue as other seats do, and a
-person waits on neither seat until the queue gives the new one ([below](#bounds)); where an unseat
-is left to the queue, the seat of that person in that area room waits with it, so the person keeps
-the old seat until the queue moves them, never sitting on both in normal operation.
+A seat is a role, not a right (0.8.0; earlier 0.8.0 pre-release builds seated an editor among the
+readers as well): whoever writes in an area sits on `editors` only, whoever reads there on
+`informed` only, and someone in a read role and a write role there sits on `editors`; the manager
+sits on `manager` only, also where another party names the manager. The rule is per holder: the
+module seats each account or group a party names, so a person named directly by a party that
+reads and a member of a group named by a party that writes sits on `informed` directly and on
+`editors` through the group, effectively on both. A task or a share addressed to `informed`
+reaches the readers alone; address both seats' groups for everyone with access to the area.
+
+An entry that turns a role's access from write to read moves each of its people down: an unseat
+from `editors` and a seat on `informed` per person, the unseat first. Where the seats of such a
+change pass what one change takes, they go to the repair queue as other seats do, and a person
+waits on neither seat until the queue gives the new one ([below](#bounds)); where an unseat is left
+to the queue, the seat of that person in that area room waits with it, so the person keeps the old
+seat until the queue moves them, never sitting on both in normal operation. An entry that turns a
+role's access from read to write moves each of its people up, which takes nobody's access: the
+unseat from `informed` and the seat on `editors` of one person in one area room are one move,
+written in the same order or left to the queue together, never the unseat alone, so a promotion
+leaves nobody without a seat of the room.
 
 A party named for an area counts in that area only, the project's parties in every area. Only plus
 rights are given; a person in two roles has the wider access. A party named for an area holds no
@@ -769,34 +777,37 @@ statements, not 320: that weight is kept on purpose and errs on the safe side). 
 in an archived project with 55 people, 14 areas, with 66 people 12), and 70 people unseated at
 once (11 950; 71: 12 110), measured 5.6 s for an entry in a project with one area room. The time
 of an unseat grows with the project's area rooms: one person's 70 unseats took 6.7 s at 40 areas
-and 8.2 s at 110 areas at little load, the reads of the call included. Removing an entry, changing its access between read and write
+and 8.2 s at 110 areas at little load, the reads of the call included. Removing an entry, changing its access from write to read
 or to none, or giving it another role therefore unseats at most 70 people in one order: since a
-seat is a role, a change between read and write unseats every person of the role there as well
-and seats them on the other seat (the seats count as above, those past the budget go to the
-queue); for an entry that gives 131 people write it is refused with `params.cost` 21 710, and so
-is turning it from read to write (131 unseats from `informed`). A change of a role's access in an
-area of 40 people estimates 750 + 40 x 85 + 40 x 160 = 10 550 and goes in one order; on a host of
-two cores its 40 unseats alone take 3.1 to 4.6 s (78 to 116 ms each) and its 40 seats 1.0 to
-1.2 s (26 to 30 ms), 4.9 to 6.6 s with the order's reads, within the 10 s of the kernel but past
-the 3.5 s the module keeps to for its seat changes (below): the area seats go to the queue before
-the writes begin (the unseats leave no time for them by 3 s), and the unseats go in orders of ten
-as far as 3.5 s from the start of the call, at 78 ms all 40, at 116 ms some 20 to 30, the rest
-with the queue, whose next one or two runs (one a minute, up to 28 unseats or 76 seats each)
-finish the change. The people of the role keep their seat on `informed` where their unseat waits
-for the queue, and are on neither seat for the minute or two their new seat waits. Such a
-change goes in smaller steps through the parties: move some of the role's people to another role
-in orders of their own, then change the entry; or remove the area as a whole, which ends its seats
-the cheap way (below).
+seat is a role, a change from write to read unseats every person of the role there and seats them
+on `informed` (the seats count as above, those past the budget go to the queue); for an entry
+that gives 131 people write, removing it is refused with `params.cost` 21 710, and so is turning
+it to read. Turning an entry from read to write moves its people up, and a move up counts as a
+seat and an unseat by weight and time but not against the 70: it is never refused for its size.
+A move weighs 85 + 160 = 245, so one change takes about 45 (750 + 45 x 245 = 11 775), and by the
+estimates (30 ms a seat, 80 ms and more an unseat) about 27 end within the 3 s the module keeps to
+for seats (below); the writes go in orders of ten as far as 3.5 s from the start of the call,
+each move whole in one order, and the moves past any of these bounds go to the queue whole, about
+20 a run (one a minute). The people whose move waits keep their seat on `informed` until then. A
+change of a role's access from read to write in an area of 40 people (40 moves, 10 550) so moves
+some 25 people at once and the rest within a minute or two; its way back, write to read, unseats
+40 (on a host of two cores 3.1 to 4.6 s, 78 to 116 ms each) and leaves their seats on `informed`,
+and past 3.5 s some unseats, to the queue's next one or two runs, during which those people are on
+neither seat. Such a change goes in smaller steps through the parties: move some of the role's
+people to another role in orders of their own, then change the entry; or remove the area as a
+whole, which ends its seats the cheap way (below).
 
 The same bound holds for every other change the hooks settle, counted on the people they unseat
 only (seating in the project's rooms is cheap, and a new project seats all its people at once): a
 change at one party (`who`, its role, its project, its area) unseats one account or group, from at
 most the project room's three seats, "General", the read room and one seat per area room: an
-editor holds 4 + 1 seats per area, so past 70 from 67 areas on (a reader, 3 + 1 per area, from 68
-on; before 0.8.0 an editor sat on both area seats, 4 + 2 per area, past 70 from 34 areas on). A
-role changed between read and write moves its holder in every area where the role's own access
-counts, an unseat and a seat per area room; where an area unseat is left to the queue, the seat
-in that area room waits with it. `setStepLead` and `removeStep` unseat one lead. Taking someone's access away is not refused
+editor holds 4 seats and one per area, so past 70 from 67 areas on (a reader, 3 and one per area,
+from 68 on; earlier 0.8.0 pre-release builds seated an editor on both area seats, 4 and two per
+area, past 70 from 34 areas on). A role changed between read and write moves its holder in every
+area where the role's own access counts, an unseat and a seat per area room: down (write to read)
+the unseat first, and where an area unseat is left to the queue, the seat in that area room waits
+with it; up (read to write) each area room's unseat and seat go together or with the queue
+together, and they count for the time of the call, not against the 70. `setStepLead` and `removeStep` unseat one lead. Taking someone's access away is not refused
 for its size, by design: where one account's or group's unseats pass the bound, or would run past
 3.5 s from the start of the hook's call (`ORDER_SEAT_TIME_MS`), the unseats at the project's rooms
 (they come first, and always go, a few at most) and as many area unseats as fit go in this order,
@@ -814,7 +825,8 @@ estimate, under load or in an explicit transaction, whose pending state makes ea
 **Adding people is bounded the same way, after the unseats.** Seating someone at the project's
 rooms goes at once (a few seats), but a role with access read or write gives its people a seat in
 every area room without an entry of its own (areas lie beside the project room and inherit
-nothing, so each area room seats them: a reader 3 + 1 seats per area, a writer 4 + 1): one member
+nothing, so each area room seats them: a reader 3 seats and one per area, a writer 4 and one per
+area): one member
 added to a project of 111 areas meant 114 seats and took 5.23 s (14 953 statements) on a host of
 two cores, three members in one order ran into `module.timeout`. Every settle but the repair's
 (a party linked or relinked, its role changed, an area or an entry changed, a hand-over) now
@@ -868,7 +880,7 @@ project its share takes, and leaves the rooms it did not look up to the queue's 
 found to be another project's is not left to it); those times hold where the person sits in few
 areas of other projects, and the lookups add at most some 0.3 s. One
 person removed per order is still the fastest way in a large project. A hand-over unseats the earlier manager from the project room's
-`manager` and `participants`, the read room and each area room's `manager`, 3 + 1 per area, and
+`manager` and `participants`, the read room and each area room's `manager`, 3 and one per area, and
 the same order seats the next manager on as many; each settle bounds its own seats and unseats
 by its own clock, so the earlier manager's area unseats are left to the queue past 70 (from 68
 areas on) or where the 3.5 s are short (on a host of two cores already at 50 areas), and
@@ -972,7 +984,7 @@ ID:
   fill its runs it gives none: people added to the project meanwhile get their area seats once the
   round is through (the project's rooms they get at once). On a host of two cores a run takes 21
   to 28 unseats, so a removal that leaves S area unseats holds the area seats of people added for
-  about `ceil(S / 22)` runs, one a minute: removing a person from 110 areas (before 0.8.0, with two
+  about `ceil(S / 22)` runs, one a minute: removing a person from 110 areas (in earlier 0.8.0 pre-release builds, with two
   seats per area, 216 unseats) held them about 10 minutes, with one seat per area about half of
   that.
 - **Reading of seats** (`seatsFrom`): without a round on, a run reads from the first area whose
@@ -1025,8 +1037,10 @@ a write entry for 60 parties took 10 888 statements, about 4 to 5 s on an idle s
 parties 16 116 statements in 5.1 s, for 131 parties 20 381 statements in 6.7 s (about 0.33 ms per
 statement, at little load), each accepted. At the 0.4 to 0.6 ms per statement of a moderately
 loaded server 131 parties would take 8 to 12 s, near or past the limit (those were measured
-before 0.8.0, when the write entry only added a seat; now it moves each person from `informed` to
-`editors`, an unseat each, so the second change unseats as many as the first seated). Do not
+in earlier 0.8.0 pre-release builds, when the write entry only added a seat; now it moves each
+person from `informed` to `editors`, a move up each, an unseat and a seat that go together and
+weigh 245 against the 85 of a seat, so the second change takes about 45 moves at once and leaves
+the rest to the queue). Do not
 create an area and its entries for more than about 60 people in one order; link the entries in
 an order of their own. Where the entries are linked to the area before the area is linked to its
 project (the area's first settle comes with that link), each person is seated once, on the seat
@@ -1050,7 +1064,7 @@ and 4.52 s on a host of two cores, kernel 0.13.0-beta.5 at little load; parts to
 that a wait of up to about 3 s for a run of the repair queue before the hooks still leaves it
 within the kernel's 10 s. In one order that removes an area without entries for up to 113
 parties (the manager's included; 4 792), with or without an entry, since each of them holds one
-seat of the room (before 0.8.0 an editor held two, and an area whose entry gave all of them write
+seat of the room (in earlier 0.8.0 pre-release builds an editor held two, and an area whose entry gave all of them write
 went for up to 58), and in a project of 11 parties an area with up to 38 items to move (4 744) or
 8 parties named for it (4 796).
 
@@ -1105,7 +1119,7 @@ further call with `cancel: true` gives back the next 132 at once). Until they ar
 the area's entries settles them all and may meet `projects.too_large`. It answers `{area, project,
 cancelled, seated, pending}`; on an area without the mark it only gives back missing seats. An area of 131 people (132 seats with the manager's, 5 438),
 with or without a write entry, loses 20 seats in a part first, then goes with its 112 seats
-(4 798): two calls (before 0.8.0, with a write entry, 263 seats: four to six calls). An area of
+(4 798): two calls (in earlier 0.8.0 pre-release builds, with a write entry, 263 seats: four to six calls). An area of
 200 editors (201 seats, 7 784) loses 94 in parts (60 and 34 where no clock bounds them, some 30 to
 40 a part on a host of two cores), then the last call deletes it. Every state
 between two calls is a valid one: the area exists, marked, with fewer seats; its content stays in

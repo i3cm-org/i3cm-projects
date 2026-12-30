@@ -74,9 +74,14 @@ its role needs, and a person sits on exactly the seat of their role: the area ro
 `manager`, `informed` (profile `member`, access read) and `editors` (profile `contributor`, which
 reads everything there as well, access write); "General" has `editors`, the read rooms
 `informed`. Whoever writes in an area sits on `editors` only, no longer among the readers as well
-(point 1 named the seats `readers` and `writers`, and from 0.8.0-alpha.3 an area's writers sat on
-both). A role whose access in an area changes between read and write moves its people from one
-seat to the other, unseat first, in one order; seats past the budget of one change go to the
-repair queue, and a change is refused only where its unseats pass it (about 70 people). A copied
+(point 1 named the seats `readers` and `writers`, and in earlier 0.8.0 pre-release builds an
+area's writers sat on both). A role whose access in an area changes from write to read moves its
+people down, unseat first, in one order; from read to write it moves them up, each person's unseat
+and seat as one move that goes whole, now or with the repair queue. Seats and moves past the
+budget of one change go to the repair queue, and a change is refused only where the unseats that
+take access away pass it (about 70 people). The manager sits on `manager` of an area room only.
+An upgrade from any version before 0.8.0, every 0.8.0 pre-release included, is refused while the
+tenant has projects: the kernel neither updates the kinds of existing rooms nor lists or lets the
+module empty seats that are no longer declared (`readers`, `writers`). A copied
 step is a create like any other: it gets its rooms and seats as a new step and no lead, so the
 consequence "a copied step's lead is seated from the source step's room" no longer holds.

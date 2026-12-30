@@ -105,10 +105,14 @@ an assignment of each of its profiles there.
 A seat is a role at a room, not a right: it carries every profile its role needs, and a person
 sits on the one seat of their role there (0.8.0). An editor of an area sits on `editors` only,
 not on `informed` as well (`contributor` reads everything in the room as `member` does); someone
-in a read role and a write role there sits on `editors`. A role whose access in an area changes
-between read and write moves its people from one seat to the other, unseated first. Up to
-0.8.0-alpha.3 the seats were named `readers` and `writers`, and an area's writers sat among its
-readers as well.
+in a read role and a write role there sits on `editors`, and the manager on `manager` only. The
+rule is per holder: a person named directly by a read party and through a group by a write party
+sits on both. A role whose access in an area changes from write to read moves its people down,
+unseated first; from read to write it moves them up, each person's unseat and seat together (in
+the same order, or both with the repair queue), so nobody is without a seat of the room meanwhile.
+In earlier 0.8.0 pre-release builds the seats were named `readers` and `writers`, and an area's
+writers sat among its readers as well; an upgrade from such a build is refused while the tenant
+has projects (`projects.upgrade_unsupported`).
 
 The kernel lets any holder leave a seat; the next change of the project's parties, or
 `repairAccess`, seats it again where the parties still name it. A tenant administrator who may

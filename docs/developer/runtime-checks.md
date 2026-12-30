@@ -1137,7 +1137,7 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   with its entry linked to it before the area is linked to the project (one seat per person, on
   `editors`, no unseat). A project with 132 member parties creates an area → accepted, 132 seats
   at most at once (fewer by the time of the call), the rest left to the queue (`NeedsRepair`), no
-  `projects.too_large` (before 0.8.0: refused with `params.seats` 133); with 131 → works, timed: expected about 4 s with little
+  `projects.too_large` (in earlier 0.8.0 pre-release builds: refused with `params.seats` 133); with 131 → works, timed: expected about 4 s with little
   load (measured on the kernel image of 0.13.0-beta.5: 107 parties in 2.9 s and 9 614 statements,
   about 0.30 ms per statement). An entry linked to its area before its role seats once, at the link
   of the role. An area plus a write entry in one order at 100 and 131 parties: each change is
@@ -1146,7 +1146,7 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   5.1 s, 131 parties 20 381 in 6.7 s, both accepted; a moderately loaded server could take 8 to
   12 s for 131, so the documented advice stays at most about 60 people in one such order). Now a
   change that unseats weighs 160 per person (unseating took about 78 ms, seating 26 ms):
-  removing the write entry at N = 20 and 60 works (measured 1.81 s and 4.92 s before 0.8.0, when
+  removing the write entry at N = 20 and 60 works (measured 1.81 s and 4.92 s in earlier 0.8.0 pre-release builds, when
   it only unseated; now it moves each member back to `informed`), at N = 99 or 131 it is refused
   before any seat (`params.unseats` 99 / 131, `params.cost` 16 590 / 21 710); at 70 it works,
   timed (the unseats as far as 3.5 s of the call go, the rest and the seats on `informed` with the
@@ -1470,9 +1470,10 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   the area seats each member once, on `editors` (132 seats with the manager's: estimate 5 438), as
   many at once as end within 3 s of the hook's start, the rest with the queue (`NeedsRepair`). Made
   the other way round (the area first, then the entry in an order of its own) the entry moves the
-  members the area seated already from `informed` to `editors`, an unseat each: past 70 of them it
-  is refused with `projects.too_large` (`params.unseats`), so make the entry before the queue has
-  seated more than 70 of them, or the other way above (before 0.8.0 the entry only added 131
+  members the area seated already from `informed` to `editors`, a move up each (an unseat and a
+  seat together, never refused for their number: about 45 at once by weight, fewer by time, the
+  rest whole with the queue; before 0.8.0-alpha.4 an unseat each, refused past 70), or the other
+  way above (in earlier 0.8.0 pre-release builds the entry only added 131
   seats, and the area held 263). Wait until the queue has seated the area (no `NeedsRepair`, 131
   on `editors`, nobody on `informed`) before the first `removeArea`. 20 seats must end before the
   delete fits (to 112 seats: 4 798). First `removeArea` by `owner` → `done: false`, `unseated` 20
@@ -1559,7 +1560,7 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   taken and its time (expected about 2.5 to 3.5 s on a host of two cores, less on a faster one;
   under load up to about 4 s), until `phase: done` and no seat of that person left (expected
   about `ceil(S / 22)` work runs for S seats left on a host of two cores, `ceil(S / 25)` on a
-  faster one, about four to five for 95, about five minutes; nine to ten for 200 before 0.8.0);
+  faster one, about four to five for 95, about five minutes; nine to ten for 200 in earlier 0.8.0 pre-release builds);
   `phase: done`
   comes with the run that takes the last seat off, not later. While seats
   remain, `owner` creates an area in the project → accepted (the person's leftovers are the
@@ -1607,14 +1608,14 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   the entry → `integrity.violated` (`accessRole` min 1) at once, no seat work (measured before:
   9.68 s). The same project with 70 members: write → read → works, the members moved from
   `editors` to `informed` (70 unseats as far as 3.5 s of the call go, the rest and the 70 seats on
-  `informed` with the queue's next runs); record the time (before 0.8.0, when it only unseated:
+  `informed` with the queue's next runs); record the time (in earlier 0.8.0 pre-release builds, when it only unseated:
   5.59 s; 60 members 4.92 s for the removal). Replacing the entry's role in one order (unlink `accessRole`, link another role) at 40
   members → works, settled once.
   Record each time with the server's load.
 - C187. Adding people to a large project (0.8.0-alpha.3): a project with 110 areas (no entries)
   and a few members. A member or contributor sits in every area room (a member: `members`,
   `participants`, the read room's `informed` and `informed` in each area room, 3 + 110 seats; a
-  contributor 4 + 110, on `editors` in each area room; 4 + 220 before 0.8.0). Before, one member took 5.23 s (14 953 statements) on a host of two cores
+  contributor 4 + 110, on `editors` in each area room; 4 + 220 in earlier 0.8.0 pre-release builds). Before, one member took 5.23 s (14 953 statements) on a host of two cores
   and three members in one order ran into `module.timeout` after 10.08 s (`projects:checkParties`).
   1. One member added (a party with role, project and `who` in one order) → accepted, under
      about 4.5 s also on a host of two cores; the project room, "General" (for a contributor) and
@@ -1641,10 +1642,10 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
      the next work run on the queue sweeps the areas for that person's seats ahead of the new
      members' seats: record after each run where the removed person still sits
      (`GET /v1/carriers/{id}/seats`); expected: out of every area room within about `ceil(S / 22)`
-     work runs for S seats left (some five for 106; some ten for 216 before 0.8.0), never sitting
+     work runs for S seats left (some five for 106; some ten for 216 in earlier 0.8.0 pre-release builds), never sitting
      in the last areas while runs only give seats. Meanwhile the queue gives the new members no
      area seats as long as the unseats fill its runs (21 to 28 a run): they follow once the sweep
-     is through (before 0.8.0, 216 unseats held them about 10 minutes); record when the first
+     is through (in earlier 0.8.0 pre-release builds, 216 unseats held them about 10 minutes); record when the first
      member seat comes. Seven removals of members holding few area seats in one order → accepted
      below 10 s (about 0.8 s each: measured 4.25 s for five, 5.45 s for seven; before the bounded
      reads `module.timeout` after 10.09 s, each alone 2.7 to 3.1 s).
@@ -1664,25 +1665,39 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
 - C188. Seats are roles (0.8.0): one seat per person and room.
   1. In an area room, nobody holds `informed` and `editors` at once (`GET /v1/rooms/{id}/seats`
      after each step of C155, C183, C184, C187): a writer sits on `editors` only, a reader on
-     `informed` only, a person in a read role and a write role there on `editors`. "General" has
-     `editors`, the read rooms `informed`; the seats `readers` and `writers` are gone.
+     `informed` only, a person in a read role and a write role there on `editors`, the manager on
+     `manager` only (also with a second party of a role with access naming the manager). The rule
+     is per holder: a person named directly by a read party and through a group by a write party
+     shows on `informed` and, through the group, on `editors`. "General" has `editors`, the read
+     rooms `informed`. Note: `GET /rooms/{id}/seats` lists only the seats the room's kind declares
+     now; groups of seats of earlier 0.8.0 pre-release builds (`readers`, `writers`) do not show
+     there, and their holders would keep their rights. Run these checks on a fresh tenant (an
+     upgrade from a pre-release with projects is refused, `projects.upgrade_unsupported`), and
+     check with the kernel's group listing of the room that no `readers` or `writers` group exists.
   2. A role change from read to write for 40 people in one area (an entry of the member role
      changed from read to write, 40 member parties, one area, otherwise little in the project) →
-     accepted, no `projects.too_large` (estimate 750 + 40 x 85 + 40 x 160 = 10 550 within 12 000).
-     Expected on a host of two cores (unseat about 78 to 116 ms, seat 26 to 30 ms): the 40
-     unseats alone take 3.1 to 4.6 s and the 40 seats 1.0 to 1.2 s, 4.9 to 6.6 s with the reads,
-     within the kernel's 10 s but past the 3.5 s the module keeps to; so the 40 seats on `editors`
-     go to the queue before the writes begin, and the unseats from `informed` go as far as 3.5 s of
-     the call (all 40 at about 78 ms, some 20 to 30 at about 116 ms), the rest with the queue
-     (`NeedsRepair`); the order takes about 3.5 to 4 s. The queue's next one or two work runs (a
-     minute apart, up to 28 unseats or 76 seats a run) finish it: then all 40 on `editors`, none on
-     `informed`. Record the order's time and statements, the unseats written at once, and each
-     run. On a faster host more of it may go in the order. Back from write to read → the same with
-     the seats reversed. At 71 people either way → `projects.too_large` (`params.unseats` 71).
+     accepted, no `projects.too_large`: 40 moves up, each an unseat from `informed` and a seat on
+     `editors` written in the same order or left to the queue together (estimate 750 + 40 x 245
+     = 10 550 within 12 000). Expected by the estimates (unseat about 80 ms, seat 30 ms): some 25
+     to 27 moves within the 3 s the module keeps to for seats, written in orders of ten changes,
+     the rest whole with the queue (`NeedsRepair`), whose next one or two work runs (a minute
+     apart, about 20 moves a run) finish it: then all 40 on `editors`, none on `informed`. At no
+     time is one of the 40 on neither seat (`GET /v1/rooms/{id}/seats` after the order and after
+     each run). Record the order's time and statements, the moves written at once, and each run.
+     On a faster host more of it may go in the order. At 100 people → accepted as well (about 45
+     moves at once by weight, the rest with the queue). Back from write to read for 40 → accepted:
+     the unseats from `editors` first, as far as 3.5 s of the call, the seats on `informed` with the
+     queue (people unseated are on neither seat until the queue seats them). At 71 people from
+     write to read → `projects.too_large` (`params.unseats` 71).
   3. A cloned step (`cloneProject`, and a direct `clone` of a step by `padmin`) has its rooms and
      seats as a new step and no lead (`stepLead` empty, the step room's `lead` empty), also where
      the source step has one; `setStepLead` sets it.
   4. Refusals for assigning roles name `params.art` `assignRoles` (formerly `appoint`).
+  5. The upgrade from a pre-release: a tenant with a project on 0.8.0-alpha.3, then the package
+     0.8.0-alpha.4 installed → the upgrade hook refuses (`projects.upgrade_unsupported`), the
+     kernel holds the module there (`module.upgrade_pending`), nobody gains or loses rights;
+     the earlier package installed again releases it. The same package installed again on a
+     tenant with projects → no refusal. A tenant without projects upgrades.
 
 ### Package and user interface
 

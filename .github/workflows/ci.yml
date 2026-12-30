@@ -1,6 +1,6 @@
-# CI of the projects module: every push is checked (lint, clippy, build, test; typecat once
-# enabled); a tag v<x.y.z> also packs the module and signs and publishes it. Built on the shared
-# workflows of i3cm-org/.github.
+# CI of the projects module: every push is checked (lint, clippy, build, test, and typecat
+# against the kernel, for which the shared workflow packs the module once); a tag v<x.y.z> also
+# packs the module and signs and publishes it. Built on the shared workflows of i3cm-org/.github.
 name: ci
 
 on:
@@ -55,7 +55,8 @@ jobs:
       clippy-args: -p projects-logic --all-targets -- -D warnings
 
   # An unsigned package of every push to a branch other than the default one, and of a manual
-  # run on any branch, for runtime checks before a tag: the shared workflow packs only tags. The
+  # run on any branch, for runtime checks before a tag: the shared workflow packs for its kernel
+  # check, and this job keeps the downloadable artifact the runtime checks install. The
   # tag path below is unchanged; this package is never signed or released. Same kernel tools,
   # dependencies and version as module.ts names.
   package:
