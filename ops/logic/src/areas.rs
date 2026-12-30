@@ -9,12 +9,16 @@
 //! "General" below the project room. Folders order content and give no rights (`folders`); a
 //! folder that names an area at `defaultArea` lies in that area's room as well.
 //!
-//! An area room has the kind `projects:area` with the seats `manager`, `readers` and `writers`,
-//! which the module fills on each change (`seats::settle_project`):
+//! An area room has the kind `projects:area` with the seats `manager`, `informed` and `editors`,
+//! which the module fills on each change (`seats::settle_project`). A seat is a role at the room,
+//! not a right, and carries every profile its role needs; each person sits on the one seat of
+//! their role:
 //! - `manager`: whoever holds the project room's `manager` (the manager reaches every area);
-//! - `readers`: whoever fills a role of the project with access read or write there, `writers`:
-//!   those with access write (they sit on both, as members and writers of "General" do): the
-//!   access is the area's entry for the role, else the role's own access; nothing for none;
+//! - `informed`: whoever fills a role of the project with access read there, `editors`: those
+//!   with access write (only there: `contributor` reads everything in the room as well): the
+//!   access is the area's entry for the role, else the role's own access; nothing for none. A
+//!   change between read and write unseats from the one seat and seats on the other, unseats
+//!   first;
 //! - the parties named for an area in a role the same, in that area only.
 //!
 //! While the project is archived, the module's group `archived` holds the block at every area
@@ -236,10 +240,10 @@ pub(crate) fn settle_area_change(
     let project = match t {
         AREA => {
             if end == "areaProject" {
-                // the area joins its project: an appointment there (the module's account, the
+                // the area joins its project: a role assignment there (the module's account, the
                 // manager, an administrator of projects; anyone while the project is being created)
                 if let Some(p) = from_other("areaProject") {
-                    access::check_appoint(host, sys, &p, None, "areaProject")?;
+                    access::check_assign_roles(host, sys, &p, None, "areaProject")?;
                 }
                 build_area(sys, id)?;
             }
@@ -267,7 +271,7 @@ pub(crate) fn settle_area_change(
     let named =
         t == parties::PARTY && get_live(sys, id)?.is_some_and(|v| !refs_of(&v, "who").is_empty());
     if t == AREA_ACCESS {
-        access::check_appoint(host, sys, &project, None, end)?;
+        access::check_assign_roles(host, sys, &project, None, end)?;
     } else if named && let Some(o) = other {
         // the parties as they were before this link or unlink of the party's area
         let linked = get_live(sys, id)?.is_some_and(|v| refs_of(&v, "area").iter().any(|a| a == o));
@@ -280,9 +284,9 @@ pub(crate) fn settle_area_change(
             // replaced changes nothing there
             replace: false,
         };
-        access::check_appoint_at(host, sys, &project, None, end, Some(change))?;
+        access::check_assign_roles_at(host, sys, &project, None, end, Some(change))?;
     } else if named {
-        access::check_appoint(host, sys, &project, None, end)?;
+        access::check_assign_roles(host, sys, &project, None, end)?;
     }
     // an entry without a role seats nobody: one linked to its area before its role (as one order
     // creating both does) is settled by the link of its role. Unlinking the role settles nothing
@@ -312,7 +316,7 @@ pub(crate) fn settle_area_change(
 /// areas only for the operation's check); an entry is unlinked from its area before it is deleted, so that
 /// the change reaches the rooms (`projects.entry_linked`). The module's account passes the last two.
 /// An entry's role is changed by an unlink and a link, or a link with `replace: true`; either way
-/// `settleAccess` checks the right to appoint. These rules hold alike for an area or entry deleted
+/// `settleAccess` checks the right to assign roles. These rules hold alike for an area or entry deleted
 /// along with a whole of another module (`deletedWith`), whose delete hooks the kernel runs.
 pub fn guard_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let on = params["on"].as_str().unwrap_or("");
@@ -346,7 +350,7 @@ pub fn guard_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     // the new object of a create with `sameWholeAs` (the kernel runs the link hooks of its links
     // before the object is made, naming it in `new`): judged as an object without links, from the
-    // other end (the create hook `settleAccess` asks the right to appoint). A link at any other
+    // other end (the create hook `settleAccess` asks the right to assign roles). A link at any other
     // object the module's account does not read is refused; anything else on a gone object passes
     let v = match get_live(sys.as_ref(), id)? {
         Some(v) => v,
@@ -477,8 +481,8 @@ fn takes_people_out(
 /// holds `delete` on the area (projects:manager, projects:admin; the hook guardArea refuses
 /// deleting it directly) removes it; where the area is someone's only access (a filled party named
 /// for it, or a filled party of a role without access in the project that an entry opens the area
-/// to) removing it takes them out, which needs the right to appoint at the project as well
-/// (`check_appoint`: the seat `manager`, an administrator of projects). Content in its room (documents, mails, tasks) is refused
+/// to) removing it takes them out, which needs the right to assign roles at the project as well
+/// (`check_assign_roles`: the seat `manager`, an administrator of projects). Content in its room (documents, mails, tasks) is refused
 /// (`projects.area_not_empty`), unless `moveContent` is true: then it moves to the project's room
 /// "General" in the same order, where more roles may see it. Folders that lie there only because
 /// they name the area at `defaultArea` (or are parts of such a folder) are no content: they lose
@@ -499,10 +503,10 @@ fn takes_people_out(
 /// it marks the area `removing` (from then on the hooks seat nobody new in its room, and nothing
 /// links into the area: `projects.area_removing`) and unseats as many holders as must go before
 /// the rest fits, at most `seats::REMOVE_AREA_PART` and as many as end within 3.5 s of the call
-/// (`seats::unseats_in_time`; at least one), writers first, in one order, and answers
+/// (`seats::unseats_in_time`; at least one), editors first, in one order, and answers
 /// `{area, project, done: false, unseated, seats}`; the caller calls again (`expectVersions`
 /// belongs to the call that marks: the mark changes the area's version). A part takes people's
-/// seats away, so it always needs the right to appoint. Before a part writes anything, it refuses
+/// seats away, so it always needs the right to assign roles. Before a part writes anything, it refuses
 /// what would stop the last call: a task on the area that other tasks link to
 /// (`projects.task_linked`), and a live reference that protects the area (`projects.referenced`,
 /// asked of `blockers` with the area deleted on trial; the room is not tried, see the comment at
@@ -569,15 +573,15 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // removing an area takes people out of it, as unlinking `who` would: a filled party named for
     // it, or a filled party of a role without access in the project that the area's entry opens
     // the area to (a party of a role with access keeps that access in "General", where the content
-    // moves), needs the right to appoint at the project (`check_appoint`), not `delete` on the area
+    // moves), needs the right to assign roles at the project (`check_assign_roles`), not `delete` on the area
     // alone
-    // the project's parties, read once: for the right to appoint, the parties named for the
+    // the project's parties, read once: for the right to assign roles, the parties named for the
     // area, and the estimate of the order
     let (own, named) = parties::split_parties(sys, &project)?;
-    let mut appointed = false;
+    let mut assigned = false;
     if takes_people_out(sys, &project, id, &own, &named)? {
-        access::check_appoint(host, sys, &project, None, "area")?;
-        appointed = true;
+        access::check_assign_roles(host, sys, &project, None, "area")?;
+        assigned = true;
     }
     // a task on the area is taken off with it; one that other tasks link to stands in the way:
     // asked here, before any part is written
@@ -700,9 +704,9 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if over > 0
         && let Some(r) = &room
     {
-        // a part takes people's seats away, whoever they are: always an appointment
-        if !appointed {
-            access::check_appoint(host, sys, &project, None, "area")?;
+        // a part takes people's seats away, whoever they are: always a role assignment
+        if !assigned {
+            access::check_assign_roles(host, sys, &project, None, "area")?;
         }
         // what stands in the way of the delete is asked before a part is written: the kernel
         // deletes the area (with its entries) on trial for the caller and names what protects
@@ -745,9 +749,9 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 .or_insert_with(|| v.clone());
         }
         let caller_expects = params["expectVersions"].get(id).is_some();
-        // writers before readers: whoever writes there loses that first
+        // editors before the informed: whoever writes there loses that first
         let mut unseated = 0;
-        for seat in [seats::SEAT_WRITERS, seats::SEAT_READERS] {
+        for seat in [seats::SEAT_EDITORS, seats::SEAT_INFORMED] {
             for h in seated.get(seat).into_iter().flatten() {
                 if unseated < take {
                     part.push(json!({ "op": "unseat", "room": r, "seat": seat, "holder": h }));
@@ -823,8 +827,8 @@ pub(crate) fn seats_changed(id: &str, e: String, caller_expects: bool) -> String
 }
 
 /// `removeArea` with `cancel: true`: takes back a removal begun in parts. The caller's rights are
-/// those of `removeArea` (checked before) and the right to appoint at the project
-/// (`check_appoint`), as the parts took seats away. As the module's account it clears the mark
+/// those of `removeArea` (checked before) and the right to assign roles at the project
+/// (`check_assign_roles`), as the parts took seats away. As the module's account it clears the mark
 /// `removing` (with `expectVersions`, the area), then gives the seats back as a settle of the
 /// areas would, as many as one change takes (`seats::reseat_area`, 132 seats at most); the rest
 /// go in the next run of the repair queue, which the same order puts the project into, or at
@@ -838,7 +842,7 @@ fn cancel_removal(
     project: &str,
     expect: Option<Map<String, Value>>,
 ) -> Result<Value, String> {
-    access::check_appoint(host, sys, project, None, "area")?;
+    access::check_assign_roles(host, sys, project, None, "area")?;
     let marked = get_live(sys, id)?.is_some_and(|v| removing(&v));
     if marked {
         let clear = json!([{ "op": "update", "id": id, "types": { AREA: { "removing": null } } }]);

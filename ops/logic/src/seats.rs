@@ -7,13 +7,19 @@
 //! - the project room: `manager` the filled manager party, `members` the filled parties of every
 //!   other role with access read or write, `participants` the holders of the two and every step's
 //!   lead;
-//! - the room "General": `writers` the filled parties of the roles with access write other than
+//! - the room "General": `editors` the filled parties of the roles with access write other than
 //!   the manager's;
-//! - the project's read room: `readers` the holders of `manager` and `members`;
-//! - a step room: `lead`, set by `setStepLead`; the step's read room: `readers` the step's lead;
-//! - an area room: `manager` the project's manager, `readers` whoever fills a role with access
-//!   read or write in the area (`areas::access_in`), `writers` those with access write, for the
-//!   project's parties and the parties named for the area.
+//! - the project's read room: `informed` the holders of `manager` and `members`;
+//! - a step room: `lead`, set by `setStepLead`; the step's read room: `informed` the step's lead;
+//! - an area room: `manager` the project's manager, `informed` whoever fills a role with access
+//!   read in the area (`areas::access_in`), `editors` those with access write, for the project's
+//!   parties and the parties named for the area.
+//!
+//! A seat is a role at a room, not a right: each seat carries every profile its role needs, and a
+//! person sits on the one seat of their role there. In an area room an editor sits on `editors`
+//! only (`contributor` reads everything there as `member` does), a reader on `informed` only; a
+//! change of a role between read and write there unseats from the one and seats on the other,
+//! unseats first.
 //!
 //! Only filled parties that name an account or a group the module's carrier reads sit: a party of
 //! a role with access names one (`checkParties`), and an invited agent, which the carrier does not
@@ -50,9 +56,9 @@ pub(crate) const KIND_AREA: &str = "projects:area";
 pub(crate) const SEAT_MANAGER: &str = "manager";
 pub(crate) const SEAT_MEMBERS: &str = "members";
 pub(crate) const SEAT_PARTICIPANTS: &str = "participants";
-pub(crate) const SEAT_WRITERS: &str = "writers";
+pub(crate) const SEAT_EDITORS: &str = "editors";
 pub(crate) const SEAT_LEAD: &str = "lead";
-pub(crate) const SEAT_READERS: &str = "readers";
+pub(crate) const SEAT_INFORMED: &str = "informed";
 
 /// The name part of the group that carries the block of an archived project.
 pub(crate) const ARCHIVED_GROUP: &str = "archived";
@@ -127,7 +133,7 @@ fn diff(
     }
 }
 
-/// The seats of one area room: `(room, manager, readers, writers, removing)`; `removing` while
+/// The seats of one area room: `(room, manager, informed, editors, removing)`; `removing` while
 /// `removeArea` takes the room's seats off in parts (`Area.removing`).
 type AreaSeats = (
     String,
@@ -142,8 +148,8 @@ type AreaSeats = (
 struct Wanted {
     manager: BTreeSet<String>,
     members: BTreeSet<String>,
-    writers: BTreeSet<String>,
-    /// Per area with a room: `(room, manager, readers, writers, removing)`.
+    editors: BTreeSet<String>,
+    /// Per area with a room: `(room, manager, informed, editors, removing)`.
     areas: Vec<AreaSeats>,
 }
 
@@ -174,16 +180,16 @@ fn parties_for(
     Ok((own, named))
 }
 
-/// The seats of an area room that hold the access `access` there: `readers` for read, `readers`
-/// and `writers` for write. As in the project's rooms (`members` and, for write, `writers` of
-/// "General"), whoever writes also sits among the readers: a change of an entry from read to
-/// write, or back, then seats or unseats each person once, on `writers`, instead of moving
-/// everyone from one seat to the other.
-fn area_seats(access: &str) -> &'static [&'static str] {
+/// The seat of an area room that holds the access `access` there: `informed` for read, `editors`
+/// for write, none for none. A seat is a role, not a right: `editors` carries `contributor`, which
+/// reads everything in the room as `member` does, so whoever writes there sits on `editors` only.
+/// A change of an entry from read to write, or back, moves each person from one seat to the
+/// other: one unseat and one seat each, the unseat first (`write_in_time`, `repair_order`).
+fn area_seat(access: &str) -> Option<&'static str> {
     match access {
-        "read" => &[SEAT_READERS],
-        "write" => &[SEAT_READERS, SEAT_WRITERS],
-        _ => &[],
+        "read" => Some(SEAT_INFORMED),
+        "write" => Some(SEAT_EDITORS),
+        _ => None,
     }
 }
 
@@ -209,7 +215,7 @@ struct People {
     carriers: BTreeMap<String, bool>,
     manager: BTreeSet<String>,
     members: BTreeSet<String>,
-    writers: BTreeSet<String>,
+    editors: BTreeSet<String>,
 }
 
 impl People {
@@ -222,7 +228,7 @@ impl People {
             carriers: BTreeMap::new(),
             manager: BTreeSet::new(),
             members: BTreeSet::new(),
-            writers: BTreeSet::new(),
+            editors: BTreeSet::new(),
         };
         for (_, r, w) in &rows {
             let (Some(r), Some(w)) = (r, w) else {
@@ -239,7 +245,7 @@ impl People {
             } else if role.access == "read" || role.access == "write" {
                 me.members.insert(w.clone());
                 if role.access == "write" {
-                    me.writers.insert(w.clone());
+                    me.editors.insert(w.clone());
                 }
             }
             me.filled.push((w.clone(), role));
@@ -270,7 +276,7 @@ impl People {
         Wanted {
             manager: self.manager.clone(),
             members: self.members.clone(),
-            writers: self.writers.clone(),
+            editors: self.editors.clone(),
             areas: vec![],
         }
     }
@@ -282,17 +288,19 @@ impl People {
             return Ok(None);
         };
         let all = std::slice::from_ref(f);
-        let (mut readers, mut writers) = (BTreeSet::new(), BTreeSet::new());
+        let (mut informed, mut editors) = (BTreeSet::new(), BTreeSet::new());
         let mut put = |w: &str, role: &Role| {
             if role.key == KEY_MANAGER {
                 return;
             }
-            for seat in area_seats(&areas::access_in(all, &f.id, role)) {
-                if *seat == SEAT_READERS {
-                    readers.insert(w.to_string());
-                } else {
-                    writers.insert(w.to_string());
+            match area_seat(&areas::access_in(all, &f.id, role)) {
+                Some(SEAT_INFORMED) => {
+                    informed.insert(w.to_string());
                 }
+                Some(_) => {
+                    editors.insert(w.to_string());
+                }
+                None => {}
             }
         };
         for (w, role) in &self.filled {
@@ -312,11 +320,13 @@ impl People {
                 put(&w, &role);
             }
         }
+        // one seat per holder: whoever is in a role with write and one with read there edits
+        let informed = informed.difference(&editors).cloned().collect();
         Ok(Some((
             room.clone(),
             self.manager.clone(),
-            readers,
-            writers,
+            informed,
+            editors,
             f.removing,
         )))
     }
@@ -345,8 +355,8 @@ pub(crate) fn leads_step_in(sys: &dyn Host, holder: &str, project: &str) -> Resu
 /// project is archived, the group `archived` follows.
 ///
 /// A full settle (`only` is `None`) never empties the project room's seat `manager` while no
-/// manager party of the project names anyone: an empty seat then lets anyone appoint
-/// (`access::check_appoint`), and a full settle follows changes that need no right to appoint.
+/// manager party of the project names anyone: an empty seat then lets anyone assign roles
+/// (`access::check_assign_roles`), and a full settle follows changes that need no right to assign roles.
 /// Whoever still holds the seat keeps it; `repairAccess` clears it (`settle_project_repair`).
 ///
 /// A full settle is refused with `projects.too_large` before any seat is written where it unseats
@@ -355,8 +365,12 @@ pub(crate) fn leads_step_in(sys: &dyn Host, holder: &str, project: &str) -> Resu
 /// holders whom no party of the project seats anywhere any more are left to it, and only the rest
 /// counts. A change at one party (`only`: `who` unlinked or relinked, the party deleted, its role
 /// changed, a hand-over) unseats one account or group, from at most the project room's three
-/// seats, "General", the read room and two seats of each area room: a writer holds 4 + 2 x A seats
-/// in a project of A areas, the manager 3 + A. Taking someone's access away is never refused:
+/// seats, "General", the read room and one seat of each area room (a seat is a role: `informed`
+/// or `editors`, never both): an editor holds 4 + A seats in a project of A areas, the manager
+/// 3 + A. A role changed between read and write moves the person in every area where its access
+/// follows the role: an unseat and a seat per area, the unseats first; an area seat whose unseat
+/// is left to the queue is left with it (`spill_unseats`), so the person keeps the old seat there
+/// until the queue moves it. Taking someone's access away is never refused:
 /// where the seats and unseats of the settle pass what one call takes (`check_area_cost`; at most
 /// `UNSEAT_MAX`, 70, unseats), or would run past `ORDER_SEAT_TIME_MS` (3.5 s) from the start of
 /// the call, its reads included (`unseats_in_time`; a wait for a hold before the hook started is
@@ -746,8 +760,10 @@ pub(crate) fn unseat_ms(areas: usize) -> u64 {
 /// leaves the rest to the queue, which takes unseats before seats (a sweep, `Cursor`). With the
 /// reads bounded as well (`held_areas`: `seats-of`, the list of areas and the few area rooms it
 /// unseats in, some 35 reads against some 350 for reading every area at 110 areas), a removal
-/// takes about 1 s on a host of two cores where it took 2.7 to 3.1 s, and about seven fit into
-/// one order. One person removed per order is still the fastest way in a large project.
+/// took 2.2 s on a host of two cores for a person in 110 areas and about 0.8 s per person with
+/// few area seats (0.13.0-beta.5), where it took 2.7 to 3.1 s reading every area: some seven
+/// people with few area seats fit into one order, three or four who sit in many areas. One person
+/// removed per order is still the fastest way in a large project.
 const QUEUED_UNSEAT_MS: u64 = 500;
 
 /// How many area unseats one settle writes where the queue has seats of the project open
@@ -865,8 +881,8 @@ fn settle_rooms(
             &w.members,
             only,
         );
-        let readers: BTreeSet<String> = w.manager.union(&w.members).cloned().collect();
-        let mut part = readers.clone();
+        let informed: BTreeSet<String> = w.manager.union(&w.members).cloned().collect();
+        let mut part = informed.clone();
         let current_part = at(&cur, SEAT_PARTICIPANTS);
         for h in &current_part {
             if only.is_none_or(|o| o == h) && !part.contains(h) && leads_step_in(sys, h, project)? {
@@ -886,9 +902,9 @@ fn settle_rooms(
             diff(
                 &mut ops,
                 &g,
-                SEAT_WRITERS,
-                cur.get(SEAT_WRITERS).unwrap_or(&none),
-                &w.writers,
+                SEAT_EDITORS,
+                cur.get(SEAT_EDITORS).unwrap_or(&none),
+                &w.editors,
                 only,
             );
         }
@@ -897,9 +913,9 @@ fn settle_rooms(
             diff(
                 &mut ops,
                 &a,
-                SEAT_READERS,
-                cur.get(SEAT_READERS).unwrap_or(&none),
-                &readers,
+                SEAT_INFORMED,
+                cur.get(SEAT_INFORMED).unwrap_or(&none),
+                &informed,
                 only,
             );
         }
@@ -1010,15 +1026,15 @@ fn settle_rooms(
             let areas = archived(&p).then_some(w.areas.len());
             if area_cost(seated, unseated, areas) > AREA_BUDGET {
                 left.unseats |= leave_to_queue(&mut ops, &p, &w);
-                // where the queue has seats of the project open already, seats past the budget
-                // are left to it as well: some of them are seats it holds open, which this change
-                // must not count (an entry right after its area, while the queue still seats the
-                // area's readers)
-                if queued_before {
-                    let dropped = seats_over_budget(&mut ops, &rooms, areas);
-                    pending += dropped;
-                    left.seats |= dropped > 0;
-                }
+                // seats past the budget are left to the queue: seating may wait, taking access
+                // away may not. A change of a role between read and write in an area unseats
+                // as many people as it seats, so only its unseats count against the budget; where
+                // the queue has seats of the project open already, some of the seats are ones it
+                // holds open (an entry right after its area, while the queue still seats the
+                // area's informed), which this change must not count either
+                let dropped = seats_over_budget(&mut ops, &rooms, areas);
+                pending += dropped;
+                left.seats |= dropped > 0;
             }
             let unseated = unseats(&ops);
             check_area_cost_queued(
@@ -1046,9 +1062,11 @@ fn settle_rooms(
             // several people removed in one order each take their project rooms' seats at once and
             // leave most area seats to the queue
             let share = queued_before.then(|| queued_unseats(area_count));
-            let dropped = spill_unseats(&mut ops, seated, fixed_seats, &rooms, area_count, share);
-            pending += dropped;
-            left.unseats |= dropped > 0;
+            let (unseats_left, seats_left) =
+                spill_unseats(&mut ops, seated, fixed_seats, &rooms, area_count, share);
+            pending += unseats_left + seats_left;
+            left.unseats |= unseats_left > 0;
+            left.seats |= seats_left > 0;
         }
         Mode::Repair(limit) => {
             // in parts: the changes at the project's rooms first (a few at most), then every
@@ -1351,7 +1369,7 @@ fn area_diff(
     cur: &BTreeMap<String, Vec<String>>,
     only: Option<&str>,
 ) {
-    let (r, manager, readers, writers, removing) = a;
+    let (r, manager, informed, editors, removing) = a;
     let none: Vec<String> = vec![];
     let still = |seat: &str, want: &BTreeSet<String>| -> BTreeSet<String> {
         if !*removing {
@@ -1360,11 +1378,14 @@ fn area_diff(
         let had = cur.get(seat).unwrap_or(&none);
         want.iter().filter(|h| had.contains(h)).cloned().collect()
     };
-    let (readers, writers) = (&still(SEAT_READERS, readers), &still(SEAT_WRITERS, writers));
+    let (informed, editors) = (
+        &still(SEAT_INFORMED, informed),
+        &still(SEAT_EDITORS, editors),
+    );
     for (seat, want) in [
         (SEAT_MANAGER, manager),
-        (SEAT_READERS, readers),
-        (SEAT_WRITERS, writers),
+        (SEAT_INFORMED, informed),
+        (SEAT_EDITORS, editors),
     ] {
         diff(ops, r, seat, cur.get(seat).unwrap_or(&none), want, only);
     }
@@ -1490,14 +1511,15 @@ pub(crate) fn check_area_cost(
 }
 
 /// As `check_area_cost`, naming in the refusal whether the repair queue has seats of the project
-/// open (`queued`, `params.queued: true`): a change of an area or of an entry leaves seats past the
-/// budget to the queue then, so only its unseats can still pass it (people who keep access to the
-/// project but lose it in the area). Whether waiting helps depends on those unseats: where the
-/// queue is sweeping the project for unseats (`sweeping`, `params.sweeping: true`: a change left
-/// unseats to it, `Cursor`), some of the unseats counted may be ones the queue is about to write
-/// (someone whose role went from write to read in a large project still sits among the writers of
-/// the areas the sweep has not reached), so the refusal says to wait for it; without a sweep the
-/// unseats are the change's own, and waiting does not help.
+/// open (`queued`, `params.queued: true`). A change of an area or of an entry leaves seats past the
+/// budget to the queue, so only its unseats can pass it (people who lose a seat in the area: who
+/// loses access there, and, since a seat is a role, everyone whose role moves between read and
+/// write there). Whether waiting helps depends on those unseats: where the queue is sweeping the
+/// project for unseats (`sweeping`, `params.sweeping: true`: a change left unseats to it,
+/// `Cursor`), some of the unseats counted may be ones the queue is about to write (someone whose
+/// role went from write to read in a large project still sits among the editors of the areas the
+/// sweep has not reached), so the refusal says to wait for it; without a sweep the unseats are the
+/// change's own, and waiting does not help.
 pub(crate) fn check_area_cost_queued(
     project: &str,
     seated: usize,
@@ -1524,11 +1546,11 @@ pub(crate) fn check_area_cost_queued(
         params["sweeping"] = json!(true);
         "while the repair queue still takes unseats off this project (NeedsRepair with unseatsLeft; params.sweeping), some of the unseats counted may be ones it is about to write: wait a few minutes until it is through (unseatsLeft gone) and try again"
     } else if queued {
-        "while the repair queue has seats of this project open (NeedsRepair, seats left for the queue; params.queued), seats past the budget are left to it and the unseats alone count, which are this change's own: waiting for the queue does not help"
+        "the repair queue has seats of this project open (NeedsRepair, seats left for the queue; params.queued), but the unseats counted are this change's own: waiting for the queue does not help"
     } else {
         ""
     };
-    let mut hint = "give or take the access through fewer roles or fewer people at once (at most about 70 people lose a seat in one order): change the parties of the role in smaller orders, or split the project; to remove an area, call removeArea, which takes its seats off in parts; in an archived project, reopen it first".to_string();
+    let mut hint = "give or take the access through fewer roles or fewer people at once (at most about 70 people lose a seat in one order; a role whose access in an area moves between read and write unseats each of its people there once, and seats past the budget go to the repair queue): change the parties of the role in smaller orders, or split the project; to remove an area, call removeArea, which takes its seats off in parts; in an archived project, reopen it first".to_string();
     if !queue.is_empty() {
         hint.push_str("; ");
         hint.push_str(queue);
@@ -1559,7 +1581,10 @@ pub(crate) const UNSEAT_MAX: usize = (AREA_BUDGET - AREA_COST_BASE) / AREA_COST_
 /// of `area_count` area rooms: the project's, also where only some of them were read), or that pass `share` area unseats where given
 /// (`queued_unseats`), keeping the order of the rest: every seat, every unseat at a room other
 /// than the area rooms `areas` (the project's rooms, a few at most: they go even where the time is
-/// up), and the first area unseats. Answers how many it dropped.
+/// up), and the first area unseats. The seat of a holder at an area room whose unseat there it
+/// dropped goes to the queue with it (a role moved between `informed` and `editors`): the holder
+/// keeps the old seat until the queue moves it, instead of sitting on both. Answers how many
+/// unseats and how many seats it dropped.
 fn spill_unseats(
     ops: &mut Vec<Value>,
     seated: usize,
@@ -1567,7 +1592,7 @@ fn spill_unseats(
     areas: &BTreeSet<&str>,
     area_count: usize,
     share: Option<usize>,
-) -> usize {
+) -> (usize, usize) {
     let at_area = |o: &Value| o["room"].as_str().is_some_and(|r| areas.contains(r));
     // the unseats at the project's rooms always go now; the area unseats as long as they end
     // before `ORDER_SEAT_TIME_MS` of the call (its reads included), after the seats at the
@@ -1582,6 +1607,13 @@ fn spill_unseats(
     let mut kept = 0;
     let mut kept_areas = 0;
     let before = ops.len();
+    let mut moved: BTreeSet<(String, String)> = BTreeSet::new();
+    let key = |o: &Value| {
+        (
+            o["room"].as_str().unwrap_or("").to_string(),
+            o["holder"].as_str().unwrap_or("").to_string(),
+        )
+    };
     ops.retain(|o| {
         if o["op"] != "unseat" {
             return true;
@@ -1594,13 +1626,19 @@ fn spill_unseats(
             || area_cost(seated, kept + 1, None) > AREA_BUDGET
             || kept_areas >= timed
         {
+            moved.insert(key(o));
             return false;
         }
         kept += 1;
         kept_areas += 1;
         true
     });
-    before - ops.len()
+    let unseats = before - ops.len();
+    let before = ops.len();
+    if !moved.is_empty() {
+        ops.retain(|o| o["op"] != "seat" || !at_area(o) || !moved.contains(&key(o)));
+    }
+    (unseats, before - ops.len())
 }
 
 /// Drops the area seats of `ops` that would end past `ORDER_SEAT_ADD_MS` of the call (`seats_in_time`)
@@ -1675,7 +1713,7 @@ pub(crate) fn reseat_area(
         return Ok((0, 0));
     };
     let w = wanted(sys, project, None)?;
-    let Some((_, manager, readers, writers, _)) = w.areas.iter().find(|a| a.0 == room) else {
+    let Some((_, manager, informed, editors, _)) = w.areas.iter().find(|a| a.0 == room) else {
         return Ok((0, 0));
     };
     let cur = seats_at(sys, &room)?;
@@ -1683,8 +1721,8 @@ pub(crate) fn reseat_area(
     let mut all = vec![];
     for (seat, want) in [
         (SEAT_MANAGER, manager),
-        (SEAT_READERS, readers),
-        (SEAT_WRITERS, writers),
+        (SEAT_INFORMED, informed),
+        (SEAT_EDITORS, editors),
     ] {
         diff(
             &mut all,
@@ -1743,7 +1781,7 @@ pub(crate) fn reseat_area(
 /// | 10 parties named for the area, 10 members | 21 | 21 | 0 | 10 | 5 323 | 5 664 (+6 %) |
 ///
 /// - the rest of the order (the hooks, the checks, reading the room's content): 950;
-/// - each party of the project, read once for the right to appoint and for the parties named for
+/// - each party of the project, read once for the right to assign roles and for the parties named for
 ///   the area: 2 (barely measurable apart from the seats);
 /// - each seat of the room the kernel ends (a membership of a seat's group): 32 (fitted 29.5);
 /// - each item that moves to "General" or leaves the area, and each folder that loses the area as
@@ -1764,12 +1802,15 @@ const REMOVE_AREA_COST_NAMED: usize = 400;
 /// seats, 4 889 statements in 4.24 s), and the delete of a removal in parts 5.64 s for 5 465
 /// statements on a host of two cores (about 1.03 ms each; 1.24 s on a faster host). At about
 /// 0.95 ms an accepted removal, at most about 4 700 statements measured (the estimate lies 6 to
-/// 12 % above), runs at most about 4.5 s, near the 3.5 s every other seat change of a caller
+/// 12 % above), runs at most about 4.5 s (the last call of a removal in parts, 4 404 statements:
+/// 3.92 s and 4.52 s on a host of two cores; its parts 2.7 to 4.15 s), near the 3.5 s every
+/// other seat change of a caller
 /// keeps to (`ORDER_SEAT_TIME_MS`), so that a wait of up to about 3 s for a run of the repair
 /// queue before the hooks still leaves it within the kernel's limit of 10 seconds for one call.
-/// In one order it removes an area without entries for up to 113 parties (the manager's
-/// included; 4 792), an area whose entry gives all of them write for up to 58 (4 746; 59:
-/// 4 812), and in a project of 11 parties an area with 38 items to move (4 744) or with 8
+/// In one order it removes an area for up to 113 parties (the manager's included; 4 792), with or
+/// without a write entry, since each holds one seat of the room (up to 0.8.0-alpha.3 an editor
+/// held two, and an area whose entry gave all of them write went for up to 58), and in a project
+/// of 11 parties an area with 38 items to move (4 744) or with 8
 /// parties named for it (4 796). A larger area goes in parts that take seats off first
 /// (`seats_over`, against the same budget) until the delete fits.
 pub(crate) const REMOVE_AREA_BUDGET: usize = 4_800;
@@ -1849,7 +1890,7 @@ pub(crate) fn check_remove_area_cost(
 }
 
 /// Brings the step's read room and the project's `participants` in step with the step's lead:
-/// the read room's `readers` are the holders of `lead`, and each of them sits on `participants`
+/// the read room's `informed` are the holders of `lead`, and each of them sits on `participants`
 /// of the step's project. A holder who leaves is settled by `settle_project` (it may still sit for
 /// another reason). Nothing at a closed project or one without rooms.
 pub(crate) fn settle_step(sys: &dyn Host, step: &str) -> Result<(), String> {
@@ -1868,8 +1909,8 @@ pub(crate) fn settle_step(sys: &dyn Host, step: &str) -> Result<(), String> {
     let leads: BTreeSet<String> = holders(sys, &room, SEAT_LEAD)?.into_iter().collect();
     let mut ops = vec![];
     if let Some(read) = one_ref(&s, "attachedRoom") {
-        let cur = holders(sys, &read, SEAT_READERS)?;
-        diff(&mut ops, &read, SEAT_READERS, &cur, &leads, None);
+        let cur = holders(sys, &read, SEAT_INFORMED)?;
+        diff(&mut ops, &read, SEAT_INFORMED, &cur, &leads, None);
     }
     if let Some(project_room) = one_ref(&p, "room") {
         let cur = holders(sys, &project_room, SEAT_PARTICIPANTS)?;
@@ -1915,7 +1956,7 @@ pub(crate) fn lead_ops(
 
 /// Seats `lead` (or nobody) as the step's lead, as the module's carrier, then brings the step's read
 /// room, its project's `participants` and, for a lead that left, that one's other seats in step.
-/// The caller's right to name the lead is checked before (`access::check_appoint`).
+/// The caller's right to name the lead is checked before (`access::check_assign_roles`).
 pub(crate) fn set_lead(sys: &dyn Host, step: &str, lead: Option<&str>) -> Result<(), String> {
     let s = sys.get(step)?;
     let Some(room) = one_ref(&s, "room") else {

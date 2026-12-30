@@ -2636,17 +2636,21 @@ const SEATS: [(&str, &str, &[&str]); 10] = [
     ("projects:project", "manager", &["projects:manager"]),
     ("projects:project", "members", &["projects:member"]),
     ("projects:project", "participants", &["projects:planReader"]),
-    ("projects:general", "writers", &["projects:contributor"]),
+    ("projects:general", "editors", &["projects:contributor"]),
     ("projects:step", "lead", &["projects:lead"]),
-    ("projects:attached", "readers", &["projects:attachedReader"]),
+    (
+        "projects:attached",
+        "informed",
+        &["projects:attachedReader"],
+    ),
     (
         "projects:stepAttached",
-        "readers",
+        "informed",
         &["projects:attachedReader"],
     ),
     ("projects:area", "manager", &["projects:manager"]),
-    ("projects:area", "readers", &["projects:member"]),
-    ("projects:area", "writers", &["projects:contributor"]),
+    ("projects:area", "informed", &["projects:member"]),
+    ("projects:area", "editors", &["projects:contributor"]),
 ];
 
 /// The seats a project's role name of earlier builds stands for in the tests: the group of that
@@ -3170,7 +3174,11 @@ fn clone_marks() -> CloneMarks {
             && l.starts_with('@')
             && l.split_whitespace().any(|w| w == "@noClone")
         {
-            let name = l.split_whitespace().find(|w| !w.starts_with('@')).unwrap();
+            // the attribute's name, past decorators with arguments (`@seat("step", "lead")`)
+            let name = l
+                .split_whitespace()
+                .find(|w| !w.starts_with('@') && w.contains(':'))
+                .unwrap();
             let name = name.split(['?', '!', ':']).next().unwrap();
             marks.fields.insert((class.clone(), name.to_string()));
         }
@@ -4442,11 +4450,11 @@ fn create_project_builds_rooms_with_kinds_and_seats_its_parties() {
     let mut part = f.seat_holders_of(&r, "participants");
     part.sort();
     assert_eq!(part, vec!["ann", "me"]);
-    let mut readers = f.seat_holders_of(&read, "readers");
+    let mut readers = f.seat_holders_of(&read, "informed");
     readers.sort();
     assert_eq!(readers, vec!["ann", "me"]);
     // a member writes nothing in "General"
-    assert!(f.seat_holders_of(&general, "writers").is_empty());
+    assert!(f.seat_holders_of(&general, "editors").is_empty());
     // the seat groups carry the seat's profiles; the module keeps no group of its own
     let pair = |p: &str, room: &str| (p.to_string(), room.to_string());
     assert_eq!(
@@ -6561,7 +6569,7 @@ fn add_step_seats_its_lead_and_the_seats_that_follow_it() {
     );
     assert_eq!(f.refs(&s, "stepLead"), vec!["lee"]);
     // the lead reads the step's attachments and the project's plan
-    assert_eq!(f.seat_holders_of(&read, "readers"), vec!["lee"]);
+    assert_eq!(f.seat_holders_of(&read, "informed"), vec!["lee"]);
     assert!(
         f.seat_holders_of(&project_room, "participants")
             .contains(&"lee".to_string())
@@ -6709,12 +6717,12 @@ fn move_step_moves_the_lead_between_the_participants() {
     assert_eq!(f.obj(&s).placements(), f.refs(&q, "room"));
 }
 
-/// A step's lead carried into another project sits on its `participants`: an appointment there.
+/// A step's lead carried into another project sits on its `participants`: a role assignment there.
 /// An account that writes the target project (a profile on its room, no party) but does not
 /// manage it moves no step with a lead there, not even its own lead into a project that lets a
 /// lead hand over; with no lead the move is free, and a manager of both projects moves it.
 #[test]
-fn move_step_carrying_a_lead_needs_the_right_to_appoint_in_the_target() {
+fn move_step_carrying_a_lead_needs_the_right_to_assign_roles_in_the_target() {
     for (lead, hand_over) in [("zed", false), ("bob", true)] {
         let f = Fake::new();
         let (p, _) = built(&f);
@@ -6745,7 +6753,7 @@ fn move_step_carrying_a_lead_needs_the_right_to_appoint_in_the_target() {
             .to_string();
         let e = dispatch(&f.caller(), "moveStep", &json!({ "step": s, "project": p })).unwrap_err();
         assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
-        assert!(e.contains("appoint"), "{e}");
+        assert!(e.contains("assignRoles"), "{e}");
         assert_eq!(f.refs(&s, "stepProject"), vec![q.clone()]);
         assert!(
             !f.seat_holders_of(&pr, "participants")
@@ -7036,7 +7044,7 @@ fn set_step_lead_replaces_the_lead_and_the_seats_that_follow_it() {
     let out = set_lead(&f, &s, Some("bo")).unwrap();
     assert_eq!(out["lead"], "bo");
     assert_eq!(f.refs(&s, "stepLead"), vec!["bo"]);
-    assert_eq!(f.seat_holders_of(&read, "readers"), vec!["bo"]);
+    assert_eq!(f.seat_holders_of(&read, "informed"), vec!["bo"]);
     // the new lead reads the plan; the old one, who led nothing else, no longer does
     let part = f.seat_holders_of(&room, "participants");
     assert!(part.contains(&"bo".to_string()), "{part:?}");
@@ -7044,7 +7052,7 @@ fn set_step_lead_replaces_the_lead_and_the_seats_that_follow_it() {
     // nobody leads the step
     set_lead(&f, &s, None).unwrap();
     assert!(f.refs(&s, "stepLead").is_empty());
-    assert!(f.seat_holders_of(&read, "readers").is_empty());
+    assert!(f.seat_holders_of(&read, "informed").is_empty());
     assert!(
         !f.seat_holders_of(&room, "participants")
             .contains(&"bo".to_string())
@@ -7079,7 +7087,7 @@ fn a_manager_who_left_the_seat_still_manages_and_nobody_else_claims_the_project(
         )
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
-    assert!(e.contains("appoint"), "{e}");
+    assert!(e.contains("assignRoles"), "{e}");
     assert!(f.seat_holders_of(&room, "manager").is_empty());
     // the manager hands over as before, and the seat follows the parties again
     let f = Fake::new();
@@ -7447,7 +7455,7 @@ fn repair_access_seats_a_lead_again_where_it_left_a_seat_that_follows_the_lead()
     f.state.borrow_mut().caller_as = Some("lee".into());
     f.caller()
         .order(&json!([
-            { "op": "unseat", "room": read, "seat": "readers", "holder": "lee" },
+            { "op": "unseat", "room": read, "seat": "informed", "holder": "lee" },
             { "op": "unseat", "room": room, "seat": "participants", "holder": "lee" },
         ]))
         .unwrap();
@@ -7457,7 +7465,7 @@ fn repair_access_seats_a_lead_again_where_it_left_a_seat_that_follows_the_lead()
     assert_eq!(f.orders().len(), n, "counting writes nothing");
     let out = repair(&f, json!({ "project": p })).unwrap();
     assert_eq!(out["done"], json!(true));
-    assert_eq!(f.seat_holders_of(&read, "readers"), vec!["lee"]);
+    assert_eq!(f.seat_holders_of(&read, "informed"), vec!["lee"]);
     assert!(
         f.seat_holders_of(&room, "participants")
             .contains(&"lee".to_string())
@@ -7715,7 +7723,7 @@ fn repair_access_seats_parties_made_past_the_hooks() {
     assert_eq!(f.seat_holders_of(&room, "members").len(), 1);
     until_done(&f, "repairAccess", json!({ "project": p }), 200);
     assert_eq!(f.seat_holders_of(&room, "members").len(), 61);
-    assert_eq!(f.seat_holders_of(&read, "readers").len(), 62);
+    assert_eq!(f.seat_holders_of(&read, "informed").len(), 62);
     assert_eq!(f.refs(&p, "projectMembers").len(), 61);
     // a holder who left a seat is seated again; one the parties do not name is unseated
     f.caller()
@@ -11013,8 +11021,8 @@ fn role_access_write_gives_contributor_in_general_room() {
     f.caller()
         .order(&party(&f, &p, &contributor, Some("lee")))
         .unwrap();
-    assert_eq!(f.seat_holders_of(&general, "writers"), vec!["lee"]);
-    let w = f.seat_group(&general, "writers").unwrap();
+    assert_eq!(f.seat_holders_of(&general, "editors"), vec!["lee"]);
+    let w = f.seat_group(&general, "editors").unwrap();
     assert_eq!(
         f.assignments(&w),
         vec![("projects:contributor".to_string(), general.clone())]
@@ -11024,7 +11032,7 @@ fn role_access_write_gives_contributor_in_general_room() {
     members.sort();
     assert_eq!(members, vec!["ann", "lee"]);
     assert!(
-        f.seat_holders_of(&read, "readers")
+        f.seat_holders_of(&read, "informed")
             .contains(&"lee".to_string())
     );
     assert!(
@@ -11038,7 +11046,7 @@ fn role_access_write_gives_contributor_in_general_room() {
         .order(&party(&f, &p, &site, Some("kim")))
         .unwrap();
     assert!(
-        f.seat_holders_of(&general, "writers")
+        f.seat_holders_of(&general, "editors")
             .contains(&"kim".to_string())
     );
 }
@@ -11055,14 +11063,14 @@ fn widest_access_wins_for_a_person_in_two_roles() {
     let general = f.refs(&p, "generalRoom")[0].clone();
     // ann reads as a member and writes as a contributor: the rights of both seats add up
     assert_eq!(f.seat_holders_of(&room, "members"), vec!["ann"]);
-    assert_eq!(f.seat_holders_of(&general, "writers"), vec!["ann"]);
+    assert_eq!(f.seat_holders_of(&general, "editors"), vec!["ann"]);
     check_parties_of(&f, &p).unwrap();
     // taking one role away leaves the other
     let x = party_id(&f, &p, KEY_CONTRIBUTOR, "ann");
     f.caller()
         .order(&json!([{ "op": "unlink", "id": x, "end": "who", "target": "ann" }, { "op": "delete", "id": x }]))
         .unwrap();
-    assert!(f.seat_holders_of(&general, "writers").is_empty());
+    assert!(f.seat_holders_of(&general, "editors").is_empty());
     assert_eq!(f.seat_holders_of(&room, "members"), vec!["ann"]);
 }
 
@@ -11171,7 +11179,7 @@ fn a_link_that_replaces_the_role_moves_the_membership() {
         .order(&party(&f, &p, &contributor, Some("lee")))
         .unwrap();
     let general = f.refs(&p, "generalRoom")[0].clone();
-    assert_eq!(f.seat_holders_of(&general, "writers"), vec!["lee"]);
+    assert_eq!(f.seat_holders_of(&general, "editors"), vec!["lee"]);
     let x = party_id(&f, &p, KEY_CONTRIBUTOR, "lee");
     // the kernel does not replace a single target: linking a second role keeps the first one
     // (and refuses the order at its end), and the module refuses it at the link
@@ -11184,7 +11192,7 @@ fn a_link_that_replaces_the_role_moves_the_membership() {
         &json!({ "phase": "after", "on": "link", "type": PARTY, "id": x, "end": "role", "other": member }),
     )
     .unwrap();
-    assert!(f.seat_holders_of(&general, "writers").is_empty());
+    assert!(f.seat_holders_of(&general, "editors").is_empty());
     let mut m = f.members(&f.find(&p, "members").unwrap());
     m.sort();
     assert_eq!(m, vec!["ann", "lee"]);
@@ -11219,16 +11227,16 @@ fn a_role_changes_with_a_link_that_replaces_the_old_one() {
         .order(&json!([{ "op": "link", "reference": "projects:Party.role", "from": x, "to": member, "replace": true }]))
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
-    assert!(e.contains("\"art\":\"appoint\""), "{e}");
+    assert!(e.contains("\"art\":\"assignRoles\""), "{e}");
     f.state.borrow_mut().caller_as = None;
-    // the fake keeps a refused order's writes (the check of who may appoint runs after the
+    // the fake keeps a refused order's writes (the check of who may assign roles runs after the
     // link); undo them
     relink(&f, &x, "projects:Party.role", &contributor);
     f.caller()
         .order(&json!([{ "op": "link", "reference": "projects:Party.role", "from": x, "to": member, "replace": true }]))
         .unwrap();
     assert_eq!(f.refs(&x, "role"), vec![member.clone()]);
-    assert!(f.seat_holders_of(&general, "writers").is_empty());
+    assert!(f.seat_holders_of(&general, "editors").is_empty());
     let mut m = f.members(&f.find(&p, "members").unwrap());
     m.sort();
     assert_eq!(m, vec!["ann", "lee"]);
@@ -11539,8 +11547,8 @@ fn area_gets_a_flat_room_below_the_areas_room() {
     // the manager reaches every area; the members read there as in the project
     let r = f.refs(&offers, "room")[0].clone();
     assert_eq!(f.seat_holders_of(&r, "manager"), vec!["me"]);
-    assert_eq!(f.seat_holders_of(&r, "readers"), vec!["ann"]);
-    assert!(f.seat_holders_of(&r, "writers").is_empty());
+    assert_eq!(f.seat_holders_of(&r, "informed"), vec!["ann"]);
+    assert!(f.seat_holders_of(&r, "editors").is_empty());
     // an area stays in its project
     let e = f
         .caller()
@@ -11565,8 +11573,8 @@ fn area_access_narrows_and_widens_per_role_without_inheritance() {
     }
     // narrower: the members do not read the costs; another area inherits nothing of it
     let narrow = entry(&f, &costs, &member, "none").unwrap();
-    assert!(f.seat_holders_of(&costs_room, "readers").is_empty());
-    assert_eq!(f.seat_holders_of(&offers_room, "readers"), vec!["ann"]);
+    assert!(f.seat_holders_of(&costs_room, "informed").is_empty());
+    assert_eq!(f.seat_holders_of(&offers_room, "informed"), vec!["ann"]);
     // the project room still reads as before: an entry only takes away what it gave
     assert_eq!(f.seat_holders_of(&room, "members"), vec!["ann"]);
     // wider: a role without access in the project writes in the area
@@ -11575,11 +11583,11 @@ fn area_access_narrows_and_widens_per_role_without_inheritance() {
     f.caller()
         .order(&party(&f, &p, &auditor, Some("kim")))
         .unwrap();
-    assert!(f.seat_holders_of(&costs_room, "writers").is_empty());
+    assert!(f.seat_holders_of(&costs_room, "editors").is_empty());
     entry(&f, &costs, &auditor, "write").unwrap();
-    assert_eq!(f.seat_holders_of(&costs_room, "writers"), vec!["kim"]);
+    assert_eq!(f.seat_holders_of(&costs_room, "editors"), vec!["kim"]);
     assert!(
-        !f.seat_holders_of(&offers_room, "writers")
+        !f.seat_holders_of(&offers_room, "editors")
             .contains(&"kim".to_string())
     );
     // it reaches that area only: no seat of the project room
@@ -11591,9 +11599,10 @@ fn area_access_narrows_and_widens_per_role_without_inheritance() {
     }
     // plus rights only, and each area's own entry counts there
     entry(&f, &offers, &member, "read").unwrap();
-    assert_eq!(f.seat_holders_of(&offers_room, "readers"), vec!["ann"]);
-    // whoever writes in an area reads there too: kim sits among the readers of the costs
-    assert_eq!(f.seat_holders_of(&costs_room, "readers"), vec!["kim"]);
+    assert_eq!(f.seat_holders_of(&offers_room, "informed"), vec!["ann"]);
+    // a seat is a role: whoever writes in an area sits on `editors` only, not on `informed`
+    assert!(f.seat_holders_of(&costs_room, "informed").is_empty());
+    assert_eq!(f.seat_holders_of(&costs_room, "editors"), vec!["kim"]);
     assert!(f.find(&p, "archived").is_none());
     // an entry changes through the hooks: unlinked and deleted, the access comes back
     f.caller()
@@ -11602,9 +11611,56 @@ fn area_access_narrows_and_widens_per_role_without_inheritance() {
             { "op": "delete", "id": narrow },
         ]))
         .unwrap();
-    let mut readers = f.seat_holders_of(&costs_room, "readers");
-    readers.sort();
-    assert_eq!(readers, vec!["ann", "kim"]);
+    assert_eq!(f.seat_holders_of(&costs_room, "informed"), vec!["ann"]);
+    assert_eq!(f.seat_holders_of(&costs_room, "editors"), vec!["kim"]);
+}
+
+#[test]
+fn a_role_moving_between_read_and_write_in_an_area_changes_its_seat() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = area(&f, &p, "Costs");
+    let member = role_of(&f, KEY_MEMBER);
+    let r = f.refs(&costs, "room")[0].clone();
+    assert_eq!(f.seat_holders_of(&r, "informed"), vec!["ann"]);
+    assert!(f.seat_holders_of(&r, "editors").is_empty());
+    // read to write: off `informed`, onto `editors`, in one order, the unseat first
+    let orders = f.orders().len();
+    let e = entry(&f, &costs, &member, "write").unwrap();
+    assert!(f.seat_holders_of(&r, "informed").is_empty());
+    assert_eq!(f.seat_holders_of(&r, "editors"), vec!["ann"]);
+    let ops: Vec<Value> = f.orders()[orders..]
+        .iter()
+        .flat_map(|(_, o)| o.as_array().cloned().unwrap_or_default())
+        .filter(|o| (o["op"] == "seat" || o["op"] == "unseat") && o["room"] == json!(r))
+        .collect();
+    assert_eq!(ops.len(), 2, "{ops:?}");
+    assert_eq!(ops[0]["op"], "unseat");
+    assert_eq!(ops[0]["seat"], "informed");
+    assert_eq!(ops[1]["op"], "seat");
+    assert_eq!(ops[1]["seat"], "editors");
+    // and back: off `editors`, onto `informed`
+    f.caller()
+        .order(&json!([{ "op": "update", "id": e, "types": { "projects:AreaAccess": { "access": "read" } } }]))
+        .unwrap();
+    assert_eq!(f.seat_holders_of(&r, "informed"), vec!["ann"]);
+    assert!(f.seat_holders_of(&r, "editors").is_empty());
+}
+
+#[test]
+fn someone_in_a_read_and_a_write_role_sits_among_the_editors_of_an_area_only() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = area(&f, &p, "Costs");
+    let r = f.refs(&costs, "room")[0].clone();
+    let auditor = tenant_role(&f, "tenant:auditor", "none", json!({}));
+    f.caller()
+        .order(&party(&f, &p, &auditor, Some("ann")))
+        .unwrap();
+    entry(&f, &costs, &auditor, "write").unwrap();
+    // ann is a member (read) and an auditor (write in the costs): one seat there, the wider
+    assert!(f.seat_holders_of(&r, "informed").is_empty());
+    assert_eq!(f.seat_holders_of(&r, "editors"), vec!["ann"]);
 }
 
 #[test]
@@ -11647,11 +11703,11 @@ fn area_only_person_sees_the_area_not_the_project() {
     let offers_room = f.refs(&offers, "room")[0].clone();
     // the area, read as the role gives it, and no other area
     assert!(
-        f.seat_holders_of(&costs_room, "readers")
+        f.seat_holders_of(&costs_room, "informed")
             .contains(&"kim".to_string())
     );
     assert!(
-        !f.seat_holders_of(&offers_room, "readers")
+        !f.seat_holders_of(&offers_room, "informed")
             .contains(&"kim".to_string())
     );
     // and nothing of the project
@@ -11660,7 +11716,7 @@ fn area_only_person_sees_the_area_not_the_project() {
     for (r, seat) in [
         (&room, "members"),
         (&room, "participants"),
-        (&read, "readers"),
+        (&read, "informed"),
     ] {
         assert!(
             !f.seat_holders_of(r, seat).contains(&"kim".to_string()),
@@ -11675,7 +11731,7 @@ fn area_only_person_sees_the_area_not_the_project() {
         .order(&json!([{ "op": "unlink", "id": party, "end": "who", "target": "kim" }]))
         .unwrap();
     assert!(
-        !f.seat_holders_of(&costs_room, "readers")
+        !f.seat_holders_of(&costs_room, "informed")
             .contains(&"kim".to_string())
     );
 }
@@ -11762,7 +11818,7 @@ fn archived_block_reaches_into_every_area_room() {
         .unwrap();
     let r = f.refs(&costs, "room")[0].clone();
     assert_eq!(f.room_kind(&r).as_deref(), Some("projects:area"));
-    assert_eq!(f.seat_holders_of(&r, "writers"), vec!["kim"]);
+    assert_eq!(f.seat_holders_of(&r, "editors"), vec!["kim"]);
     // someone holds a seat profile directly at the step room, past the seats
     person(&f, "dan");
     let step_room = f.refs(&s, "room")[0].clone();
@@ -11924,7 +11980,7 @@ fn remove_area_counts_the_tasks_of_its_seats() {
         .order(&area_party(&f, &p, &costs, &auditor, "kim"))
         .unwrap();
     let r = f.refs(&costs, "room")[0].clone();
-    let g = f.seat_group(&r, "readers").unwrap();
+    let g = f.seat_group(&r, "informed").unwrap();
     f.put("t1", obj(TASK, "room-dms", json!({ "title": "Audit" })));
     f.link("tasks:Task.assignees", "t1", &g);
     let out = op(&f, "removeArea", json!({ "id": costs })).unwrap();
@@ -11948,7 +12004,7 @@ fn remove_area_refuses_a_group_that_is_no_seat() {
         .order(&area_party(&f, &p, &costs, &auditor, "kim"))
         .unwrap();
     let r = f.refs(&costs, "room")[0].clone();
-    let g = f.seat_group(&r, "readers").unwrap();
+    let g = f.seat_group(&r, "informed").unwrap();
     f.put(
         "alien",
         obj(
@@ -12059,11 +12115,11 @@ fn area_party_moved_to_another_area_leaves_the_old_seat() {
         ]))
         .unwrap();
     assert!(
-        !f.seat_holders_of(&cr, "readers")
+        !f.seat_holders_of(&cr, "informed")
             .contains(&"kim".to_string())
     );
     assert!(
-        f.seat_holders_of(&or, "readers")
+        f.seat_holders_of(&or, "informed")
             .contains(&"kim".to_string())
     );
     // archived, the block reaches the new area room, and kim with it
@@ -12086,7 +12142,7 @@ fn area_party_given_another_role_takes_the_seats_of_the_new_one() {
         .unwrap();
     let r = f.refs(&costs, "room")[0].clone();
     assert!(
-        f.seat_holders_of(&r, "readers")
+        f.seat_holders_of(&r, "informed")
             .contains(&"kim".to_string())
     );
     let x = area_party_id(&f, &p, &costs);
@@ -12104,13 +12160,13 @@ fn area_party_given_another_role_takes_the_seats_of_the_new_one() {
             { "op": "link", "reference": "projects:Party.role", "from": x, "to": clerk },
         ]))
         .unwrap();
-    // write in the area: kim writes and, as every writer, reads there
+    // write in the area: kim moves from `informed` to `editors` (a seat is a role)
     assert!(
-        f.seat_holders_of(&r, "readers")
+        !f.seat_holders_of(&r, "informed")
             .contains(&"kim".to_string())
     );
-    assert_eq!(f.seat_holders_of(&r, "writers"), vec!["kim"]);
-    // and back to read: the seat among the writers goes, the one among the readers stays
+    assert_eq!(f.seat_holders_of(&r, "editors"), vec!["kim"]);
+    // and back to read: off `editors`, onto `informed`
     f.caller()
         .order(&json!([
             { "op": "unlink", "id": x, "end": "role", "target": clerk },
@@ -12118,10 +12174,10 @@ fn area_party_given_another_role_takes_the_seats_of_the_new_one() {
         ]))
         .unwrap();
     assert!(
-        f.seat_holders_of(&r, "readers")
+        f.seat_holders_of(&r, "informed")
             .contains(&"kim".to_string())
     );
-    assert!(f.seat_holders_of(&r, "writers").is_empty());
+    assert!(f.seat_holders_of(&r, "editors").is_empty());
 }
 
 #[test]
@@ -14770,7 +14826,8 @@ fn clone_project_copies_steps_dependencies_and_parties_with_rooms_and_groups_of_
     assert_eq!(f.members(&f.find(&c, "manager").unwrap()), vec!["me"]);
     assert_eq!(f.members(&f.find(&c, "members").unwrap()), vec!["ann"]);
     assert_eq!(f.refs(&c, "parties").len(), f.refs(&p, "parties").len());
-    // the steps with rooms and leads of their own, the dependency between the copies
+    // the steps with rooms of their own and no lead (a copy is a create like any other), the
+    // dependency between the copies
     let steps = f.refs(&c, "steps");
     assert_eq!(steps.len(), 2);
     for x in &steps {
@@ -14780,13 +14837,13 @@ fn clone_project_copies_steps_dependencies_and_parties_with_rooms_and_groups_of_
         assert_eq!(f.refs(&r[0], "parent"), room, "below the copy's room");
         assert_eq!(f.room_kind(&r[0]).as_deref(), Some("projects:step"), "{x}");
     }
-    let lead_of = |x: &str| f.members(&f.find(x, LEAD).unwrap());
     let cs = steps
         .iter()
         .find(|x| f.attr(x, STEP, "name") == f.attr(&s, STEP, "name"))
         .unwrap();
-    assert_eq!(lead_of(cs), vec!["lee"]);
-    assert_eq!(f.refs(cs, "stepLead"), vec!["lee"]);
+    // the source's lead stays the source's: the copy's lead is set as for a new step
+    assert_eq!(f.refs(&s, "stepLead"), vec!["lee"]);
+    assert!(f.refs(cs, "stepLead").is_empty());
     let ct = steps.iter().find(|x| *x != cs).unwrap();
     assert!(f.refs(ct, "stepLead").is_empty());
     let deps = f.refs(ct, "predecessorLinks");
@@ -14849,7 +14906,7 @@ fn clone_project_leaves_out_the_parties_named_for_an_area() {
     // the source's area keeps its party and seat
     let r = f.refs(&costs, "room")[0].clone();
     assert!(
-        f.seat_holders_of(&r, "readers")
+        f.seat_holders_of(&r, "informed")
             .contains(&"kim".to_string())
     );
     assert_eq!(f.refs(&p, "parties").len(), before);
@@ -15156,7 +15213,7 @@ fn only_the_module_and_a_clone_of_the_project_make_a_project_folder() {
 }
 
 #[test]
-fn a_direct_clone_by_someone_who_may_not_appoint_is_refused() {
+fn a_direct_clone_by_someone_who_may_not_assign_roles_is_refused() {
     let f = Fake::new();
     let (p, _) = built(&f);
     f.state.borrow_mut().caller_as = Some("ann".into());
@@ -15165,7 +15222,7 @@ fn a_direct_clone_by_someone_who_may_not_appoint_is_refused() {
         .order(&json!([{ "op": "clone", "id": p, "ref": "c", "room": "projects" }]))
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
-    assert!(e.contains("appoint"), "{e}");
+    assert!(e.contains("assignRoles"), "{e}");
 }
 
 #[test]
@@ -15442,7 +15499,7 @@ fn a_second_dependency_is_found_from_both_lists_without_reading_the_dependencies
     assert_eq!(error_id(&e), "projects.dependency_exists");
 }
 
-// ---------- taking someone out of a role needs the right to appoint ----------
+// ---------- taking someone out of a role needs the right to assign roles ----------
 
 /// An account that may write the project's parties (here: through no seat, as with the profile
 /// `projects:manager` assigned directly at the project room) but holds no seat `manager` and does
@@ -15498,7 +15555,7 @@ fn a_writer_without_the_seat_manager_neither_unlinks_who_nor_takes_the_project_o
             .expect_err(name);
         f.state.borrow_mut().caller_as = None;
         assert_eq!(error_id(&e), "projects.not_permitted", "{name}: {e}");
-        assert!(e.contains("\"art\":\"appoint\""), "{name}: {e}");
+        assert!(e.contains("\"art\":\"assignRoles\""), "{name}: {e}");
         // the seats as they were
         assert_eq!(f.seat_holders_of(&room, "manager"), vec!["me"], "{name}");
         assert_eq!(f.seat_holders_of(&room, "members"), vec!["ann"], "{name}");
@@ -15557,10 +15614,10 @@ fn a_second_role_linked_beside_the_first_is_refused_before_it_seats_anyone() {
 }
 
 /// The same swap with the old role unlinked first: giving the filled party a role with access (in
-/// the project or in an area) needs the right to appoint, which the stand-in lacks. The manager
+/// the project or in an area) needs the right to assign roles, which the stand-in lacks. The manager
 /// does it.
 #[test]
-fn giving_a_filled_party_a_role_with_access_needs_the_right_to_appoint() {
+fn giving_a_filled_party_a_role_with_access_needs_the_right_to_assign_roles() {
     for key in [KEY_MANAGER, KEY_MEMBER, KEY_CONTRIBUTOR, "area"] {
         let f = Fake::new();
         let (p, _) = built(&f);
@@ -15580,7 +15637,7 @@ fn giving_a_filled_party_a_role_with_access_needs_the_right_to_appoint() {
         let e = f.caller().order(&swap).unwrap_err();
         f.state.borrow_mut().caller_as = None;
         assert_eq!(error_id(&e), "projects.not_permitted", "{key}: {e}");
-        assert!(e.contains("\"art\":\"appoint\""), "{key}: {e}");
+        assert!(e.contains("\"art\":\"assignRoles\""), "{key}: {e}");
         assert_eq!(f.seat_holders_of(&room, "manager"), vec!["me"], "{key}");
         assert_eq!(f.seat_holders_of(&room, "members"), vec!["ann"], "{key}");
         if key == KEY_MANAGER {
@@ -15603,7 +15660,7 @@ fn giving_a_filled_party_a_role_with_access_needs_the_right_to_appoint() {
 
 /// A party that names two roles (only past the hooks: the module refuses a second role at the
 /// link) is judged by all of them, never by the first one alone: it seats for the widest, it is
-/// not deleted while filled, and taking its person out needs the right to appoint.
+/// not deleted while filled, and taking its person out needs the right to assign roles.
 #[test]
 fn a_party_with_two_roles_is_judged_by_all_of_them() {
     let f = Fake::new();
@@ -15629,7 +15686,7 @@ fn a_party_with_two_roles_is_judged_by_all_of_them() {
     )
     .unwrap();
     assert!(
-        f.seat_holders_of(&general, "writers")
+        f.seat_holders_of(&general, "editors")
             .contains(&"kim".to_string())
     );
     // not deleted while filled
@@ -15638,7 +15695,7 @@ fn a_party_with_two_roles_is_judged_by_all_of_them() {
         .order(&json!([{ "op": "delete", "id": "party-two" }]))
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.party_filled", "{e}");
-    // taking kim out needs the right to appoint
+    // taking kim out needs the right to assign roles
     f.state.borrow_mut().caller_as = Some("bob".into());
     let e = f
         .caller()
@@ -15706,7 +15763,7 @@ fn set_step_lead_by_a_caller_who_does_not_read_the_project_is_not_permitted() {
 /// filled party is named for the area or a filled party of a role without access is let in by an
 /// entry; an area that is nobody's only access it removes. The manager removes either.
 #[test]
-fn removing_an_area_that_seats_anyone_needs_the_right_to_appoint() {
+fn removing_an_area_that_seats_anyone_needs_the_right_to_assign_roles() {
     for how in ["party", "entry", "nobody"] {
         let f = Fake::new();
         let (p, _) = built(&f);
@@ -15752,7 +15809,7 @@ fn removing_an_area_that_seats_anyone_needs_the_right_to_appoint() {
         }
         let e = out.unwrap_err();
         assert_eq!(error_id(&e), "projects.not_permitted", "{how}: {e}");
-        assert!(e.contains("\"art\":\"appoint\""), "{how}: {e}");
+        assert!(e.contains("\"art\":\"assignRoles\""), "{how}: {e}");
         assert!(f.exists(&costs), "{how}");
         op(&f, "removeArea", json!({ "id": costs })).unwrap();
         assert!(!f.exists(&costs), "{how}");
@@ -15827,7 +15884,7 @@ fn set_step_lead_refusals_name_the_step_only_for_a_caller_who_does_not_read_the_
     assert_eq!(error_id(&e), "projects.closed", "{e}");
 }
 
-// ---------- the default manager party is replaced only by whoever may appoint ----------
+// ---------- the default manager party is replaced only by whoever may assign roles ----------
 
 /// The four steps of a takeover in one order by a writer without the seat `manager` (as with the
 /// profile `projects:manager` assigned directly at the project room): a new party, linked to the
@@ -15852,7 +15909,7 @@ fn a_writer_without_the_seat_manager_does_not_replace_the_default_manager_party(
         .unwrap_err();
     f.state.borrow_mut().caller_as = None;
     assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
-    assert!(e.contains("\"art\":\"appoint\""), "{e}");
+    assert!(e.contains("\"art\":\"assignRoles\""), "{e}");
     assert!(f.exists(&default));
     assert_eq!(f.refs(&default, "who"), vec!["me"]);
     assert_eq!(f.seat_holders_of(&room, "manager"), vec!["me"]);
@@ -15876,7 +15933,7 @@ fn a_writer_without_the_seat_manager_does_not_replace_the_default_manager_party(
 }
 
 /// After a hand-over the manager party is no default; marking it so again, to have it replaced,
-/// is refused to whoever may not appoint, and the takeover after it as well.
+/// is refused to whoever may not assign roles, and the takeover after it as well.
 #[test]
 fn a_writer_without_the_seat_manager_does_not_mark_the_manager_party_default() {
     let f = Fake::new();
@@ -15928,7 +15985,7 @@ fn a_writer_without_the_seat_manager_does_not_mark_the_manager_party_default() {
 /// area room, so naming someone there, taking them out and deleting or moving such a party are
 /// checked as for a role with access in the project.
 #[test]
-fn a_role_reaching_an_area_through_an_entry_is_appointed_like_a_role_with_access() {
+fn a_role_reaching_an_area_through_an_entry_is_checked_like_a_role_with_access() {
     // each case on a project of its own: a refused order is not taken back by the stand-in
     let setup = |f: &Fake| -> (String, String, String) {
         let (p, _) = built(f);
@@ -15941,10 +15998,10 @@ fn a_role_reaching_an_area_through_an_entry_is_appointed_like_a_role_with_access
         (p, costs_room, auditor)
     };
     let kim_reads = |f: &Fake, room: &str| {
-        f.seat_holders_of(room, "readers")
+        f.seat_holders_of(room, "informed")
             .contains(&"kim".to_string())
     };
-    // (a) naming someone needs the right to appoint
+    // (a) naming someone needs the right to assign roles
     let f = Fake::new();
     let (p, costs_room, auditor) = setup(&f);
     f.state.borrow_mut().caller_as = Some("bob".into());
@@ -16213,35 +16270,36 @@ fn cost_param(e: &str) -> Value {
     serde_json::from_str::<Value>(e).unwrap()["params"]["cost"].clone()
 }
 
+/// Seating may wait, taking access away may not: a new area whose seats pass what one change
+/// takes (`AREA_BUDGET`: 132 seats) is made, with the seats past the budget left to the repair
+/// queue, which gives them in its next run.
 #[test]
-fn an_area_that_would_seat_too_many_people_at_once_is_refused_before_any_seat() {
+fn an_area_that_would_seat_too_many_people_at_once_leaves_the_rest_to_the_queue() {
     let f = Fake::new();
     let members = uuid_people(&f, 7, 132);
     let p = project_with(&f, "Crowd", &members);
-    let room = f.refs(&p, "room")[0].clone();
-    // the manager and 132 members on the seats of the new area room: 133 seat changes
-    let e = f
-        .caller()
-        .order(&json!([
-            { "op": "create", "ref": "a", "room": room, "types": { AREA: { "name": "All" } } },
-            { "op": "link", "reference": "projects:Area.areaProject", "from": "a", "to": p },
-        ]))
-        .unwrap_err();
-    assert_eq!(error_id(&e), "projects.too_large", "{e}");
-    // the stand-in keeps a refused order's earlier writes: no seat was written
-    for a in f.refs(&p, "areas") {
-        for r in f.refs(&a, "room") {
-            assert!(f.seat_holders_of(&r, "readers").is_empty());
-            assert!(f.seat_holders_of(&r, "manager").is_empty());
-        }
-    }
-    // one member fewer: the area is made, everyone seated
+    // the manager and 132 members on the seats of the new area room: 133 seat changes, 132 now
+    let a = area(&f, &p, "All");
+    let r = f.refs(&a, "room")[0].clone();
+    let seats =
+        |f: &Fake| f.seat_holders_of(&r, "manager").len() + f.seat_holders_of(&r, "informed").len();
+    assert_eq!(seats(&f), 132);
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    assert_eq!(
+        f.attr(&p, NEEDS_REPAIR, "repairReason"),
+        json!(super::repair::REASON_SEATS)
+    );
+    drain_until(&f, |_| false);
+    assert_eq!(seats(&f), 133);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    // one member fewer: everyone seated at once
     let f = Fake::new();
     let members = uuid_people(&f, 8, 131);
     let p = project_with(&f, "Crowd", &members);
     let a = area(&f, &p, "All");
     let r = f.refs(&a, "room")[0].clone();
-    assert_eq!(f.seat_holders_of(&r, "readers").len(), 131);
+    assert_eq!(f.seat_holders_of(&r, "informed").len(), 131);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
 #[test]
@@ -16345,26 +16403,18 @@ fn remove_area_cost_counts_parties_seats_items_and_named_parties() {
 
 /// A large area with a write entry is taken apart by removeArea in parts: each call unseats at
 /// most 60 holders and marks the area, and the call that fits deletes it. Removing the entry
-/// itself, which unseats 131 people in one change, is refused before any seat.
+/// itself, which moves 131 people from `editors` to `informed` in one change (131 unseats, the
+/// seats past the budget left to the queue), is refused before any seat.
 #[test]
 fn remove_area_takes_a_large_area_apart_in_parts() {
     use super::seats::REMOVE_AREA_PART;
     let f = Fake::new();
-    let members = uuid_people(&f, 9, 131);
-    let p = project_with(&f, "Crowd", &members);
-    let a = area(&f, &p, "All");
-    let r = f.refs(&a, "room")[0].clone();
-    let x = entry(&f, &a, &role_of(&f, KEY_MEMBER), "write").unwrap();
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 131);
-    // the entry removed at once would unseat 131 writers: refused before any seat (in a stand-in
+    let (p, a, r, x) = area_of_editors(&f, 9, 131);
+    // the entry removed at once would unseat 131 editors: refused before any seat (in a stand-in
     // of its own, which keeps a refused order's earlier writes)
     {
         let g = Fake::new();
-        let members = uuid_people(&g, 9, 131);
-        let p = project_with(&g, "Crowd", &members);
-        let a = area(&g, &p, "All");
-        let r = g.refs(&a, "room")[0].clone();
-        let x = entry(&g, &a, &role_of(&g, KEY_MEMBER), "write").unwrap();
+        let (_, a, r, x) = area_of_editors(&g, 9, 131);
         let n = g.orders().len();
         let e = g
             .caller()
@@ -16383,52 +16433,36 @@ fn remove_area_takes_a_large_area_apart_in_parts() {
                 .all(|(_, o)| !o.to_string().contains("\"unseat\"")),
             "no seat written"
         );
-        assert_eq!(g.seat_holders_of(&r, "writers").len(), 131);
-        // so is the access narrowed from write to read
+        assert_eq!(g.seat_holders_of(&r, "editors").len(), 131);
+        // so is the access narrowed from write to read: a seat is a role, so 131 people move
         let g = Fake::new();
-        let members = uuid_people(&g, 9, 131);
-        let p = project_with(&g, "Crowd", &members);
-        let a = area(&g, &p, "All");
-        let x = entry(&g, &a, &role_of(&g, KEY_MEMBER), "write").unwrap();
+        let (_, _, _, x) = area_of_editors(&g, 9, 131);
         let e = g
             .caller()
             .order(&json!([{ "op": "update", "id": x, "types": { AREA_ACCESS: { "access": "read" } } }]))
             .unwrap_err();
         assert_eq!(error_id(&e), "projects.too_large", "{e}");
     }
-    // removeArea: 263 seats, 9 630 estimated, 151 must end; the first call takes 60 writers off
-    // (to 7 710)
+    // removeArea: 132 seats (the manager and 131 editors), 5 438 estimated, 20 must end; the
+    // first call takes 20 editors off (to 112 seats: 4 798)
     let n = f.orders().len();
     let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
     assert_eq!(out["done"], json!(false), "{out}");
-    assert_eq!(out["unseated"], json!(60));
-    assert_eq!(out["seats"], json!(203));
+    assert_eq!(out["unseated"], json!(20));
+    assert_eq!(out["seats"], json!(112));
     assert!(out["unseated"].as_u64().unwrap() as usize <= REMOVE_AREA_PART);
     // one order of the module: the mark and the unseats, nothing deleted
     let written: Vec<Value> = f.orders()[n..].iter().map(|(_, o)| o.clone()).collect();
     assert_eq!(written.len(), 1, "{written:?}");
     assert!(f.exists(&a) && f.exists(&r));
     assert_eq!(f.attr(&a, AREA, "removing"), json!(true));
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 71);
-    assert_eq!(f.seat_holders_of(&r, "readers").len(), 131);
+    assert_eq!(f.seat_holders_of(&r, "editors").len(), 111);
+    assert!(f.seat_holders_of(&r, "informed").is_empty());
     // meanwhile the hooks seat nobody new in its room: a settle of the areas leaves it as it is
     let other = area(&f, &p, "Other");
     assert_eq!(f.refs(&other, "room").len(), 1);
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 71);
-    // the second call takes 60 more writers off (to 143 seats: 5 790), the third the 31 that
-    // still must end, the last 11 writers and 20 readers (to 112 seats: 4 798)
-    let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
-    assert_eq!(out["done"], json!(false), "{out}");
-    assert_eq!(out["unseated"], json!(60));
-    assert_eq!(out["seats"], json!(143));
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 11);
-    let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
-    assert_eq!(out["done"], json!(false), "{out}");
-    assert_eq!(out["unseated"], json!(31));
-    assert_eq!(out["seats"], json!(112));
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 0);
-    assert_eq!(f.seat_holders_of(&r, "readers").len(), 111);
-    // the fourth call fits: the area and its room go, with every seat
+    assert_eq!(f.seat_holders_of(&r, "editors").len(), 111);
+    // the second call fits: the area and its room go, with every seat
     let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
     assert_eq!(out["done"], json!(true), "{out}");
     assert!(!f.exists(&a) && !f.exists(&r) && !f.exists(&x));
@@ -16440,27 +16474,11 @@ fn remove_area_takes_a_large_area_apart_in_parts() {
 fn remove_area_in_parts_unseats_at_most_a_part_per_call() {
     use super::seats::REMOVE_AREA_PART;
     let f = Fake::new();
-    let members = uuid_people(&f, 10, 131);
-    let p = project_with(&f, "Crowd", &members);
-    let a = area(&f, &p, "All");
-    let r = f.refs(&a, "room")[0].clone();
-    entry(&f, &a, &role_of(&f, KEY_MEMBER), "write").unwrap();
-    // 69 members more, each added in an order of its own party change (one person each): the
-    // area seats them as well, 200 writers and 200 readers
-    let more = uuid_people(&f, 11, 69);
-    let member = role_of(&f, KEY_MEMBER);
-    for chunk in more.chunks(10) {
-        let ops: Vec<Value> = chunk
-            .iter()
-            .flat_map(|w| party(&f, &p, &member, Some(w)).as_array().unwrap().clone())
-            .collect();
-        f.caller().order(&Value::Array(ops)).unwrap();
-    }
-    assert_eq!(f.seat_holders_of(&r, "readers").len(), 200);
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 200);
+    // 200 members, added in orders of ten parties after the entry: 200 editors
+    let (p, a, r, _) = area_of_editors(&f, 10, 200);
     let mut calls = 0;
     loop {
-        let before: usize = ["manager", "readers", "writers"]
+        let before: usize = ["manager", "informed", "editors"]
             .iter()
             .map(|s| f.seat_holders_of(&r, s).len())
             .sum();
@@ -16471,16 +16489,16 @@ fn remove_area_in_parts_unseats_at_most_a_part_per_call() {
         }
         let n = out["unseated"].as_u64().unwrap() as usize;
         assert!(n > 0 && n <= REMOVE_AREA_PART, "{out}");
-        let after: usize = ["manager", "readers", "writers"]
+        let after: usize = ["manager", "informed", "editors"]
             .iter()
             .map(|s| f.seat_holders_of(&r, s).len())
             .sum();
         assert_eq!(before - after, n);
         assert!(calls < 10);
     }
-    // 401 seats, 14 184 estimated: 294 must end first, in five parts (60, 60, 60, 60, 54), then
-    // the call that deletes
-    assert_eq!(calls, 6);
+    // 201 seats, 7 784 estimated: 94 must end first, in two parts (60, 34), then the call that
+    // deletes
+    assert_eq!(calls, 3);
     assert!(!f.exists(&a) && !f.exists(&r));
     assert_eq!(f.refs(&p, "parties").len(), 201);
 }
@@ -16521,12 +16539,12 @@ fn unlinking_the_role_of_an_entry_settles_at_the_next_link() {
     let r = f.refs(&a, "room")[0].clone();
     let member = role_of(&f, KEY_MEMBER);
     let x = entry(&f, &a, &member, "write").unwrap();
-    assert_eq!(f.seat_holders_of(&r, "writers"), vec!["ann"]);
+    assert_eq!(f.seat_holders_of(&r, "editors"), vec!["ann"]);
     // the role unlinked alone: nothing unseated (the kernel refuses such an order at its end)
     f.caller()
         .order(&json!([{ "op": "unlink", "id": x, "end": "accessRole", "target": member }]))
         .unwrap();
-    assert_eq!(f.seat_holders_of(&r, "writers"), vec!["ann"]);
+    assert_eq!(f.seat_holders_of(&r, "editors"), vec!["ann"]);
     // then unlinked from its area and deleted: the area rooms follow
     f.caller()
         .order(&json!([
@@ -16534,7 +16552,7 @@ fn unlinking_the_role_of_an_entry_settles_at_the_next_link() {
             { "op": "delete", "id": x },
         ]))
         .unwrap();
-    assert!(f.seat_holders_of(&r, "writers").is_empty());
+    assert!(f.seat_holders_of(&r, "editors").is_empty());
     // a role replaced in one order (unlink, link): settled once, at the link
     let room = f.refs(&a, "room")[0].clone();
     let out = f
@@ -16546,7 +16564,7 @@ fn unlinking_the_role_of_an_entry_settles_at_the_next_link() {
         ]))
         .unwrap();
     let x = out["x2"].as_str().unwrap().to_string();
-    assert_eq!(f.seat_holders_of(&r, "writers"), vec!["ann"]);
+    assert_eq!(f.seat_holders_of(&r, "editors"), vec!["ann"]);
     let visitor = tenant_role(&f, "tenant:visitor", "none", json!({}));
     f.caller()
         .order(&json!([
@@ -16554,7 +16572,7 @@ fn unlinking_the_role_of_an_entry_settles_at_the_next_link() {
             { "op": "link", "reference": "projects:AreaAccess.accessRole", "from": x, "to": visitor },
         ]))
         .unwrap();
-    assert!(f.seat_holders_of(&r, "writers").is_empty());
+    assert!(f.seat_holders_of(&r, "editors").is_empty());
 }
 
 #[test]
@@ -16565,9 +16583,9 @@ fn an_entry_seats_its_role_whichever_end_is_linked_first() {
     let (p, _) = built(&f);
     let a = area(&f, &p, "Costs");
     let r = f.refs(&a, "room")[0].clone();
-    assert!(f.seat_holders_of(&r, "writers").is_empty());
+    assert!(f.seat_holders_of(&r, "editors").is_empty());
     entry(&f, &a, &member(&f), "write").unwrap();
-    assert_eq!(f.seat_holders_of(&r, "writers"), vec!["ann"]);
+    assert_eq!(f.seat_holders_of(&r, "editors"), vec!["ann"]);
     // its role first, then its area: the link of the area seats
     let f = Fake::new();
     let (p, _) = built(&f);
@@ -16581,13 +16599,13 @@ fn an_entry_seats_its_role_whichever_end_is_linked_first() {
             { "op": "link", "reference": "projects:AreaAccess.accessArea", "from": "x", "to": a },
         ]))
         .unwrap();
-    assert_eq!(f.seat_holders_of(&r, "writers"), vec!["ann"]);
+    assert_eq!(f.seat_holders_of(&r, "editors"), vec!["ann"]);
     // the entry unlinked from its area: it gives nothing any more
     let x = f.refs(&a, "accessEntries")[0].clone();
     f.caller()
         .order(&json!([{ "op": "unlink", "id": x, "end": "accessArea", "target": a }]))
         .unwrap();
-    assert!(f.seat_holders_of(&r, "writers").is_empty());
+    assert!(f.seat_holders_of(&r, "editors").is_empty());
 }
 
 // ---------- cost of the large calls, as the stand-in counts it ----------
@@ -16887,7 +16905,7 @@ fn party_id_unfilled(f: &Fake, p: &str) -> String {
 }
 
 /// The way to a full settle of a project the caller only reads: a party linked to it and
-/// unlinked again. Its first project needs write on it or the right to appoint there, and only
+/// unlinked again. Its first project needs write on it or the right to assign roles there, and only
 /// the module's account unlinks a party's project.
 #[test]
 fn a_party_is_not_linked_to_a_project_the_caller_only_reads_nor_unlinked_from_its_own() {
@@ -17054,7 +17072,7 @@ fn nobody_but_the_module_links_or_unlinks_the_rooms_of_a_project_a_step_or_an_ar
             .unwrap_err();
         assert_eq!(error_id(&e), "projects.end_fixed", "link {end}: {e}");
     }
-    // the manager party still decides who appoints: bob names nobody
+    // the manager party still decides who assigns roles: bob names nobody
     let mgr = party_id(&f, &p, KEY_MANAGER, "me");
     let e = f
         .caller()
@@ -17222,7 +17240,7 @@ fn every_end_of_one_target_refuses_a_second_target() {
 }
 
 /// A party in an ambiguous state (two projects, linked past the hooks) counts for neither
-/// project's seats, and gives nobody the right to appoint; reading it as one target is refused.
+/// project's seats, and gives nobody the right to assign roles; reading it as one target is refused.
 #[test]
 fn a_party_with_two_projects_counts_for_neither() {
     let f = Fake::new();
@@ -17238,7 +17256,7 @@ fn a_party_with_two_projects_counts_for_neither() {
     let (filled, whos) = parties::manager_authority(sys.as_ref(), &b, None).unwrap();
     assert!(filled);
     assert_eq!(whos, vec!["kim".to_string()]);
-    let e = access::check_appoint(&f.caller(), sys.as_ref(), &b, None, "who").unwrap_err();
+    let e = access::check_assign_roles(&f.caller(), sys.as_ref(), &b, None, "who").unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
     let v = sys.get(&q).unwrap();
     assert_eq!(
@@ -17463,7 +17481,7 @@ fn a_plain_folder_is_not_linked_as_the_folder_of_a_module_object() {
 /// The free pass of a project whose manager party names nobody holds only while the seat
 /// `manager` is empty as well. A manager party gone without its seat being emptied (as a part
 /// deleted with a whole, which runs no hooks of its own) opens nothing: an outsider does not name
-/// itself manager, the one still seated may appoint.
+/// itself manager, the one still seated may assign roles.
 #[test]
 fn a_manager_party_gone_past_its_hooks_leaves_the_seat_and_opens_nothing() {
     let f = Fake::new();
@@ -17481,7 +17499,7 @@ fn a_manager_party_gone_past_its_hooks_leaves_the_seat_and_opens_nothing() {
         .order(&party(&f, &p, &manager, Some("bob")))
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
-    assert!(e.contains("appoint"), "{e}");
+    assert!(e.contains("assignRoles"), "{e}");
     assert_eq!(f.seat_holders_of(&room, "manager"), vec!["me"]);
     // the one still seated names the next manager
     let f = Fake::new();
@@ -17499,7 +17517,7 @@ fn a_manager_party_gone_past_its_hooks_leaves_the_seat_and_opens_nothing() {
     );
 }
 
-/// A full settle of the seats follows changes that need no right to appoint (a party naming
+/// A full settle of the seats follows changes that need no right to assign roles (a party naming
 /// nobody moves into an area): it leaves the seat `manager` with its holders while no manager
 /// party names anyone, so an outsider never empties it into the free pass. `repairAccess`, an
 /// administrator's explicit repair, empties it.
@@ -17587,10 +17605,10 @@ fn deleting_a_dependency_or_a_folder_needs_whoever_manages_the_project() {
 }
 
 /// An area made outside any project, with an entry giving a role without access in the project
-/// write access in the area, joins the project: an appointment, refused to an outsider who named
+/// write access in the area, joins the project: a role assignment, refused to an outsider who named
 /// itself in that role; the manager may.
 #[test]
-fn an_area_joining_its_project_is_an_appointment() {
+fn an_area_joining_its_project_is_a_role_assignment() {
     for manager_does in [false, true] {
         let f = Fake::new();
         let (p, _) = built(&f);
@@ -17616,12 +17634,12 @@ fn an_area_joining_its_project_is_an_appointment() {
         if manager_does {
             f.caller().order(&join).unwrap();
             let area_room = f.refs(&a3, "room")[0].clone();
-            assert_eq!(f.seat_holders_of(&area_room, "writers"), vec!["bob"]);
+            assert_eq!(f.seat_holders_of(&area_room, "editors"), vec!["bob"]);
             continue;
         }
         let e = f.caller().order(&join).unwrap_err();
         assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
-        assert!(e.contains("appoint"), "{e}");
+        assert!(e.contains("assignRoles"), "{e}");
         // created into the project's areas (`sameWholeAs`, no link event): the same
         f.state.borrow_mut().caller_as = None;
         let model = area(&f, &p, "Costs");
@@ -17636,9 +17654,9 @@ fn an_area_joining_its_project_is_an_appointment() {
     }
 }
 
-/// A party created marked `byDefault`: only who may appoint at its project, never without one.
+/// A party created marked `byDefault`: only who may assign roles at its project, never without one.
 #[test]
-fn a_party_created_marked_default_needs_the_right_to_appoint() {
+fn a_party_created_marked_default_needs_the_right_to_assign_roles() {
     let f = Fake::new();
     let (p, _) = built(&f);
     let room = f.refs(&p, "room")[0].clone();
@@ -18048,7 +18066,7 @@ fn a_dependency_changes_its_successor_by_remove_and_add() {
 }
 
 /// The manager writes area entries at the rooms of its own projects only, and every change of an
-/// entry asks the right to appoint at the entry's project: an entry of another project's area is
+/// entry asks the right to assign roles at the entry's project: an entry of another project's area is
 /// refused, also where the kernel let the write through.
 #[test]
 fn a_manager_does_not_change_the_entries_of_another_projects_areas() {
@@ -18424,15 +18442,35 @@ fn new_other_never_lets_a_party_or_step_into_an_existing_project() {
 
 // ---------- removeArea in parts: obstacles first, the way back ----------
 
-/// An area of 131 members with a write entry: 263 seats, too many to remove in one order.
+/// An area of 131 members with a write entry: 132 seats (the manager and 131 editors), too many
+/// to remove in one order.
 fn crowded_area(f: &Fake, tag: u32) -> (String, String, String) {
-    let members = uuid_people(f, tag, 131);
-    let p = project_with(f, "Crowd", &members);
+    let (p, a, r, _) = area_of_editors(f, tag, 131);
+    (p, a, r)
+}
+
+/// A project of `n` members whose area "All" gives the member role write (the entry, the fourth
+/// value): its room seats the manager and the `n` members on `editors`, and nobody on `informed`.
+/// The entry is made while ten members take part (it moves each of them from `informed` to
+/// `editors`, an unseat and a seat each), the others join after it, in orders of ten parties.
+fn area_of_editors(f: &Fake, tag: u32, n: usize) -> (String, String, String, String) {
+    let members = uuid_people(f, tag, n);
+    let first = n.min(10);
+    let p = project_with(f, "Crowd", &members[..first]);
     let a = area(f, &p, "All");
     let r = f.refs(&a, "room")[0].clone();
-    entry(f, &a, &role_of(f, KEY_MEMBER), "write").unwrap();
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 131);
-    (p, a, r)
+    let member = role_of(f, KEY_MEMBER);
+    let x = entry(f, &a, &member, "write").unwrap();
+    for chunk in members[first..].chunks(10) {
+        let ops: Vec<Value> = chunk
+            .iter()
+            .flat_map(|w| party(f, &p, &member, Some(w)).as_array().unwrap().clone())
+            .collect();
+        f.caller().order(&Value::Array(ops)).unwrap();
+    }
+    assert_eq!(f.seat_holders_of(&r, "editors").len(), n);
+    assert!(f.seat_holders_of(&r, "informed").is_empty());
+    (p, a, r, x)
 }
 
 /// Whatever would stop the last call stops the first, before the mark or any seat: a protecting
@@ -18467,7 +18505,7 @@ fn remove_area_in_parts_refuses_its_obstacles_before_the_first_part() {
         assert_eq!((error_id(&e), status(&e)), (want.into(), 409), "{e}");
         assert!(f.orders()[n..].is_empty(), "{obstacle}: nothing written");
         assert_ne!(f.attr(&a, AREA, "removing"), json!(true), "{obstacle}");
-        assert_eq!(f.seat_holders_of(&r, "writers").len(), 131, "{obstacle}");
+        assert_eq!(f.seat_holders_of(&r, "editors").len(), 131, "{obstacle}");
     }
     // the parties named for the area point at it as well: they go in the last call, and do not
     // stop the first
@@ -18482,10 +18520,10 @@ fn remove_area_in_parts_refuses_its_obstacles_before_the_first_part() {
     assert_eq!(out["done"], json!(false), "{out}");
 }
 
-/// A part takes people's seats away: it needs the right to appoint, also where the area is
+/// A part takes people's seats away: it needs the right to assign roles, also where the area is
 /// nobody's only access (the members keep "General").
 #[test]
-fn remove_area_in_parts_needs_the_right_to_appoint() {
+fn remove_area_in_parts_needs_the_right_to_assign_roles() {
     let f = Fake::new();
     let (p, a, r) = crowded_area(&f, 22);
     person(&f, "bob");
@@ -18503,21 +18541,21 @@ fn remove_area_in_parts_needs_the_right_to_appoint() {
     let e = op(&f, "removeArea", json!({ "id": a })).unwrap_err();
     f.state.borrow_mut().caller_as = None;
     assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
-    assert!(e.contains("\"art\":\"appoint\""), "{e}");
+    assert!(e.contains("\"art\":\"assignRoles\""), "{e}");
     assert_ne!(f.attr(&a, AREA, "removing"), json!(true));
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 131);
+    assert_eq!(f.seat_holders_of(&r, "editors").len(), 131);
 }
 
 /// `cancel: true` takes a removal begun back: the mark goes and every seat comes back; it needs
-/// the right to appoint as well.
+/// the right to assign roles as well.
 #[test]
 fn remove_area_cancel_gives_the_seats_back() {
     let f = Fake::new();
     let (p, a, r) = crowded_area(&f, 23);
     let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
-    assert_eq!(out["unseated"], json!(60), "{out}");
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 71);
-    // without the right to appoint: refused, the mark stays
+    assert_eq!(out["unseated"], json!(20), "{out}");
+    assert_eq!(f.seat_holders_of(&r, "editors").len(), 111);
+    // without the right to assign roles: refused, the mark stays
     person(&f, "bob");
     let room = f.refs(&p, "room")[0].clone();
     f.put(
@@ -18539,11 +18577,11 @@ fn remove_area_cancel_gives_the_seats_back() {
     // the manager takes it back
     let out = op(&f, "removeArea", json!({ "id": a, "cancel": true })).unwrap();
     assert_eq!(out["cancelled"], json!(true), "{out}");
-    assert_eq!(out["seated"], json!(60), "{out}");
+    assert_eq!(out["seated"], json!(20), "{out}");
     assert_eq!(out["pending"], json!(0), "{out}");
     assert_ne!(f.attr(&a, AREA, "removing"), json!(true));
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 131);
-    assert_eq!(f.seat_holders_of(&r, "readers").len(), 131);
+    assert_eq!(f.seat_holders_of(&r, "editors").len(), 131);
+    assert!(f.seat_holders_of(&r, "informed").is_empty());
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
     // the area takes new entries again, and a second cancel changes nothing
     let out = op(&f, "removeArea", json!({ "id": a, "cancel": true })).unwrap();
@@ -18555,51 +18593,47 @@ fn remove_area_cancel_gives_the_seats_back() {
     entry(&f, &a, &visitor, "read").unwrap();
 }
 
-/// More seats to give back than one order seats: the cancel gives back 132, and the repair queue
-/// the rest in its next run.
+/// More seats to give back than one order takes: the cancel gives back what ends within
+/// `ORDER_SEAT_TIME_MS` of its call, and the repair queue the rest in its next run. An area of 200
+/// editors: 201 seats, 7 784 estimated, 94 must end (60, 34); the cancel, 1 s into its call, gives
+/// back 83 at 30 ms each and leaves 11. (One order seats 132 at most by `AREA_BUDGET`, more than a
+/// removal in parts can take off before its last call deletes the area while one change unseats a
+/// seat per person: an area of 239 people or more.)
 #[test]
 fn remove_area_cancel_leaves_the_rest_to_the_repair_queue() {
+    use super::seats::CALL_ELAPSED_MS;
     let f = Fake::new();
-    let members = uuid_people(&f, 24, 131);
-    let p = project_with(&f, "Crowd", &members);
-    let a = area(&f, &p, "All");
-    let r = f.refs(&a, "room")[0].clone();
-    entry(&f, &a, &role_of(&f, KEY_MEMBER), "write").unwrap();
-    let more = uuid_people(&f, 25, 69);
-    let member = role_of(&f, KEY_MEMBER);
-    for chunk in more.chunks(10) {
-        let ops: Vec<Value> = chunk
-            .iter()
-            .flat_map(|w| party(&f, &p, &member, Some(w)).as_array().unwrap().clone())
-            .collect();
-        f.caller().order(&Value::Array(ops)).unwrap();
-    }
+    let (p, a, r, _) = area_of_editors(&f, 24, 200);
     let seats = |f: &Fake| {
-        ["manager", "readers", "writers"]
+        ["manager", "informed", "editors"]
             .iter()
             .map(|s| f.seat_holders_of(&r, s).len())
             .sum::<usize>()
     };
-    assert_eq!(seats(&f), 401);
+    assert_eq!(seats(&f), 201);
     let mut unseated = 0;
-    for _ in 0..3 {
+    for _ in 0..2 {
         let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
         assert_eq!(out["done"], json!(false), "{out}");
         unseated += out["unseated"].as_u64().unwrap() as usize;
     }
-    assert_eq!(unseated, 180);
-    let out = op(&f, "removeArea", json!({ "id": a, "cancel": true })).unwrap();
-    assert_eq!(out["seated"], json!(132), "{out}");
-    assert_eq!(out["pending"], json!(48), "{out}");
+    assert_eq!(unseated, 94);
+    CALL_ELAPSED_MS.with(|c| c.set(Some(1_000)));
+    let out = op(&f, "removeArea", json!({ "id": a, "cancel": true }));
+    CALL_ELAPSED_MS.with(|c| c.set(None));
+    let out = out.unwrap();
+    assert_eq!(out["seated"], json!(83), "{out}");
+    assert_eq!(out["pending"], json!(11), "{out}");
     assert_ne!(f.attr(&a, AREA, "removing"), json!(true));
     assert!(f.obj(&p).has(NEEDS_REPAIR));
     assert_eq!(
         f.attr(&p, NEEDS_REPAIR, "repairReason"),
         json!(super::repair::REASON_SEATS)
     );
-    assert_eq!(seats(&f), 401 - 48);
-    drain_until(&f, |_| false);
-    assert_eq!(seats(&f), 401);
+    assert_eq!(seats(&f), 201 - 11);
+    let runs = drain_until(&f, |_| false);
+    assert!(runs.iter().all(Result::is_ok), "{runs:?}");
+    assert_eq!(seats(&f), 201);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
@@ -18678,9 +18712,10 @@ fn nothing_links_into_an_area_being_removed() {
     .unwrap();
 }
 
-/// Removing one person is never refused for the number of their seats: a contributor in 40 areas
-/// holds 84 seats; the project's rooms and 66 area seats go at once, the other 14 in the next run
-/// of the repair queue. A hand-over says so with `pending`.
+/// Removing one person is never refused for the number of their seats: a contributor in 80 areas
+/// holds 84 seats (one per area room: `editors`, not `informed` as well); the project's rooms and
+/// 66 area seats go at once, the other 14 in the next run of the repair queue. A hand-over says so
+/// with `pending`.
 #[test]
 fn removing_a_person_from_many_areas_leaves_the_rest_to_the_repair_queue() {
     let f = Fake::new();
@@ -18690,7 +18725,7 @@ fn removing_a_person_from_many_areas_leaves_the_rest_to_the_repair_queue() {
     f.caller()
         .order(&party(&f, &p, &contributor, Some("kim")))
         .unwrap();
-    let rooms: Vec<String> = (0..40)
+    let rooms: Vec<String> = (0..80)
         .map(|i| {
             let a = area(&f, &p, &format!("A{i}"));
             f.refs(&a, "room")[0].clone()
@@ -18700,7 +18735,7 @@ fn removing_a_person_from_many_areas_leaves_the_rest_to_the_repair_queue() {
         rooms
             .iter()
             .map(|r| {
-                ["readers", "writers"]
+                ["informed", "editors"]
                     .iter()
                     .filter(|s| f.seat_holders_of(r, s).contains(&"kim".to_string()))
                     .count()
@@ -18708,6 +18743,12 @@ fn removing_a_person_from_many_areas_leaves_the_rest_to_the_repair_queue() {
             .sum::<usize>()
     };
     assert_eq!(kims(&f), 80);
+    for r in &rooms {
+        assert!(
+            !f.seat_holders_of(r, "informed")
+                .contains(&"kim".to_string())
+        );
+    }
     let x = party_id(&f, &p, KEY_CONTRIBUTOR, "kim");
     f.caller()
         .order(&json!([{ "op": "unlink", "id": x, "end": "who", "target": "kim" }]))
@@ -18718,7 +18759,7 @@ fn removing_a_person_from_many_areas_leaves_the_rest_to_the_repair_queue() {
     for (room, seat) in [
         (&project_room, "members"),
         (&project_room, "participants"),
-        (&general, "writers"),
+        (&general, "editors"),
     ] {
         assert!(
             !f.seat_holders_of(room, seat).contains(&"kim".to_string()),
@@ -18733,10 +18774,8 @@ fn removing_a_person_from_many_areas_leaves_the_rest_to_the_repair_queue() {
     drain_until(&f, |_| false);
     assert_eq!(kims(&f), 0);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
-    // a hand-over of a manager in 68 areas or more: 3 + 68 seats, one too many for one order
-    for i in 40..68 {
-        area(&f, &p, &format!("A{i}"));
-    }
+    // a hand-over of a manager in 68 areas or more (here 80): 3 + 68 seats, one too many for one
+    // order
     person(&f, "zoe");
     let out = op(&f, "handOverProject", json!({ "project": p, "to": "zoe" })).unwrap();
     assert_eq!(out["pending"], json!(true), "{out}");
@@ -18809,7 +18848,7 @@ fn guards_read_values_under_a_subtype_key() {
     }))
     .unwrap_err();
     assert_eq!(error_id(&e), "projects.needs_repair_incomplete", "{e}");
-    // the default mark of a party, set by someone without the right to appoint
+    // the default mark of a party, set by someone without the right to assign roles
     let x = party_id(&f, &p, KEY_MEMBER, "ann");
     f.state.borrow_mut().caller_as = Some("ann".into());
     let e = dispatch(
@@ -18858,8 +18897,9 @@ fn a_part_whose_holder_left_meanwhile_asks_to_call_again() {
 
 // ---------- seats left for the repair queue always finish ----------
 
-/// A project with kim as a contributor in `n` areas (two seats in each area room); answers the
-/// project, its area rooms and kim's party.
+/// A project with kim as a contributor in `n` areas (one seat in each area room, `editors`, and
+/// four in the project's rooms: `n + 4`; at 80 areas 84, of which one change unseats 70 and leaves
+/// 14 to the queue); answers the project, its area rooms and kim's party.
 fn kim_in_areas(f: &Fake, name: &str, n: usize) -> (String, Vec<String>, String) {
     person(f, "kim");
     let p = project_with(f, name, &[]);
@@ -18882,7 +18922,7 @@ fn kim_seats(f: &Fake, rooms: &[String]) -> usize {
     rooms
         .iter()
         .map(|r| {
-            ["readers", "writers"]
+            ["informed", "editors"]
                 .iter()
                 .filter(|s| f.seat_holders_of(r, s).contains(&"kim".to_string()))
                 .count()
@@ -18917,7 +18957,7 @@ fn remove_kim(f: &Fake, x: &str) {
 fn seats_left_over_reset_a_repair_past_its_core() {
     use super::seats::REPAIR_ELAPSED_MS;
     let f = Fake::new();
-    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 80);
     set_needs_repair(
         &f,
         &p,
@@ -18958,7 +18998,7 @@ fn seats_left_over_reset_a_repair_past_its_core() {
 #[test]
 fn seats_left_over_always_write_needs_repair() {
     let f = Fake::new();
-    let (p, _, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, _, x) = kim_in_areas(&f, "Crowd", 80);
     set_needs_repair(
         &f,
         &p,
@@ -19020,7 +19060,7 @@ fn a_change_that_leaves_seats_waits_for_a_run_of_the_queue() {
     let f = Fake::new();
     let (p, rooms, x) = kim_in_areas(&f, "Crowd", 110);
     remove_kim(&f, &x);
-    assert_eq!(kim_seats(&f, &rooms), 154);
+    assert_eq!(kim_seats(&f, &rooms), 44);
     // the run that marks
     let out = drain_until(&f, |_| true);
     assert_eq!(
@@ -19065,7 +19105,7 @@ fn a_change_that_leaves_seats_waits_for_a_run_of_the_queue() {
     assert_eq!(f.state.borrow().refused_orders, refused + 1);
     assert_eq!(out["phase"], json!("section"), "{out}");
     assert_eq!(f.attr(&p, NEEDS_REPAIR, "failures"), Value::Null);
-    assert!(kim_seats(&f, &rooms) < 154);
+    assert!(kim_seats(&f, &rooms) < 44);
     // the change again: nothing of kim's is its own any more; the queue settles the rest
     let caller = f.caller();
     super::seats::settle_project(caller.system().unwrap().as_ref(), &p, None).unwrap();
@@ -19083,7 +19123,7 @@ fn a_change_that_leaves_seats_waits_for_a_run_of_the_queue() {
 #[test]
 fn a_run_of_the_queue_waits_for_a_change_and_counts_no_failure() {
     let f = Fake::new();
-    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 80);
     set_needs_repair(&f, &p, json!({}));
     f.state.borrow_mut().objects.get_mut(&p).unwrap().version = Some(1);
     // the run that marks
@@ -19121,7 +19161,7 @@ fn a_run_of_the_queue_waits_for_a_change_and_counts_no_failure() {
 #[test]
 fn a_run_of_the_queue_whose_hold_runs_out_writes_nothing() {
     let f = Fake::new();
-    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 80);
     remove_kim(&f, &x);
     assert_eq!(kim_seats(&f, &rooms), 14);
     let out = drain_until(&f, |_| true);
@@ -19144,7 +19184,7 @@ fn a_run_of_the_queue_whose_hold_runs_out_writes_nothing() {
 #[test]
 fn a_run_of_the_queue_whose_project_was_repaired_while_it_waited_writes_nothing() {
     let f = Fake::new();
-    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 80);
     remove_kim(&f, &x);
     assert_eq!(kim_seats(&f, &rooms), 14);
     let out = drain_until(&f, |_| true);
@@ -19206,7 +19246,7 @@ fn a_change_at_a_project_out_of_reach_does_not_hold_it() {
 #[test]
 fn seats_left_over_inside_an_explicit_transaction_are_not_refused() {
     let f = Fake::new();
-    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 80);
     f.state.borrow_mut().objects.get_mut(&p).unwrap().version = Some(1);
     f.state.borrow_mut().tx = Some(BTreeMap::new());
     f.caller()
@@ -19230,7 +19270,7 @@ fn seats_left_over_inside_an_explicit_transaction_are_not_refused() {
 #[test]
 fn repair_access_holds_the_project_so_no_seats_are_left_while_it_runs() {
     let f = Fake::new();
-    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 80);
     f.admin();
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
     // kim's party emptied without its hooks: the seats are not settled yet
@@ -19293,7 +19333,7 @@ fn repair_access_holds_the_project_so_no_seats_are_left_while_it_runs() {
 fn repair_access_past_the_core_gives_the_queue_its_own_resume() {
     use super::repair::{HARD_UP_AT, TIME_UP_AT};
     let f = Fake::new();
-    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 80);
     f.admin();
     set_needs_repair(&f, &p, json!({ "position": "s:" }));
     remove_kim(&f, &x);
@@ -19311,7 +19351,7 @@ fn repair_access_past_the_core_gives_the_queue_its_own_resume() {
     assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), json!("s:"));
     // a bare core goes on at the attachments
     let f = Fake::new();
-    let (p, _, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, _, x) = kim_in_areas(&f, "Crowd", 80);
     f.admin();
     set_needs_repair(&f, &p, json!({}));
     remove_kim(&f, &x);
@@ -19325,7 +19365,7 @@ fn repair_access_past_the_core_gives_the_queue_its_own_resume() {
     assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), json!("a:"));
     // a project queued for its seats alone needs nothing more once the core settled them
     let f = Fake::new();
-    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 80);
     f.admin();
     remove_kim(&f, &x);
     assert_eq!(
@@ -19352,7 +19392,7 @@ fn a_project_with_seats_open_shares_the_queue() {
     let upgraded: Vec<String> = (0..2)
         .map(|i| project_with(&f, &format!("U{i}"), &[]))
         .collect();
-    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 80);
     for u in &upgraded {
         set_needs_repair(&f, u, json!({}));
     }
@@ -19402,14 +19442,14 @@ fn projects_with_seats_open_take_turns() {
     use super::repair::SEAT_TURNS;
     use super::seats::REPAIR_ELAPSED_MS;
     let f = Fake::new();
-    let (a, ra, xa) = kim_in_areas(&f, "Alpha", 40);
+    let (a, ra, xa) = kim_in_areas(&f, "Alpha", 80);
     // a second project of kim's (kim exists already)
     let b = project_with(&f, "Beta", &[]);
     let contributor = role_of(&f, KEY_CONTRIBUTOR);
     f.caller()
         .order(&party(&f, &b, &contributor, Some("kim")))
         .unwrap();
-    let rb: Vec<String> = (0..40)
+    let rb: Vec<String> = (0..80)
         .map(|i| {
             let x = area(&f, &b, &format!("B{i}"));
             f.refs(&x, "room")[0].clone()
@@ -19522,7 +19562,7 @@ fn a_run_reads_the_areas_only_as_far_as_its_seats_go() {
     let f = Fake::new();
     let (p, rooms, x) = kim_in_areas(&f, "Crowd", 110);
     remove_kim(&f, &x);
-    assert_eq!(kim_seats(&f, &rooms), 154);
+    assert_eq!(kim_seats(&f, &rooms), 44);
     REPAIR_ELAPSED_MS.with(|c| c.set(Some(6_000)));
     let reads = std::cell::RefCell::new(vec![]);
     let last = std::cell::Cell::new(f.reads());
@@ -19535,10 +19575,11 @@ fn a_run_reads_the_areas_only_as_far_as_its_seats_go() {
         reads.borrow().len() == 1
     });
     REPAIR_ELAPSED_MS.with(|c| c.set(None));
-    assert_eq!(kim_seats(&f, &rooms), 153);
-    // a full read of 110 areas reads each area, its entries and its room's seats
+    assert_eq!(kim_seats(&f, &rooms), 43);
+    // the run reads up to the first area with a seat left (the 67th, past the 66 unseated at
+    // once): each area, its entries and its room's seats, a few reads an area
     let first = reads.into_inner()[0];
-    assert!(first < 2 * 110, "{first} reads");
+    assert!(first < 4 * 67, "{first} reads");
     drain_until(&f, |_| false);
     assert_eq!(kim_seats(&f, &rooms), 0);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
@@ -19552,24 +19593,21 @@ fn a_run_reads_the_areas_only_as_far_as_its_seats_go() {
 fn a_run_takes_an_unseat_behind_open_seats_first() {
     use super::seats::REPAIR_ELAPSED_MS;
     let f = Fake::new();
-    let (p, rooms, _) = kim_in_areas(&f, "Crowd", 50);
+    let (p, rooms, _) = kim_in_areas(&f, "Crowd", 110);
     person(&f, "lee");
-    // kim's seats in the first 49 area rooms open (98 seats, more than one run writes), and lee,
-    // whom no party names, seated in the last one
-    let mut ops: Vec<Value> = rooms[..49]
+    // kim's seats in the first 109 area rooms open (109 seats, more than one run writes), and
+    // lee, whom no party names, seated in the last one
+    let mut ops: Vec<Value> = rooms[..109]
         .iter()
-        .flat_map(|r| {
-            ["readers", "writers"]
-                .map(|s| json!({ "op": "unseat", "room": r, "seat": s, "holder": "kim" }))
-        })
+        .map(|r| json!({ "op": "unseat", "room": r, "seat": "editors", "holder": "kim" }))
         .collect();
-    ops.push(json!({ "op": "seat", "room": rooms[49], "seat": "readers", "holder": "lee" }));
+    ops.push(json!({ "op": "seat", "room": rooms[109], "seat": "informed", "holder": "lee" }));
     f.caller()
         .system()
         .unwrap()
         .order(&Value::Array(ops))
         .unwrap();
-    assert_eq!(kim_seats(&f, &rooms), 2);
+    assert_eq!(kim_seats(&f, &rooms), 1);
     set_needs_repair(
         &f,
         &p,
@@ -19584,14 +19622,14 @@ fn a_run_takes_an_unseat_behind_open_seats_first() {
     REPAIR_ELAPSED_MS.with(|c| c.set(None));
     // the first work run: lee is out, and kim's seats are back as far as the run's time went
     assert!(
-        !f.seat_holders_of(&rooms[49], "readers")
+        !f.seat_holders_of(&rooms[109], "informed")
             .contains(&"lee".to_string())
     );
     let seated = kim_seats(&f, &rooms);
-    assert!(seated > 2 && seated < 100, "{seated}");
+    assert!(seated > 1 && seated < 110, "{seated}");
     assert!(f.obj(&p).has(NEEDS_REPAIR));
     drain_until(&f, |_| false);
-    assert_eq!(kim_seats(&f, &rooms), 100);
+    assert_eq!(kim_seats(&f, &rooms), 110);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
@@ -19607,27 +19645,22 @@ fn a_sweep_takes_unseats_in_the_last_areas_within_a_few_runs() {
     let f = Fake::new();
     let (p, rooms, _) = kim_in_areas(&f, "Crowd", 110);
     person(&f, "lee");
-    // kim's seats open in the first 100 area rooms (200 seats, several runs), lee seated in the
+    // kim's seats open in the first 100 area rooms (100 seats, several runs), lee seated in the
     // last ten, as a removal leaves them
     let mut ops: Vec<Value> = rooms[..100]
         .iter()
-        .flat_map(|r| {
-            ["readers", "writers"]
-                .map(|s| json!({ "op": "unseat", "room": r, "seat": s, "holder": "kim" }))
-        })
+        .map(|r| json!({ "op": "unseat", "room": r, "seat": "editors", "holder": "kim" }))
         .collect();
     for r in &rooms[100..] {
-        for s in ["readers", "writers"] {
-            ops.push(json!({ "op": "seat", "room": r, "seat": s, "holder": "lee" }));
-        }
+        ops.push(json!({ "op": "seat", "room": r, "seat": "editors", "holder": "lee" }));
     }
     f.caller()
         .system()
         .unwrap()
         .order(&Value::Array(ops))
         .unwrap();
-    assert_eq!(kim_seats(&f, &rooms), 20);
-    assert_eq!(area_seats_of(&f, &rooms, "lee"), 20);
+    assert_eq!(kim_seats(&f, &rooms), 10);
+    assert_eq!(area_seats_of(&f, &rooms, "lee"), 10);
     set_needs_repair(
         &f,
         &p,
@@ -19653,32 +19686,27 @@ fn a_sweep_takes_unseats_in_the_last_areas_within_a_few_runs() {
         work.get()
     );
     // the seats are still open: the unseats did not wait for them
-    assert!(kim_seats(&f, &rooms) < 220, "{}", kim_seats(&f, &rooms));
+    assert!(kim_seats(&f, &rooms) < 110, "{}", kim_seats(&f, &rooms));
     assert!(f.obj(&p).has(NEEDS_REPAIR));
     assert_eq!(f.attr(&p, NEEDS_REPAIR, "unseatsLeft"), Value::Null);
     drain_until(&f, |_| false);
     REPAIR_READ_MS.with(|c| c.set(None));
     REPAIR_ELAPSED_MS.with(|c| c.set(None));
-    assert_eq!(kim_seats(&f, &rooms), 220);
+    assert_eq!(kim_seats(&f, &rooms), 110);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
-/// kim's seats open in the first 100 of 110 area rooms (200 seats, several runs) and lee, whom no
+/// kim's seats open in the first 100 of 110 area rooms (100 seats, several runs) and lee, whom no
 /// party names, seated in the last ten, with a sweep for unseats on: as a removal leaves them.
 fn sweep_with_open_seats(f: &Fake) -> (String, Vec<String>) {
     let (p, rooms, _) = kim_in_areas(f, "Crowd", 110);
     person(f, "lee");
     let mut ops: Vec<Value> = rooms[..100]
         .iter()
-        .flat_map(|r| {
-            ["readers", "writers"]
-                .map(|s| json!({ "op": "unseat", "room": r, "seat": s, "holder": "kim" }))
-        })
+        .map(|r| json!({ "op": "unseat", "room": r, "seat": "editors", "holder": "kim" }))
         .collect();
     for r in &rooms[100..] {
-        for s in ["readers", "writers"] {
-            ops.push(json!({ "op": "seat", "room": r, "seat": s, "holder": "lee" }));
-        }
+        ops.push(json!({ "op": "seat", "room": r, "seat": "editors", "holder": "lee" }));
     }
     f.caller()
         .system()
@@ -19711,7 +19739,7 @@ fn a_sweep_whose_area_was_removed_goes_round_every_area() {
     use super::seats::{REPAIR_ELAPSED_MS, REPAIR_READ_MS};
     let f = Fake::new();
     let (p, rooms) = sweep_with_open_seats(&f);
-    assert_eq!(area_seats_of(&f, &rooms, "lee"), 20);
+    assert_eq!(area_seats_of(&f, &rooms, "lee"), 10);
     // 46 areas a sweep run (25 ms an area, half of 2.3 s)
     REPAIR_READ_MS.with(|c| c.set(Some(25)));
     one_work_run(&f);
@@ -19732,7 +19760,7 @@ fn a_sweep_whose_area_was_removed_goes_round_every_area() {
     REPAIR_ELAPSED_MS.with(|c| c.set(None));
     assert_eq!(area_seats_of(&f, &rooms, "lee"), 0);
     drain_until(&f, |_| false);
-    assert_eq!(kim_seats(&f, &rooms), 218);
+    assert_eq!(kim_seats(&f, &rooms), 109);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
@@ -19758,7 +19786,7 @@ fn a_sweep_reads_twenty_areas_after_a_slow_start() {
     );
     drain_until(&f, |_| false);
     assert_eq!(area_seats_of(&f, &rooms, "lee"), 0);
-    assert_eq!(kim_seats(&f, &rooms), 220);
+    assert_eq!(kim_seats(&f, &rooms), 110);
 }
 
 /// A removal while the queue has seats of the project open reads the rooms `seats-of` names, and
@@ -19793,7 +19821,7 @@ fn a_removal_while_seats_are_queued_bounds_its_lookups_of_other_projects() {
             f.refs(&a, "room")[0].clone()
         })
         .collect();
-    assert_eq!(kim_seats(&f, &other_rooms), 120);
+    assert_eq!(kim_seats(&f, &other_rooms), 60);
     set_needs_repair(
         &f,
         &p,
@@ -19804,17 +19832,17 @@ fn a_removal_while_seats_are_queued_bounds_its_lookups_of_other_projects() {
     remove_kim(&f, &x);
     let both = f.reads() - before;
     assert!(both <= alone + 24 + 10, "{both} reads against {alone}");
-    assert_eq!(kim_seats(&f, &other_rooms), 120);
+    assert_eq!(kim_seats(&f, &other_rooms), 60);
     drain_until(&f, |_| false);
     assert_eq!(kim_seats(&f, &rooms), 0);
-    assert_eq!(kim_seats(&f, &other_rooms), 120);
+    assert_eq!(kim_seats(&f, &other_rooms), 60);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
 /// The reading of seats goes on where the last run left (`seatsFrom`): a run reads the areas from
 /// the first one with seats open, not from the first area, so its time goes into seats (here
-/// 25 ms an area: the 200 seats at about 60 weights each go in four or five runs instead of
-/// reading the settled areas first every time), and the last run takes `NeedsRepair` off.
+/// 25 ms an area: the 100 seats at about 60 weights each go in three runs instead of reading the
+/// settled areas first every time), and the last run takes `NeedsRepair` off.
 #[test]
 fn the_reading_of_seats_goes_on_where_the_last_run_left() {
     use super::seats::{REPAIR_ELAPSED_MS, REPAIR_READ_MS};
@@ -19822,10 +19850,7 @@ fn the_reading_of_seats_goes_on_where_the_last_run_left() {
     let (p, rooms, _) = kim_in_areas(&f, "Crowd", 110);
     let ops: Vec<Value> = rooms[..100]
         .iter()
-        .flat_map(|r| {
-            ["readers", "writers"]
-                .map(|s| json!({ "op": "unseat", "room": r, "seat": s, "holder": "kim" }))
-        })
+        .map(|r| json!({ "op": "unseat", "room": r, "seat": "editors", "holder": "kim" }))
         .collect();
     f.caller()
         .system()
@@ -19847,7 +19872,7 @@ fn the_reading_of_seats_goes_on_where_the_last_run_left() {
     REPAIR_READ_MS.with(|c| c.set(None));
     REPAIR_ELAPSED_MS.with(|c| c.set(None));
     assert!(runs.iter().all(Result::is_ok), "{runs:?}");
-    assert_eq!(kim_seats(&f, &rooms), 220);
+    assert_eq!(kim_seats(&f, &rooms), 110);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
     let seats = seats.into_inner();
     let work: Vec<usize> = seats
@@ -19861,13 +19886,13 @@ fn the_reading_of_seats_goes_on_where_the_last_run_left() {
 }
 
 /// While the queue has seats of a project open already, a person removed takes the unseats at the
-/// project's rooms and a share of 0.5 s of area unseats at once (5 at 40 areas, 93 ms each), and
+/// project's rooms and a share of 0.5 s of area unseats at once (4 at 80 areas, 106 ms each), and
 /// leaves the rest to the queue: several people removed in one order then fit into the kernel's
 /// 10 s for the whole order, which each hook's own clock does not see.
 #[test]
 fn a_removal_while_seats_are_queued_takes_a_share_of_area_unseats() {
     let f = Fake::new();
-    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 80);
     let room = f.refs(&p, "room")[0].clone();
     set_needs_repair(
         &f,
@@ -19881,7 +19906,7 @@ fn a_removal_while_seats_are_queued_takes_a_share_of_area_unseats() {
         !f.seat_holders_of(&room, "members")
             .contains(&"kim".to_string())
     );
-    assert_eq!(kim_seats(&f, &rooms), 75);
+    assert_eq!(kim_seats(&f, &rooms), 76);
     drain_until(&f, |_| false);
     assert_eq!(kim_seats(&f, &rooms), 0);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
@@ -19920,7 +19945,7 @@ fn a_removal_while_seats_are_queued_reads_only_the_persons_seats() {
         !f.seat_holders_of(&room, "members")
             .contains(&"kim".to_string())
     );
-    assert_eq!(kim_seats(&f, &rooms), 220 - 4);
+    assert_eq!(kim_seats(&f, &rooms), 110 - 4);
     assert_eq!(
         f.attr(&p, NEEDS_REPAIR, "unseatsLeft"),
         json!(super::seats::SWEEP_ALL)
@@ -19930,21 +19955,22 @@ fn a_removal_while_seats_are_queued_reads_only_the_persons_seats() {
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
-/// An entry right after its area, while the queue still seats the area's readers: the seats past
-/// the budget of one change go to the queue as well, instead of counting the seats the queue holds
-/// open and refusing the entry (`projects.too_large`). The queue seats the rest.
+/// An entry right after its area, while the queue still seats the area's informed: the seats past
+/// the budget of one change go to the queue, instead of counting the seats the queue holds open
+/// and refusing the entry (`projects.too_large`). The entry moves the members who sit already from
+/// `informed` to `editors` (one unseat each, which count), and the queue seats the rest.
 #[test]
 fn an_entry_while_the_queue_seats_its_area_leaves_seats_over_the_budget_to_it() {
     let f = Fake::new();
-    let members = uuid_people(&f, 11, 131);
+    let members = uuid_people(&f, 11, 100);
     let p = project_with(&f, "Crowd", &members);
     let a = area(&f, &p, "All");
     let r = f.refs(&a, "room")[0].clone();
-    assert_eq!(f.seat_holders_of(&r, "readers").len(), 131);
-    // 45 readers still open in the queue
+    assert_eq!(f.seat_holders_of(&r, "informed").len(), 100);
+    // 45 of the informed still open in the queue
     let ops: Vec<Value> = members[..45]
         .iter()
-        .map(|m| json!({ "op": "unseat", "room": r, "seat": "readers", "holder": m }))
+        .map(|m| json!({ "op": "unseat", "room": r, "seat": "informed", "holder": m }))
         .collect();
     f.caller()
         .system()
@@ -19958,15 +19984,14 @@ fn an_entry_while_the_queue_seats_its_area_leaves_seats_over_the_budget_to_it() 
             "position": super::repair::SEATS_ONLY }),
     );
     let member = role_of(&f, KEY_MEMBER);
-    // 131 writers and 45 readers: 176 seats, 132 fit into one change
+    // 55 unseats from `informed` (750 + 55 x 160 = 9 550) and 100 editors, of which 28 fit
     entry(&f, &a, &member, "write").unwrap();
-    let seated =
-        f.seat_holders_of(&r, "readers").len() + f.seat_holders_of(&r, "writers").len() - 86;
-    assert_eq!(seated, 132, "{seated}");
+    assert!(f.seat_holders_of(&r, "informed").is_empty());
+    assert_eq!(f.seat_holders_of(&r, "editors").len(), 28);
     assert!(f.obj(&p).has(NEEDS_REPAIR));
     drain_until(&f, |_| false);
-    assert_eq!(f.seat_holders_of(&r, "readers").len(), 131);
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 131);
+    assert!(f.seat_holders_of(&r, "informed").is_empty());
+    assert_eq!(f.seat_holders_of(&r, "editors").len(), 100);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
@@ -20029,7 +20054,7 @@ fn a_change_and_a_run_of_the_queue_share_the_ten_seconds() {
 #[test]
 fn seats_left_over_put_a_given_up_project_back_into_the_queue() {
     let f = Fake::new();
-    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 80);
     set_needs_repair(
         &f,
         &p,
@@ -20047,7 +20072,7 @@ fn seats_left_over_put_a_given_up_project_back_into_the_queue() {
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
-/// More seats left over than one run takes: 220 area seats, 66 at once, the other 154 in runs of
+/// More seats left over than one run takes: 180 area seats, 66 at once, the other 114 in runs of
 /// at most 28 unseats each (`REPAIR_SEAT_TIME` from the run's hold), the repair staying at its core until none is open. A partial run is
 /// progress, not a failure. Meanwhile a change of an area counts its own seats only: kim's are
 /// the queue's.
@@ -20056,16 +20081,16 @@ fn many_seats_left_over_go_in_bounded_runs_until_none_is_left() {
     use super::seats::REPAIR_ELAPSED_MS;
     REPAIR_ELAPSED_MS.with(|c| c.set(Some(0)));
     let f = Fake::new();
-    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 110);
-    assert_eq!(kim_seats(&f, &rooms), 220);
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 180);
+    assert_eq!(kim_seats(&f, &rooms), 180);
     remove_kim(&f, &x);
-    assert_eq!(kim_seats(&f, &rooms), 154);
+    assert_eq!(kim_seats(&f, &rooms), 114);
     // a new area seats its people and leaves kim's unseats to the queue (they would pass the
     // bound of one change)
     let extra = area(&f, &p, "Extra");
     let extra_room = f.refs(&extra, "room")[0].clone();
     assert!(!f.seat_holders_of(&extra_room, "manager").is_empty());
-    assert_eq!(kim_seats(&f, &rooms), 154);
+    assert_eq!(kim_seats(&f, &rooms), 114);
     let left = std::cell::RefCell::new(vec![kim_seats(&f, &rooms)]);
     let runs = drain_until(&f, |out| {
         let n = kim_seats(&f, &rooms);
@@ -20090,10 +20115,10 @@ fn many_seats_left_over_go_in_bounded_runs_until_none_is_left() {
             .all(|r| r.as_ref().unwrap()["phase"] != "failed")
     );
     let left = left.into_inner();
-    // 28 unseats a run (`REPAIR_SEAT_TIME`, 2.3 s from the hold): 154 seats in 6 runs
+    // 28 unseats a run (`REPAIR_SEAT_TIME`, 2.3 s from the hold): 114 seats in 5 runs
     assert_eq!(
         left.windows(2).filter(|w| w[0] != w[1]).count(),
-        6,
+        5,
         "{left:?}"
     );
     assert!(left.windows(2).all(|w| w[0] - w[1] <= 28), "{left:?}");
@@ -20112,7 +20137,7 @@ fn a_project_with_seats_open_goes_before_the_rest_of_the_queue() {
     let upgraded: Vec<String> = (0..3)
         .map(|i| project_with(&f, &format!("U{i}"), &[]))
         .collect();
-    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 80);
     assert!(
         upgraded.iter().all(|u| *u < p),
         "the seats project sorts last"
@@ -20164,22 +20189,24 @@ fn a_project_with_seats_open_goes_before_the_rest_of_the_queue() {
 /// Removing one person bounds the area unseats by the time of the hook's call as well: those
 /// that end within `ORDER_SEAT_TIME_MS` of its start (the wait for the hold and the reads
 /// included), at the estimate per unseat for the project's area rooms; the project's rooms always
-/// go. kim holds 4 seats at the project's rooms and 80 in 40 area rooms (93 ms each).
+/// go. kim holds 4 seats at the project's rooms and 80 in 80 area rooms (106 ms each).
 #[test]
 fn removing_a_person_bounds_its_area_unseats_by_the_time_of_the_call() {
     use super::seats::{CALL_ELAPSED_MS, unseat_ms};
     assert_eq!(unseat_ms(40), 93);
+    assert_eq!(unseat_ms(80), 106);
     assert_eq!(unseat_ms(110), 116);
-    for (ms, left) in [(0, 47), (2_000, 68), (5_000, 80)] {
+    // (3 500 - 4 x 106) / 106 = 29 area unseats at once; from 2 s, 10
+    for (ms, left) in [(0, 51), (2_000, 70), (5_000, 80)] {
         let f = Fake::new();
-        let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+        let (p, rooms, x) = kim_in_areas(&f, "Crowd", 80);
         CALL_ELAPSED_MS.with(|c| c.set(Some(ms)));
         remove_kim(&f, &x);
         CALL_ELAPSED_MS.with(|c| c.set(None));
         assert_eq!(kim_seats(&f, &rooms), left, "{ms} ms");
         let general = f.refs(&p, "generalRoom")[0].clone();
         assert!(
-            !f.seat_holders_of(&general, "writers")
+            !f.seat_holders_of(&general, "editors")
                 .contains(&"kim".to_string()),
             "{ms} ms: the project's rooms go at once"
         );
@@ -20198,7 +20225,7 @@ fn area_seats_of(f: &Fake, rooms: &[String], who: &str) -> usize {
     rooms
         .iter()
         .map(|r| {
-            ["readers", "writers"]
+            ["informed", "editors"]
                 .iter()
                 .filter(|s| f.seat_holders_of(r, s).contains(&who.to_string()))
                 .count()
@@ -20209,14 +20236,14 @@ fn area_seats_of(f: &Fake, rooms: &[String], who: &str) -> usize {
 /// Adding a person bounds the area seats by the time of the hook's call as well: the project's
 /// rooms at once, then as many area seats as end within `ORDER_SEAT_ADD_MS` of the call's start
 /// at 30 ms each; the repair queue seats the rest. lee, a contributor, gets 4 seats at the
-/// project's rooms and 80 in 40 area rooms.
+/// project's rooms and 80 in 80 area rooms.
 #[test]
 fn adding_a_person_bounds_its_area_seats_by_the_time_of_the_call() {
     use super::seats::CALL_ELAPSED_MS;
     // 3 000 - 2 000 - 4 x 30 = 880 ms: 29 area seats
     for (ms, seated) in [(0, 80), (2_000, 29), (5_000, 0)] {
         let f = Fake::new();
-        let (p, rooms, _) = kim_in_areas(&f, "Crowd", 40);
+        let (p, rooms, _) = kim_in_areas(&f, "Crowd", 80);
         person(&f, "lee");
         let contributor = role_of(&f, KEY_CONTRIBUTOR);
         CALL_ELAPSED_MS.with(|c| c.set(Some(ms)));
@@ -20226,7 +20253,7 @@ fn adding_a_person_bounds_its_area_seats_by_the_time_of_the_call() {
         assert_eq!(area_seats_of(&f, &rooms, "lee"), seated, "{ms} ms");
         let general = f.refs(&p, "generalRoom")[0].clone();
         assert!(
-            f.seat_holders_of(&general, "writers")
+            f.seat_holders_of(&general, "editors")
                 .contains(&"lee".to_string()),
             "{ms} ms: the project's rooms at once"
         );
@@ -20254,7 +20281,7 @@ fn adding_a_person_bounds_its_area_seats_by_the_time_of_the_call() {
 fn people_added_together_leave_their_area_seats_to_the_queue() {
     use super::seats::CALL_ELAPSED_MS;
     let f = Fake::new();
-    let (p, rooms, _) = kim_in_areas(&f, "Crowd", 40);
+    let (p, rooms, _) = kim_in_areas(&f, "Crowd", 80);
     let contributor = role_of(&f, KEY_CONTRIBUTOR);
     let mut ops = vec![];
     for w in ["lee", "max", "ned"] {
@@ -20284,7 +20311,7 @@ fn people_added_together_leave_their_area_seats_to_the_queue() {
     let general = f.refs(&p, "generalRoom")[0].clone();
     for w in ["lee", "max", "ned"] {
         assert!(
-            f.seat_holders_of(&general, "writers")
+            f.seat_holders_of(&general, "editors")
                 .contains(&w.to_string()),
             "{w}"
         );
@@ -20308,7 +20335,7 @@ fn people_added_together_leave_their_area_seats_to_the_queue() {
 fn the_writes_of_a_settle_stop_when_the_time_is_up() {
     use super::seats::{CALL_ELAPSED_MS, WRITE_MS_PER_OP};
     let f = Fake::new();
-    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 80);
     CALL_ELAPSED_MS.with(|c| c.set(Some(0)));
     WRITE_MS_PER_OP.with(|c| c.set(Some(200)));
     remove_kim(&f, &x);
@@ -20317,7 +20344,7 @@ fn the_writes_of_a_settle_stop_when_the_time_is_up() {
     assert_eq!(kim_seats(&f, &rooms), 70);
     let general = f.refs(&p, "generalRoom")[0].clone();
     assert!(
-        !f.seat_holders_of(&general, "writers")
+        !f.seat_holders_of(&general, "editors")
             .contains(&"kim".to_string())
     );
     assert_eq!(
@@ -20334,7 +20361,7 @@ fn the_writes_of_a_settle_stop_when_the_time_is_up() {
 #[test]
 fn seats_alone_leave_the_queue_with_the_last_seat() {
     let f = Fake::new();
-    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, rooms, x) = kim_in_areas(&f, "Crowd", 80);
     remove_kim(&f, &x);
     assert_eq!(kim_seats(&f, &rooms), 14);
     let runs = drain_until(&f, |_| kim_seats(&f, &rooms) == 0);
@@ -20350,7 +20377,7 @@ fn seats_alone_leave_the_queue_with_the_last_seat() {
 #[test]
 fn an_upgrade_turns_seats_alone_into_a_full_repair() {
     let f = Fake::new();
-    let (p, _, x) = kim_in_areas(&f, "Crowd", 40);
+    let (p, _, x) = kim_in_areas(&f, "Crowd", 80);
     remove_kim(&f, &x);
     assert_eq!(
         f.attr(&p, NEEDS_REPAIR, "position"),
@@ -20399,7 +20426,7 @@ fn a_part_and_a_cancel_follow_the_time_of_the_call() {
     let out = op(&f, "removeArea", json!({ "id": a }));
     CALL_ELAPSED_MS.with(|c| c.set(None));
     assert_eq!(out.unwrap()["unseated"], json!(1));
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 131 - 7);
+    assert_eq!(f.seat_holders_of(&r, "editors").len(), 131 - 7);
     // the cancel gives back what fits by 30 ms a seat: 16 within 500 ms
     CALL_ELAPSED_MS.with(|c| c.set(Some(3_000)));
     let out = op(&f, "removeArea", json!({ "id": a, "cancel": true }));
@@ -20408,10 +20435,10 @@ fn a_part_and_a_cancel_follow_the_time_of_the_call() {
     assert_eq!(out["cancelled"], json!(true), "{out}");
     assert_eq!(out["seated"], json!(7), "{out}");
     assert_eq!(out["pending"], json!(0), "{out}");
-    // more to give back than fits: one part of 60
+    // more to give back than fits: one part of 20
     let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
     assert_eq!(out["done"], json!(false), "{out}");
-    let gone = 131 - f.seat_holders_of(&r, "writers").len();
+    let gone = 131 - f.seat_holders_of(&r, "editors").len();
     assert!(gone > 16, "{gone}");
     CALL_ELAPSED_MS.with(|c| c.set(Some(3_000)));
     let out = op(&f, "removeArea", json!({ "id": a, "cancel": true }));
@@ -20421,7 +20448,7 @@ fn a_part_and_a_cancel_follow_the_time_of_the_call() {
     assert_eq!(out["pending"], json!(gone - 16), "{out}");
     assert!(f.obj(&p).has(NEEDS_REPAIR));
     drain_until(&f, |_| false);
-    assert_eq!(f.seat_holders_of(&r, "writers").len(), 131);
+    assert_eq!(f.seat_holders_of(&r, "editors").len(), 131);
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
 }
 
@@ -20544,7 +20571,7 @@ fn a_value_given_differently_under_two_keys_is_refused() {
 fn each_part_of_a_removal_expects_the_area_as_it_read_it() {
     let f = Fake::new();
     let (p, a, _) = crowded_area(&f, 26);
-    // more members: the removal takes five parts
+    // more members, editors as well: the removal takes two parts
     let member = role_of(&f, KEY_MEMBER);
     for chunk in uuid_people(&f, 28, 69).chunks(10) {
         let ops: Vec<Value> = chunk
@@ -20615,6 +20642,10 @@ fn a_refusal_for_size_says_whether_waiting_for_the_queue_helps() {
     assert!(!hint.contains("does not help"), "{hint}");
     let plain = parse(check_area_cost_queued("p", 0, 80, None, false, false).unwrap_err());
     assert!(plain["params"].get("queued").is_none());
-    assert!(!plain["hint"].as_str().unwrap().contains("queue"));
+    let hint = plain["hint"].as_str().unwrap();
+    assert!(
+        !hint.contains("NeedsRepair") && !hint.contains("wait a few minutes"),
+        "{hint}"
+    );
     assert!(check_area_cost_queued("p", 0, 60, None, true, true).is_ok());
 }

@@ -3,12 +3,13 @@
 //!
 //! The filled parties of a role with access sit on the seats of the project's rooms (`seats`): the
 //! manager party on `manager`, every other role with access read or write on `members` (and with
-//! access write on `writers` of the room "General"), all of them on `participants` and on the read
-//! room's `readers`. A person in two roles sits for both: the widest access wins. A role without
+//! access write on `editors` of the room "General"), all of them on `participants` and on the read
+//! room's `informed`. A person in two roles sits for both: the widest access wins (in an area
+//! room, one seat per person: `editors` or `informed`). A role without
 //! access sits nowhere in the project; an area entry may open an area to it (`areas`). Parties
 //! named for an area sit in their area only.
 
-use super::access::{GROUP, check_appoint, check_appoint_at};
+use super::access::{GROUP, check_assign_roles, check_assign_roles_at};
 use super::areas;
 use super::*;
 
@@ -50,7 +51,7 @@ impl Role {
 /// Whether a filled party of `role` gives access: in the project (the role's own access, the
 /// manager always), in the area it is named for (`for_area`), or in one of the project's areas
 /// through an entry (`areas::reaches_area`, read only when the first two do not answer). Naming
-/// someone in such a party, and taking them out of it, needs the right to appoint; a filled party
+/// someone in such a party, and taking them out of it, needs the right to assign roles; a filled party
 /// of it does not leave its project and is emptied before it is deleted.
 pub(crate) fn party_gives_access(
     sys: &dyn Host,
@@ -297,7 +298,7 @@ pub(crate) fn manager_whos(sys: &dyn Host, project: &str) -> Result<Vec<String>,
     }
 }
 
-/// A link or unlink at a party that a hook runs after: `check_appoint_at` reads the parties as
+/// A link or unlink at a party that a hook runs after: `check_assign_roles_at` reads the parties as
 /// they were before it.
 #[derive(Clone, Copy)]
 pub(crate) struct Change<'a> {
@@ -310,7 +311,7 @@ pub(crate) struct Change<'a> {
     pub replace: bool,
 }
 
-/// Who manages the project for the check of who may appoint, from its parties in the manager role
+/// Who manages the project for the check of who may assign roles, from its parties in the manager role
 /// as they were before `change`: `(filled, whos)`. `filled` is read loosely: whether any party the
 /// project lists in the manager role names anyone, also one that names a second project, a second
 /// role or an area. `whos` is read strictly: the `who` of each manager party that names this
@@ -402,7 +403,7 @@ pub(crate) fn give_creator(host: &dyn Host, sys: &dyn Host, project: &str) -> Re
 
 /// A manager named at the project other than through a default party (`keep`) replaces the default
 /// party: its `who` is unlinked first, then it is deleted. Deleting the default party empties the
-/// seat `manager`, so the caller needs the right to appoint (`check_appoint`), checked once a
+/// seat `manager`, so the caller needs the right to assign roles (`check_assign_roles`), checked once a
 /// default party is found and before it goes, whether or not the new party names anyone yet: an
 /// empty seat would let anyone name the next manager.
 pub(crate) fn replace_default(
@@ -424,7 +425,7 @@ pub(crate) fn replace_default(
             continue;
         }
         if !checked {
-            check_appoint(host, sys, project, None, "role")?;
+            check_assign_roles(host, sys, project, None, "role")?;
             checked = true;
         }
         let mut ops = vec![];
@@ -488,7 +489,7 @@ pub(crate) fn settle_cloned_party(
 /// (`projects.one_role`); unlink the old role first, in the same order. Naming someone in a role
 /// with access, giving a filled party a role or a project, and taking someone out of such a role
 /// (unlinking `who`, unlinking the role) need the right to grant at the project
-/// (`check_appoint`) whenever a role the party had before or has after the change gives access
+/// (`check_assign_roles`) whenever a role the party had before or has after the change gives access
 /// (in the project or in an area), checked on the seats as they were before this change. Access is
 /// read from every role the party names, never from the first one only. A party names one `who`:
 /// a change is an unlink and a link, or a link with `replace: true` (`handOverProject`), whose
@@ -553,10 +554,10 @@ pub(crate) fn settle_party(
     }
     // Taking someone out of a role with access ends a seating just as naming someone starts one:
     // unlinking `who` of a party of such a role, or changing the role of a filled party where a
-    // role before or after gives access, needs the right to appoint as well. Checked first, on the
+    // role before or after gives access, needs the right to assign roles as well. Checked first, on the
     // seats as the order found them: the seats follow only below, so a seat `manager` this very
     // change empties does not let the caller through as an empty seat would.
-    let mut appointed = false;
+    let mut assigned = false;
     if let Some(p) = &scope
         && view.is_some()
         && changes_access(
@@ -570,8 +571,8 @@ pub(crate) fn settle_party(
             for_area,
         )?
     {
-        check_appoint_at(host, sys, p, None, end, Some(change))?;
-        appointed = true;
+        check_assign_roles_at(host, sys, p, None, end, Some(change))?;
+        assigned = true;
     }
     if on == "link" && end == "who" && view.is_some() {
         let earlier: Vec<String> = all_ends(sys, id, "who")?
@@ -580,10 +581,10 @@ pub(crate) fn settle_party(
             .collect();
         if !earlier.is_empty() {
             // the check first, while the caller still is who it was
-            if let (Some(project), true, false) = (&project, gives_access, appointed) {
-                check_appoint_at(host, sys, project, None, end, Some(change))?;
+            if let (Some(project), true, false) = (&project, gives_access, assigned) {
+                check_assign_roles_at(host, sys, project, None, end, Some(change))?;
             }
-            appointed = true;
+            assigned = true;
             let ops: Vec<Value> = earlier
                 .iter()
                 .map(|w| json!({ "op": "unlink", "id": id, "end": "who", "target": w }))
@@ -600,8 +601,8 @@ pub(crate) fn settle_party(
         && let Some(project) = &project
         && !roles.is_empty()
     {
-        if who.is_some() && gives_access && !appointed {
-            check_appoint_at(host, sys, project, None, end, Some(change))?;
+        if who.is_some() && gives_access && !assigned {
+            check_assign_roles_at(host, sys, project, None, end, Some(change))?;
         }
         let by_default = view
             .as_ref()
@@ -663,7 +664,7 @@ pub(crate) fn settle_party(
 }
 
 /// Whether a link or unlink at a party (`view`, read after it) changes who has access through it,
-/// so that it needs the right to appoint (`gives_access` and `for_area` for the party as it is now,
+/// so that it needs the right to assign roles (`gives_access` and `for_area` for the party as it is now,
 /// with every role it names, access read as `party_gives_access` in `project`): `who` unlinked from
 /// a party of such a role; a role linked to or unlinked from a filled party where a role it had
 /// before or has after gives access; a filled party of such a role unlinked from its project
@@ -1007,17 +1008,17 @@ pub fn guard_role(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// and every unlink but the module's are refused, `projects.end_set`; a party that names someone
 /// in a role with access answers `projects.party_filled`, as before); `role` and `area` name one
 /// target (`projects.one_role`, `projects.end_taken`): unlink the old one first, in the same
-/// order, or link the new one with `replace: true` (the change is an appointment where it touches
+/// order, or link the new one with `replace: true` (the change is a role assignment where it touches
 /// access, checked by `settleAccess` for the ended link and the new one). Linking a party to its
-/// first project needs write on that project (`write@projects:Project`) or the right to appoint
-/// there (`check_appoint`): a party created in one's own room is not attached to a project one
+/// first project needs write on that project (`write@projects:Project`) or the right to assign roles
+/// there (`check_assign_roles`): a party created in one's own room is not attached to a project one
 /// only reads. The new party of a create with `sameWholeAs` or of a clone (the hook parameter
 /// `new`) is judged without links; a link at another party the module's account does not read is
 /// refused (`projects.not_permitted`, `params.art: "link"`).
 ///
 /// On an update it guards the default mark: `byDefault` set on a party (a manager party marked so
 /// is replaced, and so emptied, by the next manager party added to the project) needs the module's
-/// account or the right to appoint at the party's project (`check_appoint`); a party of no project
+/// account or the right to assign roles at the party's project (`check_assign_roles`); a party of no project
 /// is marked by the module's account only. Clearing the mark is free.
 pub fn guard_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
@@ -1051,13 +1052,13 @@ pub fn guard_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         return match sole_ref(&v, "partyProject")? {
             Some(p) => {
-                check_appoint(host, sys, &p, None, "byDefault")?;
+                check_assign_roles(host, sys, &p, None, "byDefault")?;
                 Ok(json!({}))
             }
             None => Err(error(
                 "projects.not_permitted",
                 "only the module marks a party as the default manager",
-                json!({ "id": id, "art": "appoint", "end": "byDefault" }),
+                json!({ "id": id, "art": "assignRoles", "end": "byDefault" }),
                 "leave byDefault out; the module sets it on the creator's manager party",
             )),
         };
@@ -1106,27 +1107,27 @@ pub fn guard_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// Whether the writer may add a party to `project`: the module's account, whoever writes the
-/// project (`write@projects:Project`: its manager, an administrator of projects) or may appoint
-/// there (`check_appoint`). Asked for every way a party comes to a project: a link at
+/// project (`write@projects:Project`: its manager, an administrator of projects) or may assign roles
+/// there (`check_assign_roles`). Asked for every way a party comes to a project: a link at
 /// `partyProject` (`guardParty`), a create into the project's parties (`sameWholeAs`, which the
 /// kernel links without a link event) and a copy (`settleAccess` on the create).
 pub(crate) fn may_join(host: &dyn Host, sys: &dyn Host, project: &str) -> Result<(), String> {
     if host.me() == sys.me()
         || host.may(project, &format!("write@{PROJECT}"))?
-        || check_appoint(host, sys, project, None, "partyProject").is_ok()
+        || check_assign_roles(host, sys, project, None, "partyProject").is_ok()
     {
         return Ok(());
     }
     Err(error(
         "projects.not_permitted",
-        "only who writes the project or may appoint there adds a party to it",
+        "only who writes the project or may assign roles there adds a party to it",
         json!({ "id": project, "art": "write", "end": "partyProject" }),
         "ask the project's manager to add the party",
     ))
 }
 
 /// A party created marked `byDefault` (other than as a copy): as for an update that marks it
-/// (`guardParty`), only the module's account or whoever may appoint at the party's project; a
+/// (`guardParty`), only the module's account or whoever may assign roles at the party's project; a
 /// party of no project is not created marked (`projects.not_permitted`).
 pub(crate) fn check_new_default(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<(), String> {
     if host.me() == sys.me() {
@@ -1139,11 +1140,11 @@ pub(crate) fn check_new_default(host: &dyn Host, sys: &dyn Host, id: &str) -> Re
         return Ok(());
     }
     match sole_ref(&v, "partyProject")? {
-        Some(p) => check_appoint(host, sys, &p, None, "byDefault"),
+        Some(p) => check_assign_roles(host, sys, &p, None, "byDefault"),
         None => Err(error(
             "projects.not_permitted",
             "only the module marks a party as the default manager",
-            json!({ "id": id, "art": "appoint", "end": "byDefault" }),
+            json!({ "id": id, "art": "assignRoles", "end": "byDefault" }),
             "leave byDefault out; the module sets it on the creator's manager party",
         )),
     }
@@ -1249,7 +1250,7 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
     // The kernel fixes the caller's rights when the call starts: it writes as the manager it was
     // until the call ends, also after its own `who` goes. The next manager replaces the earlier
     // one with a link with `replace: true` (the kernel checks the maximum of an end at each link):
-    // the earlier `who` ends in the same step, its unlink checked as an appointment with the
+    // the earlier `who` ends in the same step, its unlink checked as a role assignment with the
     // manager party as it was, then the link names the next manager, before the end state's
     // manager rule.
     let mut pending = false;
@@ -1259,7 +1260,7 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
     {
         Some((id, _, who)) => {
             // the earlier manager holds the project room's `manager` and `participants`, the read
-            // room's `readers` and `manager` of every area room: past what one order takes beside
+            // room's `informed` and `manager` of every area room: past what one order takes beside
             // the next manager's seats, the hook leaves the rest of the area seats to the repair
             // queue (`seats::settle_project`); the answer says so where it did
             pending = who.as_deref().is_some_and(|w| w != to);

@@ -12,13 +12,13 @@
 //! - `Once`: linked once; a second link is refused for everyone, the module's account included,
 //!   also with `replace`, and only the module's account unlinks it. The object goes with a delete.
 //! - `OnceDetach`: as `Once`, but unlinked as the step before a delete (an area entry); the unlink
-//!   and any later link are appointments, checked in `settleAccess`.
+//!   and any later link are role assignments, checked in `settleAccess`.
 //! - `Replace`: one target; a plain link while one is linked is refused for everyone, so a change
 //!   is an unlink and a link, or a link with `replace`, each part checked by the guard or
 //!   `settleAccess` named in the table.
 //! - `Handover`: `Party.who`. A change is an unlink and a link, or a link with `replace`, each an
-//!   appointment. Where a kernel still lets a second `who` be linked beside the first, that link
-//!   is checked as an appointment and then the module's account unlinks the earlier `who`.
+//!   role assignment. Where a kernel still lets a second `who` be linked beside the first, that link
+//!   is checked as a role assignment and then the module's account unlinks the earlier `who`.
 //! - `Within`: a folder's parent: who manages the project moves the folder within it, and who
 //!   manages both projects moves it into another, with a link with `replace` (the folder ends the
 //!   order below a folder of projects).

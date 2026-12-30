@@ -1077,7 +1077,7 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
         if !access::manages(sys.as_ref(), &host.me(), &project)? {
             return Err(error(
                 "projects.not_permitted",
-                "only the manager of the new project names its parties",
+                "only the manager of the new project assigns its roles",
                 json!({ "project": project }),
                 "create the project first, then add the parties as its manager",
             ));
@@ -1142,7 +1142,7 @@ pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         .to_string();
     if let Some(l) = lead {
         let sys = host.system()?;
-        access::check_appoint(host, sys.as_ref(), project_id, Some(&step), "stepLead")?;
+        access::check_assign_roles(host, sys.as_ref(), project_id, Some(&step), "stepLead")?;
         lead_writes(host, sys.as_ref(), project_id, &step)?;
         seat_lead(sys.as_ref(), &step, Some(l))?;
     }
@@ -1150,9 +1150,9 @@ pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({ "step": step, "room": room }))
 }
 
-/// Besides `access::check_appoint`, whoever names a step's lead must write the step, as linking
+/// Besides `access::check_assign_roles`, whoever names a step's lead must write the step, as linking
 /// `stepLead` did before the seats; while no manager party of the project names anyone (where the
-/// appointment check lets anyone through) also the project. The module's account is not asked.
+/// role assignment check lets anyone through) also the project. The module's account is not asked.
 fn lead_writes(host: &dyn Host, sys: &dyn Host, project: &str, step: &str) -> Result<(), String> {
     if host.me() == sys.me() {
         return Ok(());
@@ -1161,7 +1161,7 @@ fn lead_writes(host: &dyn Host, sys: &dyn Host, project: &str, step: &str) -> Re
         host,
         step,
         "write",
-        "ask the project's manager or the step's lead to name the lead",
+        "ask the project's manager or the step's lead to assign the lead",
     )?;
     if !parties::manager_authority(sys, project, None)?.0 {
         require(
@@ -1194,7 +1194,7 @@ fn seat_lead(sys: &dyn Host, step: &str, lead: Option<&str>) -> Result<(), Strin
 /// Sets the seat `lead` of the step's room, which the module alone fills; the kernel derives
 /// `stepLead` from it. Who may: the module's account, the project's manager, an administrator of
 /// projects, a member of the project and, where the project has `leadMayHandOver`, the step's
-/// current lead (`access::check_appoint`); besides, the caller must write the step, and while the
+/// current lead (`access::check_assign_roles`); besides, the caller must write the step, and while the
 /// project has no filled manager party the project as well. Refused at a closed project
 /// (`projects.closed`) and, at an archived one, for anyone the block stops writing the step. The
 /// step's read room and the project's `participants` follow in the same call. Also takes what the
@@ -1273,9 +1273,9 @@ pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
         match r {
             Err(_) if hidden => Err(error(
                 "projects.not_permitted",
-                "the caller may not name this step's lead",
-                json!({ "id": step, "art": "appoint", "end": "stepLead" }),
-                "ask the project's manager to name the step's lead",
+                "the caller may not assign this step's lead",
+                json!({ "id": step, "art": "assignRoles", "end": "stepLead" }),
+                "ask the project's manager to assign the step's lead",
             )),
             r => r,
         }
@@ -1299,7 +1299,7 @@ pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
             ))?;
         }
     }
-    conceal(access::check_appoint(
+    conceal(access::check_assign_roles(
         host,
         sys,
         &project,
@@ -1423,7 +1423,7 @@ fn reaches(sys: &dyn Host, from: &str, target: &str) -> Result<bool, String> {
 /// `moveStep`: `step`, `project` (the project it moves to), optional `expectVersions`. The caller
 /// needs write on both projects; neither may be archived, and the step must have no dependency.
 /// A step with a lead carries the lead onto the new project's `participants`: the caller needs the
-/// right to appoint a step's lead there as well (`access::check_carry_lead`: the new project's
+/// right to assign roles a step's lead there as well (`access::check_carry_lead`: the new project's
 /// manager, a member, an administrator of projects), not the step's own lead.
 /// The module's carrier `projects:clerk` (no `grant`) places the step in the new project room, the
 /// one thing the caller has no right for: a step is a part of its project, and linking it to a
@@ -1473,7 +1473,7 @@ pub fn move_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "remove the step's dependencies before moving it to another project",
         ));
     }
-    // the step's lead comes to sit on the new project's participants: an appointment there, so
+    // the step's lead comes to sit on the new project's participants: a role assignment there, so
     // write on both projects is not enough (settleAccess checks the same after the link). The
     // clerk reads the seats, parties and assignments for the check, and the new project room
     // (the caller may not read the room object)

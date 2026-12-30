@@ -12,8 +12,8 @@
 
 use super::memo::Memo;
 use super::seats::{
-    self, KIND_ATTACHED, KIND_GENERAL, KIND_PROJECT, KIND_STEP, KIND_STEP_ATTACHED, SEAT_LEAD,
-    SEAT_MANAGER, SEAT_MEMBERS, SEAT_READERS,
+    self, KIND_ATTACHED, KIND_GENERAL, KIND_PROJECT, KIND_STEP, KIND_STEP_ATTACHED, SEAT_INFORMED,
+    SEAT_LEAD, SEAT_MANAGER, SEAT_MEMBERS,
 };
 use super::*;
 
@@ -434,9 +434,9 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         // A part of a copy. The kernel creates every object of a clone in the rooms of the
         // operation (`projects`), the whole before its parts: here the copy of the project has its
         // rooms already, and the part moves where a part of its type lies.
-        // A cloned step: in its project room (its step room through the rule `stepInRoom`), its
-        // rooms, as for a step linked to its first project, and the lead of its source: seats are
-        // not cloned, so the copy seats whoever leads the source step, as the one who copies may.
+        // A cloned step: a create like any other, in its project room (its step room through the
+        // rule `stepInRoom`), with its rooms, as for a step linked to its first project. Seats are
+        // not cloned: the copy has no lead until someone sets one (setStepLead), as a new step.
         (Some(STEP), "create", _, _) if params["clonedFrom"].is_string() => {
             let Some(s) = get_live(sys, id)? else {
                 return Ok(json!({}));
@@ -452,15 +452,6 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 lie_only_in(sys, id, &room)?;
                 if one_ref(&s, "room").is_none() {
                     build_step(sys, id)?;
-                    let source = params["clonedFrom"].as_str().unwrap_or("");
-                    let leads = match one_end(sys, source, "room") {
-                        Ok(Some(r)) => seats::holders(sys, &r, SEAT_LEAD)?,
-                        _ => vec![],
-                    };
-                    if let Some(lead) = leads.first() {
-                        check_appoint(host, sys, &project, Some(id), "stepLead")?;
-                        seats::set_lead(sys, id, Some(lead))?;
-                    }
                 }
             }
         }
@@ -578,7 +569,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 build_step(sys, id)?;
             } else {
                 // a step moved here: its rooms hang below this project's rooms, and its lead sits
-                // on this project's participants, an appointment in this project
+                // on this project's participants, a role assignment in this project
                 if carries_seats(sys, &s)? {
                     check_carry_lead(host, sys, project, id)?;
                 }
@@ -612,7 +603,7 @@ fn lone_copy(sys: &dyn Host, params: &Value, end: &str) -> Result<bool, String> 
     Ok(mine.is_some() && mine == one_end(sys, source, end)?)
 }
 
-/// Whether a step's rooms seat anyone: the step room's `lead` or the read room's `readers`, who
+/// Whether a step's rooms seat anyone: the step room's `lead` or the read room's `informed`, who
 /// a move would carry into the new project.
 pub(crate) fn carries_seats(sys: &dyn Host, step: &Value) -> Result<bool, String> {
     if let Some(r) = one_ref(step, "room")
@@ -621,7 +612,7 @@ pub(crate) fn carries_seats(sys: &dyn Host, step: &Value) -> Result<bool, String
         return Ok(true);
     }
     if let Some(r) = one_ref(step, "attachedRoom")
-        && !seats::holders(sys, &r, SEAT_READERS)?.is_empty()
+        && !seats::holders(sys, &r, SEAT_INFORMED)?.is_empty()
     {
         return Ok(true);
     }
@@ -689,18 +680,18 @@ fn settle_moved_step(sys: &dyn Host, id: &str, step: &Value, project: &str) -> R
 /// without its seat being emptied opens nothing either. Hooks run in the order's identity, right after each operation, so the check sees the
 /// parties as the earlier operations of the order left them, and as they were before the link or
 /// unlink at a party the hook runs for (`change`).
-pub(crate) fn check_appoint(
+pub(crate) fn check_assign_roles(
     host: &dyn Host,
     sys: &dyn Host,
     project: &str,
     step_id: Option<&str>,
     end: &str,
 ) -> Result<(), String> {
-    check_appoint_at(host, sys, project, step_id, end, None)
+    check_assign_roles_at(host, sys, project, step_id, end, None)
 }
 
-/// `check_appoint`, with the parties read as they were before `change`.
-pub(crate) fn check_appoint_at(
+/// `check_assign_roles`, with the parties read as they were before `change`.
+pub(crate) fn check_assign_roles_at(
     host: &dyn Host,
     sys: &dyn Host,
     project: &str,
@@ -708,11 +699,11 @@ pub(crate) fn check_appoint_at(
     end: &str,
     change: Option<parties::Change<'_>>,
 ) -> Result<(), String> {
-    appoint(host, sys, project, step_id, end, change, true)
+    assign_roles(host, sys, project, step_id, end, change, true)
 }
 
 /// Whether the caller may carry a step's lead into `project` (a step moved there): seating the
-/// lead on the project's `participants` is an appointment there, as `check_appoint` for a step's
+/// lead on the project's `participants` is a role assignment there, as `check_assign_roles` for a step's
 /// lead, except that the step's own lead does not hand itself over into another project.
 pub(crate) fn check_carry_lead(
     host: &dyn Host,
@@ -720,10 +711,10 @@ pub(crate) fn check_carry_lead(
     project: &str,
     step_id: &str,
 ) -> Result<(), String> {
-    appoint(host, sys, project, Some(step_id), "stepLead", None, false)
+    assign_roles(host, sys, project, Some(step_id), "stepLead", None, false)
 }
 
-fn appoint(
+fn assign_roles(
     host: &dyn Host,
     sys: &dyn Host,
     project: &str,
@@ -742,7 +733,7 @@ fn appoint(
         // no manager party names anyone: a project being created or handed over (its `who` was
         // unlinked first, which empties the seat). The seat `manager` must be empty as well: a
         // manager party that went without its seat being emptied (a part deleted with a whole
-        // runs no hooks of its own) opens nothing; whoever still holds the seat may appoint.
+        // runs no hooks of its own) opens nothing; whoever still holds the seat may assign roles.
         let seated = match one_end(sys, project, "room")? {
             Some(room) => seats::holders(sys, &room, SEAT_MANAGER)?,
             None => vec![],
@@ -788,13 +779,13 @@ fn appoint(
     Err(error(
         "projects.not_permitted",
         if step {
-            "only a member or the manager of the project, or an administrator of projects, names a step's lead"
+            "only a member or the manager of the project, or an administrator of projects, assigns a step's lead (assign roles)"
         } else {
-            "only the project's manager or an administrator of projects names its members and manager"
+            "only the project's manager or an administrator of projects assigns, changes or removes its roles (assign roles)"
         },
-        json!({ "id": project, "art": "appoint", "end": end }),
+        json!({ "id": project, "art": "assignRoles", "end": end }),
         if step {
-            "ask a member or the manager of the project to name the step's lead"
+            "ask a member or the manager of the project to assign the step's lead"
         } else {
             "ask the project's manager to change who takes part"
         },

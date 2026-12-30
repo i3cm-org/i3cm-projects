@@ -49,14 +49,15 @@ export const rooms: string[] = ["projects", "projects/archive", "projects/attach
  * carries the block of an archived project. The others are assigned by the tenant administrator.
  */
 export const profiles: ProfileDef[] = [
-  /** Reads everything in the project room, the step rooms below it included. The seat `members` of a project room, `readers` of an area room. */
+  /** Reads everything in the project room, the step rooms below it included. The seat `members` of a project room, `informed` of an area room. */
   { name: "member", rights: [
     { sign: "+", art: ["read"], types: ["*"] } ] },
   /**
    * Reads everything in its room and creates and writes documents and tasks there. The seat
-   * `writers` of the project's room "General" (roles with access write other than the manager's;
+   * `editors` of the project's room "General" (roles with access write other than the manager's;
    * the project room itself they read through `member`) and of an area room where the role has
-   * access write. There it also files into the folders that lie in the area (`defaultArea`): the
+   * access write (it reads everything there as `member` does, so an editor sits on `editors`
+   * only). There it also files into the folders that lie in the area (`defaultArea`): the
    * right on the module's folder type covers their `base:Folder` part, at every level, since every
    * folder of a project carries `projects:Folder`, as the hook guardFolder keeps it (the kernel
    * carries the right through `parent` one level down only, and never into another module's
@@ -69,10 +70,10 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["write"], types: ["projects:Folder"] } ] },
   /**
    * Writes the project, creates and writes steps, dependencies, documents and tasks in its rooms,
-   * names the parties, puts the project on hold, cancels and archives it (attaches the state types;
+   * assigns the roles (assign roles), puts the project on hold, cancels and archives it (attaches the state types;
    * takes off OnHold and Archived). Creates, renames, moves and deletes the folders of the project,
    * files into every folder, and creates areas and changes and deletes their entries (at the rooms
-   * of its own projects only; the hooks ask the right to appoint at the entry's project). Holds no
+   * of its own projects only; the hooks ask the right to assign roles at the entry's project). Holds no
    * `place`: a folder that follows its new parent into rooms it does not lie in yet (another
    * project's room, an area's room) moves through moveFolder. Deletes steps and areas through
    * removeStep and removeArea (the hooks guardDelete and guardArea refuse deleting them directly). Holds `freeze` on the
@@ -102,7 +103,7 @@ export const profiles: ProfileDef[] = [
   /** Reads the plan of the project, nothing else. The seat `participants` of the project room. */
   { name: "planReader", rights: [
     { sign: "+", art: ["read"], types: ["projects:Project", "projects:Step", "projects:Dependency", "projects:OnHold", "projects:Cancelled", "projects:Archived"] } ] },
-  /** Reads the documents and tasks attached to a project or step. The seat `readers` of its read rooms. */
+  /** Reads the documents and tasks attached to a project or step. The seat `informed` of its read rooms. */
   { name: "attachedReader", rights: [
     { sign: "+", art: ["read"], types: ["dms:Document", "dms:Rendition", "dms:Image", "tasks:Task", "tasks:Deadline"] } ] },
   /**
@@ -128,7 +129,7 @@ export const profiles: ProfileDef[] = [
   /**
    * Administers every project of the tenant. Deletes steps and areas only through the operations
    * (removeStep, removeArea); projects are archived, never deleted. Attaches and takes off the
-   * state types and NeedsRepair (Cancelled is never taken off). Names the parties of every project,
+   * state types and NeedsRepair (Cancelled is never taken off). Assigns the roles of every project,
    * also of an archived one, and keeps the tenant's roles in the catalog: `create` on RoleKind in
    * `projects/roles` is the right repairAccess asks for, since no other profile of people holds it.
    * Holds `freeze` on projects for closeProject, as the manager does. Creates project folders, as
@@ -209,18 +210,22 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] }
  * - project (the project room, serving the project at `room`): `manager` the filled manager party,
  *   `members` the filled parties of every other role with access read or write, `participants`
  *   the holders of `manager` and `members` and every step's lead (it reads the plan);
- * - general (the project's room "General"): `writers` the filled parties of the roles with access
+ * - general (the project's room "General"): `editors` the filled parties of the roles with access
  *   write other than the manager's;
  * - step (a step room, serving the step at `room`): `lead`, set by the operation setStepLead;
- * - attached (the project's read room, serving it at `attachedRoom`): `readers` the holders of
+ * - attached (the project's read room, serving it at `attachedRoom`): `informed` the holders of
  *   the project room's `manager` and `members`;
- * - stepAttached (a step's read room): `readers` the step's lead (the project's readers reach it
- *   from the room above);
- * - area (an area room, serving the area at `room`): `manager` the project's manager, `readers`
- *   whoever has access read or write in the area and `writers` those with access write (by the
- *   access of the roles in the area: its entries, else the role's own), for the project's parties
- *   and the parties named for the area.
- * Seats are summed: whoever is in two roles holds both seats. Parties named for an area sit in that
+ * - stepAttached (a step's read room): `informed` the step's lead (the project's informed reach
+ *   it from the room above);
+ * - area (an area room, serving the area at `room`): `manager` the project's manager, `informed`
+ *   whoever has access read in the area and `editors` those with access write (by the access of
+ *   the roles in the area: its entries, else the role's own), for the project's parties and the
+ *   parties named for the area.
+ * A seat is a role at a room, not a right: it carries every profile its role needs, and a person
+ * sits on the one seat of their role there. An editor of an area sits on `editors` only, not on
+ * `informed` as well; a role whose access in an area moves between read and write moves its people
+ * from one seat to the other (unseated first). Seats of different rooms are summed: whoever is in
+ * two roles holds the seats of both, and in an area room the one of the wider access. Parties named for an area sit in that
  * area only. No seat is `single`: a group may hold the manager's seat; checkParties keeps one
  * manager party. The references `projectManager`, `projectMembers` and `stepLead` derive from the
  * seats (`@seat`).
@@ -235,22 +240,24 @@ export const roomKinds: RoomKindDef[] = [
       description: { en: "The manager, the members and every step's lead: they read the plan", de: "Leitung, Mitglieder und die Schrittleitungen: sie lesen den Plan" } },
   ] },
   { name: "general", title: { en: "General", de: "Allgemein" }, seats: [
-    { name: "writers", title: { en: "Writers", de: "Schreibende" }, profiles: ["contributor"], fill: "operation" },
+    { name: "editors", title: { en: "Editors", de: "Bearbeitende" }, profiles: ["contributor"], fill: "operation" },
   ] },
   { name: "step", title: { en: "Step", de: "Schritt" }, serves: { type: "Step", via: "room" }, seats: [
     { name: "lead", title: { en: "Lead", de: "Verantwortlich" }, profiles: ["lead"], fill: "operation",
       operation: "setStepLead", operationTitle: { en: "Set the step's lead", de: "Verantwortung festlegen" } },
   ] },
   { name: "attached", title: { en: "Attached to the project", de: "Am Projekt geteilt" }, serves: { type: "Project", via: "attachedRoom" }, seats: [
-    { name: "readers", title: { en: "Readers", de: "Lesende" }, profiles: ["attachedReader"], fill: "operation" },
+    { name: "informed", title: { en: "Informed", de: "Informierte" }, profiles: ["attachedReader"], fill: "operation" },
   ] },
   { name: "stepAttached", title: { en: "Attached to the step", de: "Am Schritt geteilt" }, serves: { type: "Step", via: "attachedRoom" }, seats: [
-    { name: "readers", title: { en: "Readers", de: "Lesende" }, profiles: ["attachedReader"], fill: "operation" },
+    { name: "informed", title: { en: "Informed", de: "Informierte" }, profiles: ["attachedReader"], fill: "operation" },
   ] },
   { name: "area", title: { en: "Area", de: "Bereich" }, serves: { type: "Area", via: "room" }, seats: [
     { name: "manager", title: { en: "Manager", de: "Projektleitung" }, profiles: ["manager"], fill: "operation" },
-    { name: "readers", title: { en: "Readers", de: "Lesende" }, profiles: ["member"], fill: "operation" },
-    { name: "writers", title: { en: "Writers", de: "Schreibende" }, profiles: ["contributor"], fill: "operation" },
+    { name: "informed", title: { en: "Informed", de: "Informierte" }, profiles: ["member"], fill: "operation",
+      description: { en: "Everyone in a role with access read in the area", de: "Alle in einer Rolle mit Lesezugriff im Bereich" } },
+    { name: "editors", title: { en: "Editors", de: "Bearbeitende" }, profiles: ["contributor"], fill: "operation",
+      description: { en: "Everyone in a role with access write in the area; they sit here only", de: "Alle in einer Rolle mit Schreibzugriff im Bereich; sie sitzen nur hier" } },
   ] },
 ];
 
@@ -353,7 +360,7 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   points at them; tasks that lose a group as assignee are counted, `unassignedTasks`). An area
  *   whose room seats too many people for one order is removed in parts: each call marks it
  *   `removing` and unseats at most 60 holders (`done: false`), until the call that fits deletes it;
- *   each part needs the right to appoint, and what would stop the delete (a protecting reference
+ *   each part needs the right to assign roles, and what would stop the delete (a protecting reference
  *   at the area, a task with links of other tasks) is refused before the first part. With
  *   `cancel: true` it takes a removal begun back: the mark goes and the seats come back (132 at
  *   once, the rest by the repair queue). Nothing links into a marked area (`projects.area_removing`).
