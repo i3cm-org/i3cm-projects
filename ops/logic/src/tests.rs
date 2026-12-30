@@ -11647,6 +11647,246 @@ fn a_role_moving_between_read_and_write_in_an_area_changes_its_seat() {
     assert!(f.seat_holders_of(&r, "editors").is_empty());
 }
 
+/// Who of `people` sits on which seat of the area room `r`: each on exactly one of `informed`
+/// and `editors` (never none, never both); answers how many sit on `editors`.
+fn one_seat_each(f: &Fake, r: &str, people: &[String]) -> usize {
+    let informed = f.seat_holders_of(r, "informed");
+    let editors = f.seat_holders_of(r, "editors");
+    for w in people {
+        let n = usize::from(informed.contains(w)) + usize::from(editors.contains(w));
+        assert_eq!(n, 1, "{w} sits on {n} seats of {r}");
+    }
+    people.iter().filter(|w| editors.contains(w)).count()
+}
+
+/// Whether every unseat of `informed` at `r` that the orders since `from` wrote went in the same
+/// order as the holder's seat on `editors` there (a move up is written whole).
+fn moves_written_whole(f: &Fake, from: usize, r: &str) {
+    for (_, o) in &f.orders()[from..] {
+        let ops = o.as_array().cloned().unwrap_or_default();
+        let at = |op: &str, seat: &str| -> BTreeSet<String> {
+            ops.iter()
+                .filter(|x| x["op"] == op && x["room"] == json!(r) && x["seat"] == seat)
+                .filter_map(|x| x["holder"].as_str().map(str::to_string))
+                .collect()
+        };
+        assert_eq!(at("unseat", "informed"), at("seat", "editors"), "{o}");
+    }
+}
+
+/// A role of 40 people promoted from read to write in an area in one order: each moves from
+/// `informed` to `editors` as one change, the unseat and the seat together. Where the time of the
+/// call cuts the writes (the kernel slower than the estimate), the moves left go to the queue as a
+/// whole: nobody is left without a seat of the room, and the queue moves the rest.
+#[test]
+fn a_promotion_of_40_people_leaves_nobody_without_a_seat() {
+    use super::seats::{CALL_ELAPSED_MS, WRITE_MS_PER_OP};
+    let f = Fake::new();
+    let members = uuid_people(&f, 31, 40);
+    let p = project_with(&f, "Promote", &members);
+    let a = area(&f, &p, "All");
+    let r = f.refs(&a, "room")[0].clone();
+    assert_eq!(one_seat_each(&f, &r, &members), 0);
+    let member = role_of(&f, KEY_MEMBER);
+    let n = f.orders().len();
+    CALL_ELAPSED_MS.with(|c| c.set(Some(0)));
+    WRITE_MS_PER_OP.with(|c| c.set(Some(100)));
+    let x = entry(&f, &a, &member, "write");
+    WRITE_MS_PER_OP.with(|c| c.set(None));
+    CALL_ELAPSED_MS.with(|c| c.set(None));
+    x.unwrap();
+    moves_written_whole(&f, n, &r);
+    // 27 moves fit the 3 s of seats (110 ms each), the writes stop after 15 (1 s a chunk of 5)
+    let moved = one_seat_each(&f, &r, &members);
+    assert!(moved > 0 && moved < 40, "{moved}");
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    // the queue moves the rest, whole as well, and nobody is ever without a seat
+    let n = f.orders().len();
+    drain_until(&f, |_| {
+        one_seat_each(&f, &r, &members);
+        false
+    });
+    moves_written_whole(&f, n, &r);
+    assert_eq!(one_seat_each(&f, &r, &members), 40);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// A promotion takes nobody's access, so it does not count against the unseats of one change
+/// (`UNSEAT_MAX`): 100 people go from read to write in an area without `projects.too_large`; the
+/// moves past the weight of one change go to the queue whole. The way back, from write to read,
+/// takes write away from 100 people and is refused as before.
+#[test]
+fn a_promotion_of_100_people_is_not_refused_and_the_way_back_is() {
+    let f = Fake::new();
+    let members = uuid_people(&f, 32, 100);
+    let p = project_with(&f, "Promote", &members);
+    let a = area(&f, &p, "All");
+    let r = f.refs(&a, "room")[0].clone();
+    let member = role_of(&f, KEY_MEMBER);
+    let n = f.orders().len();
+    let x = entry(&f, &a, &member, "write").unwrap();
+    moves_written_whole(&f, n, &r);
+    // 750 + 45 x (85 + 160) = 11 775: 45 moves at once
+    assert_eq!(one_seat_each(&f, &r, &members), 45);
+    drain_until(&f, |_| {
+        one_seat_each(&f, &r, &members);
+        false
+    });
+    assert_eq!(one_seat_each(&f, &r, &members), 100);
+    let e = f
+        .caller()
+        .order(
+            &json!([{ "op": "update", "id": x, "types": { AREA_ACCESS: { "access": "read" } } }]),
+        )
+        .unwrap_err();
+    assert_eq!(error_id(&e), "projects.too_large", "{e}");
+    let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
+    assert_eq!(params["unseats"], json!(100));
+}
+
+/// kim, in a read role in 110 areas, gets a role with write: a move up in each area room. The
+/// change moves as many as its time takes; the rest goes to the queue whole, also where the queue
+/// reads the areas in a sweep, so that kim sits on one seat of every area room after every run.
+#[test]
+fn a_promotion_in_110_areas_never_leaves_a_room_without_the_seat() {
+    use super::seats::{CALL_ELAPSED_MS, REPAIR_ELAPSED_MS};
+    for sweep in [false, true] {
+        let f = Fake::new();
+        person(&f, "kim");
+        let p = project_with(&f, "Wide", &[]);
+        let member = role_of(&f, KEY_MEMBER);
+        let contributor = role_of(&f, KEY_CONTRIBUTOR);
+        f.caller()
+            .order(&party(&f, &p, &member, Some("kim")))
+            .unwrap();
+        let rooms: Vec<String> = (0..110)
+            .map(|i| {
+                let a = area(&f, &p, &format!("A{i}"));
+                f.refs(&a, "room")[0].clone()
+            })
+            .collect();
+        let kim = vec!["kim".to_string()];
+        let on_editors = || -> usize { rooms.iter().map(|r| one_seat_each(&f, r, &kim)).sum() };
+        assert_eq!(on_editors(), 0);
+        let x = party_id(&f, &p, KEY_MEMBER, "kim");
+        let n = f.orders().len();
+        CALL_ELAPSED_MS.with(|c| c.set(Some(0)));
+        let out = f
+            .caller()
+            .order(&json!([{ "op": "link", "reference": "projects:Party.role",
+            "from": x, "to": contributor, "replace": true }]));
+        CALL_ELAPSED_MS.with(|c| c.set(None));
+        out.unwrap();
+        for r in &rooms {
+            moves_written_whole(&f, n, r);
+        }
+        let now = on_editors();
+        assert!(now > 0 && now < 110, "{now}");
+        // "General" at once: it is a room of the project
+        let general = f.refs(&p, "generalRoom")[0].clone();
+        assert_eq!(f.seat_holders_of(&general, "editors"), kim);
+        assert!(f.obj(&p).has(NEEDS_REPAIR));
+        if sweep {
+            set_needs_repair(&f, &p, json!({ "unseatsLeft": 1000 }));
+        }
+        REPAIR_ELAPSED_MS.with(|c| c.set(Some(0)));
+        let n = f.orders().len();
+        let runs = drain_until(&f, |_| {
+            on_editors();
+            false
+        });
+        REPAIR_ELAPSED_MS.with(|c| c.set(None));
+        assert!(runs.iter().all(Result::is_ok), "{runs:?}");
+        // more than one run: the moves went in parts
+        assert!(runs.len() > 2, "{}", runs.len());
+        for r in &rooms {
+            moves_written_whole(&f, n, r);
+        }
+        assert_eq!(on_editors(), 110, "sweep {sweep}");
+        assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    }
+}
+
+/// The way down holds its seat back with its unseat: kim, a contributor in 80 areas, gets a role
+/// that reads. Where the change's time leaves the unseat of `editors` to the queue, the seat on
+/// `informed` waits with it (kim keeps writing there until the queue moves the seat), so kim never
+/// sits on both; where the unseat went, the seat on `informed` may follow later.
+#[test]
+fn a_demotion_left_to_the_queue_keeps_its_seat_with_its_unseat() {
+    use super::seats::CALL_ELAPSED_MS;
+    let f = Fake::new();
+    let (p, rooms, x) = kim_in_areas(&f, "Down", 80);
+    let member = role_of(&f, KEY_MEMBER);
+    CALL_ELAPSED_MS.with(|c| c.set(Some(0)));
+    let out = f
+        .caller()
+        .order(&json!([{ "op": "link", "reference": "projects:Party.role",
+        "from": x, "to": member, "replace": true }]));
+    CALL_ELAPSED_MS.with(|c| c.set(None));
+    out.unwrap();
+    let kim = "kim".to_string();
+    let (mut kept, mut moved) = (0, 0);
+    for r in &rooms {
+        let informed = f.seat_holders_of(r, "informed").contains(&kim);
+        let editors = f.seat_holders_of(r, "editors").contains(&kim);
+        assert!(!(informed && editors), "{r}: both");
+        if editors {
+            kept += 1;
+        } else {
+            moved += 1;
+        }
+    }
+    assert!(kept > 0 && moved > 0, "{kept} {moved}");
+    drain_until(&f, |_| false);
+    for r in &rooms {
+        assert_eq!(f.seat_holders_of(r, "informed"), vec![kim.clone()]);
+        assert!(f.seat_holders_of(r, "editors").is_empty());
+    }
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// ann in a role that reads (member) and one that writes in an area (an auditor, through an
+/// entry) sits on `editors` there; the write party emptied, ann moves to `informed`.
+#[test]
+fn a_write_party_removed_moves_its_holder_from_editors_to_informed() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = area(&f, &p, "Costs");
+    let r = f.refs(&costs, "room")[0].clone();
+    let auditor = tenant_role(&f, "tenant:auditor", "none", json!({}));
+    f.caller()
+        .order(&party(&f, &p, &auditor, Some("ann")))
+        .unwrap();
+    entry(&f, &costs, &auditor, "write").unwrap();
+    let ann = vec!["ann".to_string()];
+    assert_eq!(one_seat_each(&f, &r, &ann), 1);
+    let x = party_id(&f, &p, "tenant:auditor", "ann");
+    f.caller()
+        .order(&json!([{ "op": "unlink", "id": x, "end": "who", "target": "ann" }]))
+        .unwrap();
+    assert_eq!(one_seat_each(&f, &r, &ann), 0);
+}
+
+/// The manager sits on `manager` of an area room only, also when a party of a role with access
+/// names the manager as well.
+#[test]
+fn the_manager_sits_on_the_manager_seat_of_an_area_only() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = area(&f, &p, "Costs");
+    let r = f.refs(&costs, "room")[0].clone();
+    let manager = f.seat_holders_of(&r, "manager");
+    assert_eq!(manager.len(), 1);
+    let me = manager[0].clone();
+    let contributor = role_of(&f, KEY_CONTRIBUTOR);
+    f.caller()
+        .order(&party(&f, &p, &contributor, Some(&me)))
+        .unwrap();
+    assert_eq!(f.seat_holders_of(&r, "manager"), vec![me.clone()]);
+    assert!(!f.seat_holders_of(&r, "editors").contains(&me));
+    assert!(!f.seat_holders_of(&r, "informed").contains(&me));
+}
+
 #[test]
 fn someone_in_a_read_and_a_write_role_sits_among_the_editors_of_an_area_only() {
     let f = Fake::new();
@@ -12890,17 +13130,82 @@ fn an_upgrade_from_before_0_8_is_refused_while_the_tenant_has_projects() {
             ("projects.upgrade_unsupported".into(), 409)
         );
     }
-    // 0.8.0-alpha.1 kept groups of its own, not seats: refused as well
-    for from in ["0.8.0-alpha.1", "v0.8.0-alpha.1", "0.8.0-alpha"] {
-        let params = json!({ "on": "upgrade", "module": "projects", "from": from, "to": "0.8.0" });
+    // every pre-release of 0.8.0 kept groups or seats that 0.8.0 no longer declares (`readers`,
+    // `writers`), which the kernel neither updates nor lists: refused as well, also to the next
+    // pre-release, and the last pre-release to the release
+    for (from, to) in [
+        ("0.8.0-alpha.1", "0.8.0"),
+        ("v0.8.0-alpha.1", "0.8.0"),
+        ("0.8.0-alpha", "0.8.0"),
+        ("0.8.0-alpha.2", "0.8.0"),
+        ("0.8.0-alpha.3", "0.8.0-alpha.4"),
+        ("0.8.0-alpha.4", "0.8.0"),
+        ("0.8.0-alpha.4", "v0.8.0"),
+        ("0.8.0-alpha.10", "0.8.1"),
+        ("0.8.0-beta.1", "0.8.0"),
+        ("0.8.0-rc.1+build.7", "0.8.0"),
+    ] {
+        let params = json!({ "on": "upgrade", "module": "projects", "from": from, "to": to });
         let e = dispatch(&caller, "upgradeAccess", &params).unwrap_err();
-        assert_eq!(error_id(&e), "projects.upgrade_unsupported", "{from}");
+        assert_eq!(
+            error_id(&e),
+            "projects.upgrade_unsupported",
+            "{from} -> {to}"
+        );
     }
-    // from the seats on, and the earlier upgrade paths, go on as before
-    for from in ["0.8.0-alpha.2", "0.8.0-alpha.10", "0.8.0-beta.1", "0.8.0"] {
-        let params = json!({ "on": "upgrade", "module": "projects", "from": from, "to": "0.8.1" });
+    // without `to`, an upgrade from a pre-release counts as one to this version
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.8.0-alpha.3" });
+    let e = dispatch(&caller, "upgradeAccess", &params).unwrap_err();
+    assert_eq!(error_id(&e), "projects.upgrade_unsupported");
+    // the same version installed again is no upgrade
+    for (from, to) in [
+        ("0.8.0-alpha.4", "0.8.0-alpha.4"),
+        ("v0.8.0-alpha.4", "0.8.0-alpha.4"),
+        ("0.7.0", "0.7.0"),
+    ] {
+        let params = json!({ "on": "upgrade", "module": "projects", "from": from, "to": to });
         dispatch(&caller, "upgradeAccess", &params).unwrap();
     }
+    // from the release on, and to a version before 0.8.0, the upgrade goes on as before
+    for (from, to) in [
+        ("0.8.0", "0.8.1"),
+        ("v0.8.0", "0.9.0"),
+        ("0.8.1", "0.8.2"),
+        ("0.5.0", "0.6.0"),
+    ] {
+        let params = json!({ "on": "upgrade", "module": "projects", "from": from, "to": to });
+        dispatch(&caller, "upgradeAccess", &params).unwrap();
+    }
+}
+
+/// The version comparison of the upgrade guard: a pre-release of 0.8.0 comes before 0.8.0.
+#[test]
+fn every_pre_release_of_0_8_0_comes_before_the_release() {
+    use super::repair::before_final;
+    for v in [
+        "0.7.9",
+        "0.8.0-alpha",
+        "0.8.0-alpha.1",
+        "0.8.0-alpha.4",
+        "v0.8.0-alpha.4",
+        "0.8.0-beta.2",
+        "0.8.0-rc.1+x",
+    ] {
+        assert!(before_final(Some(v)), "{v}");
+    }
+    for v in [
+        "0.8.0",
+        "v0.8.0",
+        "0.8.0+build.1",
+        "0.8.1",
+        "0.8.1-alpha.1",
+        "0.9.0",
+        "1.0.0",
+        "x",
+    ] {
+        assert!(!before_final(Some(v)), "{v}");
+    }
+    assert!(!before_final(None));
 }
 
 #[test]
@@ -19958,7 +20263,8 @@ fn a_removal_while_seats_are_queued_reads_only_the_persons_seats() {
 /// An entry right after its area, while the queue still seats the area's informed: the seats past
 /// the budget of one change go to the queue, instead of counting the seats the queue holds open
 /// and refusing the entry (`projects.too_large`). The entry moves the members who sit already from
-/// `informed` to `editors` (one unseat each, which count), and the queue seats the rest.
+/// `informed` to `editors` (a move up each, an unseat and a seat that go together and take nobody's
+/// access), and the queue seats and moves the rest.
 #[test]
 fn an_entry_while_the_queue_seats_its_area_leaves_seats_over_the_budget_to_it() {
     let f = Fake::new();
@@ -19984,10 +20290,13 @@ fn an_entry_while_the_queue_seats_its_area_leaves_seats_over_the_budget_to_it() 
             "position": super::repair::SEATS_ONLY }),
     );
     let member = role_of(&f, KEY_MEMBER);
-    // 55 unseats from `informed` (750 + 55 x 160 = 9 550) and 100 editors, of which 28 fit
+    // 45 seats on `editors` (750 + 45 x 85 = 4 575, the first in the order) and 55 moves up from
+    // `informed` (85 + 160 each), of which 30 fit (11 925)
     entry(&f, &a, &member, "write").unwrap();
-    assert!(f.seat_holders_of(&r, "informed").is_empty());
-    assert_eq!(f.seat_holders_of(&r, "editors").len(), 28);
+    assert_eq!(f.seat_holders_of(&r, "informed").len(), 25);
+    assert_eq!(f.seat_holders_of(&r, "editors").len(), 75);
+    // whoever sat keeps a seat
+    assert_eq!(one_seat_each(&f, &r, &members[45..]), 30);
     assert!(f.obj(&p).has(NEEDS_REPAIR));
     drain_until(&f, |_| false);
     assert!(f.seat_holders_of(&r, "informed").is_empty());
@@ -20383,8 +20692,8 @@ fn an_upgrade_turns_seats_alone_into_a_full_repair() {
         f.attr(&p, NEEDS_REPAIR, "position"),
         json!(super::repair::SEATS_ONLY)
     );
-    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.8.0-alpha.2",
-        "to": "0.8.0-alpha.3" });
+    let params = json!({ "on": "upgrade", "module": "projects", "from": "0.8.0",
+        "to": "0.8.1" });
     dispatch(&f.caller(), "upgradeAccess", &params).unwrap();
     assert_eq!(f.attr(&p, NEEDS_REPAIR, "position"), json!("core>a:"));
     assert_eq!(

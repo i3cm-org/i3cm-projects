@@ -1658,18 +1658,26 @@ fn out_of_reach_upgrade(failed: &mut u64, items: &mut Vec<Value>, project: &str)
     }
 }
 
-/// An upgrade from before 0.8.0-alpha.2 to 0.8.0 or later fails while the tenant has a project
-/// (`projects.upgrade_unsupported`): 0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's
-/// folders and access areas, and the groups of earlier builds by the seats of rooms with a kind
-/// (from 0.8.0-alpha.2 on), and the conversion of existing projects is not built yet. The kernel
-/// keeps the new package, leaves the module's sync of the tenant undone and holds the module there
+/// An upgrade from a version before 0.8.0, a pre-release of 0.8.0 included, to 0.8.0 or later
+/// fails while the tenant has a project (`projects.upgrade_unsupported`): 0.8.0 replaces the
+/// folders of 0.6.0 and 0.7.0 by the kernel's folders and access areas, and the groups of earlier
+/// builds by the seats of rooms with a kind; the seats of the rooms changed again during the 0.8.0
+/// pre-releases (`readers` and `writers` became roles). The kernel does not bring the kinds of
+/// existing rooms up to date on an update and lists only declared seats, and the module cannot
+/// empty a seat that is no longer declared, so a holder of an old seat would keep its rights
+/// unseen; the conversion of existing projects is not built yet. The kernel keeps the new package,
+/// leaves the module's sync of the tenant undone and holds the module there
 /// (`module.upgrade_pending`) until the hook succeeds: the data stays, nobody gains rights; the
-/// operator installs the earlier package again or restores the backup. Without `to`, the upgrade
-/// counts as one to this version.
+/// operator installs the earlier package again or restores the backup. The same version installed
+/// again is no upgrade and goes on. Without `to`, the upgrade counts as one to this version.
 fn refuse_upgrade_to_folders(sys: &dyn Host, params: &Value) -> Result<(), String> {
     let from = params["from"].as_str();
     let to = params["to"].as_str();
-    if !before_seats(from) || (to.is_some() && before(to, (0, 8))) {
+    if !before_final(from) || (to.is_some() && before(to, (0, 8))) {
+        return Ok(());
+    }
+    let bare = |v: Option<&str>| v.map(|v| v.trim_start_matches('v').to_string());
+    if to.is_some() && bare(from) == bare(to) {
         return Ok(());
     }
     if next_project(sys, None)?.is_none() {
@@ -1677,30 +1685,24 @@ fn refuse_upgrade_to_folders(sys: &dyn Host, params: &Value) -> Result<(), Strin
     }
     Err(error(
         "projects.upgrade_unsupported",
-        "this version replaces the folders of earlier versions and cannot take over existing projects yet",
+        "this version replaces the folders and seats of earlier versions and pre-releases and cannot take over existing projects yet",
         json!({ "from": from, "to": to }),
         "keep the earlier version on a tenant with projects; install this one on a tenant without project data",
     ))
 }
 
-/// Whether `version` comes before the seats: older than 0.8.0, or a pre-release of 0.8.0 before
-/// `alpha.2`. `false` without one or for one that does not parse.
-fn before_seats(version: Option<&str>) -> bool {
+/// Whether `version` comes before 0.8.0 final: older than 0.8.0, or a pre-release of 0.8.0
+/// (`0.8.0-alpha.N` comes before `0.8.0`). `false` without one or for one that does not parse.
+pub(crate) fn before_final(version: Option<&str>) -> bool {
     if before(version, (0, 8)) {
         return true;
     }
     let Some(v) = version.map(|v| v.trim_start_matches('v')) else {
         return false;
     };
-    let Some(pre) = v.strip_prefix("0.8.0-") else {
-        return false;
-    };
-    let mut it = pre.split(['.', '+']);
-    match (it.next(), it.next().and_then(|n| n.parse::<u64>().ok())) {
-        (Some("alpha"), Some(n)) => n < 2,
-        (Some("alpha"), None) => true,
-        _ => false,
-    }
+    let core = v.split('+').next().unwrap_or("");
+    core.strip_prefix("0.8.0-")
+        .is_some_and(|pre| !pre.is_empty())
 }
 
 /// Projects one section of `upgradeAccess` looks at at most.

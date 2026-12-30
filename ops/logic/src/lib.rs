@@ -1423,7 +1423,7 @@ fn reaches(sys: &dyn Host, from: &str, target: &str) -> Result<bool, String> {
 /// `moveStep`: `step`, `project` (the project it moves to), optional `expectVersions`. The caller
 /// needs write on both projects; neither may be archived, and the step must have no dependency.
 /// A step with a lead carries the lead onto the new project's `participants`: the caller needs the
-/// right to assign roles a step's lead there as well (`access::check_carry_lead`: the new project's
+/// right to assign roles there as well, for the step's lead (`access::check_carry_lead`: the new project's
 /// manager, a member, an administrator of projects), not the step's own lead.
 /// The module's carrier `projects:clerk` (no `grant`) places the step in the new project room, the
 /// one thing the caller has no right for: a step is a part of its project, and linking it to a
