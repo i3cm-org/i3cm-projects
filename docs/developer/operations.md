@@ -108,7 +108,7 @@ they seat, but not for the module's own orders (`removeStep`, `repairAccess`). `
 `projectMembers` and `stepLead` derive from the seats and take no link (`attribute.derived`).
 A step that already has its rooms is no longer linked to another project by a plain order: the
 kernel wants `place` in the new project room for it, which only the clerk holds
-([hooks.md](hooks.md#who-may-appoint)).
+([hooks.md](hooks.md#who-may-assign-roles)).
 
 **Tasks on what the module deletes.** Anyone who may create `tasks:Task` in a project room may
 attach a task to a step, a dependency, an area or a party there. The kernel asks `delete` on every
@@ -252,8 +252,8 @@ meanwhile by asking `blockers` again right after the deletes. `repairAccess` tak
 |---|---|---|---|---|
 | `cloneProject` | `project`; optional `name` (missing: the project's name), `expectVersions` (the project) | the project's manager or `projects:admin` at it (also on an archived or closed project) | copies the project as a new, active project in `projects`, see [below](#cloneproject) | `project` (the copy), `from`, `room` |
 | `createProject` | `name`; optional `projectManager` (an ID; missing: the caller), `projectMembers` (an ID or a list of at most 10), `leadMayHandOver` (a boolean) | the right to create a project in `projects`; the caller or one of its groups as manager, or `projects:admin` | creates the project in `projects`; in the same order the hook `settleAccess` creates its rooms and seats its parties, moves the project into its project room and makes the caller its manager; a different manager and the members become parties (roles `projects:manager`, `projects:member`) in the project room | `project`, `room` (always given: read as the module's account) |
-| `addStep` | `project`, `name`, `start`, `finish`; optional `status` (default `planned`), `milestone`, `stepLead` (an account or group) | write on the project; for `stepLead` the right to appoint ([hooks.md](hooks.md#who-may-appoint)) | creates the step in the project room and links it to the project; in the same order `settleAccess` creates its step room and read room; then the module's account seats `stepLead` in `lead` | `step`, `room` |
-| `setStepLead` | `step`, `lead` (an account or group; `null` or missing: nobody) | the right to appoint at the step's project ([hooks.md](hooks.md#who-may-appoint)); at an archived project also write on the step | refused at a closed project (`projects.closed`); the module's account seats `lead` in the step room's seat `lead` and unseats the others, and brings `participants` of the project room and `readers` of the step's read room in step, see [below](#setsteplead) | `step`, `lead` |
+| `addStep` | `project`, `name`, `start`, `finish`; optional `status` (default `planned`), `milestone`, `stepLead` (an account or group) | write on the project; for `stepLead` the right to assign roles ([hooks.md](hooks.md#who-may-assign-roles)) | creates the step in the project room and links it to the project; in the same order `settleAccess` creates its step room and read room; then the module's account seats `stepLead` in `lead` | `step`, `room` |
+| `setStepLead` | `step`, `lead` (an account or group; `null` or missing: nobody) | the right to assign roles at the step's project ([hooks.md](hooks.md#who-may-assign-roles)); at an archived project also write on the step | refused at a closed project (`projects.closed`); the module's account seats `lead` in the step room's seat `lead` and unseats the others, and brings `participants` of the project room and `informed` of the step's read room in step, see [below](#setsteplead) | `step`, `lead` |
 | `addDependency` | `predecessor`, `successor`; optional `kind` (default `finish_start`), `lag` (default 0) | write on the successor's project | checks same project, duplicates, cycles and dates, then creates the dependency in the project room | `dependency` |
 | `moveStep` | `step`, `project` (the project it moves to) | write on both projects; neither archived | moves the step with its step room and read room to the other project, see [below](#movestep) | `step`, `project`, `room` |
 | `removeStep` | `id`; optional `cursor` | `delete` on the step and write on the project (the manager, `projects:admin`; the block of an archived project stops it for everyone taking part) | refuses on a closed project, on a cancelled one (`projects.state_conflict`: a cancelled project keeps its plan, as `guardPlan` keeps steps and dependencies from being linked there; the data of a step, its dates and status, stay open to whoever writes it) and while live references from outside point at the step (`projects.referenced`); otherwise, in sections, keeps what lies only in the step's rooms, deletes its dependencies, then the step and both its rooms (which ends the seat `lead`), see [below](#removestep) | `done`, `cursor`, `deletedRoom`, `moved`, `removedDependencies`; in the last call `unassignedTasks` |
@@ -265,7 +265,7 @@ meanwhile by asking `blockers` again right after the deletes. `repairAccess` tak
 | `reopenProject` | `project` | as `holdProject` (`delete` on `Archived`), checked by the operation | takes an archived project out of the archive, see [below](#reopenproject) | `project`, `states`, `changed`, `reopened` |
 | `closeProject` | `project`; optional `expectVersions` (the project) | `freeze` on the project (the manager, `projects:admin`), checked by the operation; the project archived | freezes the project for good with its parts, see [below](#closeproject) | `project`, `states`, `changed`, `closed` |
 | `handOverProject` | `project`, `to` (an account or group the caller reads); optional `expectVersions` (the project) | write on the project; `settleAccess` checks who may name the manager (whoever the manager party names, also through groups, or `projects:admin`). An archived project only an administrator of projects hands over: the block stops its manager | the manager party names `to` instead (in the caller's own order: `to` linked at `who` with `replace: true`, which ends the earlier `who` in the same step; created where the project has none); the party's default mark ends. Refused with `projects.party_needs_account` for anything but an account or group. The earlier manager's seats go with it, never refused for their number: in a project of 68 areas or more (3 + one per area, at most 70 unseats in one change), and in fewer where the call runs short of time (its seats end within 3.5 s of the hook's start, some 30 area unseats at 40 areas, 15 to 20 at 110), the rest of the earlier manager's area seats go with the repair queue, which takes such a project first, unseats before seats, one run a minute of up to about 28 unseats or 60 to 70 seats; on a host of two cores already at 50 areas (`pending: true`). The next manager gets the project's rooms at once; once the earlier manager's settle left seats to the queue, the next manager's area seats all go with the queue as well, whose next runs seat them | `project`, `manager`, `party`; `pending: true` where the project's seats are open in the repair queue after the order |
-| `removeArea` | `id`; optional `moveContent` (boolean), `cancel` (boolean), `expectVersions` (the area) | `delete` on the area (the manager, `projects:admin`); where the area is someone's only access (a filled party named for it, or a filled party of a role without access in the project that an entry opens the area to) also the right to appoint at the project (the seat `manager` or `projects:admin`; `projects.not_permitted` with `params.art: "appoint"`): removing the area takes those people out; not while the project is archived | refuses an area with content in its room (folders that name it as their default area are no content: their link ends with the area; a folder that lies there of its own is content) (`projects.area_not_empty`); with `moveContent` what lies only in the area moves to the project's room "General" in the same order, where more roles may see it, and what lies elsewhere too only leaves the area. **Mind entries with access `none`:** a role that such an entry closed the area to reads "General" through its access in the project, so it sees everything `moveContent` moves there, content the area kept from it until then; move such content elsewhere first (or file it into another area), then remove the area. Then, in one order, the area's parties are emptied and deleted, the area (with its entries) and its room deleted, which ends the room's seats; refused with `projects.referenced` (the order goes back) while a live reference from outside that protects its target points at what it deletes, as the kernel's `blockers` names it right after the deletes (from `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 on an item's `concerns` and a task's assignees are weak and do not count; with `dms` 0.5.4, as the kernel's image bundles it, a document's `concerns` still does); tasks assigned to a seat's group of the area lose that assignee and are counted. A group other than a seat's lying in the area's room is refused, also with `moveContent` (the kernel keeps a group in its room). The delete must fit into one call, estimated at 4 800 statements, about 4.5 s at most also on a host of two cores (950, 2 per party of the project, 32 per seat of the area room, 90 per item moved or leaving and per folder losing the area, 400 per party named for the area; [hooks.md](hooks.md#areas)): an area without entries for up to 113 parties fits, one whose entry gives them all write for up to 58, in a project of 11 parties one with 38 items to move or 8 parties named for it. **A larger area goes in parts:** where only its seats are too many, the call marks the area `removing` and unseats as many holders of its room as must go first, at most 60 per call and as many as end within 3.5 s of the call's start (writers first; at least one; some 30 to 40, depending on the host and its load), answers `done: false`, and from then on the hooks seat nobody new there and nothing links into the area (`projects.area_removing`); call again until `done: true` (131 people with a write entry: 151 seats to take off, four to six calls). `expectVersions` belongs to the call that marks the area: the mark changes its version, so leave it out on the calls after (or give the new version). A part takes people's seats away, so it always needs the right to appoint, whoever the area seats. Before the first part writes anything, what would stop the last call is refused: a task on the area that other tasks link to (`projects.task_linked`), and a live reference that protects the area (`projects.referenced`; the kernel deletes the area with its entries on trial, about what deleting them takes, well below one part; the room is not tried, as its trial would end every seat of the room, as costly as the removal the parts avoid, so a reference at the room or its groups still stops the last call). The parties of the project named for the area are passed over there (the last call deletes them); a party of another project at the area stops the part. Each part writes the mark again and expects the area's version as it read it before the seats (with the caller's `expectVersions`, where given). A part the kernel refuses because a holder left the room meanwhile, or because the area changed since the call read it (a `cancel` meanwhile), answers `projects.seats_changed`: nothing was written, call again. **The way back:** `cancel: true` (same rights, and always the right to appoint) clears the mark and gives the seats back, as many as one order seats (132); the rest go with the repair queue, which the same order puts the project into (`NeedsRepair`, reason "seats left for the queue"; a project in the queue already goes back to its core for the seats and then on where it stood; the call holds the project before it reads it, so it waits for a run of the queue meanwhile, or after 5 s is refused with `order.retry`, call again), in parts, one a minute, or at once with another call with `cancel: true`. Until they are back, a change of the area's entries may meet `projects.too_large` (it would seat them all at once). Where content or parties named for the area are too many even without seats, it is refused with `projects.too_large` before anything is written: move the content out and unname them first | `area`, `project`, `done`; with `done: true` also `moved`, `unassignedTasks`, `unassignedTasksCapped` when capped; with `done: false` `unseated` (this call) and `seats` (what the room still seats); with `cancel` instead `area`, `project`, `cancelled` (whether the mark was taken back), `seated` (seats changed now), `pending` (left for the repair queue) |
+| `removeArea` | `id`; optional `moveContent` (boolean), `cancel` (boolean), `expectVersions` (the area) | `delete` on the area (the manager, `projects:admin`); where the area is someone's only access (a filled party named for it, or a filled party of a role without access in the project that an entry opens the area to) also the right to assign roles at the project (the seat `manager` or `projects:admin`; `projects.not_permitted` with `params.art: "assignRoles"`): removing the area takes those people out; not while the project is archived | refuses an area with content in its room (folders that name it as their default area are no content: their link ends with the area; a folder that lies there of its own is content) (`projects.area_not_empty`); with `moveContent` what lies only in the area moves to the project's room "General" in the same order, where more roles may see it, and what lies elsewhere too only leaves the area. **Mind entries with access `none`:** a role that such an entry closed the area to reads "General" through its access in the project, so it sees everything `moveContent` moves there, content the area kept from it until then; move such content elsewhere first (or file it into another area), then remove the area. Then, in one order, the area's parties are emptied and deleted, the area (with its entries) and its room deleted, which ends the room's seats; refused with `projects.referenced` (the order goes back) while a live reference from outside that protects its target points at what it deletes, as the kernel's `blockers` names it right after the deletes (from `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 on an item's `concerns` and a task's assignees are weak and do not count; with `dms` 0.5.4, as the kernel's image bundles it, a document's `concerns` still does); tasks assigned to a seat's group of the area lose that assignee and are counted. A group other than a seat's lying in the area's room is refused, also with `moveContent` (the kernel keeps a group in its room). The delete must fit into one call, estimated at 4 800 statements, about 4.5 s at most also on a host of two cores (the last call of a removal in parts measured 3.9 to 4.5 s there, its parts 2.7 to 4.15 s; 950, 2 per party of the project, 32 per seat of the area room, 90 per item moved or leaving and per folder losing the area, 400 per party named for the area; [hooks.md](hooks.md#areas)): an area for up to 113 parties fits, with or without a write entry (each person holds one seat of the room; before 0.8.0 an entry for write gave each a second, and 58 fitted), in a project of 11 parties one with 38 items to move or 8 parties named for it. **A larger area goes in parts:** where only its seats are too many, the call marks the area `removing` and unseats as many holders of its room as must go first, at most 60 per call and as many as end within 3.5 s of the call's start (editors first; at least one; some 30 to 40, depending on the host and its load), answers `done: false`, and from then on the hooks seat nobody new there and nothing links into the area (`projects.area_removing`); call again until `done: true` (131 people: 20 seats to take off, two calls; 200 people: 94, three or four calls). `expectVersions` belongs to the call that marks the area: the mark changes its version, so leave it out on the calls after (or give the new version). A part takes people's seats away, so it always needs the right to assign roles, whoever the area seats. Before the first part writes anything, what would stop the last call is refused: a task on the area that other tasks link to (`projects.task_linked`), and a live reference that protects the area (`projects.referenced`; the kernel deletes the area with its entries on trial, about what deleting them takes, well below one part; the room is not tried, as its trial would end every seat of the room, as costly as the removal the parts avoid, so a reference at the room or its groups still stops the last call). The parties of the project named for the area are passed over there (the last call deletes them); a party of another project at the area stops the part. Each part writes the mark again and expects the area's version as it read it before the seats (with the caller's `expectVersions`, where given). A part the kernel refuses because a holder left the room meanwhile, or because the area changed since the call read it (a `cancel` meanwhile), answers `projects.seats_changed`: nothing was written, call again. **The way back:** `cancel: true` (same rights, and always the right to assign roles) clears the mark and gives the seats back, as many as one order seats (132) and as end within 3.5 s of the call's start; the rest go with the repair queue, which the same order puts the project into (`NeedsRepair`, reason "seats left for the queue"; a project in the queue already goes back to its core for the seats and then on where it stood; the call holds the project before it reads it, so it waits for a run of the queue meanwhile, or after 5 s is refused with `order.retry`, call again), in parts, one a minute, or at once with another call with `cancel: true`. Until they are back, a change of the area's entries leaves the seats past one change's budget to the queue as well, and is refused with `projects.too_large` only where it unseats more than about 70 people. Where content or parties named for the area are too many even without seats, it is refused with `projects.too_large` before anything is written: move the content out and unname them first | `area`, `project`, `done`; with `done: true` also `moved`, `unassignedTasks`, `unassignedTasksCapped` when capped; with `done: false` `unseated` (this call) and `seats` (what the room still seats); with `cancel` instead `area`, `project`, `cancelled` (whether the mark was taken back), `seated` (seats changed now), `pending` (left for the repair queue) |
 | `removeFolder` | `id` (a `projects:Folder`) | `delete` on the folder (the manager, `projects:admin`) | deletes the folder in the caller's identity; its sub-folders go with it as parts, the items it files stay where they lie. A project folder is not removed (`projects.wrong_type`; `guardFolder` refuses its delete); a folder with more than 150 sub-folders at all levels neither (`projects.too_large`, `params.max` 150: remove some of them first; a sub-folder deleted takes about 69 statements and 0.04 s, so fewer than a move takes along) | `folder`, `project` |
 | `moveFolder` | `folder` (a `projects:Folder`), `parent` (the project folder or a folder of a project); optional `expectVersions` (the folder, the new parent) | the caller manages the folder's project and the new parent's project (the seat `manager`, also through groups, or `projects:admin`); neither archived nor closed | moves the folder with its sub-folders below `parent`, within its project or into another one, see [below](#movefolder) | `folder`, `parent`, `project` (the new parent's), `moved` |
 | `projectState` | `project` | read on the project | data source: computes `progress()` and `state()`, see [below](#projectstate) | `project`, `progress`, `state`, `states`, `needsRepair` |
@@ -308,13 +308,13 @@ write it), hangs the step room and the read room below the new project's rooms, 
 that lies in them, and moves the step's lead from the old project's seat `participants` to the
 new one's (where it leads no other step there). Moving a step to the project it belongs to changes nothing.
 
-Carrying the lead along is an appointment in the new project: the lead comes to sit on its seat
+Carrying the lead along is a role assignment in the new project: the lead comes to sit on its seat
 `participants` and keeps the step's rooms, which now hang below the new project's. Write on the
 project is not enough for that, since a profile given directly at the project room brings write
-without the right to appoint. So a step that has a lead (or holders on its read room) moves only
+without the right to assign roles. So a step that has a lead (or holders on its read room) moves only
 for a caller who may name a step's lead in the new project: whoever a manager party of that
 project names, a member of it, an administrator of projects or the module's account
-(`projects.not_permitted`, `params.art: "appoint"`). The step's own lead does not count here,
+(`projects.not_permitted`, `params.art: "assignRoles"`). The step's own lead does not count here,
 even where the new project lets a lead hand over. `moveStep` checks this before it writes
 anything, and `settleAccess` checks it again after a direct relink of `stepProject`. A step
 without a lead moves with write on both projects.
@@ -486,12 +486,12 @@ checks this at the start of every call, before the call writes.
 Sets who leads a step: `lead` names an account or a group, `null` or a missing `lead` leaves the
 step without a lead. The step's lead is the seat `lead` of its step room, which the module alone
 fills; the kernel derives `stepLead` from it, and a link at `stepLead` is refused
-(`attribute.derived`). The caller reads the step and may appoint at its project
-([hooks.md](hooks.md#who-may-appoint)): the manager, a member, an administrator of projects, or the
+(`attribute.derived`). The caller reads the step and may assign roles at its project
+([hooks.md](hooks.md#who-may-assign-roles)): the manager, a member, an administrator of projects, or the
 current lead where the project has `leadMayHandOver`, in one call (no order of link and unlink to
 keep). In every case the caller must also write the step (`write@projects:Step`), as linking
 `stepLead` asked before 0.8.0-alpha.2: a member who only reads the plan names no lead. While no
-manager party of the project names anyone, where anyone may appoint, the caller must write the
+manager party of the project names anyone, where anyone may assign roles, the caller must write the
 project as well. Otherwise the call is refused with `projects.not_permitted`. At an archived project the block
 stops everyone who takes part, since it takes away the write on the step. A closed project refuses
 with `projects.closed`. A caller who reads the step but not its project learns neither the
@@ -500,7 +500,7 @@ project's ID nor whether it is closed: every such refusal is `projects.not_permi
 kernel's `lock.held`, since the seat changes the derived `stepLead`.
 
 The module's account seats the new lead and unseats the others; in the same call the lead takes
-`readers` of the step's read room and `participants` of the project room, and a former lead who
+`informed` of the step's read room and `participants` of the project room, and a former lead who
 leads no other step of the project leaves `participants`. Anything but an account or group is
 refused with `projects.party_needs_account`. The seat names the operation, so the browser frame
 calls it for the seat as well, with `{room, seat, holder, change}` and `change` `seat` or
@@ -594,7 +594,7 @@ missing and ending what is too much:
   module's own in the read room (the read check of whoever attached it is not made again: every link
   at `attachments` passed it when it was made, see [hooks.md](hooks.md#settleattachments));
 - then each step by ID: the step and its dependencies lying of their own in the project room only,
-  its step room and read room below the project's rooms, the seat `readers` of its read room and its
+  its step room and read room below the project's rooms, the seat `informed` of its read room and its
   lead in `participants`, and its `attachments` in its read room.
 
 It works in sections: while `done` is `false`, call again with the `cursor` the answer gives. The
@@ -731,9 +731,10 @@ than its roles in the copy reach, no more than it read before.
 - the copy: its values (`name` replaced when given), three new rooms (project room, read room,
   "General") with their seats, as for a new project; no
   state type (`OnHold`, `Cancelled`, `Archived`), no `NeedsRepair`, no attachments, not frozen;
-- each step: its values (dates, status, progress, lead), in the copy's project room (and its step
-  room through the rule `stepInRoom`), a step room and a read room below the copy's rooms, its
-  seat `lead` with the source step's lead;
+- each step: its values (dates, status, progress), in the copy's project room (and its step
+  room through the rule `stepInRoom`), a step room and a read room below the copy's rooms, as a
+  new step gets them, and no lead: a copy is a create like any other, so the copy's lead is set
+  with `setStepLead` (before 0.8.0 the copy took over the first lead of the source step);
 - each dependency, between the copies of its two steps, in the copy's project room;
 - each party: the same account or group in the same role, in the copy's project room, seated as
   its role says; the copy's manager is the project's manager, not necessarily the
@@ -760,7 +761,7 @@ nothing is written. Errors of the module's own hooks pass unchanged.
 
 Copies go through `cloneProject`. A direct `clone` of a project in an order runs the same hooks in
 the identity of the order: a cloned party that gives access names someone, which only the copy's
-manager or an administrator of projects may do (`projects.not_permitted`, `art: appoint`), and
+manager or an administrator of projects may do (`projects.not_permitted`, `art: assignRoles`), and
 the kernel needs `create` on each type in `projects`. So only an administrator of projects clones
 a project directly; the manager rule of `checkPlan` holds for such a copy as for any new project.
 
@@ -923,7 +924,7 @@ Every error carries a `hint` in English with the next step.
 | `projects.bad_params` | 400 | a parameter is missing or has the wrong form, or `expectVersions` names an object the operation does not write |
 | `projects.wrong_type` | 400 | an object is not of the expected type: a step or project where one is required, a target that is neither project nor step, an item that is neither document nor task |
 | `projects.unknown_operation` | 400 | no such operation |
-| `projects.not_permitted` | 404 | the caller may not do this; also for a project that is archived in `moveStep`, a change of a dependency without write on its project, moving a step between projects without write on both, attaching an item the caller cannot read in full, a new project that does not name the caller or one of its groups as manager (the manager rule), a change of a project's state (by operation or directly) by someone outside the project's seat `manager` without `projects:admin` at the project, `NeedsRepair` attached or taken off without `projects:admin`, naming someone at a party or as a step's lead, linking a party to a project the caller neither writes nor may appoint in (`params.end: "partyProject"`, also for a party created into it with `sameWholeAs` or copied alone), or taking someone out of a role with access (unlinking `who`, linking or unlinking the role of a filled party where a role before or after gives access, removing an area that is someone's only access, an area coming to a project at `areaProject` or created into its areas, a party created marked `byDefault`), by someone who may not appoint there (`params.art` is `appoint`, `params.end` names the end), and `setStepLead`, `addDependency`, `moveStep` and `removeStep` by a caller who reads the step but not its project |
+| `projects.not_permitted` | 404 | the caller may not do this; also for a project that is archived in `moveStep`, a change of a dependency without write on its project, moving a step between projects without write on both, attaching an item the caller cannot read in full, a new project that does not name the caller or one of its groups as manager (the manager rule), a change of a project's state (by operation or directly) by someone outside the project's seat `manager` without `projects:admin` at the project, `NeedsRepair` attached or taken off without `projects:admin`, naming someone at a party or as a step's lead, linking a party to a project the caller neither writes nor may assign roles in (`params.end: "partyProject"`, also for a party created into it with `sameWholeAs` or copied alone), or taking someone out of a role with access (unlinking `who`, linking or unlinking the role of a filled party where a role before or after gives access, removing an area that is someone's only access, an area coming to a project at `areaProject` or created into its areas, a party created marked `byDefault`), by someone who may not assign roles there (`params.art` is `assignRoles`, `params.end` names the end), and `setStepLead`, `addDependency`, `moveStep` and `removeStep` by a caller who reads the step but not its project |
 | `projects.dependency_exists` | 409 | the two steps are already linked |
 | `projects.rooms_not_empty` | 409 | `removeStep`: something that is not part of the plan lies only in the rooms the removal deletes, or a room to delete holds a child room or more than one listing; `params.items` (at most 50), `params.total`, `params.complete`, and `params.room` when found just before deleting a room. With `complete: false`, `total` counts only what was found so far. For `removeStep`: call it again without `cursor`, which moves out what came into the step's rooms |
 | `projects.no_read_room` | 409 | an item is linked at `attachments` of a step or project that has no read room yet. A new step: link it to its project first (an earlier operation of the same order is enough). A project, or a step from before read rooms: an administrator runs `repairAccess` for the project |
@@ -932,7 +933,7 @@ Every error carries a `hint` in English with the next step.
 | `projects.referenced` | 409 | `removeStep`, `removeArea`: live references from outside that protect their target point at what the operation deletes (a clone's `clonedFrom`, references of other modules not marked `@weak`, such as a document's `concerns` with `dms` before 0.7.0-alpha.22); `params.ids` (the step or area only), `params.blockers` (at most 100, each `{object, type, field, target}`, as the kernel's `object.referenced` names them, by the caller's rights), `params.total`, `params.more_hidden`, `params.hidden_settings` and `params.total_capped` (when present). Release the references first; nothing is written |
 | `projects.task_linked` | 409 | `removeStep`, `removeArea`, replacing the default party: a task attached to what the module would delete has subtasks, occurrences of a series or a series whose current occurrence it is; `params.id` (the object carrying the task), `params.ends` (`subtasks`, `occurrences`, `currentOf`). Those links are data of other tasks: take them off in `tasks` first; nothing is written |
 | `projects.has_frozen_items` | 409 | up to 0.6.x, `removeStep`: frozen items were attached through `concerns`; from 0.7.0 no longer given (frozen references do not count) |
-| `projects.too_large` | 409 | setting the block of an archived project (the group `archived`) would take longer than one order may run (`params.holders`, `params.rooms`, `params.found` the assignments found at the rooms so far, `params.cost`, `params.max`). Remove steps or parties the project no longer needs, end direct assignments at the project's rooms, or split the project, then archive again. Also a change that would seat or unseat too many people in one order (`params.seats` the seat changes, `params.unseats` those that unseat, `params.cost`, `params.max` 12 000: at most about 70 unseated; an area or entry change counts every seat, another change the people it unseats), `removeArea` on an area whose content or parties named for it are too many to remove even once its seats are off (`params.id`, `params.parties`, `params.seats`, `params.items`, `params.named`, `params.cost`, `params.max` 4 800: move its content out and unname those parties first; too many seats alone are taken off in parts, `done: false`), and `removeFolder` on a folder with more than 150 sub-folders (`params.id`, `params.max`) |
+| `projects.too_large` | 409 | setting the block of an archived project (the group `archived`) would take longer than one order may run (`params.holders`, `params.rooms`, `params.found` the assignments found at the rooms so far, `params.cost`, `params.max`). Remove steps or parties the project no longer needs, end direct assignments at the project's rooms, or split the project, then archive again. Also a change that would unseat too many people in one order (`params.seats` the seat changes, `params.unseats` those that unseat, `params.cost`, `params.max` 12 000: at most about 70 unseated; seats past the budget go to the repair queue; a role's access in an area changed between read and write unseats each of its people there), `removeArea` on an area whose content or parties named for it are too many to remove even once its seats are off (`params.id`, `params.parties`, `params.seats`, `params.items`, `params.named`, `params.cost`, `params.max` 4 800: move its content out and unname those parties first; too many seats alone are taken off in parts, `done: false`), and `removeFolder` on a folder with more than 150 sub-folders (`params.id`, `params.max`) |
 | `projects.room_without_kind` | 409 | `repairAccess`: a room of the project (project room, read room, "General") has no kind or another one, so it has no seats (a room of a build before 0.8.0-alpha.2). It appears as `errorId` in `failedItems`, the project is left out before anything is written and the run goes on |
 | `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are archived, not deleted |
 | `projects.state_conflict` | 409 | a step linked to or from a cancelled project or a dependency changed in one (`guardPlan`; the plan of a project on hold stays open), `OnHold` for a cancelled or archived project, `Cancelled` for an archived one or (attached directly) one on hold, `closeProject` for a project that is not archived; `params.state` names the state present, `params.wanted` the change |
@@ -1049,31 +1050,44 @@ for gets `projects.not_permitted`, as a person does.
   longer fit (950 plus 30 per member and 150 per assignment). `reopenProject` deletes the group in
   one operation; the kernel still checks each of its memberships, so its cost grows with the
   group, about half that of archiving.
-- A change of an area or of an area's entry that would seat more than 132 people or unseat more
-  than 70 at once (fewer where it does both, and in an archived project) is refused before any
+- A seat is a role at a room, not a right (0.8.0): in an area room a person with access write sits
+  on `editors` only, with access read on `informed` only. A change of a role's access in an area
+  between read and write therefore unseats each of its people from the one seat and seats them on
+  the other, unseats first, in the same order. A change of an area or of an area's entry that
+  would unseat more than 70 people at once (fewer in an archived project) is refused before any
   seat is written (`projects.too_large` with `params.seats`, `params.unseats`, `params.cost`,
   `params.max` 12 000; 85 per person seated, 160 per person unseated, as unseating takes about
-  78 ms against 26 ms; see [hooks.md](hooks.md#areas)). While the repair queue has seats of the
-  project open (`NeedsRepair`, "seats left for the queue"), the seats past 132 go to the queue
-  instead and only the unseats count, so an entry right after an area whose readers the queue is
-  still seating is accepted (an entry member write at 131 members was refused with `seats` 176,
-  131 writers and 45 readers the queue held open; now 132 go at once and the queue seats the rest);
-  a refusal while the queue is open says `params.queued: true`, and waiting does not help, unless
+  78 ms against 26 ms; see [hooks.md](hooks.md#areas)); its seats past the budget (132 at most
+  beside no unseat, 45 beside 45 unseats) go to the repair queue (`NeedsRepair`, "seats left for
+  the queue"), which gives them within its next runs. So a role's access in an area changed
+  between read and write moves at most 70 people in one order (before 0.8.0 a change from read to
+  write only seated, up to 132). A role change from read to write for 40 people in one area
+  (750 + 40 x 85 + 40 x 160 = 10 550) is accepted; on a host of two cores its 40 unseats take
+  3.1 to 4.6 s (78 to 116 ms each) and its 40 seats 1.0 to 1.2 s, beyond the 3.5 s the module
+  keeps to: the seats go to the queue at once, the unseats as far as 3.5 s go (all 40 at 78 ms,
+  some 20 to 30 at 116 ms), and the queue's next one or two runs, a minute apart, do the rest;
+  meanwhile those whose unseat waits keep `informed`, and those unseated are on neither seat until
+  the queue seats them on `editors`. An entry right after an area whose informed the queue is
+  still seating is accepted as well (before, an entry member write at 131 members was refused
+  with `seats` 176, 131 writers and 45 readers the queue held open). A refusal while the queue is
+  open says `params.queued: true`, and waiting does not help, unless
   it also says `params.sweeping: true`: the queue is still taking unseats off the project (a
-  person removed, a role changed from write to read), and some of the unseats counted may be
+  person removed, a role changed between read and write), and some of the unseats counted may be
   ones it is about to write, so waiting until `unseatsLeft` is gone (a few runs) helps. An
   entry that gives more than 70 people
-  write is therefore not removed, narrowed or given another role in one order; any other change
+  access is therefore not removed, changed between read and write or to none, or given another
+  role in one order; any other change
   that unseats (a party, a hand-over, a lead) is counted on the people it unseats. Taking one
-  person's or group's access away is not refused for its size: a writer holds 4 + 2 seats per
-  area, the manager 3 + 1 per area, so from 34 areas (a writer) or 68 (the manager) the seats of
+  person's or group's access away is not refused for its size: an editor holds 4 + 1 seats per
+  area, the manager 3 + 1 per area, so from 67 areas (an editor) or 68 (the manager) the seats of
   the project's rooms and the first area seats (70 in all at most, and only as many as end within
   3.5 s of the start of the hook's call, its reads included, the writes following the clock:
   some 15 to 20 at 110 areas, some 30 at 40) go at once and the rest in the next runs of the
   repair queue, which the same order puts the project into (`NeedsRepair`, reason "seats left for
   the queue"; it goes with the run that takes the last seat off): about 20 to 28 unseats a run
-  (20 to 22 on a host of two cores, 25 to 26 on a faster one), one run a minute, so 181 seats left
-  at 110 areas take about ten minutes, 45 at 40 areas about three. A run takes access away first:
+  (20 to 22 on a host of two cores, 25 to 26 on a faster one), one run a minute, so the 44 to 95
+  area seats left of an editor at 110 areas take some two to five minutes (before 0.8.0, with two
+  seats per area, 181 took about ten). A run takes access away first:
   the unseats a change leaves start a sweep (`NeedsRepair.unseatsFrom`, `unseatsLeft`), a round
   over every area from where the last one stood, in which a run reads the areas until half of the
   time left when its reading began (20 areas at least, within the run's bound) and writes the
@@ -1081,21 +1095,29 @@ for gets `projects.not_permitted`, as a person does.
   from the first area); so every area is read within a few runs
   (110 areas at about 25 ms an area: three) however many seats people added left to the queue
   (before, a run read from the first area every time and stopped at half of its time among those
-  seats, and a person removed from 110 areas still sat in the last 8 after 56 minutes). Where
+  seats, and a person removed from 110 areas still sat in the last 8 after 56 minutes). Right
+  after the change, `unseatsLeft` is 1000 (`SWEEP_ALL`: a full round, not a number of areas); the
+  round's first run sets it to the areas still to read. While a round is on, the queue seats only
+  with the time its unseats leave, and where they fill its runs it seats nobody: people added to
+  the project meanwhile get their area seats once the round is through (the project's rooms at
+  once); a removal that leaves S area unseats holds them about `ceil(S / 22)` runs, one a minute,
+  on a host of two cores (216 unseats before 0.8.0: about 10 minutes). Where
   the queue already has seats of the project open when a person is removed, the removal reads only
   the area rooms the person sits in (the kernel's `seats-of`), takes the seats of the project's
   rooms and about 0.5 s of area unseats at once (4 at 110 areas, 5 at 40) and leaves the rest to
   the queue: the kernel's 10 s hold for the whole order, while each change's own bound sees its
-  own hook only. Such a removal is expected at about 1 s on a host of two cores (it took 2.7 to
-  3.1 s while it read every area room, and seven in one order ran into `module.timeout`), so some
-  seven fit into one order at little load. That holds for a person with few area seats in other
+  own hook only. Such a removal took 2.2 s on a host of two cores for a person in 110 areas and
+  about 0.8 s per person with few area seats (five in one order 4.25 s, seven 5.45 s; it took 2.7
+  to 3.1 s while it read every area room, and seven in one order ran into `module.timeout`), so
+  some seven people with few area seats fit into one order at little load, three or four who sit
+  in many areas; adding a member while the queue is open took 1.6 s. That holds for a person with few area seats in other
   projects: `seats-of` names those as well, and only a read of each room tells them apart, so the
   removal looks up at most 24 such rooms and for at most 0.5 s, and leaves the rest to the
   queue's sweep. **In a large project, remove one person per order:**
   that is the fastest way; more removals in one order can still reach the kernel's limit
   (`module.timeout`, nothing written: repeat them in smaller orders). Adding people is bounded the
   same way, after the unseats: the seats at the project's rooms go at once, the area seats (a
-  reader or writer sits in every area room its role reaches: 1 or 2 per area) only as many as end
+  reader or writer sits in every area room its role reaches: one seat per area) only as many as end
   within 3 s of the hook's start (`ORDER_SEAT_ADD_MS`, half a second below the unseats' bound: one
   member at 110 areas took 4.93 s in all with 3.5 s, expected about 4.4 s now, some 60 area seats
   at once), and the queue seats the rest within the next runs (a run writes up to about 60 to 70
@@ -1111,11 +1133,15 @@ for gets `projects.not_permitted`, as a person does.
   loaded server), nothing was written: repeat it, as after `order.retry`. Until then that person still reads and
   writes in the remaining area rooms; where that cannot wait, deactivate the account in the
   kernel. An area and a
-  write entry in one order were accepted at 131 parties (20 381 statements, 6.7 s at little load),
-  but keep such orders to about 60 people.
+  write entry in one order were accepted at 131 parties (20 381 statements, 6.7 s at little load,
+  before 0.8.0, when the entry only added seats; now it moves each person from `informed` to
+  `editors`), but keep such orders to about 60 people, or link the entries to the area before the
+  area to its project, so that each person is seated once.
 - `removeArea` removes an area in one call up to 4 800 estimated, about 4.5 s at most also on a
-  host of two cores (113 parties without entries, 58 with a write entry for all of them); a
+  host of two cores (measured 3.9 to 4.5 s for the last call of a removal in parts, parts up to
+  4.15 s; 113 parties, with or without a write entry); a
   larger area goes in parts of at most 60 unseated holders
   per call, fewer where the call's reads took long (`done: false`), until the call that fits deletes it; `cancel: true` takes it back
-  (132 seats given back at once, the rest by the repair queue). Content and parties named for
+  (132 seats given back at once at most, and as many as end within 3.5 s, the rest by the repair
+  queue). Content and parties named for
   the area are not taken off in parts (`projects.too_large` where they alone pass the budget).

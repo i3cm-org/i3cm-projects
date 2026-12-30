@@ -133,9 +133,10 @@ that converts existing projects.
 - `cloneProject` copies the project folder with its folders, without their items and default
   areas; areas and the parties named for them stay with the source.
 - Every room of the module has a kind with seats (`roomKinds`): the project room (`manager`,
-  `members`, `participants`), "General" (`writers`), a step room (`lead`), the read rooms
-  (`readers`) and an area room (`manager`, `readers`, `writers`). The module fills every seat from
-  the parties and their roles; it keeps no groups of its own for access, except the group
+  `members`, `participants`), "General" (`editors`), a step room (`lead`), the read rooms
+  (`informed`) and an area room (`manager`, `informed`, `editors`). A seat is a role at a room, not
+  a right: each seat carries every profile its role needs, and a person sits on the one seat of
+  their role there. The module fills every seat from the parties and their roles; it keeps no groups of its own for access, except the group
   `archived` of an archived project, which carries the block. `projectManager`, `projectMembers`
   and `stepLead` derive from the seats and are read only (`attribute.derived`).
 - `setStepLead` sets or clears a step's lead (the manager, a member, an administrator of
@@ -146,11 +147,11 @@ that converts existing projects.
   room without its kind); the counts of duplicate and decoy groups are gone, and so is the
   conversion of the ends `projectManager` and `projectMembers` of earlier builds.
 - 0.8.0-alpha.3: taking someone out of a role with access (unlinking `who`, or the role of a
-  filled party) needs the right to appoint, checked on the seats before the change, so a holder of
+  filled party) needs the right to assign roles, checked on the seats before the change, so a holder of
   the manager profile without the seat no longer empties the seat `manager` and takes the project
   over in the same order. `setStepLead`, `addDependency`, `moveStep` and `removeStep` answer
   `projects.not_permitted` to a caller who reads the step but not its project. A writer in an area
-  sits among its readers as well, so an entry from read to write seats each person once.
+  sat among its readers as well (replaced after 0.8.0-alpha.3, below).
   Reopening deletes the group `archived` in one operation; archiving refuses with
   `projects.too_large` a project whose block would not fit into one order. Archiving finds the
   direct holders of seat profiles with the kernel's `query` by room (`query-room`) at the project's
@@ -167,9 +168,9 @@ that converts existing projects.
   (`projects.foreign_type`); it never becomes a part of another object, through a task's `parent`
   or a folder's `of` (`projects.foreign_part`): parts deleted with their whole run no delete hooks
   of their own, so a manager party, a step or an area deleted that way would go past the module's
-  guards. A project whose manager party names nobody lets anyone appoint only while its seat
+  guards. A project whose manager party names nobody lets anyone assign roles only while its seat
   `manager` is empty as well. An area coming to its project, and a party created marked
-  `byDefault`, need the right to appoint.
+  `byDefault`, need the right to assign roles.
 - After 0.8.0-alpha.3, for a kernel that checks the maximum of an end at the link, runs link hooks
   for the links of `sameWholeAs` and copies and delete hooks for parts deleted with a whole of
   another module: `handOverProject` and `moveStep` relink with `link` and `replace: true`; a
@@ -186,8 +187,9 @@ that converts existing projects.
   statements measured, within a budget of 12 000: 150 people in a project without steps or areas
   (about one fewer per step), 60 people with 49 steps, 30 with 66, 10 with 77 (the slowest archive
   measured, 9 329 statements, took 5.7 s; the largest, 10 696 statements, 4.3 to 4.5 s). A change
-  of an area seats at most 132 people at once (budget 12 000, an area for 107 parties took 2.9 s)
-  and unseats at most 70 (unseating takes about 78 ms a person, three times as long as seating);
+  of an area seats at most 132 people at once (budget 12 000, an area for 107 parties took 2.9 s;
+  the seats past the budget go to the repair queue) and unseats at most 70 (unseating takes about
+  78 ms a person, three times as long as seating; `projects.too_large` past that);
   any other change that unseats many people is bounded the same way, while one person's access
   always goes (the seats of the project's rooms at once, the area seats as far as 3.5 s from the
   start of the change go, the rest with the repair queue, which takes such projects first, unseats
@@ -197,12 +199,34 @@ that converts existing projects.
   about 60 people go in orders of their own. `moveFolder`, and a folder hung in or moved, take at most 200 sub-folders
   along (`projects.too_many_folders`; 200 in about 4 s); `removeFolder` deletes at most 150
   (`projects.too_large`; 200 took about 8 s). `removeArea` removes an area in one call
-  within an estimate of 4 800 statements, about 4.5 s at most (up to 113 parties without entries, 58 with a write entry
-  for all of them); a larger area goes in parts: each call unseats at most 60 holders of its room
-  and answers `done: false`, until the call that fits deletes it (131 people with a write entry:
-  four to six calls; `cancel: true` takes a removal begun back). Content and parties named for the area beyond what fits are refused
+  within an estimate of 4 800 statements, about 4.5 s at most (the last call of a removal in parts
+  measured 3.9 to 4.5 s on a host of two cores, its parts up to 4.15 s; up to 113 parties, with or
+  without a write entry); a larger area goes in parts: each call unseats at most 60 holders of its
+  room and answers `done: false`, until the call that fits deletes it (131 people: two calls;
+  `cancel: true` takes a removal begun back). Content and parties named for the area beyond what fits are refused
   (`projects.too_large`): move them out first. The kernel's query by room gets slower with many
   objects in a room (about 23 ms a call at 5 000), which adds time to archiving, not statements.
+- After 0.8.0-alpha.3: **a seat is a role, not a right.** Each seat carries every profile its
+  role needs, and a person sits on exactly the seat of their role: in an area room `informed`
+  ("Informed", profile `member`) for access read and `editors` ("Editors", profile `contributor`,
+  which reads everything there as well) for access write, never both; "General" has `editors`
+  (formerly `writers`), the read rooms `informed` (formerly `readers`). A role whose access in an
+  area changes between read and write moves its people from one seat to the other, unseat first,
+  in the same order; a change of an area or an entry leaves its seats past the budget to the
+  repair queue and is refused with `projects.too_large` only where it unseats more than about 70
+  people (a role change in an area of 40 people: 40 unseats and 40 seats, accepted; on a host of
+  two cores the unseats take 3.1 to 4.6 s, so the seats, and past 3.5 s some unseats, go with the
+  queue's next one or two runs). Where an area unseat of one person is left to the queue, the
+  seat of that person in that room waits with it. An editor now holds 4 + 1 seats per area, and
+  an area of up to 113 parties is removed in one call with or without a write entry. A removal
+  while the queue has seats open took 2.2 s on a host of two cores for a person in 110 areas,
+  about 0.8 s per person with few seats; adding a member then 1.6 s. While the queue sweeps a
+  project for unseats it seats nobody as long as the unseats fill its runs: people added meanwhile
+  get their area seats after the sweep; `NeedsRepair.unseatsLeft` 1000 means a full round.
+- After 0.8.0-alpha.3: the permission to assign, change and remove roles is "assign roles"
+  (`params.art: "assignRoles"` in `projects.not_permitted`, formerly `appoint`). A cloned step is
+  a create like any other: it gets its rooms and seats as a new step and no lead (it no longer
+  takes over the first lead of the source step); set it with `setStepLead`.
 - Not yet: an upload operation for folders (the kernel carries the declaration but has no upload
   route yet); a conversion of projects of earlier builds to seats.
 
@@ -256,7 +280,7 @@ protect their target.
   deadline). With an older `tasks` a task at the project or one of its parts refuses the copy
   (`projects.clone_refused`, `tasks:Task`), as does any type of another module the module may not
   create; refused also while a task at a part has subtasks from an earlier `tasks`
-  (`projects.clone_has_subtasks`). A direct clone is refused for anyone who may not appoint in the
+  (`projects.clone_has_subtasks`). A direct clone is refused for anyone who may not assign roles in the
   copy; copies go through `cloneProject`.
 - The records of who put a project on hold, cancelled or archived it (`heldBy`, `cancelledBy`,
   `archivedBy`) are weak references: they no longer keep the account from being deleted. Deleting

@@ -60,18 +60,21 @@ The others belong to the seats of the module's rooms. Every room the module make
 (project room, "General", step room, read rooms, area room), and each kind has seats; the module's
 account seats the parties there, and the kernel keeps a group per seat in the room with the
 seat's profiles assigned. You do not set up these groups; you can see them, and who holds each
-seat, at the room. The profiles are ordinary profiles: someone who may grant can also assign one
-at a room by hand, which gives its rights but no seat, and the module neither makes nor ends such
-an assignment.
+seat, at the room. A seat is a role at a room, not a right: it carries every profile its role
+needs, and a person sits on the one seat of their role there. In an area room, whoever writes sits
+on "Editors" (`editors`) only and whoever reads on "Informed" (`informed`) only; when a role's
+access in an area changes between read and write, its people move from one seat to the other. The
+profiles are ordinary profiles: someone who may grant can also assign one at a room by hand,
+which gives its rights but no seat, and the module neither makes nor ends such an assignment.
 
 | Profile | Seat | Holders | Grants there and below |
 |---|---|---|---|
-| `member` | project room `members`; area room `readers` | every filled party of a role with access, other than the manager's; in an area, the parties whose role reads or writes there | read everything in the project room and its step rooms |
-| `contributor` | "General" `writers`; area room `writers` | the parties of a role with access `write` (`projects:contributor` and the tenant's own such roles) | read everything in the project room and its step rooms; create and write documents, tasks and deadlines; from 0.8.0 file into the project's folders that lie in its area rooms (write on `projects:Folder`; renaming, moving and the default area stay with the manager) |
+| `member` | project room `members`; area room `informed` | every filled party of a role with access, other than the manager's; in an area, the parties whose role reads there | read everything in the project room and its step rooms |
+| `contributor` | "General" `editors`; area room `editors` | the parties of a role with access `write` (`projects:contributor` and the tenant's own such roles) | read everything in the project room and its step rooms (in an area room everything there); create and write documents, tasks and deadlines; from 0.8.0 file into the project's folders that lie in its area rooms (write on `projects:Folder`; renaming, moving and the default area stay with the manager) |
 | `manager` | project room `manager`; area room `manager` | the party in the role `projects:manager` | read everything; write the project; create, write and delete its parties; create and write steps and dependencies; create, rename, move and delete the project's folders (`projects:Folder`; rename the project folder); delete steps, areas and dependencies (steps and areas through `removeStep` and `removeArea`); freeze the project, which counts only as the check of `closeProject`; create and write documents, tasks and deadlines |
 | `lead` | step room `lead` | the step's lead (set with `setStepLead`) | read everything in the step room; write the step; create and write documents, tasks and deadlines |
 | `planReader` | project room `participants` | the manager, the members and every step's lead | read projects, steps and dependencies, nothing else; so a step's lead reads the whole plan but not the rooms of other steps |
-| `attachedReader` | project's read room `readers`; step's read room `readers` | the manager and the members; the step's lead | read documents, renditions, images, tasks and deadlines attached to the project or step |
+| `attachedReader` | project's read room `informed`; step's read room `informed` | the manager and the members; the step's lead | read documents, renditions, images, tasks and deadlines attached to the project or step |
 | `archived` | none: a group of the module's own, `projects:<project id>:archived`, at the project room and every area room, only while the project is archived | every holder of a seat of the project's rooms, and whoever holds a seat profile directly at one of them | a block: nobody taking part writes, creates or deletes in the project's rooms |
 
 Rights on a whole apply to its parts, so whoever reads or writes a project reads or writes its
@@ -162,14 +165,15 @@ same order (`POST /v1/orders`). A plain `base:Folder` or another module's folder
 the module's folders (`projects.folder_plain`).
 
 Writing the project is not enough to change who takes part, because such a link grants rights.
-Members and the manager are named by the holder of the project's seat `manager` or by a holder of
+Assigning, changing and removing roles needs the permission "assign roles": members and the
+manager are assigned by the holder of the project's seat `manager` or by a holder of
 `admin` at the project; a step's lead (operation `setStepLead`) also by a member of the project
 and, where the project has `leadMayHandOver` set, by the step's current lead, who hands the step
 over in one call. It loses its say once it has left. `admin` counts only as an
 assignment without a mask at the project's room or a room above it. While a project has no
 manager, anyone who writes it may name one; so when the last manager leaves, an administrator
 should name a new one
-([developer/hooks.md](../developer/hooks.md#who-may-appoint)). Changing a dependency needs write
+([developer/hooks.md](../developer/hooks.md#who-may-assign-roles)). Changing a dependency needs write
 on the project, even for the lead of its successor.
 
 `system` belongs to the module's own account and is assigned by activation. It creates, moves and
@@ -253,7 +257,7 @@ them needs `write` on the state type, which no profile of people holds. People u
 ## Attached tasks and documents
 
 Who reads attached items: what is attached to a project is read by the holders of the seat
-`readers` of the project's read room, that is the project's members and its manager; what is attached to a
+`informed` of the project's read room, that is the project's members and its manager; what is attached to a
 step is read by those and by the step's lead, through the step's read room. A step's lead who is
 not a member does not read what is attached to the project.
 

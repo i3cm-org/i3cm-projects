@@ -55,7 +55,7 @@ module, is not cloned either, and its state types are left out the same way.
 | `parties` | the parties of the project (end of `projects:Party.partyProject`) | who takes part, and in which role; see [Parties and roles](#parties-and-roles) |
 | `projectManager` | references to carriers (accounts or groups), end `managedProjects` | derived from the seat `manager` of the project room (`@seat`), read only (`attribute.derived`): who holds it. The module seats the filled party of the role `projects:manager` there |
 | `projectMembers` | references to carriers, end `projectMemberships` | derived from the seat `members` of the project room, read only: every filled party of a role with access `read` or `write` other than the manager's |
-| `leadMayHandOver` | boolean, optional | `true`: a step's current lead may set the step's lead with `setStepLead` itself and so hand the step over ([hooks.md](hooks.md#who-may-appoint)); missing means `false` |
+| `leadMayHandOver` | boolean, optional | `true`: a step's current lead may set the step's lead with `setStepLead` itself and so hand the step over ([hooks.md](hooks.md#who-may-assign-roles)); missing means `false` |
 | `attachments` | references to any object, end `attachedToProjects` | items shared with the project for reading, frozen ones (a mail) included; see [operations.md](operations.md#attaching) |
 | `removal` | text, optional | set by the module only, by the removal of projects in earlier builds; projects are no longer removed and nothing sets it any more. Cleared when the project leaves the archive; see [operations.md](operations.md#versions). Missing on projects that no removal has begun, also those from before 0.5.0 |
 
@@ -96,11 +96,19 @@ an assignment of each of its profiles there.
 | `projects:project` | the project room | `manager` | `manager` | the filled party of `projects:manager` |
 | | | `members` | `member` | every filled party of a role with access, but the manager's |
 | | | `participants` | `planReader` | the manager, the members and every step's lead |
-| `projects:general` | the room "General" | `writers` | `contributor` | every filled party of a role with access `write` |
+| `projects:general` | the room "General" | `editors` ("Editors") | `contributor` | every filled party of a role with access `write` |
 | `projects:step` | a step room | `lead` | `lead` | the step's lead |
-| `projects:attached` | the project's read room | `readers` | `attachedReader` | the manager, the members |
-| `projects:stepAttached` | a step's read room | `readers` | `attachedReader` | the step's lead |
-| `projects:area` | an area room | `manager`, `readers`, `writers` | `manager`; `member`; `contributor` | the manager; parties whose role reads or writes in the area; parties whose role writes there |
+| `projects:attached` | the project's read room | `informed` ("Informed") | `attachedReader` | the manager, the members |
+| `projects:stepAttached` | a step's read room | `informed` ("Informed") | `attachedReader` | the step's lead |
+| `projects:area` | an area room | `manager`, `informed` ("Informed"), `editors` ("Editors") | `manager`; `member`; `contributor` | the manager; parties whose role reads in the area; parties whose role writes there |
+
+A seat is a role at a room, not a right: it carries every profile its role needs, and a person
+sits on the one seat of their role there (0.8.0). An editor of an area sits on `editors` only,
+not on `informed` as well (`contributor` reads everything in the room as `member` does); someone
+in a read role and a write role there sits on `editors`. A role whose access in an area changes
+between read and write moves its people from one seat to the other, unseated first. Up to
+0.8.0-alpha.3 the seats were named `readers` and `writers`, and an area's writers sat among its
+readers as well.
 
 The kernel lets any holder leave a seat; the next change of the project's parties, or
 `repairAccess`, seats it again where the parties still name it. A tenant administrator who may
@@ -141,7 +149,7 @@ time and may leave the account out (the project's versions name it in any case).
 | `projects:OnHold` | `heldSince` (date-time, required), `heldBy` (carrier, end `heldProjects`, optional; the module links the account that attached it, none for an invited agent's account, which the module does not read), `holdReason` (Markdown, optional) | `holdProject`, or directly; only on a project that is neither cancelled nor archived | `resumeProject` (directly only with `heldBy` unlinked in the same order, which needs `write` on the type: only the module's accounts) |
 | `projects:Cancelled` | `cancelledAt`, `cancelledBy` (end `cancelledProjects`; empty for an invited agent's account, as at `heldBy`), `cancelReason` | `cancelProject` (which ends a hold), or directly; not on an archived project, directly not on one on hold | nobody: work goes on in a copy |
 | `projects:Archived` | `archivedAt`, `archivedBy` (end `archivedProjects`; empty for an invited agent's account, as at `heldBy`), `archiveReason` | `archiveProject`, or directly | `reopenProject` (the block stops the manager's own `delete`; `archivedBy` goes in the same order, as at `OnHold`) |
-| `projects:NeedsRepair` | `repairReason` (string, required), `failures` (integer), `lastError` (string), and the queue's own bookkeeping (`attemptAt`, `position`, `findingState`, `turns`, `yieldedAt`; `seatsFrom`, `unseatsFrom`, `unseatsLeft`: where its reading of seats and its sweep for unseats go on); `@noFreeze` | an administrator of projects or the module's account | the same |
+| `projects:NeedsRepair` | `repairReason` (string, required), `failures` (integer), `lastError` (string), and the queue's own bookkeeping (`attemptAt`, `position`, `findingState`, `turns`, `yieldedAt`; `seatsFrom`, `unseatsFrom`, `unseatsLeft`: where its reading of seats and its sweep for unseats go on; `unseatsLeft` 1000 right after a change means a full round, not 1000 areas, and the round's first run sets it to the areas still to read); `@noFreeze` | an administrator of projects or the module's account | the same |
 
 `state()` is the progress of the steps, overlaid by the state types in this rank: on hold, then
 cancelled, then archived; the last one wins, and a frozen archived project is `closed`. Cancelling
@@ -170,9 +178,9 @@ The module brings three roles and puts them into the catalog when it is activate
 
 | Key | Access | Cardinality | Minimum | Seats in the project's rooms |
 |---|---|---|---|---|
-| `projects:manager` | write (profile `manager`) | one | 1 | `manager`, `participants`, read room `readers` |
-| `projects:member` | read | many | – | `members`, `participants`, read room `readers` |
-| `projects:contributor` | write | many | – | as a member, and `writers` of "General" |
+| `projects:manager` | write (profile `manager`) | one | 1 | `manager`, `participants`, read room `informed` |
+| `projects:member` | read | many | – | `members`, `participants`, read room `informed` |
+| `projects:contributor` | write | many | – | as a member, and `editors` of "General" |
 
 Their key, access, cardinality and minimum are changed, and the roles deleted, by the module's
 account only (`projects.module_role`); their label may be changed. Other modules and the tenant add
@@ -183,13 +191,13 @@ party of a role with access takes the seats its access gives.
 
 | Attribute or reference | Type | Meaning |
 |---|---|---|
-| `partyProject` | reference to `projects:Project`, end `parties`, `@partOf` | the project; a change of a party is a change of the project (a new version, kind `part` for its transaction hooks), and a party takes the rights the caller has on the project. Set once: a party stays in its project until it is deleted, and only who writes the project or may appoint there adds a party to it ([reference policies](hooks.md#reference-policies)) |
+| `partyProject` | reference to `projects:Project`, end `parties`, `@partOf` | the project; a change of a party is a change of the project (a new version, kind `part` for its transaction hooks), and a party takes the rights the caller has on the project. Set once: a party stays in its project until it is deleted, and only who writes the project or may assign roles there adds a party to it ([reference policies](hooks.md#reference-policies)) |
 | `role` | reference to `projects:RoleKind`, end `roleParties` | required; one at a time: unlink the old role before linking another (`projects.one_role`) |
 | `who` | reference to any object, end `partyIn`, optional | who fills the role: an account, a group, a person, a company. Empty is a role not filled yet: it gives nobody access. A role with access needs an account or a group here (`projects.party_needs_account`) |
 | `from`, `until` | calendar days, optional | describe only; they change no rights. Deleting the party ends the access |
 | `note` | Markdown text, optional | describes only |
 | `area` | reference to `projects:Area`, end `areaParties`, optional | an area of the same project: the party takes its role in this area only, not in the project (`projects.area_foreign` for another project's area). Never for the manager (`projects.area_manager`). It counts for no cardinality or minimum of the project |
-| `byDefault` | boolean, optional | set by the module on the manager party it gives the creator of a project that names no manager; a manager party added to the project later replaces it rather than standing beside it, which needs the right to appoint; setting it needs the module's account or the right to appoint (`guardParty`), clearing it is free |
+| `byDefault` | boolean, optional | set by the module on the manager party it gives the creator of a project that names no manager; a manager party added to the project later replaces it rather than standing beside it, which needs the right to assign roles; setting it needs the module's account or the right to assign roles (`guardParty`), clearing it is free |
 
 A party lies in the project room. The manager creates, writes and deletes parties (profile
 `manager`), administrators of projects in every project (profile `admin`), the archived one

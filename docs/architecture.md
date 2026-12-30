@@ -115,8 +115,10 @@ at rooms, and they flow down the room tree; rights on a whole apply to its parts
   `write`. The hook `checkParties` checks on the end state of every order that a project has
   exactly one manager and fits the cardinality and minimum of every role.
 - Every room the module makes has a kind with seats (kernel features `room-kinds` and `seats`):
-  the project room (`manager`, `members`, `participants`), "General" (`writers`), a step room
-  (`lead`), the read rooms (`readers`) and an area room (`manager`, `readers`, `writers`). The
+  the project room (`manager`, `members`, `participants`), "General" (`editors`), a step room
+  (`lead`), the read rooms (`informed`) and an area room (`manager`, `informed`, `editors`). A
+  seat is a role at a room, not a right: each seat carries every profile its role needs, and a
+  person sits on the one seat of their role there (an editor of an area on `editors` only). The
   module's account seats the parties and step leads there; the kernel keeps a group per seat with
   the seat's profiles (`member`, `contributor`, `manager`, `lead`, `planReader`, `attachedReader`)
   assigned at its room, and derives `projectManager`, `projectMembers` and `stepLead` from the
@@ -131,7 +133,7 @@ at rooms, and they flow down the room tree; rights on a whole apply to its parts
 needs, filling the seats (`settleAccess`, `setStepLead`), the rule that a project is created only
 with the caller or one of its groups as manager (the manager rule in `checkPlan`), and the rule on
 who may name parties and step leads: the project's manager or an administrator, for a lead also a
-member, because naming grants rights ([developer/hooks.md](developer/hooks.md#who-may-appoint)), and the full
+member, because naming grants rights ([developer/hooks.md](developer/hooks.md#who-may-assign-roles)), and the full
 reconciliation. The hooks write only the difference a single change asks for, so drift does not
 heal by itself: an administrator repairs a project with `repairAccess`, and the lifecycle hook
 `upgradeAccess` reconciles every project when a new version comes into a tenant, the upgrade from

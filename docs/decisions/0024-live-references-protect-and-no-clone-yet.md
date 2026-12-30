@@ -112,8 +112,8 @@ over, links of the source's own rooms included, and the create hooks run per obj
   hooks (the account of `tasks`). Without this, a copy whose parts another module's hook wrote was
   refused by the module's own rule.
 - A direct `clone` of a project, outside `cloneProject`, is refused on purpose for anyone who may
-  not appoint in the copy (`projects.not_permitted`, `art: appoint`): cloning the parties names
-  people into roles with access, which is appointing; an administrator of projects may. Copies go
+  not assign roles in the copy (`projects.not_permitted`, `art: assignRoles`): cloning the parties names
+  people into roles with access, which is assigning roles; an administrator of projects may. Copies go
   through `cloneProject`.
 - Subtasks: `tasks` refuses a subtask under the task of an object that carries another module's
   type from 0.8.0-alpha.1 on (`tasks.subtask_not_allowed`), and the kernel 0.13.0-beta.1 replaces

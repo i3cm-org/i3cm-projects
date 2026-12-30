@@ -142,7 +142,7 @@ Each case is: action → expected. "Plain order" means not through an operation.
 
 - C1. `owner` calls `createProject` naming `owner` as manager → project room (kind
   `projects:project`) with the seats `manager` (`owner`), `members`, `participants`, the read room
-  (`projects:attached`, seat `readers`) and "General" (`projects:general`, seat `writers`); the
+  (`projects:attached`, seat `informed`) and "General" (`projects:general`, seat `editors`); the
   kernel shows `projectManager` `owner`, derived from the seat; the project lies only in its
   project room; `owner` writes P, `mem` reads it, `outsider` gets 404.
 - C2. `owner` creates a project (a) with `mem` as manager, (b) with a group `owner` is not in,
@@ -159,7 +159,7 @@ Each case is: action → expected. "Plain order" means not through an operation.
   to C108 and C116.
 - C5. `owner` calls `addStep` with lead `lead1` → step room (kind `projects:step`) with `lead1` on
   its seat `lead`, `stepLead` derived as `lead1`; the step read room (`projects:stepAttached`) with
-  `lead1` on `readers`; `lead1` on `participants` of the project room; the step lies of its own in
+  `lead1` on `informed`; `lead1` on `participants` of the project room; the step lies of its own in
   the project room only. A member whose role only reads the plan calls `addStep` or `setStepLead`
   → `projects.not_permitted`.
 - C6. Structure at the first link of a step (order of `stepProject` and `stepLead`, group names
@@ -186,7 +186,7 @@ Each case is: action → expected. "Plain order" means not through an operation.
 - C14. `tadmin` takes a document out of P's project room (it still lies elsewhere) → `mem` no
   longer reads it.
 
-### Appointing
+### Assigning roles
 
 - C15. `owner` unlinks `mem` from `projectMembers` → `mem` reads neither P, its step rooms nor
   anything attached.
@@ -200,7 +200,7 @@ Each case is: action → expected. "Plain order" means not through an operation.
   `"replace": true`; unlinks
   `who` `owner` of the manager party and links himself in the same order; unlinks `who` of
   `mem`'s party alone; unlinks the role of `mem`'s party and links the contributor role; sets the
-  lead of S1 with `setStepLead` → each time `projects.not_permitted` with `params.art: "appoint"`
+  lead of S1 with `setStepLead` → each time `projects.not_permitted` with `params.art: "assignRoles"`
   (from 0.8.0-alpha.3 also for the unlinks, which 0.8.0-alpha.2 let through); no seat changes,
   `owner` stays on `manager`, `mem` on `members`. A plain link of `who` beside the filled one
   (without `replace`) is refused by the kernel first, on kernels that check the maximum at the
@@ -209,15 +209,15 @@ Each case is: action → expected. "Plain order" means not through an operation.
   may do all of it; an account with `projects:admin` only as a masked copy, or at a room beside
   P, may not. Project R whose seat `manager` is empty because `owner` took itself off it, while
   its manager party still names `owner`: `outsider` with write on R links itself at `who` of the
-  manager party with `replace` → `projects.not_permitted` (`params.art: "appoint"`; a plain link
+  manager party with `replace` → `projects.not_permitted` (`params.art: "assignRoles"`; a plain link
   beside `owner`: the kernel's `cardinality.violated`): neither an empty seat nor a
   missing room opens a project while a manager party names someone (see
-  [hooks.md](hooks.md#who-may-appoint) and C168); with write on a step of R but not on R itself,
+  [hooks.md](hooks.md#who-may-assign-roles) and C168); with write on a step of R but not on R itself,
   `outsider` names no lead of that step (`projects.not_permitted`).
 - C18. `owner` hands `stepLead` of S1 to `lead2` → `lead2` writes S1 and reads its step room;
   `lead1` reads neither the step room nor the plan.
 - C19. Hand-over by the lead: (a) P without `leadMayHandOver`: `lead1` hands S1 to `lead2` →
-  `projects.not_permitted` with `art: "appoint"`, `lead1` stays in `lead`. (b) `owner` sets
+  `projects.not_permitted` with `art: "assignRoles"`, `lead1` stays in `lead`. (b) `owner` sets
   `P.leadMayHandOver = true`; `lead1` cannot set it (`rights.denied`). `lead1` hands S1 to `lead2`
   in one plain order: first the link of `lead2`, then the unlink of himself → works; `lead2` is in
   `lead`, `lead1` is not, reads neither step room nor plan, and cannot take S1 back. On a fresh
@@ -493,7 +493,7 @@ These need a kernel with transaction hooks.
   for another account → `projects.not_permitted`; `mem` adds an unfilled party → works, nobody
   gains access. A party in `projects:member` naming a `base:Person` → `projects.party_needs_account`.
 - C84. `owner` adds a party in `projects:contributor` for `mem` → `mem` on the seat `members` of the
-  project room (profile `member`), on `writers` of "General" (`contributor`) and `readers` of the
+  project room (profile `member`), on `editors` of "General" (`contributor`) and `informed` of the
   read room (`attachedReader`), and on `participants`; `projectMembers` shows `mem`; `mem` creates
   a document in "General"; once P is archived, `mem` no longer writes there.
 - C85. Two manager parties at the end of an order → `projects.manager_count`; `admin` changes the
@@ -611,7 +611,7 @@ count as refused.
 - C104. Handing over in one order. `owner` unlinks itself at `who` of P's manager party and links
   `second` there, in one plain order → `second` manages P, `owner` no longer: the kernel fixes
   `owner`'s rights when the call starts, so `owner` keeps write on the party until the order ends
-  (C87), and the module reads who may appoint from the manager party as it was before the unlink
+  (C87), and the module reads who may assign roles from the manager party as it was before the unlink
   (from 0.8.0-alpha.3). The same with one link of `second` at `who` with `"replace": true` →
   works, the same seats; `handOverProject` writes that link. Linking `second` first, beside
   `owner`, without `replace` → `cardinality.violated` at the link (kernels after 0.13.0-beta.4.1);
@@ -849,10 +849,10 @@ further project P2.
   finding made by hand cannot be set up through `tasks` (`tasks.subtask_not_allowed`,
   `tasks.role_reserved`): not reachable, recorded as such.
 - C142. A direct clone of P by `tadmin` (not through the operation), in `projects` → 404
-  `projects.not_permitted` (`art: appoint`, `end: who`, from `settleAccess`): a cloned party that
+  `projects.not_permitted` (`art: assignRoles`, `end: who`, from `settleAccess`): a cloned party that
   gives access names someone, and only the copy's manager or an administrator of projects may
-  appoint; nothing written. Copies go through `cloneProject`. The same clone by `padmin` (who
-  holds `create` on the module's types in `projects` and may appoint) → works: record where each
+  assign roles; nothing written. Copies go through `cloneProject`. The same clone by `padmin` (who
+  holds `create` on the module's types in `projects` and may assign roles) → works: record where each
   part lies (the copy's project room only).
 - C143. `cloneProject` of a project with a step carrying an open task with a deadline (and an
   escalation, where `tasks` attached one): with `tasks` 0.8.0-alpha.4 or later → the copy, whose
@@ -987,7 +987,7 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   attribute: `repairReason` and `attemptAt`, `failures`, `lastError`, `position`, `findingState`
   as `null`, since the kernel brings back the values of an earlier `NeedsRepair`) with enough work
   for several sections. On 0.6.0 the deprecated `projectMembers` cannot be linked past the module
-  (`settleAccess` refuses it, `art: appoint`), so take the work from one of two places: stock of
+  (`settleAccess` refuses it, `art: assignRoles`), so take the work from one of two places: stock of
   0.5.0 (run A: a project of the stock with 30 `projectMembers`, linked before the upgrade), or a
   project made through the module (`createProject` by `owner` with 30 accounts in
   `projectMembers`), whose groups `tadmin` then empties by hand (ending the memberships) so that
@@ -1088,7 +1088,7 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   seat route (`seat` with `room` the step room, `seat` `lead`). (c) Project R whose seat `manager`
   is empty while its manager party names `owner` (as in C17): `outsider` with read on R's plan
   only, with write on the step but not on R, and with write on both → each
-  `projects.not_permitted` (`params.art: "appoint"`): the empty seat opens nothing while a manager
+  `projects.not_permitted` (`params.art: "assignRoles"`): the empty seat opens nothing while a manager
   party names someone. (d) An `unseat` of
   someone who does not lead the step changes nothing. (e) Another order holds a lock on S1 →
   the seat change is refused with `lock.held`.
@@ -1129,12 +1129,15 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   the project's rooms) and nothing is archived.
 - C155. Areas at size, timed: a project with N parties (N = 20, 40, 60) creates an area and an
   entry that gives the member role access write → the seats of the area room follow in the same
-  call; record the time for each N, and for `removeArea`. From 0.8.0-alpha.3 a writer in an area
-  sits on `readers` and `writers`: the entry seats each member once on `writers` and unseats
-  nobody from `readers`. Record the area and the entry as orders of their own as well (the
-  diagnosis of 0.8.0-alpha.2: N = 40 met the limit with the entry). A project with 132 member
-  parties creates an area → `projects.too_large` (`params.seats` 133, `params.cost` 12 055,
-  `params.max` 12 000), no seat written; with 131 → works, timed: expected about 4 s with little
+  call; record the time for each N, and for `removeArea`. From 0.8.0 a seat is a role: a writer
+  in an area sits on `editors` only, a reader on `informed` only, and the entry moves each member
+  from `informed` to `editors` (an unseat and a seat each, unseats first; seats past the budget or
+  past 3 s of the call go to the repair queue). Record the area and the entry as orders of their
+  own as well (the diagnosis of 0.8.0-alpha.2: N = 40 met the limit with the entry), and the area
+  with its entry linked to it before the area is linked to the project (one seat per person, on
+  `editors`, no unseat). A project with 132 member parties creates an area → accepted, 132 seats
+  at most at once (fewer by the time of the call), the rest left to the queue (`NeedsRepair`), no
+  `projects.too_large` (before 0.8.0: refused with `params.seats` 133); with 131 → works, timed: expected about 4 s with little
   load (measured on the kernel image of 0.13.0-beta.5: 107 parties in 2.9 s and 9 614 statements,
   about 0.30 ms per statement). An entry linked to its area before its role seats once, at the link
   of the role. An area plus a write entry in one order at 100 and 131 parties: each change is
@@ -1143,10 +1146,14 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   5.1 s, 131 parties 20 381 in 6.7 s, both accepted; a moderately loaded server could take 8 to
   12 s for 131, so the documented advice stays at most about 60 people in one such order). Now a
   change that unseats weighs 160 per person (unseating took about 78 ms, seating 26 ms):
-  removing the write entry at N = 20 and 60 works (measured 1.81 s and 4.92 s), at N = 99 or 131 it
-  is refused before any seat (`params.unseats` 99 / 131, `params.cost` 16 590 / 21 710); at 70 it
-  works, timed (expected about 5.7 s). `removeArea` at N = 20, 40, 60 with the entry goes in one
-  call (estimates 2 304, 3 624, 4 944).
+  removing the write entry at N = 20 and 60 works (measured 1.81 s and 4.92 s before 0.8.0, when
+  it only unseated; now it moves each member back to `informed`), at N = 99 or 131 it is refused
+  before any seat (`params.unseats` 99 / 131, `params.cost` 16 590 / 21 710); at 70 it works,
+  timed (the unseats as far as 3.5 s of the call go, the rest and the seats on `informed` with the
+  queue). The same bound holds from read to write now: an entry turning the member role from read
+  to write at N = 99 or 131 → `projects.too_large` (`params.unseats` 99 / 131). `removeArea` at
+  N = 20, 40, 60 with the entry goes in one call (one seat per person: estimates 1 664, 2 344,
+  3 024).
 - C156. Repair of a drifted project, timed: a project of 60 member parties and 100 steps, each
   with a lead (as in C153), not archived; `tadmin` unseats 30 holders
   across the project room, "General", the read room and 20 step rooms → `repairAccess` for the
@@ -1165,13 +1172,13 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   directly at the project room of a project whose manager party is the creator's default party,
   and holds no seat. In one order: create a party in the project room, link `partyProject` to the
   project, link `role` to `projects:manager`, link `who` to `outsider` → `projects.not_permitted`
-  (`params.art: "appoint"`), the default party and the seat `manager` unchanged. The same after a
+  (`params.art: "assignRoles"`), the default party and the seat `manager` unchanged. The same after a
   hand-over, with `update byDefault: true` on the manager party first in the order → refused at
   that update. The manager adding a manager party of its own, and `createProject` with another
   `projectManager`, still replace the default party.
 - C159. A role without access that reaches an area (0.8.0-alpha.3): a tenant role with access
   `none` and an entry giving it `read` in an area. `outsider` (as in C158) names someone in such a
-  party → `projects.not_permitted`; the manager names `ann` → `ann` on `readers` of the area room.
+  party → `projects.not_permitted`; the manager names `ann` → `ann` on `informed` of the area room.
   `outsider` unlinking `who` → `projects.not_permitted`; deleting the filled party, or unlinking it
   from the project → `projects.party_filled`; the seat unchanged each time.
 - C160. `setStepLead` by a caller who writes the step but cannot read the project (the profile
@@ -1215,10 +1222,10 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   first link, nothing changed, the seat `manager` unchanged. The same with
   `projects:member`, `projects:contributor` and a tenant role with access `none` that an entry
   opens an area to. The same orders with the old role unlinked first → `projects.not_permitted`
-  (`params.art: "appoint"`, `params.end: "role"`). The manager changes the role of a filled
+  (`params.art: "assignRoles"`, `params.end: "role"`). The manager changes the role of a filled
   party (unlink, then link) → works, the seats follow; the same with one link of the new role with
   `"replace": true` → works. `outsider` changes the role of the real manager party with `replace`
-  → `projects.not_permitted` (`params.art: "appoint"`), nothing changed. Record whether the kernel's own answer to a second role (`cardinality.violated`) is
+  → `projects.not_permitted` (`params.art: "assignRoles"`), nothing changed. Record whether the kernel's own answer to a second role (`cardinality.violated`) is
   ever reached (it should not be: `guardParty` answers before the kernel links).
   From 0.8.0-alpha.3 on, the same for every end of one target in the table of
   [reference policies](hooks.md#reference-policies): as `owner` (manager of P) and, where the
@@ -1246,8 +1253,8 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `projects.bad_params` (`param: "room"`), neither the step nor its lead in the answer. With the
   seat `manager` empty and a caller who cannot read the project, every refusal is
   `projects.not_permitted` naming the step only.
-- C165. `removeArea` and the right to appoint (0.8.0-alpha.3): `outsider` (as in C158) removes an
-  area with a filled party named for it → `projects.not_permitted` (`params.art: "appoint"`), the
+- C165. `removeArea` and the right to assign roles (0.8.0-alpha.3): `outsider` (as in C158) removes an
+  area with a filled party named for it → `projects.not_permitted` (`params.art: "assignRoles"`), the
   area and its seats unchanged; the same for an area whose entry opens it to a filled party of a
   role without access. An area whose entries only concern roles with access in the project (its
   content moves to "General", where they keep their access) → `outsider` removes it. The manager
@@ -1261,7 +1268,7 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   Separately: `owner` links a new party to Q → `projects.not_permitted` (`params.end:
   "partyProject"`); `owner` unlinks `partyProject` of an unfilled party of P →
   `projects.end_set`.
-- C167. The project room unlinked to open the check of who may appoint (0.8.0-alpha.3):
+- C167. The project room unlinked to open the check of who may assign roles (0.8.0-alpha.3):
   `outsider` (as in C158, writing the project) unlinks `room` of the project →
   `projects.end_fixed`; the same for `generalRoom` and a step's `room`, and for linking a second
   room to each of these and to `attachedRoom` and an area's `room`. Unlinking the project's or a
@@ -1269,7 +1276,7 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `unlink.refused` (409; a hook refused over a room the caller cannot read, so the answer does
   not name it); the same unlink naming the room as `target` → 404 `reference.not_found` (kernel
   0.13.0-beta.5: an unreadable target answers as one not linked), nothing changed. Then, in one order, `outsider` links `who` of the manager party to itself with
-  `replace` → `projects.not_permitted` (`params.art: "appoint"`; a plain link beside the filled
+  `replace` → `projects.not_permitted` (`params.art: "assignRoles"`; a plain link beside the filled
   one: the kernel's `cardinality.violated`).
 - C168. An empty seat `manager` (0.8.0-alpha.3): `owner` takes itself off the seat
   `manager` of P (the kernel lets every holder do so). `outsider` (writing the project) links
@@ -1324,7 +1331,7 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   database fixture can delete the manager party past the hooks (on a kernel that runs delete hooks
   for parts, a task W made the manager party's whole by such a fixture and deleted by `outsider` →
   `projects.party_filled`, `deletedWith` W, nothing deleted; see C181): `outsider` creates a manager party
-  of P naming itself → `projects.not_permitted` (`params.art: "appoint"`), the seat `manager`
+  of P naming itself → `projects.not_permitted` (`params.art: "assignRoles"`), the seat `manager`
   still holds `owner`. Before `owner` names a new one: `owner` names `outsider` in a party of a
   tenant role without access (`tenant:visitor`, access `none`) and unlinks its `who`, so the party
   names nobody; `outsider` links that party's `area` to an area of P → works, and the seat
@@ -1339,10 +1346,10 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   without its project (`areaProject` and `room` are required: `integrity.violated`), so the
   entry is made before the area joins its project, in one order: `outsider` creates an area A3,
   an entry (A3, `tenant:visitor`, `write`), and then links `areaProject` of A3 to P →
-  `projects.not_permitted` (`params.art: "appoint"`, `params.end: "areaProject"`) at that link,
+  `projects.not_permitted` (`params.art: "assignRoles"`, `params.end: "areaProject"`) at that link,
   nothing written, `outsider` sits on no seat. The same with A3 created with `sameWholeAs` an area
   of P (refused at the create). `owner` sends the same order → A3 gets its room, `outsider` sits
-  on its seat `writers`.
+  on its seat `editors`.
 - C174. Areas removed in an explicit transaction (0.8.0-alpha.3): in one transaction (`POST
   /v1/transactions`, then the orders, then `POST /v1/transactions/{id}/end`) `outsider` attaches
   `projects:AreaAccess` to the manager party of P → `projects.foreign_type` at that order. `owner` runs
@@ -1374,11 +1381,11 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
 - C178. A step moved into a project by someone who only writes it (0.8.0-alpha.3): `outsider`
   (holding the profile `manager` at P's project room as in C172, no party, no seat) creates a
   project Q of its own, a step S in Q and names `mem2` (any account outside P) its lead. `outsider`
-  runs `moveStep` of S to P → `projects.not_permitted` (`params.art: "appoint"`), nothing
+  runs `moveStep` of S to P → `projects.not_permitted` (`params.art: "assignRoles"`), nothing
   written: S stays in Q, `mem2` sits on no seat of P. The same relinking `stepProject` directly
   is refused by the kernel before the module's check: place in P's project room, unlink, link →
   `rights.denied` (`params.art: "place"`); link the new project before unlinking the old one →
-  `projects.end_taken`; nothing written either way. The module's refusal by the right to appoint
+  `projects.end_taken`; nothing written either way. The module's refusal by the right to assign roles
   is seen through `moveStep` only. With
   `leadMayHandOver` set at P and `outsider` itself the lead of S → still `projects.not_permitted`.
   `outsider` takes the lead off S, then moves it → works. `owner`, manager of P and of a project
@@ -1391,7 +1398,7 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   hooks nor `replace`: that the link replaced the old one shows in the party, which never named
   two, and in the manager party's ID kept). `outsider` (holding the profile `manager` at P's project room as in
   C172, no party, no seat) sends the same link with `replace` naming itself → `projects.not_permitted`
-  (`params.art: "appoint"`), nothing changed. The plain link of `second` beside `owner` →
+  (`params.art: "assignRoles"`), nothing changed. The plain link of `second` beside `owner` →
   `cardinality.violated`. `owner` relinks
   `stepProject` of a step without lead to Q (which it manages) directly with `replace`, with or
   without placing the step in Q's project room first → the kernel's `rights.denied`
@@ -1440,57 +1447,55 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   the removals measured on the kernel image of 0.13.0-beta.5): 950, 2 per party, 32 per seat, 90 per item, 400 per named party, budget 4 800 (the final delete at most about 4.5 s at about 0.95 ms a
   statement, as on a host of two cores; 6 000 before, whose last delete took 5.64 s for 5 465
   statements there).
-  1. A project with 58 member parties, an area for all of them and an entry giving the member role
-     write (in an order of its own; with the manager 59 parties and 117 seats: 4 812) → `removeArea` answers `done: false` (`unseated` 1); with 57 members (58
-     parties, 115 seats: 4 746) → `done: true` at once. Time the removal at 57: expected at most
-     about 4.5 s at little load, also on a host of two cores. Without entries: 112 members (113
-     parties and seats: 4 792) → `done: true` at once; 113 members (4 826) → `done: false`
-     (`unseated` 1), then `done: true`. Each part and each refusal: nothing deleted that the answer does not name.
+  1. Without entries: 112 members (113 parties and seats: 4 792) → `done: true` at once; 113
+     members (4 826) → `done: false` (`unseated` 1), then `done: true`. Time the removal at 112:
+     expected at most about 4.5 s at little load, also on a host of two cores. The same with an
+     entry giving the member role write (from 0.8.0 one seat per person, on `editors`, so the same
+     numbers; before, 58 members with the entry made 117 seats, 4 812, and needed a part). Each part and each refusal: nothing deleted that the answer does not name.
   2. Without entries, 131 members (132 seats, estimate 5 438; measured 4 889 and 4 936 statements
      in 3.8 to 4.2 s) → `done: false` (`unseated` 20), then `done: true` (112 seats, 4 798).
   3. Weights: in a project of 10 members, an area with 38 documents and `moveContent` (estimate
      4 744; with 50 measured before 5 495 against 5 824) and one with 8 parties named for it
      (estimate 4 796; with 10 measured before 5 323 against 5 664): record the statements;
      expected 5 to 15 % below the estimate. 38 documents → `done: true` at once; 42 →
-     `done: false` first (10 readers unseated), then `done: true`; 43 → `projects.too_large`
+     `done: false` first (10 informed unseated), then `done: true`; 43 → `projects.too_large`
      (`params.items` 43, `params.cost` 5 194, `params.max` 4 800), nothing moved or unseated; 8
      parties named for the area → `done: true` at once; 9 → `done: false` first, then `done:
      true`; 10 → `projects.too_large` (`params.cost` 5 664).
   Expected: no accepted call takes more than about 4.5 s at little load, also on a host of two
   cores; record the time and the statements of each call.
-- C183. `removeArea` in parts (0.8.0-alpha.3): a project with 131 member parties, an
-  area for all of them and an entry giving the member role write (263 seats: estimate 9 630) →
-  the area seats only as many readers at once as end within 3 s of its hook's start and leaves
-  the rest to the queue (`NeedsRepair`); the entry right after it → accepted, its seats past 132
-  left to the queue as well (before: `projects.too_large` with `seats` 176, the 45 readers the
-  queue still held open counted); wait until the queue has seated the area (no `NeedsRepair`,
-  131 `readers` and 131 `writers`) before the first `removeArea`, so that the parts below start
-  from 263 seats →
-  151 seats must end before the delete fits (to 112 seats: 4 798). First `removeArea` by `owner`
-  → `done: false`, `unseated` as many as end within 3.5 s of the call (at most 60; the number
-  depends on the host and its load: with the earlier 4 s a host of two cores took 40, 38 and 36,
-  a faster one 47 and 47, so some 30 to 40 now; record it),
-  `seats` 263 less that; the area carries `removing: true`, the unseated taken off `writers`, 131
-  on `readers`, nothing deleted; record its time (expected at most about 4 s). Between the calls:
-  `owner` creates a second area in the project (132 seats) → accepted, and the first area's room
-  seats nobody new (`writers` unchanged); `tadmin` updates the first area with `removing: false`
-  → `projects.use_operation`. Further calls → `done: false` until 151 are off (`seats` 112), so
-  four or five parts; the next → `done: true`, the area, its entry and its room gone (4 798
-  estimated, expected at most about 4.5 s also on a host of two cores, where the delete at 5 982
-  estimated took 5.64 s there and all 263 seats in one call 7.24 s before the parts). Then a project with 200 members whose area seats
-  them all on `readers` and `writers` (the last 69 members added after the entry, as parties one
-  order of ten at a time): `removeArea` until `done: true` → a part takes as many as end within
-  3.5 s of its start (some 30 to 40, depending on the host; measured with the earlier 6 s: 57 to
-  60, 7.0 to 7.2 s at moderate load); 294 seats must end (401 seats: 14 184, to 107: 4 776), so
-  eight to ten parts, each at most about 4.5 s at little load, then the delete (at most about
-  4.5 s; measured 7.2 s at moderate load with the earlier budget of 8 000), no seat left (`GET /v1/rooms/{id}/seats` of the room
+- C183. `removeArea` in parts (0.8.0-alpha.3; numbers of 0.8.0, a seat per person): a project with
+  131 member parties and an area for all of them with an entry giving the member role write, the
+  entry linked to the area before the area is linked to the project, in one order → accepted,
+  the area seats each member once, on `editors` (132 seats with the manager's: estimate 5 438), as
+  many at once as end within 3 s of the hook's start, the rest with the queue (`NeedsRepair`). Made
+  the other way round (the area first, then the entry in an order of its own) the entry moves the
+  members the area seated already from `informed` to `editors`, an unseat each: past 70 of them it
+  is refused with `projects.too_large` (`params.unseats`), so make the entry before the queue has
+  seated more than 70 of them, or the other way above (before 0.8.0 the entry only added 131
+  seats, and the area held 263). Wait until the queue has seated the area (no `NeedsRepair`, 131
+  on `editors`, nobody on `informed`) before the first `removeArea`. 20 seats must end before the
+  delete fits (to 112 seats: 4 798). First `removeArea` by `owner` → `done: false`, `unseated` 20
+  (as many as end within 3.5 s of the call, at most 60), `seats` 112; the area carries
+  `removing: true`, the unseated taken off `editors`, nothing deleted; record its time (expected
+  at most about 3 s). Between the calls: `owner` creates a second area in the project → accepted,
+  and the first area's room seats nobody new (`editors` unchanged); `tadmin` updates the first
+  area with `removing: false` → `projects.use_operation`. The next call → `done: true`, the area,
+  its entry and its room gone (4 798 estimated, expected at most about 4.5 s also on a host of
+  two cores; measured with 0.8.0-alpha.3 for such a last call, 4 404 statements: 3.92 s and
+  4.52 s, the parts before it 2.7 to 4.15 s). Then a project with 200 members whose area seats them all on
+  `editors` (the entry made while ten take part, the other members added after it, as parties one
+  order of ten at a time): `removeArea` until `done: true` → 94 seats must end (201 seats: 7 784,
+  to 107: 4 776); a part takes at most 60 and as many as end within 3.5 s of its start (some 30
+  to 40, depending on the host), so two to four parts, each at most about 4.5 s at little load,
+  then the delete (at most about 4.5 s), no seat left (`GET /v1/rooms/{id}/seats` of the room
   answers `object.not_found`). Record each call's time and statements.
   Obstacles first and the way back (same build): in a fresh project of 131 members with the
   write entry, the area made the template of a series: `owner` attaches `tasks:Task` to the area
   with an assignee and a `recurrence` (`FREQ=DAILY`), then completes it (`tasks:complete`, or
   `status` done), so that `tasks` creates the next occurrence, which points at the area with
   `series` → the first `removeArea` → `projects.task_linked` (`params.ends` `occurrences`), nothing
-  written: no `removing`, 131 writers; record the time of the refusal (expected well under 1 s).
+  written: no `removing`, 131 editors; record the time of the refusal (expected well under 1 s).
   The bundled `tasks` 0.8.0-alpha.8 refuses the series at an area for `owner`
   (`tasks.series_needs_create`, hook `tasks:onSeriesStart`: setting the rule needs the right to
   create tasks in the area's room), so `projects.task_linked` is not reached at runtime and stays
@@ -1499,25 +1504,28 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   reference (`projects.referenced`) cannot be made with the bundled modules: from `tasks`
   0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 on, `concerns` and a task's assignees are weak; the
   unit tests check it with a protecting reference of a made-up type. Without it, a part by `tadmin`
-  holding no right to appoint at the project → `projects.not_permitted` (`params.art`
-  `appoint`). After the first part (51 unseated): a new entry for another role, a party named for
+  holding no right to assign roles at the project → `projects.not_permitted` (`params.art`
+  `assignRoles`). After the first part (20 unseated): a new entry for another role, a party named for
   the area, a folder's `defaultArea` to it, `fileItem` with `area` → each `projects.area_removing`
-  (409). `removeArea` with `cancel: true` by `owner` → `cancelled: true`, `seated` 51, `pending`
-  0; the mark gone, 131 writers again; the entry for another role → accepted. In the 200-member
-  project after three parts (180 unseated): `cancel: true` → `seated` 132, `pending` 48, the
-  project carries `NeedsRepair` (reason "seats left for the queue", `position` `core>.`); within
-  two minutes the repair queue gives back the rest (401 seats) and takes `NeedsRepair` off in the
+  (409). `removeArea` with `cancel: true` by `owner` → `cancelled: true`, `seated` 20, `pending`
+  0; the mark gone, 131 editors again; the entry for another role → accepted. In the 200-member
+  project after two parts (some 60 to 94 unseated): `cancel: true` → `seated` as many as end
+  within 3.5 s of the call at 30 ms each (at most 132), `pending` the rest where any, the project
+  then carrying `NeedsRepair` (reason "seats left for the queue", `position` `core>.`); within
+  two minutes the repair queue gives back the rest (201 seats) and takes `NeedsRepair` off in the
   same run (the run that marks, then one work run). Record the time of the cancel call (expected
-  about 3.6 s).
-- C185. One person out of many areas (0.8.0-alpha.3): a project with a contributor and 40 areas
-  (84 seats of that person) → unlink `who` of the contributor's party → accepted in about 4 to
+  about 3 to 3.6 s).
+- C185. One person out of many areas (0.8.0-alpha.3; from 0.8.0 a contributor holds one seat per
+  area room, `editors`): a project with a contributor and 80 areas (84 seats of that person; 40
+  areas, 44 seats, now fit into one change but for the time) → unlink `who` of the contributor's party → accepted in about 4 to
   4.5 s at little load, under 5 s (measured with the 4 s bound: 1.39 s on a fast host, 4.89 s on a
   host of two cores; with the earlier 6 s: 6.03 s, 24 seats left);
-  the project room, "General" and the read room no longer seat that person at once, about 45 to
-  55 area seats remain (the time bound takes those that end within 3.5 s of the hook's start at
-  93 ms each, the reads included, and the writes stop where they take longer; record the number;
-  with 4 s: 43 on a fast host, 46 on a host of two cores) and the project carries `NeedsRepair`
-  (`position` `core>.`); the repair queue takes them off in two work runs of about 20 to 28 seats
+  the project room, "General" and the read room no longer seat that person at once, about 50 to
+  60 area seats remain (the time bound takes those that end within 3.5 s of the hook's start at
+  106 ms each at 80 areas, the reads included, and the writes stop where they take longer; record
+  the number; at 40 areas with two seats each, 0.8.0-alpha.3 with 4 s: 43 on a fast host, 46 on a
+  host of two cores) and the project carries `NeedsRepair`
+  (`position` `core>.`); the repair queue takes them off in two or three work runs of about 20 to 28 seats
   (about three minutes after the unlink), and the run that takes the last one off takes
   `NeedsRepair` off as well. The same at 50 areas inside an explicit transaction (an update of
   the project, then the unlink, then the end) → accepted, the unlink under 5.5 s also on a host
@@ -1533,10 +1541,12 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   seat yet: watch the queue until `NeedsRepair` is gone, then the next manager sits on `manager` in
   every area room and the earlier one in none; one of 10 areas → no `pending`. Record each time
   and the seats left.
-- C186. Seats left over always finish (0.8.0-alpha.3): a contributor in 110 areas (224 seats) →
+- C186. Seats left over always finish (0.8.0-alpha.3): a contributor in 110 areas (114 seats from
+  0.8.0, one per area room; 224 before) →
   unlink `who` → accepted at once (record the time; expected about 4 to 4.5 s, under 5 s;
   measured with the 4 s bound: 1.58 s on a fast host, 4.56 s on a host of two cores; with the
-  earlier 6 s: 6.0 to 6.2 s, 181 seats left), about 200 area seats remain
+  earlier 6 s: 6.0 to 6.2 s, 181 seats left), about 90 to 95 area seats remain (about 200 before
+  0.8.0)
   (the time bound takes some 15 to 20 at 116 ms each; record the number), `NeedsRepair`
   reason "seats left for the queue", `position` `core>.`. Watch the queue's runs (`GET
   /v1/generators`, the project's `NeedsRepair`): one run marks, then one work run a minute, each
@@ -1549,7 +1559,8 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   taken and its time (expected about 2.5 to 3.5 s on a host of two cores, less on a faster one;
   under load up to about 4 s), until `phase: done` and no seat of that person left (expected
   about `ceil(S / 22)` work runs for S seats left on a host of two cores, `ceil(S / 25)` on a
-  faster one, about nine to ten for 200, about ten minutes); `phase: done`
+  faster one, about four to five for 95, about five minutes; nine to ten for 200 before 0.8.0);
+  `phase: done`
   comes with the run that takes the last seat off, not later. While seats
   remain, `owner` creates an area in the project → accepted (the person's leftovers are the
   queue's). Then the same with the project carrying `NeedsRepair` from before: (a) `position`
@@ -1594,15 +1605,16 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   131, `params.cost` 21 710, `params.max` 12 000), every seat as before, the refusal under 1 s;
   the same for removing the entry (unlink `accessArea`, delete). Unlinking only `accessRole` of
   the entry → `integrity.violated` (`accessRole` min 1) at once, no seat work (measured before:
-  9.68 s). The same project with 70 members: write → read → works, 70 unseated from `writers`;
-  record the time (expected about 5.7 s at little load, measured 5.59 s; 60 members measured
-  4.92 s for the removal). Replacing the entry's role in one order (unlink `accessRole`, link another role) at 40
+  9.68 s). The same project with 70 members: write → read → works, the members moved from
+  `editors` to `informed` (70 unseats as far as 3.5 s of the call go, the rest and the 70 seats on
+  `informed` with the queue's next runs); record the time (before 0.8.0, when it only unseated:
+  5.59 s; 60 members 4.92 s for the removal). Replacing the entry's role in one order (unlink `accessRole`, link another role) at 40
   members → works, settled once.
   Record each time with the server's load.
 - C187. Adding people to a large project (0.8.0-alpha.3): a project with 110 areas (no entries)
   and a few members. A member or contributor sits in every area room (a member: `members`,
-  `participants`, the read room's `readers` and `readers` in each area room, 3 + 110 seats; a
-  contributor 4 + 220). Before, one member took 5.23 s (14 953 statements) on a host of two cores
+  `participants`, the read room's `informed` and `informed` in each area room, 3 + 110 seats; a
+  contributor 4 + 110, on `editors` in each area room; 4 + 220 before 0.8.0). Before, one member took 5.23 s (14 953 statements) on a host of two cores
   and three members in one order ran into `module.timeout` after 10.08 s (`projects:checkParties`).
   1. One member added (a party with role, project and `who` in one order) → accepted, under
      about 4.5 s also on a host of two cores; the project room, "General" (for a contributor) and
@@ -1622,24 +1634,55 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
      some five to six work runs at 60 to 70). Ten members in one order → the same, accepted
      (1 100 seats, some 16 to 18 work runs).
   2a. Unseats ahead of seats: right after 2., while the queue seats them, remove the contributor
-     (unlink `who`) → accepted at about 1 s on a host of two cores (the removal reads only the
-     rooms the person sits in), the project's rooms and about 4 area seats at once, `NeedsRepair`
-     with `unseatsLeft`; from the next work run on the queue sweeps the areas for that person's
-     seats ahead of the new members' seats: record after each run where the removed person still
-     sits (`GET /v1/carriers/{id}/seats`); expected: out of every area room within about
-     `ceil(S / 22)` work runs for S seats left (some ten for 220), never sitting in the last areas
-     while runs only give seats, and the members' seats follow. Seven removals of members holding
-     few area seats in one order → accepted below 10 s (record the time; before: `module.timeout`
-     after 10.09 s, each alone 2.7 to 3.1 s).
+     (unlink `who`) → accepted in about 2.2 s on a host of two cores (measured with 0.8.0-alpha.3
+     and two seats per area: 2.23 s; the removal reads only the rooms the person sits in), the
+     project's rooms and about 4 area seats at once, `NeedsRepair` with `unseatsLeft` 1000 (a full
+     round, not a number of areas; the round's first run sets it to the areas still to read); from
+     the next work run on the queue sweeps the areas for that person's seats ahead of the new
+     members' seats: record after each run where the removed person still sits
+     (`GET /v1/carriers/{id}/seats`); expected: out of every area room within about `ceil(S / 22)`
+     work runs for S seats left (some five for 106; some ten for 216 before 0.8.0), never sitting
+     in the last areas while runs only give seats. Meanwhile the queue gives the new members no
+     area seats as long as the unseats fill its runs (21 to 28 a run): they follow once the sweep
+     is through (before 0.8.0, 216 unseats held them about 10 minutes); record when the first
+     member seat comes. Seven removals of members holding few area seats in one order → accepted
+     below 10 s (about 0.8 s each: measured 4.25 s for five, 5.45 s for seven; before the bounded
+     reads `module.timeout` after 10.09 s, each alone 2.7 to 3.1 s).
   3. While the project's seats are still open in the queue (after 2.), one more member → accepted
-     in about 1 s, project rooms only, the queue seats the areas.
+     in about 1.6 s on a host of two cores (measured 1.61 s), project rooms only, the queue seats
+     the areas.
   4. A contributor's role changed to member (unlink the role, link the other one, one order) in
-     the same project → accepted below 10 s; what does not fit goes with the queue, and once the
-     queue is through the person holds exactly a member's seats (no `writers` seat left).
+     the same project → accepted below 10 s: in every area room the person moves from `editors` to
+     `informed` (an unseat and a seat per area, unseats first); what does not fit goes with the
+     queue, an area seat whose unseat waits waiting with it, and once the queue is through the
+     person holds exactly a member's seats (no `editors` seat left, never both seats in one
+     room).
   5. The race of C186 with an addition: while a work run of the project is under way, a second
      client adds a member → waits for the run's hold, then accepted below 10 s, never
      `module.timeout`.
   Record each time with the server's load (avg60), on a host of two cores as well.
+- C188. Seats are roles (0.8.0): one seat per person and room.
+  1. In an area room, nobody holds `informed` and `editors` at once (`GET /v1/rooms/{id}/seats`
+     after each step of C155, C183, C184, C187): a writer sits on `editors` only, a reader on
+     `informed` only, a person in a read role and a write role there on `editors`. "General" has
+     `editors`, the read rooms `informed`; the seats `readers` and `writers` are gone.
+  2. A role change from read to write for 40 people in one area (an entry of the member role
+     changed from read to write, 40 member parties, one area, otherwise little in the project) →
+     accepted, no `projects.too_large` (estimate 750 + 40 x 85 + 40 x 160 = 10 550 within 12 000).
+     Expected on a host of two cores (unseat about 78 to 116 ms, seat 26 to 30 ms): the 40
+     unseats alone take 3.1 to 4.6 s and the 40 seats 1.0 to 1.2 s, 4.9 to 6.6 s with the reads,
+     within the kernel's 10 s but past the 3.5 s the module keeps to; so the 40 seats on `editors`
+     go to the queue before the writes begin, and the unseats from `informed` go as far as 3.5 s of
+     the call (all 40 at about 78 ms, some 20 to 30 at about 116 ms), the rest with the queue
+     (`NeedsRepair`); the order takes about 3.5 to 4 s. The queue's next one or two work runs (a
+     minute apart, up to 28 unseats or 76 seats a run) finish it: then all 40 on `editors`, none on
+     `informed`. Record the order's time and statements, the unseats written at once, and each
+     run. On a faster host more of it may go in the order. Back from write to read → the same with
+     the seats reversed. At 71 people either way → `projects.too_large` (`params.unseats` 71).
+  3. A cloned step (`cloneProject`, and a direct `clone` of a step by `padmin`) has its rooms and
+     seats as a new step and no lead (`stepLead` empty, the step room's `lead` empty), also where
+     the source step has one; `setStepLead` sets it.
+  4. Refusals for assigning roles name `params.art` `assignRoles` (formerly `appoint`).
 
 ### Package and user interface
 

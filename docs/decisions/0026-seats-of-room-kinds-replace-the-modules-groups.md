@@ -31,7 +31,7 @@ reference may derive from seats (`@seat`), written by the kernel in the same ord
    only. `projectMembers` means "reads the project through a role": every filled party of a role
    with access read or write other than the manager's.
 3. A step's lead is set with the operation `setStepLead` (and `stepLead` of `addStep`), with the
-   checks that the hook on `stepLead` made before: the caller may appoint at the project (its
+   checks that the hook on `stepLead` made before: the caller may assign roles at the project (its
    manager, a member, an administrator of projects or, where allowed, the current lead) and also
    writes the step, as linking `stepLead` required; while the project's seat `manager` is empty
    the caller must write the project as well. Seating as the module's account alone must not let
@@ -68,3 +68,15 @@ reference may derive from seats (`@seat`), written by the kernel in the same ord
 - Deleting a room ends its seats; `removeStep` and `removeArea` delete no groups any more.
 - A conversion of projects from earlier builds (groups to seats, kinds on existing rooms) is still
   to be built.
+
+**Update of 2026-12-30.** A seat is a role at a room, not a right. Each seat carries every profile
+its role needs, and a person sits on exactly the seat of their role: the area room's seats are
+`manager`, `informed` (profile `member`, access read) and `editors` (profile `contributor`, which
+reads everything there as well, access write); "General" has `editors`, the read rooms
+`informed`. Whoever writes in an area sits on `editors` only, no longer among the readers as well
+(point 1 named the seats `readers` and `writers`, and from 0.8.0-alpha.3 an area's writers sat on
+both). A role whose access in an area changes between read and write moves its people from one
+seat to the other, unseat first, in one order; seats past the budget of one change go to the
+repair queue, and a change is refused only where its unseats pass it (about 70 people). A copied
+step is a create like any other: it gets its rooms and seats as a new step and no lead, so the
+consequence "a copied step's lead is seated from the source step's room" no longer holds.
