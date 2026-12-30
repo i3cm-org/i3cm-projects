@@ -18825,34 +18825,72 @@ fn remove_area_in_parts_refuses_its_obstacles_before_the_first_part() {
     assert_eq!(out["done"], json!(false), "{out}");
 }
 
-/// A part takes people's seats away: it needs the right to assign roles, also where the area is
-/// nobody's only access (the members keep "General").
+/// A part asks the same right of the caller as the whole removal in one call: where the area is
+/// nobody's only access (the members keep "General"), `delete` on the area is enough, for the parts
+/// and for `cancel`; where it is someone's (a filled party named for the area), both need the right
+/// to assign roles.
 #[test]
-fn remove_area_in_parts_needs_the_right_to_assign_roles() {
-    let f = Fake::new();
-    let (p, a, r) = crowded_area(&f, 22);
-    person(&f, "bob");
-    let room = f.refs(&p, "room")[0].clone();
-    f.put(
-        "asg-bob",
-        obj(
-            "base:Assignment",
-            &room,
-            json!({ "profile": access::PROFILE_MANAGER }),
-        ),
-    );
-    f.link("base:Assignment.holder", "asg-bob", "bob");
-    f.state.borrow_mut().caller_as = Some("bob".into());
-    let e = op(&f, "removeArea", json!({ "id": a })).unwrap_err();
-    f.state.borrow_mut().caller_as = None;
-    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
-    assert!(e.contains("\"art\":\"assignRoles\""), "{e}");
-    assert_ne!(f.attr(&a, AREA, "removing"), json!(true));
-    assert_eq!(f.seat_holders_of(&r, "editors").len(), 131);
+fn remove_area_in_parts_needs_the_right_to_assign_roles_where_the_whole_removal_does() {
+    for named in [false, true] {
+        let f = Fake::new();
+        let (p, a, r) = crowded_area(&f, if named { 24 } else { 22 });
+        if named {
+            person(&f, "kim");
+            let auditor = tenant_role(&f, "tenant:auditor", "read", json!({}));
+            f.caller()
+                .order(&area_party(&f, &p, &a, &auditor, "kim"))
+                .unwrap();
+        }
+        // bob deletes the area through `projects:manager` assigned directly, without the seat
+        // `manager`: no right to assign roles
+        person(&f, "bob");
+        let room = f.refs(&p, "room")[0].clone();
+        f.put(
+            "asg-bob",
+            obj(
+                "base:Assignment",
+                &room,
+                json!({ "profile": access::PROFILE_MANAGER }),
+            ),
+        );
+        f.link("base:Assignment.holder", "asg-bob", "bob");
+        let as_bob = |params: Value| {
+            f.state.borrow_mut().caller_as = Some("bob".into());
+            let out = op(&f, "removeArea", params);
+            f.state.borrow_mut().caller_as = None;
+            out
+        };
+        let out = as_bob(json!({ "id": a }));
+        if !named {
+            let out = out.unwrap();
+            assert_eq!(out["done"], json!(false), "{out}");
+            let unseated = out["unseated"].as_u64().unwrap() as usize;
+            assert!(unseated > 0, "{out}");
+            assert_eq!(f.attr(&a, AREA, "removing"), json!(true));
+            assert_eq!(f.seat_holders_of(&r, "editors").len(), 131 - unseated);
+            let out = as_bob(json!({ "id": a, "cancel": true })).unwrap();
+            assert_eq!(out["cancelled"], json!(true), "{out}");
+            assert_ne!(f.attr(&a, AREA, "removing"), json!(true));
+            assert_eq!(f.seat_holders_of(&r, "editors").len(), 131);
+            continue;
+        }
+        let e = out.unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+        assert!(e.contains("\"art\":\"assignRoles\""), "{e}");
+        assert_ne!(f.attr(&a, AREA, "removing"), json!(true));
+        assert_eq!(f.seat_holders_of(&r, "editors").len(), 131);
+        // the manager begins it; bob cannot take it back either
+        let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
+        assert_eq!(out["done"], json!(false), "{out}");
+        let e = as_bob(json!({ "id": a, "cancel": true })).unwrap_err();
+        assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+        assert!(e.contains("\"art\":\"assignRoles\""), "{e}");
+        assert_eq!(f.attr(&a, AREA, "removing"), json!(true));
+    }
 }
 
-/// `cancel: true` takes a removal begun back: the mark goes and every seat comes back; it needs
-/// the right to assign roles as well.
+/// `cancel: true` takes a removal begun back: the mark goes and every seat comes back (the right
+/// it needs: `remove_area_in_parts_needs_the_right_to_assign_roles_where_the_whole_removal_does`).
 #[test]
 fn remove_area_cancel_gives_the_seats_back() {
     let f = Fake::new();
@@ -18860,23 +18898,6 @@ fn remove_area_cancel_gives_the_seats_back() {
     let out = op(&f, "removeArea", json!({ "id": a })).unwrap();
     assert_eq!(out["unseated"], json!(20), "{out}");
     assert_eq!(f.seat_holders_of(&r, "editors").len(), 111);
-    // without the right to assign roles: refused, the mark stays
-    person(&f, "bob");
-    let room = f.refs(&p, "room")[0].clone();
-    f.put(
-        "asg-bob",
-        obj(
-            "base:Assignment",
-            &room,
-            json!({ "profile": access::PROFILE_MANAGER }),
-        ),
-    );
-    f.link("base:Assignment.holder", "asg-bob", "bob");
-    f.state.borrow_mut().caller_as = Some("bob".into());
-    let e = op(&f, "removeArea", json!({ "id": a, "cancel": true })).unwrap_err();
-    f.state.borrow_mut().caller_as = None;
-    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
-    assert_eq!(f.attr(&a, AREA, "removing"), json!(true));
     let e = op(&f, "removeArea", json!({ "id": a, "cancel": "yes" })).unwrap_err();
     assert_eq!(error_id(&e), "projects.bad_params");
     // the manager takes it back

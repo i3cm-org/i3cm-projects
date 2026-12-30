@@ -505,8 +505,9 @@ fn takes_people_out(
 /// the rest fits, at most `seats::REMOVE_AREA_PART` and as many as end within 3.5 s of the call
 /// (`seats::unseats_in_time`; at least one), editors first, in one order, and answers
 /// `{area, project, done: false, unseated, seats}`; the caller calls again (`expectVersions`
-/// belongs to the call that marks: the mark changes the area's version). A part takes people's
-/// seats away, so it always needs the right to assign roles. Before a part writes anything, it refuses
+/// belongs to the call that marks: the mark changes the area's version). A part asks the same
+/// right of the caller as the whole removal in one call: the right to assign roles where the area
+/// is someone's only access, `delete` on the area otherwise. Before a part writes anything, it refuses
 /// what would stop the last call: a task on the area that other tasks link to
 /// (`projects.task_linked`), and a live reference that protects the area (`projects.referenced`,
 /// asked of `blockers` with the area deleted on trial; the room is not tried, see the comment at
@@ -578,10 +579,8 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // the project's parties, read once: for the right to assign roles, the parties named for the
     // area, and the estimate of the order
     let (own, named) = parties::split_parties(sys, &project)?;
-    let mut assigned = false;
     if takes_people_out(sys, &project, id, &own, &named)? {
         access::check_assign_roles(host, sys, &project, None, "area")?;
-        assigned = true;
     }
     // a task on the area is taken off with it; one that other tasks link to stands in the way:
     // asked here, before any part is written
@@ -704,11 +703,12 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if over > 0
         && let Some(r) = &room
     {
-        // a part takes people's seats away, whoever they are: always a role assignment
-        if !assigned {
-            access::check_assign_roles(host, sys, &project, None, "area")?;
-        }
-        // what stands in the way of the delete is asked before a part is written: the kernel
+        // a part needs the right to assign roles where the whole removal does (checked
+        // above): where the area is someone's only access. Otherwise it takes seats the
+        // last call would end anyway, from people who keep their access to the project in
+        // "General"; a small area removed in one call and a large one removed in parts ask the
+        // same of the caller.
+        // What stands in the way of the delete is asked before a part is written: the kernel
         // deletes the area (with its entries) on trial for the caller and names what protects
         // it; the parties named for the area point at it and go in the last call. The room is not
         // asked here: its trial would end every seat of the room, as costly as the removal the
@@ -827,8 +827,8 @@ pub(crate) fn seats_changed(id: &str, e: String, caller_expects: bool) -> String
 }
 
 /// `removeArea` with `cancel: true`: takes back a removal begun in parts. The caller's rights are
-/// those of `removeArea` (checked before) and the right to assign roles at the project
-/// (`check_assign_roles`), as the parts took seats away. As the module's account it clears the mark
+/// those of `removeArea` (checked before) and, where the area is someone's only access, the right
+/// to assign roles at the project (`check_assign_roles`), as for the parts. As the module's account it clears the mark
 /// `removing` (with `expectVersions`, the area), then gives the seats back as a settle of the
 /// areas would, as many as one change takes (`seats::reseat_area`, 132 seats at most); the rest
 /// go in the next run of the repair queue, which the same order puts the project into, or at
@@ -842,7 +842,10 @@ fn cancel_removal(
     project: &str,
     expect: Option<Map<String, Value>>,
 ) -> Result<Value, String> {
-    access::check_assign_roles(host, sys, project, None, "area")?;
+    let (own, named) = parties::split_parties(sys, project)?;
+    if takes_people_out(sys, project, id, &own, &named)? {
+        access::check_assign_roles(host, sys, project, None, "area")?;
+    }
     let marked = get_live(sys, id)?.is_some_and(|v| removing(&v));
     if marked {
         let clear = json!([{ "op": "update", "id": id, "types": { AREA: { "removing": null } } }]);
