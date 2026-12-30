@@ -383,7 +383,10 @@ identity of whoever writes it:
 - `NeedsRepair` attached by anyone but the module's account names every attribute
   (`repairReason`, and `attemptAt`, `failures`, `lastError`, `position`, `findingState`, `null`
   where unknown; `projects.needs_repair_incomplete`, 422): the kernel brings back the values of a
-  type attached to the object before. The module's account passes, and so does
+  type attached to the object before. Not required are the queue's sharing of runs (`turns`,
+  `yieldedAt`) and the cursor of its reading of areas (`seatsFrom`, `unseatsFrom`, `unseatsLeft`):
+  a cursor that comes back only moves where the reading starts; name them `null` to have the
+  repair read every area from the first. The module's account passes, and so does
   the clerk: the two operations that take a state type off an archived project as the clerk
   (`reopenProject`, `resumeProject`) check their caller first, and nothing else attaches or takes
   off a state type as the clerk;
@@ -830,7 +833,13 @@ unseats at the project's rooms and about 0.5 s of area unseats (`QUEUED_UNSEAT_M
 areas, 5 at 40), leaves the rest to the queue's sweep, and leaves any area seat the person may
 gain (another role still naming them) to the queue as well. Such a removal took 2.7 to 3.1 s on a
 host of two cores while it read every area room (seven in one order: `module.timeout`); with the
-reads bounded it is expected at about 1 s, so some seven fit into one order at little load. One
+reads bounded it is expected at about 1 s, so some seven fit into one order at little load. What
+bounds it: `seats-of` names the person's area seats in other projects too, and only a read of
+each room's `roomArea` tells them apart, so the removal looks up at most 24 rooms
+(`HELD_LOOKUPS`) and for at most 0.5 s (`HELD_READ_MS`), reads in full only the rooms of this
+project its share takes, and leaves the rooms it did not look up to the queue's sweep (a room
+found to be another project's is not left to it); the 1 s holds where the person sits in few
+areas of other projects, and the lookups add at most some 0.3 s. One
 person removed per order is still the fastest way in a large project. A hand-over unseats the earlier manager from the project room's
 `manager` and `participants`, the read room and each area room's `manager`, 3 + 1 per area, and
 the same order seats the next manager on as many; each settle bounds its own seats and unseats
@@ -918,13 +927,18 @@ ID:
 - **Sweep for unseats** (`unseatsFrom`, `unseatsLeft`): a change that leaves unseats to the queue
   (a person removed from a large project, a hand-over, an entry narrowed) starts a round over
   every area from where the sweep stands. While a round is on, a run reads around the areas from
-  `unseatsFrom` until the unseats found fill the run or its reads took half of its time (1.15 s),
+  `unseatsFrom` until the unseats found fill the run or its reads took half of the seat time left
+  when they began (1.15 s where the run starts at once; `reads_done`), but at least 20 areas
+  (`SWEEP_MIN_AREAS`) while the run's seat time (2.3 s) lasts, so a run whose start took long
+  still moves the round on,
   writes those unseats first and seats only with the time left, and notes where the round goes on
   (the first area with an unseat it had no time for, else the first area it did not read). So a
   person removed loses every area seat within a few runs, whatever seats are open before them:
   at about 25 ms an area a run reads some 46 areas, and the round over 110 areas takes three
   runs, plus a run for every 20 to 28 unseats beyond what those runs write. A further removal
-  during a round starts it anew from where it stands.
+  during a round starts it anew from where it stands. An area removed where the round stood
+  (`removeArea` deletes without a settle) leaves it no place to go on from: the round starts anew
+  at the first area and reads every area.
 - **Reading of seats** (`seatsFrom`): without a round on, a run reads from the first area whose
   seats it has not yet settled, until the changes found fill the run, and notes where it goes on
   (the first area with a change it had no time for, else the first area it did not read). A

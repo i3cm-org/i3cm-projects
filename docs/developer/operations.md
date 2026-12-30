@@ -1058,7 +1058,10 @@ for gets `projects.not_permitted`, as a person does.
   instead and only the unseats count, so an entry right after an area whose readers the queue is
   still seating is accepted (an entry member write at 131 members was refused with `seats` 176,
   131 writers and 45 readers the queue held open; now 132 go at once and the queue seats the rest);
-  a refusal while the queue is open says `params.queued: true`, and waiting does not help. An
+  a refusal while the queue is open says `params.queued: true`, and waiting does not help, unless
+  it also says `params.sweeping: true`: the queue is still taking unseats off the project (a
+  person removed, a role changed from write to read), and some of the unseats counted may be
+  ones it is about to write, so waiting until `unseatsLeft` is gone (a few runs) helps. An
   entry that gives more than 70 people
   write is therefore not removed, narrowed or given another role in one order; any other change
   that unseats (a party, a hand-over, a lead) is counted on the people it unseats. Taking one
@@ -1072,8 +1075,10 @@ for gets `projects.not_permitted`, as a person does.
   (20 to 22 on a host of two cores, 25 to 26 on a faster one), one run a minute, so 181 seats left
   at 110 areas take about ten minutes, 45 at 40 areas about three. A run takes access away first:
   the unseats a change leaves start a sweep (`NeedsRepair.unseatsFrom`, `unseatsLeft`), a round
-  over every area from where the last one stood, in which a run reads the areas until half of its
-  time and writes the unseats it found before any seat; so every area is read within a few runs
+  over every area from where the last one stood, in which a run reads the areas until half of the
+  time left when its reading began (20 areas at least, within the run's bound) and writes the
+  unseats it found before any seat (an area removed where the sweep stood starts the round anew
+  from the first area); so every area is read within a few runs
   (110 areas at about 25 ms an area: three) however many seats people added left to the queue
   (before, a run read from the first area every time and stopped at half of its time among those
   seats, and a person removed from 110 areas still sat in the last 8 after 56 minutes). Where
@@ -1083,7 +1088,10 @@ for gets `projects.not_permitted`, as a person does.
   the queue: the kernel's 10 s hold for the whole order, while each change's own bound sees its
   own hook only. Such a removal is expected at about 1 s on a host of two cores (it took 2.7 to
   3.1 s while it read every area room, and seven in one order ran into `module.timeout`), so some
-  seven fit into one order at little load. **In a large project, remove one person per order:**
+  seven fit into one order at little load. That holds for a person with few area seats in other
+  projects: `seats-of` names those as well, and only a read of each room tells them apart, so the
+  removal looks up at most 24 such rooms and for at most 0.5 s, and leaves the rest to the
+  queue's sweep. **In a large project, remove one person per order:**
   that is the fastest way; more removals in one order can still reach the kernel's limit
   (`module.timeout`, nothing written: repeat them in smaller orders). Adding people is bounded the
   same way, after the unseats: the seats at the project's rooms go at once, the area seats (a

@@ -350,7 +350,9 @@ fewer, as the block follows: with 55 people up to 14 areas, with 66 people 12). 
 queue still has seats of the project to settle (an area for many people seats only part of them
 at once), seats past 132 are left to the queue instead, so that an entry right after its area is
 not refused for the seats the queue has yet to give; only the seats taken away still count then
-(the refusal says `queued: true`, and waiting for the queue does not help). It uses the
+(the refusal says `queued: true`, and waiting for the queue does not help, unless it also says
+`sweeping: true`: the queue is still taking seats away in the project, and some of the people
+counted may be ones it is about to unseat, so try again once it is through). It uses the
 archive's budget of 12 000; measured, an area for 107 parties took 2.9 seconds, and removing an
 entry that let 99 people write took 7.9 seconds, for 131 people longer than the server allows.
 So an entry, or a change of its access or its role, that takes the access away from more than
