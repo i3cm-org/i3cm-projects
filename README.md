@@ -98,11 +98,20 @@ of that tenant stays undone, retried at every start, and until it succeeds the m
 there. Its operations and schedules answer `module.upgrade_pending` (409), and so do other
 modules' orders that would run its hooks: in that tenant projects cannot be used, and hanging any
 folder below another is refused as well, since the module's hook on `base:Folder` runs for it. The
-data stays as it was and nobody gains rights. The way out: install the earlier package again (the
-kernel installs a package with another version name again; the upgrade hook of 0.8.0 then no
-longer runs, and the held module is released in its next sync), or restore the backup taken
-before the install. Install 0.8.0 only on instances without project data, or wait for the release
-that converts existing projects.
+data stays as it was and nobody gains rights. **How to see the lock:** `GET /v1/modules` already
+names the new version (active and loaded) while the tenant is held; only the module's calls
+(`module.upgrade_pending`), `/health` (`failed` above 0) and the server log (`module sync failed
+… projects.upgrade_unsupported`) show it. The way out: restore the backup taken before the
+install, or install the earlier package again (the kernel installs a package with another
+version name again; the upgrade hook of 0.8.0 then no longer runs, and the held module is
+released in its next sync). **Installing the earlier package again applies to the whole kernel,
+not to the held tenant alone:** every tenant then runs on the earlier version, also one whose
+projects already carry the seats of the new one, and neither the kernel nor the module refuses
+that; such a tenant then runs on data the earlier version does not know (its seats unseen, its
+people keeping rights the earlier version would not give). So install the earlier package again
+only while no tenant has used the new version with projects, that is, right after a failed
+install; once any tenant has, restore the backup instead. Install 0.8.0 only on instances without
+project data, or wait for the release that converts existing projects.
 
 - Every project gets a project folder (`projects:ProjectFolder`, a `base:Folder`) when it is
   created, a part of the project. It is the module's folder type (`folderTypes`). Below it, folders
@@ -209,7 +218,9 @@ that converts existing projects.
   measured 3.9 to 4.5 s on a host of two cores, its parts up to 4.15 s; up to 113 parties, with or
   without a write entry); a larger area goes in parts: each call unseats at most 60 holders of its
   room and answers `done: false`, until the call that fits deletes it (131 people: two calls;
-  `cancel: true` takes a removal begun back). Content and parties named for the area beyond what fits are refused
+  `cancel: true` takes a removal begun back). A part and `cancel` ask the same rights as the removal
+  in one call: the right to assign roles only where the area is someone's only access (earlier
+  pre-release builds asked it of every part). Content and parties named for the area beyond what fits are refused
   (`projects.too_large`): move them out first. The kernel's query by room gets slower with many
   objects in a room (about 23 ms a call at 5 000), which adds time to archiving, not statements.
 - 0.8.0-alpha.4: **a seat is a role, not a right.** Each seat carries every profile its
@@ -229,9 +240,13 @@ that converts existing projects.
   `editors` go in the same order, or both with the repair queue, never the unseat alone, so that
   nobody is without a seat of the room meanwhile. A move up takes nobody's access and is never
   refused for its size: it counts against the weight of one change as a seat and an unseat (245,
-  about 45 moves in one change) and against the call's time as both (about 110 ms by the
-  estimates, so about 27 moves within the 3 s for seats), and the rest goes with the queue, about
-  20 moves a run (estimated, not measured yet). An editor now holds 4 seats and one per area, and
+  about 45 moves in one change) and against the call's time as both (about 110 ms), and the time
+  is the bound: on a host of two cores 22 to 25 moves went at once in one area (13 for one person
+  across 110 areas), and the rest goes with the queue, 9 to 17 moves a run, a minute apart (the
+  run's reads take a share of its 2.3 s that grows with the project): a role of 100 people from
+  read to write took about 9 minutes, one person across 110 areas about 8. People whose move waits
+  keep `informed` meanwhile; people moved down from write to read sit on no seat of the area from
+  the change until the queue's next work run seats them on `informed` (about one to two minutes). An editor now holds 4 seats and one per area, and
   an area of up to 113 parties is removed in one call with or without a write entry. A removal
   while the queue has seats open took 2.2 s on a host of two cores for a person in 110 areas,
   about 0.8 s per person with few seats; adding a member then 1.6 s. While the queue sweeps a

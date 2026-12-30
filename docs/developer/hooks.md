@@ -784,11 +784,15 @@ on `informed` (the seats count as above, those past the budget go to the queue);
 that gives 131 people write, removing it is refused with `params.cost` 21 710, and so is turning
 it to read. Turning an entry from read to write moves its people up, and a move up counts as a
 seat and an unseat by weight and time but not against the 70: it is never refused for its size.
-A move weighs 85 + 160 = 245, so one change takes about 45 (750 + 45 x 245 = 11 775), and by the
-estimates (30 ms a seat, 80 ms and more an unseat) about 27 end within the 3 s the module keeps to
-for seats (below); the writes go in orders of ten as far as 3.5 s from the start of the call,
-each move whole in one order, and the moves past any of these bounds go to the queue whole, about
-20 a run (one a minute). The people whose move waits keep their seat on `informed` until then. A
+A move weighs 85 + 160 = 245, so one change would take about 45 by weight (750 + 45 x 245 = 11 775),
+but the time is the bound: by the estimates (30 ms a seat, 80 ms and more an unseat) about 27 end
+within the 3 s the module keeps to for seats (below), fewer where the call's reads took longer; the
+writes go in orders of ten as far as 3.5 s from the start of the call, each move whole in one order,
+and the moves past any of these bounds go to the queue whole. Measured on a host of two cores
+(kernel 0.13.0-beta.5): 25 moves at once of 40 (2.9 s), 22 of 100 (3.1 s), 13 for one person across
+110 areas (3.9 s, the reads of 110 area rooms first). In the queue a run weighs a move 160 + 60 =
+220 (about 110 ms) against the time its reads left of `REPAIR_SEAT_TIME` (2.3 s);
+on a host of two cores (kernel 0.13.0-beta.5) a run holds the project about 2.2 s, of which its reads take a share that grows with the project (about 1.1 s in a project of 100 people) and each move about 100 to 110 ms of the rest: 15 moves in one run at 40 people, 9 to 10 a run at 100, 12 to 17 a run for one person across 110 areas; plan with about 10 a run, a minute apart (one a minute). The people whose move waits keep their seat on `informed` until then. A
 change of a role's access from read to write in an area of 40 people (40 moves, 10 550) so moves
 some 25 people at once and the rest within a minute or two; its way back, write to read, unseats
 40 (on a host of two cores 3.1 to 4.6 s, 78 to 116 ms each) and leaves their seats on `informed`,
@@ -1039,8 +1043,8 @@ statement, at little load), each accepted. At the 0.4 to 0.6 ms per statement of
 loaded server 131 parties would take 8 to 12 s, near or past the limit (those were measured
 in earlier 0.8.0 pre-release builds, when the write entry only added a seat; now it moves each
 person from `informed` to `editors`, a move up each, an unseat and a seat that go together and
-weigh 245 against the 85 of a seat, so the second change takes about 45 moves at once and leaves
-the rest to the queue). Do not
+weigh 245 against the 85 of a seat; the second change takes some 20 to 25 moves at once, bounded by
+its time, and leaves the rest to the queue, about 10 a run). Do not
 create an area and its entries for more than about 60 people in one order; link the entries in
 an order of their own. Where the entries are linked to the area before the area is linked to its
 project (the area's first settle comes with that link), each person is seated once, on the seat
@@ -1088,8 +1092,12 @@ party named for it (`guardParty`), no folder's `defaultArea` (`guardFolder`), no
 until it answers `done: true`, with `expectVersions` only on the call that marks the area (the
 mark changes its version); the call that fits deletes the area as above.
 
-A part takes people's seats away, so every part needs the right to assign roles at the project
-(`check_assign_roles`), whoever the area seats. What would stop the last call is refused before the
+A part asks the same of the caller as the removal in one call: `delete` on the area, and the right
+to assign roles at the project (`check_assign_roles`) only where the area is someone's only access.
+The seats a part takes off are ones the last call would end anyway; where nobody loses their only
+access, the people keep the project in "General", where the content moves (in earlier 0.8.0
+pre-release builds every part needed the right to assign roles, so a small area went in one call
+without it and a large one did not). What would stop the last call is refused before the
 first part writes anything: a task on the area that other tasks link to (`projects.task_linked`),
 and a live reference that protects the area (`projects.referenced`): the kernel's `blockers`
 deletes the area with its entries on trial for the caller (the project's parties named for the
@@ -1109,8 +1117,8 @@ object the order writes): a `cancel` that took the mark back and gave seats back
 the kernel refuse the part (`version.changed`), which the call answers as `projects.seats_changed`
 as well, unless the caller gave that version itself.
 
-**The way back.** `removeArea` with `cancel: true` (the rights of `removeArea` and always the
-right to assign roles) clears the mark as the module's account (with `expectVersions`, the area) and
+**The way back.** `removeArea` with `cancel: true` (the rights of `removeArea`, with the right to
+assign roles where the area is someone's only access, as for the parts) clears the mark as the module's account (with `expectVersions`, the area) and
 gives the seats back as a settle of the areas would, as many as one change seats (132 at 85 each,
 11 970), and as many as end within 3.5 s of the call (30 ms each). Where more are missing (an
 area of 200 editors after two parts: 94, a cancel 1 s into its call gives back 83), the same order

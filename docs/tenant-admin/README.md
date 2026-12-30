@@ -67,9 +67,13 @@ on "Editors" (`editors`) only, whoever reads on "Informed" (`informed`) only, an
 by a party that reads and through a group by a party that writes sits on both. When a role's
 access in an area changes between read and write, its people move from one seat to the other:
 from write to read the write seat goes first and the read seat may follow a minute or two later
-with the repair queue; from read to write each person's old and new seat change together, so
-nobody is without a seat of the area meanwhile, and such a promotion is never refused for its
-size (the people past what one change takes are moved by the queue within a few minutes). The
+with the repair queue. **Until then those people do not see the area at all**: whoever you set
+from write to read loses the area at once and gets it back, to read, with the queue's next run
+(about one to two minutes; in a large project, or with several changes waiting, longer). Tell them,
+or make such changes when nobody needs the area. From read to write each person's old and new seat
+change together, so nobody is without a seat of the area meanwhile, and such a promotion is never
+refused for its size: some 20 to 25 people move at once, the rest with the queue, about 10 a
+minute on a small server (100 people: about 9 minutes); until their turn they keep reading. The
 profiles are ordinary profiles: someone who may grant can also assign one at a room by hand,
 which gives its rights but no seat, and the module neither makes nor ends such an assignment.
 

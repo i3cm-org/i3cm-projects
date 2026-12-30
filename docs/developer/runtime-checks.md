@@ -1471,8 +1471,10 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   many at once as end within 3 s of the hook's start, the rest with the queue (`NeedsRepair`). Made
   the other way round (the area first, then the entry in an order of its own) the entry moves the
   members the area seated already from `informed` to `editors`, a move up each (an unseat and a
-  seat together, never refused for their number: about 45 at once by weight, fewer by time, the
-  rest whole with the queue; before 0.8.0-alpha.4 an unseat each, refused past 70), or the other
+  seat together, never refused for their number: some 20 to 25 at once, bounded by time (about 45
+  by weight), the rest whole with the queue, about 10 a run on a host of two cores (measured with
+  0.8.0-alpha.4: 22 at once, then 92 of the 111 changes left (54 moves, 57 seats) in 8 runs
+  shared with three other projects, about 11 a run; so allow some 12 to 15 runs before the area is seated); before 0.8.0-alpha.4 an unseat each, refused past 70), or the other
   way above (in earlier 0.8.0 pre-release builds the entry only added 131
   seats, and the area held 263). Wait until the queue has seated the area (no `NeedsRepair`, 131
   on `editors`, nobody on `informed`) before the first `removeArea`. 20 seats must end before the
@@ -1504,9 +1506,13 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   subtask under the task of another module's object (`tasks.subtask_not_allowed`). A protecting
   reference (`projects.referenced`) cannot be made with the bundled modules: from `tasks`
   0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 on, `concerns` and a task's assignees are weak; the
-  unit tests check it with a protecting reference of a made-up type. Without it, a part by `tadmin`
-  holding no right to assign roles at the project → `projects.not_permitted` (`params.art`
-  `assignRoles`). After the first part (20 unseated): a new entry for another role, a party named for
+  unit tests check it with a protecting reference of a made-up type. Without it, the rights of a
+  part are those of the removal in one call (C165, from 0.8.0): `tadmin`, holding `delete` on the
+  area but no right to assign roles at the project, starts a part of this area (the members keep
+  "General") → accepted (`done: false`) and takes it back with `cancel: true` → accepted; with a
+  filled party named for the area (someone's only access) its part → `projects.not_permitted`
+  (`params.art` `assignRoles`), nothing written, and so is its `cancel` of a part `owner` began.
+  A small area (one call) by `tadmin` behaves the same. After the first part (20 unseated): a new entry for another role, a party named for
   the area, a folder's `defaultArea` to it, `fileItem` with `area` → each `projects.area_removing`
   (409). `removeArea` with `cancel: true` by `owner` → `cancelled: true`, `seated` 20, `pending`
   0; the mark gone, 131 editors again; the entry for another role → accepted. In the 200-member
@@ -1524,8 +1530,9 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   the project room, "General" and the read room no longer seat that person at once, about 50 to
   60 area seats remain (the time bound takes those that end within 3.5 s of the hook's start at
   106 ms each at 80 areas, the reads included, and the writes stop where they take longer; record
-  the number; at 40 areas with two seats each, 0.8.0-alpha.3 with 4 s: 43 on a fast host, 46 on a
-  host of two cores) and the project carries `NeedsRepair`
+  the number; at 40 areas with one seat each, 0.8.0-alpha.4 on a host of two cores: 29 of 40
+  area seats taken at once in 3.89 s, 11 left, so expect some 5 to 15 left there, not the 43 to 46
+  of 0.8.0-alpha.3 with two seats per area) and the project carries `NeedsRepair`
   (`position` `core>.`); the repair queue takes them off in two or three work runs of about 20 to 28 seats
   (about three minutes after the unlink), and the run that takes the last one off takes
   `NeedsRepair` off as well. The same at 50 areas inside an explicit transaction (an update of
@@ -1680,12 +1687,16 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
      `editors` written in the same order or left to the queue together (estimate 750 + 40 x 245
      = 10 550 within 12 000). Expected by the estimates (unseat about 80 ms, seat 30 ms): some 25
      to 27 moves within the 3 s the module keeps to for seats, written in orders of ten changes,
-     the rest whole with the queue (`NeedsRepair`), whose next one or two work runs (a minute
-     apart, about 20 moves a run) finish it: then all 40 on `editors`, none on `informed`. At no
+     the rest whole with the queue (`NeedsRepair`), whose next work run finishes it (a run holds
+     the project about 2.2 s; measured with 0.8.0-alpha.4 on a host of two cores: 25 at once in
+     2.9 s, 15 in the next run): then all 40 on `editors`, none on `informed`. At no
      time is one of the 40 on neither seat (`GET /v1/rooms/{id}/seats` after the order and after
      each run). Record the order's time and statements, the moves written at once, and each run.
-     On a faster host more of it may go in the order. At 100 people → accepted as well (about 45
-     moves at once by weight, the rest with the queue). Back from write to read for 40 → accepted:
+     On a faster host more of it may go in the order. At 100 people → accepted as well (the
+     time, not the weight of about 45, bounds it: measured 22 at once in 3.1 s, then 9 to 10 a run,
+     the run's reads of a project of 100 people taking about half of its 2.3 s; allow 9 to 10 work
+     runs). One person across 110 areas (a party contributor added to a member) → 13 at once in
+     3.9 s, then 12 to 17 a run (each move in its own area room, read first): seven work runs. Back from write to read for 40 → accepted:
      the unseats from `editors` first, as far as 3.5 s of the call, the seats on `informed` with the
      queue (people unseated are on neither seat until the queue seats them). At 71 people from
      write to read → `projects.too_large` (`params.unseats` 71).

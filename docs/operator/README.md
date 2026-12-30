@@ -80,11 +80,20 @@ of that tenant stays undone, retried at every start, and until it succeeds the m
 there. Its operations and schedules answer `module.upgrade_pending` (409), and so do other
 modules' orders that would run its hooks: in that tenant projects cannot be used, and hanging any
 folder below another is refused as well, since the module's hook on `base:Folder` runs for it. The
-data stays as it was and nobody gains rights. The way out: install the earlier package again (the
-kernel installs a package with another version name again; the upgrade hook of 0.8.0 then no
-longer runs, and the held module is released in its next sync), or restore the backup taken
-before the install. Install 0.8.0 only on instances without project data, or wait for the release
-that converts existing projects.
+data stays as it was and nobody gains rights. **How to see the lock:** `GET /v1/modules` already
+names the new version (active and loaded) while the tenant is held; only the module's calls
+(`module.upgrade_pending`), `/health` (`failed` above 0) and the server log (`module sync failed
+… projects.upgrade_unsupported`) show it. The way out: restore the backup taken before the
+install, or install the earlier package again (the kernel installs a package with another
+version name again; the upgrade hook of 0.8.0 then no longer runs, and the held module is
+released in its next sync). **Installing the earlier package again applies to the whole kernel,
+not to the held tenant alone:** every tenant then runs on the earlier version, also one whose
+projects already carry the seats of the new one, and neither the kernel nor the module refuses
+that; such a tenant then runs on data the earlier version does not know (its seats unseen, its
+people keeping rights the earlier version would not give). So install the earlier package again
+only while no tenant has used the new version with projects, that is, right after a failed
+install; once any tenant has, restore the backup instead. Install 0.8.0 only on instances without
+project data, or wait for the release that converts existing projects.
 
 Upgrading the package follows the kernel's procedure for modules. The upgrade from 0.4.0 to 0.5.0
 comes with the kernel's upgrade to the 0.12 line, which runs per tenant the module's `upgrade` hook

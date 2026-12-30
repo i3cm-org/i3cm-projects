@@ -487,6 +487,14 @@ const AREA_BUDGET_MS: u64 = 6_000;
 /// at the two weights a millisecond of `AREA_BUDGET_MS`. A run of the queue writes its seats in
 /// one order, about 26 ms each on a host of two cores (0.13.0-beta.5), not the 85 of a change of
 /// an area, which counts its reads and hooks in the weight of each seat.
+///
+/// A move up weighs an unseat and a seat, 220 (about 110 ms). Measured on a host of two cores
+/// (0.13.0-beta.5, 0.8.0-alpha.4): the runs held the project 2.15 to 2.43 s, so the time bound is
+/// what limits them, not the weights; the reads of a call take a share of `REPAIR_SEAT_TIME` that
+/// grows with the project (some 1.1 s in a project of 100 people, by the budget the runs kept),
+/// and each move about 100 to 110 ms of the rest, as weighed. A run so moved 15 people at 40, 9
+/// to 10 at 100 people in one area, and 12 to 17 for one person across 110 areas (each in a room
+/// of its own, read first): about 10 a run, not the 20 the seat time alone would give.
 const REPAIR_COST_SEAT: usize = 60;
 
 #[cfg(test)]
