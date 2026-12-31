@@ -33,8 +33,8 @@
 The `projects` module of i3cm: projects and project steps with their own rooms, dependencies and
 milestones, rights derived from who manages, takes part in or leads something, and a Gantt chart
 in which steps are moved by drag and drop. This documentation describes version 0.8.0 of the
-module, in development (0.8.0-alpha.1: the kernel's folders, access areas; not released, no
-upgrade from 0.7.0), and the released 0.7.1 for kernel 0.13.0-beta.3 (folders are new in 0.6.0; 0.5.0 to 0.6.1 run on a kernel with
+module, released (the kernel's folders, access areas and seats, for kernel 0.13.0-beta.5 or later;
+no upgrade from 0.7.0), and the release before it, 0.7.1 for kernel 0.13.0-beta.3 (folders are new in 0.6.0; 0.5.0 to 0.6.1 run on a kernel with
 transaction hooks: 0.13.0, 0.13.0-alpha.1 or later). Each page
 says per feature whether it is **built** or **not built yet**. **Built** means implemented and
 unit-tested against a stand-in for the kernel; the runtime checks show what has run on a kernel.

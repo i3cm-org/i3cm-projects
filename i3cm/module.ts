@@ -36,7 +36,7 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * archived project finds the direct holders of seat profiles with `query` by room (the
  * assignments at each room of the project), without listing what else lies there.
  */
-export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.8.0-alpha.6",
+export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.8.0",
   minKernel: "0.13.0-beta.5", kernelFeatures: ["folders", "room-kinds", "seats", "blockers", "clone", "weak-references", "link-replace", "get-with", "query-room"] };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
 

@@ -2,14 +2,15 @@
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
-> **Status:** 0.7.1 for kernel 0.13.0-beta.3 (features
-> `blockers`, `clone` and `weak-references`), after 0.6.1 (kernel 0.13.0, 0.13.0-alpha.1 or later,
-> which brings transaction hooks), 0.6.0 (folders) and 0.5.0. 0.7.0 adds live references that
-> protect their target, weak records of who changed a project's state, and copies of projects
-> (`cloneProject`); 0.7.1 makes its hooks and `removeStep` cheaper. 0.7.0 is unit-tested and has
-> passed its runtime checks, except those under the known limitation below, on a kernel
-> 0.13.0-beta.3 test tenant, fresh and upgraded from 0.5.0; 0.7.1 is unit-tested and has passed its runtime checks on a kernel
-> 0.13.0-beta.4 test tenant, fresh and upgraded from 0.5.0, without a timeout.
+> **Status:** 0.8.0, released, for kernel 0.13.0-beta.5 or later (`minKernel`; features
+> `folders`, `room-kinds`, `seats`, `blockers`, `clone`, `weak-references`, `link-replace`,
+> `get-with` and `query-room`). It is unit-tested and has passed its runtime checks on kernel
+> 0.13.0-beta.5 and 0.13.0-beta.6 test tenants. 0.8.0 replaces the folders of 0.6.0 and 0.7.0 by
+> the kernel's folders and access areas, and the module's groups by the seats of room kinds; it
+> covers new data only and does not take over projects of earlier versions (see
+> [Changes in 0.8.0](#changes-in-080)). Before it: 0.7.1 for kernel 0.13.0-beta.3 (cheaper hooks
+> and `removeStep`), 0.7.0 (live references, weak records, copies of projects), 0.6.1 (kernel
+> 0.13.0, 0.13.0-alpha.1 or later, which brings transaction hooks), 0.6.0 (folders) and 0.5.0.
 > Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
 > creates, changes and moves projects, puts them on hold, cancels, archives and reopens them (a
@@ -66,15 +67,17 @@ or a step and are shared for reading with the project's members and manager, and
 step also with its lead; mails and other frozen items
 can be attached as well.
 
-Version 0.7.1 for kernel 0.13.0-beta.3 (cheaper hooks and `removeStep`); the release before, 0.7.0
-(live references protect their target, weak records, cloning), runs on the same kernel; 0.6.1 before it runs on a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later);
+Version 0.8.0 for kernel 0.13.0-beta.5 or later (the kernel's folders, access areas and seats;
+new data only); the release before, 0.7.1 for kernel 0.13.0-beta.3 (cheaper hooks and
+`removeStep`), and 0.7.0 (live references protect their target, weak records, cloning) run on
+kernel 0.13.0-beta.3; 0.6.1 before them runs on a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later);
 [docs/](docs/README.md) says per feature what is built. The last release for the kernel 0.11 line, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).
 
-### Changes in 0.8.0 (in development)
+### Changes in 0.8.0
 
-Version 0.8.0-alpha.6 on a development branch, not released. It follows the kernel's
+Version 0.8.0, released; checked on kernel 0.13.0-beta.5 and 0.13.0-beta.6. It follows the kernel's
 new model of structures, rooms, folders and seats and is built against the kernel's tag
 v0.13.0-beta.5, which brings folders (`base:Folder`, kernel feature `folders`), room kinds and seats
 (`room-kinds`, `seats`), `link` with `replace` (`link-replace`), reads with a choice of
@@ -291,6 +294,21 @@ project data, or wait for the release that converts existing projects.
   `retryRepair` refuses only a project that carries `NeedsRepair` and `settleFinding` only one
   with a finding: with nothing to write, they answer `queued: false` and `removed: false`, also in
   a protected room.
+- 0.8.0: **switching an account on again reaches all its projects.** The hook `settleAccount`
+  counts only the projects it actually queues against its limit of 50: closed projects and those
+  it passes over no longer use it up, and it reads the account's parties page by page (at most
+  500). Where it stops at a limit it answers `more: true`; for the rest run `repairAccess`. A
+  project with a step the account leads is queued for the whole repair, so a reactivated lead gets
+  the seats that follow the step again (the step's read room, the project's `participants`), also
+  without a party in the project. Before it refuses with `projects.queue_refused` the hook holds
+  the project and reads it again, and it holds the projects in the order of their IDs. The kernel
+  passes the hook no earlier state: an update that writes `deactivated: false` to an account that
+  was active already queues its projects too (the queue finds nothing to do there).
+- 0.8.0: **a deactivated account does not become a project's manager.** `handOverProject` to such
+  an account, and a relink of `who` of the manager party to it, are refused with
+  `seat.holder_invalid` (400, `reason: deactivated`), as the kernel refuses its seat; before, the
+  hand-over was accepted and left the project without a holder of `manager`. A manager deactivated
+  later keeps the project and its seat.
 - Not yet: an upload operation for folders (the kernel carries the declaration but has no upload
   route yet); a conversion of projects of earlier builds to seats.
 
