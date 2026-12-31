@@ -2750,12 +2750,18 @@ pub(crate) const REACTIVATED_PROJECTS: usize = 50;
 /// deactivated account got no new seat (`skip_inactive`), so switched on again it may lack some.
 /// As the module's account, the hook puts every project in which a party names the account into
 /// the repair queue for its seats (`repair::queue_op`), whose next runs seat it wherever its
-/// parties say, as they do after any change left seats over. Passes over a project the module's
-/// account may not write `NeedsRepair` of (its room hangs outside `projects` or is protected
-/// against writing), a closed project, and any update that does not switch the account on; up to
-/// `REACTIVATED_PARTIES` parties and `REACTIVATED_PROJECTS` projects. Kernels before
-/// 0.13.0-beta.6 seat deactivated accounts, but the module does not seat them on those either, so
-/// the hook does the same there.
+/// parties say, as they do after any change left seats over. Passes over any update that does not
+/// switch the account on, a closed project, and a project the module's account may not write: its
+/// room is protected against writing (listed in `protected`) or hangs outside `projects` (listed
+/// in `outOfReach`); up to `REACTIVATED_PARTIES` parties and `REACTIVATED_PROJECTS` projects.
+/// Kernels before 0.13.0-beta.6 seat deactivated accounts, but the module does not seat them on
+/// those either, so the hook does the same there.
+///
+/// The right asked for is the one the write needs (`queue_rights`): the kernel's `may` with a
+/// type answers `write` and `delete` only for a type the object carries, so a project not yet
+/// queued is asked whether `NeedsRepair` may be attached (`create`). Where the module's account
+/// writes the project but may not queue it, the hook refuses (`projects.queue_refused`) rather
+/// than leave the person without seats unnoticed.
 pub fn settle_account(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let switched_on = params["op"]["types"].as_object().is_some_and(|types| {
@@ -2788,12 +2794,27 @@ pub fn settle_account(host: &dyn Host, params: &Value) -> Result<Value, String> 
         }
     }
     let mut queued = vec![];
+    let mut protected = vec![];
+    let mut out_of_reach = vec![];
     for project in projects.into_iter().take(REACTIVATED_PROJECTS) {
-        if !sys.may(&project, &format!("write@{NEEDS_REPAIR}"))?
-            || !sys.may(&project, &format!("delete@{NEEDS_REPAIR}"))?
-        {
+        let Some(p) = project_view(sys, &project)? else {
+            continue;
+        };
+        if state::closed(&p) {
             continue;
         }
+        if !queue_rights(sys, &project, &p)? {
+            if sys.may(&project, &format!("write@{PROJECT}"))? {
+                return Err(queue_refused(&project, &p));
+            }
+            match super::repair::protected_room(sys, &project)? {
+                Some(room) => protected.push(super::repair::protected_entry(&project, &room)),
+                None => out_of_reach
+                    .push(json!({ "project": project, "errorId": "projects.out_of_reach" })),
+            }
+            continue;
+        }
+        // hold first, then read again: the queue may have taken NeedsRepair off meanwhile
         super::repair::lock_project(sys, &project)?;
         let Some(p) = project_view(sys, &project)? else {
             continue;
@@ -2808,5 +2829,36 @@ pub fn settle_account(host: &dyn Host, params: &Value) -> Result<Value, String> 
         sys.order(&json!([super::repair::queue_op(&p, &project, left)]))?;
         queued.push(project);
     }
-    Ok(json!({ "queued": queued }))
+    Ok(json!({ "queued": queued, "protected": protected, "outOfReach": out_of_reach }))
+}
+
+/// Whether the module's account may put the viewed project into the repair queue, as
+/// `repair::queue_op` writes it: update and later detach `NeedsRepair` where the project carries
+/// it, attach it where it does not. The kernel's `may(id, "write@T")` and `may(id, "delete@T")`
+/// answer `false` for a type the object does not carry, and `may(id, "create@T")` answers `false`
+/// for a type attached already.
+pub(crate) fn queue_rights(sys: &dyn Host, project: &str, view: &Value) -> Result<bool, String> {
+    if carries(view, NEEDS_REPAIR) {
+        Ok(sys.may(project, &format!("write@{NEEDS_REPAIR}"))?
+            && sys.may(project, &format!("delete@{NEEDS_REPAIR}"))?)
+    } else {
+        sys.may(project, &format!("create@{NEEDS_REPAIR}"))
+    }
+}
+
+/// The refusal of `settleAccount` for a project the module's account writes but may not put into
+/// the repair queue: switching the account on would otherwise leave it without the seats its
+/// parties give it there, with nothing that shows.
+fn queue_refused(project: &str, view: &Value) -> String {
+    let art = if carries(view, NEEDS_REPAIR) {
+        format!("write@{NEEDS_REPAIR}")
+    } else {
+        format!("create@{NEEDS_REPAIR}")
+    };
+    error(
+        "projects.queue_refused",
+        "the module's account writes the project but may not put it into the repair queue, so the account switched on would not get its seats there",
+        json!({ "project": project, "art": art }),
+        "check that the module's profile for its account gives the rights on projects:NeedsRepair in the project rooms (reinstall the module if it was changed), then switch the account on again",
+    )
 }

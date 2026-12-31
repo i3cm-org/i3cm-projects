@@ -408,6 +408,9 @@ struct State {
     /// hold the seat yet (`seat.holder_invalid`, `reason: deactivated`). Off: as 0.13.0-beta.5,
     /// which seats it.
     refuse_deactivated: bool,
+    /// The module's account lacks the rights on `NeedsRepair` everywhere (a profile changed by
+    /// hand): `may` answers `false` for every art on it, while the project stays writable.
+    lacks_needs_repair: bool,
     /// Rooms protected against writing (`protect`): every write to an object that lies only in
     /// them or below them, and every seat change there, is refused with `room.protected`, the
     /// module's account included; reading stays.
@@ -4249,7 +4252,21 @@ impl Host for Handle<'_> {
         }
         if self.carrier {
             drop(s);
-            if art.ends_with(&format!("@{NEEDS_REPAIR}")) || art == format!("write@{PROJECT}") {
+            if let Some(a) = art.strip_suffix(&format!("@{NEEDS_REPAIR}")) {
+                // as the kernel: `write`, `read`, `delete` and `remove` with a type answer only for
+                // a type the object carries, `create` (attach) only where it is not attached yet
+                // and the object is a project (the type requires one)
+                let o = self.fake.obj(id);
+                let carried = o.has(NEEDS_REPAIR);
+                let fits = match a {
+                    "create" => o.has(PROJECT) && !carried,
+                    _ => carried,
+                };
+                return Ok(fits
+                    && !self.fake.state.borrow().lacks_needs_repair
+                    && self.fake.system_reaches(id));
+            }
+            if art == format!("write@{PROJECT}") {
                 return Ok(self.fake.system_reaches(id));
             }
             if art == format!("create@{ROLE_KIND}") && self.fake.state.borrow().roles_closed {
@@ -21096,6 +21113,23 @@ fn with_deactivated_member(f: &Fake, beta6: bool) -> String {
     p
 }
 
+/// A further project `name` with dee (a person already) as a member, made while dee is switched
+/// on; dee is deactivated again afterwards.
+fn with_deactivated_member_in(f: &Fake, name: &str) -> String {
+    f.set_deactivated("dee", false);
+    let p = dispatch(
+        &f.caller(),
+        "createProject",
+        &json!({ "name": name, "projectManager": "me", "projectMembers": ["dee"] }),
+    )
+    .unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.set_deactivated("dee", true);
+    p
+}
+
 /// The settle of an update of an account as the kernel runs the hook: `values` as the update
 /// wrote them.
 fn account_updated(f: &Fake, id: &str, values: Value) -> Result<Value, String> {
@@ -21245,7 +21279,76 @@ fn switching_off_queues_nothing_and_a_closed_or_protected_project_is_passed_over
     f.state.borrow_mut().protected.insert(room.clone());
     let out = account_updated(&f, "dee", json!({ "deactivated": false })).unwrap();
     assert_eq!(out["queued"], json!([]));
+    assert_eq!(
+        out["protected"],
+        json!([{ "project": p, "room": room, "errorId": "room.protected" }])
+    );
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+/// The settle of an update written through `base:Account` itself, as a tenant administrator may
+/// write it as well.
+fn account_updated_as_account(f: &Fake, id: &str, values: Value) -> Result<Value, String> {
+    dispatch(
+        &f.caller(),
+        "settleAccount",
+        &json!({ "phase": "after", "on": "update", "type": "base:Account", "id": id,
+            "op": { "op": "update", "id": id, "types": { "base:Account": values } } }),
+    )
+}
+
+#[test]
+fn switching_on_queues_a_project_not_yet_queued_and_one_queued_already() {
+    // the kernel's `may` with a type answers `write` only for a type the project carries: a
+    // project not queued yet is asked for the attach, one queued already for the update
+    let f = Fake::new();
+    let p = with_deactivated_member(&f, true);
+    let q = with_deactivated_member_in(&f, "Second");
+    set_needs_repair(&f, &q, json!({}));
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    f.set_deactivated("dee", false);
+    let out = account_updated_as_account(&f, "dee", json!({ "deactivated": false })).unwrap();
+    let mut queued: Vec<String> = serde_json::from_value(out["queued"].clone()).unwrap();
+    queued.sort();
+    let mut want = vec![p.clone(), q.clone()];
+    want.sort();
+    assert_eq!(queued, want, "{out}");
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    assert!(f.obj(&q).has(NEEDS_REPAIR));
+    assert_eq!(out["protected"], json!([]));
+    assert_eq!(out["outOfReach"], json!([]));
+}
+
+#[test]
+fn switching_on_refuses_where_the_module_writes_the_project_but_may_not_queue_it() {
+    // nothing may pass unnoticed: the person would stay without seats
+    let f = Fake::new();
+    let p = with_deactivated_member(&f, true);
+    f.set_deactivated("dee", false);
+    f.state.borrow_mut().lacks_needs_repair = true;
+    let e = account_updated(&f, "dee", json!({ "deactivated": false })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.queue_refused");
+    let v: Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(v["status"], 409);
+    assert_eq!(v["params"]["project"], json!(p));
+    assert_eq!(v["params"]["art"], json!(format!("create@{NEEDS_REPAIR}")));
+}
+
+#[test]
+fn room_protected_of_the_module_answers_400_as_the_kernel_lets_it() {
+    let f = Fake::new();
+    f.admin();
+    let (p, _) = built(&f);
+    set_needs_repair(&f, &p, json!({}));
+    let room = f.refs(&p, "room")[0].clone();
+    f.state.borrow_mut().protected.insert(room);
+    let e = dispatch(&f.caller(), "retryRepair", &json!({ "project": p })).unwrap_err();
+    let v: Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(v["error_id"], "room.protected");
+    assert_eq!(v["status"], 400);
+    // settleFinding with no finding has nothing to take off: it answers, writes nothing
+    let out = dispatch(&f.caller(), "settleFinding", &json!({ "project": p })).unwrap();
+    assert_eq!(out["removed"], json!(false));
 }
 
 #[test]

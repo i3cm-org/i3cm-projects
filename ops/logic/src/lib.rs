@@ -186,11 +186,12 @@ pub trait Host {
 }
 
 /// The HTTP status a module error answers with; 400 for `projects.bad_params`,
-/// `projects.wrong_type` and `projects.unknown_operation`.
+/// `projects.wrong_type` and `projects.unknown_operation`. The kernel lets a module answer 400,
+/// 404, 409 or 422 only (403 becomes 400), so `room.protected`, which the module writes with the
+/// kernel's id, answers 400 as well.
 fn status_of(id: &str) -> u16 {
     match id {
         "projects.not_permitted" => 404,
-        "room.protected" => 403,
         "projects.not_deletable"
         | "projects.state_conflict"
         | "projects.cancel_final"
@@ -241,6 +242,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.too_large"
         | "projects.no_read_room"
         | "projects.out_of_reach"
+        | "projects.queue_refused"
         | "version.changed" => 409,
         "projects.schedule_violated"
         | "projects.dependency_cycle"

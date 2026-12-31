@@ -2512,7 +2512,7 @@ struct Look {
 /// block of an administrator on the module's account would look the same; the module sets
 /// none). Read with the project and the rooms up to `projects`, without the kernel's
 /// `room-protection`, which needs a later kernel than the module's `minKernel`.
-fn protected_room(sys: &dyn Host, id: &str) -> Result<Option<String>, String> {
+pub(crate) fn protected_room(sys: &dyn Host, id: &str) -> Result<Option<String>, String> {
     let Some(room) = live_with(sys, id, &["room"])?.and_then(|v| one_ref(&v, "room")) else {
         return Ok(None);
     };
@@ -2531,7 +2531,7 @@ fn protected_room(sys: &dyn Host, id: &str) -> Result<Option<String>, String> {
 }
 
 /// The entry of a project the run passed over for a protected room (`room.protected`).
-fn protected_entry(project: &str, room: &str) -> Value {
+pub(crate) fn protected_entry(project: &str, room: &str) -> Value {
     json!({ "project": project, "room": room, "errorId": "room.protected" })
 }
 
