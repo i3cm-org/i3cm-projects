@@ -478,7 +478,9 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   is not closed, in sections; repairQueue does the rest after the upgrade.
  * - settleAccount (after an update of base:Account that switches it on again): a deactivated
  *   account gets no new seat (from kernel 0.13.0-beta.6 on the kernel refuses one); switched on
- *   again, every project in which a party names it goes into the repair queue for its seats.
+ *   again, every project in which a party names it goes into the repair queue for its seats, and
+ *   every project of a step it leads into the queue for the whole repair (at most 50 projects
+ *   queued; `more: true` where some are left).
  */
 export const operations: OperationDef[] = [
   { name: "createProject", impersonates: ["system"] },

@@ -793,6 +793,16 @@ pub(crate) fn check_project_parties(
         if r == manager && (count != 1 || filled.len() != 1) {
             return Err(manager_count(project, filled.len(), count));
         }
+        if r == manager {
+            for (pid, _, who) in &mine {
+                if only.is_some_and(|o| !o.contains(pid)) {
+                    continue;
+                }
+                if let Some(w) = who {
+                    refuse_deactivated_manager(sys, project, w)?;
+                }
+            }
+        }
         if role.one && count > 1 {
             return Err(error(
                 "projects.role_cardinality",
@@ -860,6 +870,40 @@ fn touched_parties(
         }
     }
     Ok((own, named))
+}
+
+/// Refuses a deactivated account as the project's manager unless it holds the seat `manager` of
+/// the project room already (it was deactivated after it became the manager): the module seats a
+/// deactivated account nowhere new (`seats::skip_inactive`), so the project would be left without
+/// a holder of `manager`. The same refusal as the kernel's `seat` for such an account
+/// (`seat.holder_invalid`, `reason: deactivated`, 400), which `setStepLead` meets.
+pub(crate) fn refuse_deactivated_manager(
+    sys: &dyn Host,
+    project: &str,
+    who: &str,
+) -> Result<(), String> {
+    if !bare(sys, who)?.is_some_and(|v| deactivated(&v)) {
+        return Ok(());
+    }
+    let room = get_live(sys, project)?.and_then(|p| one_ref(&p, "room"));
+    if let Some(room) = room
+        && seats::holders(sys, &room, seats::SEAT_MANAGER)?
+            .iter()
+            .any(|h| h == who)
+    {
+        return Ok(());
+    }
+    Err(deactivated_manager(project, who))
+}
+
+/// The refusal of `refuse_deactivated_manager`.
+fn deactivated_manager(project: &str, who: &str) -> String {
+    error(
+        "seat.holder_invalid",
+        "a deactivated account cannot become the project's manager",
+        json!({ "holder": who, "reason": "deactivated", "project": project }),
+        "switch the account on first, or name another account or group",
+    )
 }
 
 fn manager_count(project: &str, managers: usize, parties: usize) -> String {
@@ -1254,10 +1298,17 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
     // manager party as it was, then the link names the next manager, before the end state's
     // manager rule.
     let mut pending = false;
-    let party = match parties(sys, project)?
+    let current = parties(sys, project)?
         .into_iter()
-        .find(|(_, r, _)| r.as_deref() == Some(role.as_str()))
+        .find(|(_, r, _)| r.as_deref() == Some(role.as_str()));
+    // a deactivated account takes no seat (`seats::skip_inactive`): the project would be left
+    // without a holder of `manager`. The hook `checkParties` refuses the same for a direct relink
+    if current.as_ref().and_then(|(_, _, w)| w.as_deref()) != Some(to)
+        && bare(sys, to)?.is_some_and(|v| deactivated(&v))
     {
+        return Err(deactivated_manager(project, to));
+    }
+    let party = match current {
         Some((id, _, who)) => {
             // the earlier manager holds the project room's `manager` and `participants`, the read
             // room's `informed` and `manager` of every area room: past what one order takes beside

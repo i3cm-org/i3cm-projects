@@ -2346,6 +2346,21 @@ pub(crate) fn queue_op(p: &Value, project: &str, left: Left) -> Value {
     json!({ "op": "update", "id": project, "types": { NEEDS_REPAIR: values } })
 }
 
+/// As `queue_op`, for the whole repair after the seats: once the core has settled them, the runs
+/// go on with the attachments and the steps (each step's unit settles the seats that follow its
+/// lead, `seats::settle_step`), as the upgrade turns a project queued for its seats alone into a
+/// full repair. A position past the core starts again at the attachments.
+pub(crate) fn queue_whole_op(p: &Value, project: &str, left: Left) -> Value {
+    let mut op = queue_op(p, project, left);
+    let resume = json!(format!("{CORE_THEN}{}", Pos::Attach(None).encode()));
+    if op["op"] == "attach" {
+        op["values"]["position"] = resume;
+    } else {
+        op["types"][NEEDS_REPAIR]["position"] = resume;
+    }
+    op
+}
+
 /// Holds the project (`hold`: a row lock until the request commits, no new version) before
 /// anything of it is read. Every order of a request runs in one database transaction, so the
 /// lock lasts for the rest of the request, also when the hold is an order of its own. The

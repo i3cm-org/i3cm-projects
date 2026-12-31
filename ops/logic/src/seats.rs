@@ -2739,28 +2739,44 @@ fn end_group(sys: &dyn Host, g: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Parties of a reactivated account `settle_account` reads at most (one read each): 200.
-pub(crate) const REACTIVATED_PARTIES: u32 = 200;
+/// Parties of a reactivated account `settle_account` reads in one page: 100.
+pub(crate) const REACTIVATED_PAGE: u32 = 100;
+/// Parties of a reactivated account `settle_account` reads at most, page by page (one read
+/// each): 500.
+pub(crate) const REACTIVATED_PARTIES: u32 = 500;
+/// Steps a reactivated account leads that `settle_account` reads at most (one read each): 100.
+pub(crate) const REACTIVATED_STEPS: u32 = 100;
 /// Projects `settle_account` puts into the repair queue at most (a hold, a read and a write
-/// each): 50. A person in more projects gets the seats of the rest through the next change of
-/// each, or `repairAccess`.
+/// each): 50. Closed projects and those passed over do not count. A person in more projects gets
+/// the seats of the rest through the next change of each, or `repairAccess`; the answer then
+/// says `more: true`.
 pub(crate) const REACTIVATED_PROJECTS: usize = 50;
 
-/// Hook `settleAccount` (after an update of `base:Account` that sets `deactivated` to false): a
-/// deactivated account got no new seat (`skip_inactive`), so switched on again it may lack some.
-/// As the module's account, the hook puts every project in which a party names the account into
-/// the repair queue for its seats (`repair::queue_op`), whose next runs seat it wherever its
-/// parties say, as they do after any change left seats over. Passes over any update that does not
-/// switch the account on, a closed project, and a project the module's account may not write: its
-/// room is protected against writing (listed in `protected`) or hangs outside `projects` (listed
-/// in `outOfReach`); up to `REACTIVATED_PARTIES` parties and `REACTIVATED_PROJECTS` projects.
-/// Kernels before 0.13.0-beta.6 seat deactivated accounts, but the module does not seat them on
-/// those either, so the hook does the same there.
+/// Hook `settleAccount` (after an update of `base:Account` that writes `deactivated: false` or
+/// `null`): a deactivated account got no new seat (`skip_inactive`), so switched on again it may
+/// lack some. As the module's account, the hook puts every project in which a party names the
+/// account into the repair queue for its seats (`repair::queue_op`), whose next runs seat it
+/// wherever its parties say, as they do after any change left seats over. A project with a step
+/// the account leads is queued for the whole repair (`repair::queue_whole_op`): its step units
+/// give the lead the seats that follow it (`settle_step`). The kernel passes the hook the update,
+/// not the account as it was before, so an update that writes `deactivated: false` to an account
+/// that was never deactivated queues its projects as well; the queue then finds nothing to seat.
+///
+/// Passes over any other update, a closed project, and a project the module's account may not
+/// write: its room is protected against writing (listed in `protected`) or hangs outside
+/// `projects` (listed in `outOfReach`). Reads up to `REACTIVATED_PARTIES` parties page by page and
+/// `REACTIVATED_STEPS` led steps, and queues up to `REACTIVATED_PROJECTS` projects; where it
+/// stopped at one of these limits it answers `more: true`. The projects are held in the order of
+/// their IDs, so two such hooks never wait for each other in a circle. Kernels before
+/// 0.13.0-beta.6 seat deactivated accounts, but the module does not seat them on those either, so
+/// the hook does the same there.
 ///
 /// The right asked for is the one the write needs (`queue_rights`): the kernel's `may` with a
 /// type answers `write` and `delete` only for a type the object carries, so a project not yet
-/// queued is asked whether `NeedsRepair` may be attached (`create`). Where the module's account
-/// writes the project but may not queue it, the hook refuses (`projects.queue_refused`) rather
+/// queued is asked whether `NeedsRepair` may be attached (`create`). The project is held before
+/// the right is asked for the write: a run of the queue may take `NeedsRepair` off (or a change
+/// put it on) between the first read and the hold. Where the module's account writes the project
+/// but, held and read again, may not queue it, the hook refuses (`projects.queue_refused`) rather
 /// than leave the person without seats unnoticed.
 pub fn settle_account(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
@@ -2779,42 +2795,73 @@ pub fn settle_account(host: &dyn Host, params: &Value) -> Result<Value, String> 
     if !bare(sys, id)?.is_some_and(|v| parties::is_carrier(&v) && !deactivated(&v)) {
         return Ok(json!({}));
     }
-    let mut projects: Vec<String> = vec![];
-    for party in sys.ends(id, "partyIn", 0, REACTIVATED_PARTIES)? {
-        let Some(v) = live_with(sys, &party, &["partyProject"])? else {
-            continue;
-        };
-        for p in refs_of(&v, "partyProject") {
-            if !projects.contains(&p) {
-                projects.push(p);
+    // each project with whether it needs the whole repair (a step the account leads); sorted by
+    // ID, the order in which the projects are held
+    let mut projects: BTreeMap<String, bool> = BTreeMap::new();
+    let mut more = false;
+    let mut read = 0;
+    loop {
+        let page = sys.ends(id, "partyIn", read, REACTIVATED_PAGE)?;
+        let n = page.len() as u32;
+        for party in page {
+            if let Some(v) = live_with(sys, &party, &["partyProject"])? {
+                for p in refs_of(&v, "partyProject") {
+                    projects.entry(p).or_insert(false);
+                }
             }
         }
-        if projects.len() >= REACTIVATED_PROJECTS {
+        read += n;
+        if n < REACTIVATED_PAGE {
             break;
+        }
+        if read >= REACTIVATED_PARTIES {
+            more = true;
+            break;
+        }
+    }
+    let steps = match sys.ends(id, "ledSteps", 0, REACTIVATED_STEPS) {
+        Ok(s) => s,
+        Err(e) if is_not_found(&e) || e.contains("\"reference.unknown_end\"") => vec![],
+        Err(e) => return Err(e),
+    };
+    if steps.len() >= REACTIVATED_STEPS as usize {
+        more = true;
+    }
+    for step in steps {
+        if let Some(p) = one_end(sys, &step, "stepProject")? {
+            projects.insert(p, true);
         }
     }
     let mut queued = vec![];
     let mut protected = vec![];
     let mut out_of_reach = vec![];
-    for project in projects.into_iter().take(REACTIVATED_PROJECTS) {
+    let mut pass_over = |project: &str| -> Result<(), String> {
+        match super::repair::protected_room(sys, project)? {
+            Some(room) => protected.push(super::repair::protected_entry(project, &room)),
+            None => {
+                out_of_reach.push(json!({ "project": project, "errorId": "projects.out_of_reach" }))
+            }
+        }
+        Ok(())
+    };
+    for (project, whole) in projects {
+        if queued.len() >= REACTIVATED_PROJECTS {
+            more = true;
+            break;
+        }
         let Some(p) = project_view(sys, &project)? else {
             continue;
         };
         if state::closed(&p) {
             continue;
         }
-        if !queue_rights(sys, &project, &p)? {
-            if sys.may(&project, &format!("write@{PROJECT}"))? {
-                return Err(queue_refused(&project, &p));
-            }
-            match super::repair::protected_room(sys, &project)? {
-                Some(room) => protected.push(super::repair::protected_entry(&project, &room)),
-                None => out_of_reach
-                    .push(json!({ "project": project, "errorId": "projects.out_of_reach" })),
-            }
+        let writes = sys.may(&project, &format!("write@{PROJECT}"))?;
+        if !writes && !queue_rights(sys, &project, &p)? {
+            pass_over(&project)?;
             continue;
         }
-        // hold first, then read again: the queue may have taken NeedsRepair off meanwhile
+        // hold first, then read and ask again: the queue may have taken NeedsRepair off meanwhile,
+        // which changes the right the write needs
         super::repair::lock_project(sys, &project)?;
         let Some(p) = project_view(sys, &project)? else {
             continue;
@@ -2822,14 +2869,28 @@ pub fn settle_account(host: &dyn Host, params: &Value) -> Result<Value, String> 
         if state::closed(&p) {
             continue;
         }
+        if !queue_rights(sys, &project, &p)? {
+            if writes {
+                return Err(queue_refused(&project, &p));
+            }
+            pass_over(&project)?;
+            continue;
+        }
         let left = super::repair::Left {
             seats: true,
             unseats: false,
         };
-        sys.order(&json!([super::repair::queue_op(&p, &project, left)]))?;
+        let op = if whole {
+            super::repair::queue_whole_op(&p, &project, left)
+        } else {
+            super::repair::queue_op(&p, &project, left)
+        };
+        sys.order(&json!([op]))?;
         queued.push(project);
     }
-    Ok(json!({ "queued": queued, "protected": protected, "outOfReach": out_of_reach }))
+    Ok(
+        json!({ "queued": queued, "protected": protected, "outOfReach": out_of_reach, "more": more }),
+    )
 }
 
 /// Whether the module's account may put the viewed project into the repair queue, as

@@ -48,7 +48,7 @@ writes outside an explicit transaction.
 | `projects:Area` about to be created, updated, linked or unlinked at `areaProject` or deleted; `projects:AreaAccess` about to be linked at `accessArea` or `accessRole`, or deleted | before | `guardArea` | built (`accessRole`: 0.8.0-alpha.3) |
 | any of the module's main types (`projects:Project`, `Step`, `Dependency`, `Party`, `RoleKind`, `ProjectFolder`, `Folder`, `Area`, `AreaAccess`) about to be created, or a type about to be attached to an object that carries one or gets one; `tasks:Task` about to be linked at `parent`; `base:Folder` about to be linked at `of` | before | `guardTypes` ([parts and wholes](#parts-and-wholes)) | built (0.8.0-alpha.3) |
 | `projects:Folder` unlinked (`unlink`: a move unlinks its old parent) | transaction | `checkFolders` (a folder ends the order below a parent) | built (0.8.0-alpha.3) |
-| `base:Account` updated (an account switched on again, `deactivated: false`; other updates pass at once) | after | `settleAccount` (puts every project in which a party names the account into the repair queue for its seats) | built (0.8.0-alpha.5; queues projects not queued yet from 0.8.0-alpha.6) |
+| `base:Account` updated (an account switched on again, `deactivated: false`; other updates pass at once) | after | `settleAccount` (puts every project in which a party names the account, and every project of a step it leads, into the repair queue for its seats) | built (0.8.0-alpha.5; queues projects not queued yet from 0.8.0-alpha.6; led steps, limits that count only queued projects, `more` from 0.8.0) |
 | the module is activated in a tenant | lifecycle | `setupRoles` | built |
 | the module is upgraded | lifecycle | `upgradeAccess` (puts the module's roles into the catalog first, then queues every project that is not closed with `NeedsRepair`) | built |
 | every minute | schedule | `repairQueue` (converts and reconciles one queued project per run) | built |
@@ -717,23 +717,43 @@ seat it there either.
 - Switched on again (an update of `base:Account` with `deactivated: false`), the hook
   `settleAccount` puts, as the module's account, every project in which a party names the account
   into the repair queue for its seats (`NeedsRepair`, as a change that left seats over), and the
-  queue's next runs seat it wherever its parties say. It reads at most 200 of the account's
-  parties and queues at most 50 projects; it passes over a closed project and one the module's
-  account may not write at all: its room is protected against writing, or hangs outside
-  `projects` (it then gets its seats with `repairAccess` once that is mended). The right it asks
-  for is the one its write needs: the kernel's `may(id, "write@T")` and `may(id, "delete@T")`
-  answer `false` for a type the object does not carry, so for a project not queued yet the hook
-  asks whether `NeedsRepair` may be attached (`create@projects:NeedsRepair`), and only for one
-  queued already whether it may be written and taken off. 0.8.0-alpha.5 asked `write` for every
-  project and so passed over every project not queued yet: switched on, the account got none of
-  its missing seats. A project the module's account writes but may not queue (a profile changed
-  by hand) refuses the update with `projects.queue_refused` (409, `params.project`, `params.art`)
-  rather than leave the account without its seats unnoticed. Other updates of accounts pass at
-  once, before any read. A run of the queue holding one of those
-  projects makes the update wait for it (about 3 s at most, as any change of the project).
+  queue's next runs seat it wherever its parties say. A project with a step the account leads is
+  queued for the whole repair instead: after the seats its runs go through the steps, and each
+  step gives its lead the seats that follow it (the read room's `informed`, the project room's
+  `participants`), also where the person has no party in the project. The kernel passes the hook
+  the update, not the account as it was before: an update that writes `deactivated: false` (or
+  `null`) to an account that was switched on already queues its projects as well, and the queue
+  then finds nothing to seat.
+- The hook reads the account's parties page by page, at most 500, and the steps it leads, at most
+  100, and queues at most 50 projects; closed projects and those passed over count toward none of
+  these. It passes over a closed project and one the module's account may not write at all: its
+  room is protected against writing (listed in `protected`), or hangs outside `projects` (listed
+  in `outOfReach`; it then gets its seats with `repairAccess` once that is mended). Where it
+  stopped at a limit it answers `more: true`: for the rest of the person's projects run
+  `repairAccess` (or wait for the next change of each). The projects are held in the order of
+  their IDs, so two such updates never wait for each other in a circle.
+- The right it asks for is the one its write needs: the kernel's `may(id, "write@T")` and
+  `may(id, "delete@T")` answer `false` for a type the object does not carry, so for a project not
+  queued yet the hook asks whether `NeedsRepair` may be attached (`create@projects:NeedsRepair`),
+  and only for one queued already whether it may be written and taken off. 0.8.0-alpha.5 asked
+  `write` for every project and so passed over every project not queued yet: switched on, the
+  account got none of its missing seats. The hook holds the project before it asks for the write,
+  and reads it again: a run of the queue may have taken `NeedsRepair` off in between. A project
+  the module's account writes but, held and read again, may not queue (a profile changed by hand)
+  refuses the update with `projects.queue_refused` (409, `params.project`, `params.art`) rather
+  than leave the account without its seats unnoticed. Other updates of accounts pass at once,
+  before any read. A run of the queue holding one of those projects makes the update wait for it
+  (about 3 s at most, as any change of the project).
 - `setStepLead` naming a deactivated account as the new lead is refused by the kernel from
   0.13.0-beta.6 on (`seat.holder_invalid`): the lead is named on purpose, so the refusal stands.
-  A lead that was deactivated after it was set keeps its seat and gets no further one.
+  A lead that was deactivated after it was set keeps its seat and gets no further one until it is
+  switched on again (see above).
+- A deactivated account does not become a project's manager: `handOverProject` to it, and a
+  relink of `who` of the manager party to it (`checkParties`), are refused with
+  `seat.holder_invalid` (400, `params.reason` `deactivated`, `params.holder`), as the kernel
+  refuses its seat, on every kernel. The module would seat it nowhere, and the project would be
+  left without a holder of `manager`. A manager deactivated after it took the project over keeps
+  its seat, and its party may still change.
 
 ### Areas
 

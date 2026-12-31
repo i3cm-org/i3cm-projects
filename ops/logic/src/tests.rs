@@ -411,6 +411,10 @@ struct State {
     /// The module's account lacks the rights on `NeedsRepair` everywhere (a profile changed by
     /// hand): `may` answers `false` for every art on it, while the project stays writable.
     lacks_needs_repair: bool,
+    /// Projects whose `NeedsRepair` a run of the queue takes off right after the module's account
+    /// read them and before it holds them: at its first `may` with `NeedsRepair` or its `hold`,
+    /// whichever comes first, the type goes.
+    needs_repair_taken_off: BTreeSet<String>,
     /// Rooms protected against writing (`protect`): every write to an object that lies only in
     /// them or below them, and every seat change there, is refused with `room.protected`, the
     /// module's account included; reading stays.
@@ -1630,6 +1634,16 @@ impl Fake {
     }
 
     /// Marks an account deactivated or active again, as the kernel keeps it: in `base:Account`.
+    /// A run of the queue taking `NeedsRepair` off `id` where `needs_repair_taken_off` says so.
+    fn queue_takes_off(&self, id: &str) {
+        let mut st = self.state.borrow_mut();
+        if st.needs_repair_taken_off.remove(id) {
+            let o = st.objects.get_mut(id).unwrap();
+            o.types.retain(|(t, _)| t != NEEDS_REPAIR);
+            o.attrs.remove(NEEDS_REPAIR);
+        }
+    }
+
     fn set_deactivated(&self, id: &str, on: bool) {
         self.state
             .borrow_mut()
@@ -2678,6 +2692,7 @@ impl Handle<'_> {
                         json!({ "id": id, "art": "write" }),
                     ));
                 }
+                self.fake.queue_takes_off(&id);
                 self.fake.state.borrow_mut().held.insert(id);
             }
             other => panic!("unknown op {other}"),
@@ -4253,6 +4268,7 @@ impl Host for Handle<'_> {
         if self.carrier {
             drop(s);
             if let Some(a) = art.strip_suffix(&format!("@{NEEDS_REPAIR}")) {
+                self.fake.queue_takes_off(id);
                 // as the kernel: `write`, `read`, `delete` and `remove` with a type answer only for
                 // a type the object carries, `create` (attach) only where it is not attached yet
                 // and the object is a project (the type requires one)
@@ -21332,6 +21348,179 @@ fn switching_on_refuses_where_the_module_writes_the_project_but_may_not_queue_it
     assert_eq!(v["status"], 409);
     assert_eq!(v["params"]["project"], json!(p));
     assert_eq!(v["params"]["art"], json!(format!("create@{NEEDS_REPAIR}")));
+}
+
+#[test]
+fn switching_on_counts_only_the_projects_it_queues_against_its_limit() {
+    // 55 closed projects first, then 5 running: the closed ones count toward no limit
+    let f = Fake::new();
+    person(&f, "dee");
+    let mut all = vec![];
+    for i in 0..60 {
+        let p = dispatch(
+            &f.caller(),
+            "createProject",
+            &json!({ "name": format!("P{i}"), "projectManager": "me", "projectMembers": ["dee"] }),
+        )
+        .unwrap()["project"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        all.push(p);
+    }
+    for p in &all[..55] {
+        f.state.borrow_mut().objects.get_mut(p).unwrap().frozen = true;
+    }
+    let out = account_updated(&f, "dee", json!({ "deactivated": false })).unwrap();
+    let mut queued: Vec<String> = serde_json::from_value(out["queued"].clone()).unwrap();
+    queued.sort();
+    let mut want = all[55..].to_vec();
+    want.sort();
+    assert_eq!(queued, want, "{out}");
+    assert_eq!(out["more"], json!(false));
+    for p in &all[55..] {
+        assert!(f.obj(p).has(NEEDS_REPAIR));
+    }
+}
+
+#[test]
+fn switching_on_stops_at_its_limit_in_the_order_of_the_ids_and_says_more() {
+    let f = Fake::new();
+    person(&f, "dee");
+    let mut all = vec![];
+    for i in 0..52 {
+        let p = dispatch(
+            &f.caller(),
+            "createProject",
+            &json!({ "name": format!("P{i}"), "projectManager": "me", "projectMembers": ["dee"] }),
+        )
+        .unwrap()["project"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        all.push(p);
+    }
+    let out = account_updated(&f, "dee", json!({ "deactivated": false })).unwrap();
+    let queued: Vec<String> = serde_json::from_value(out["queued"].clone()).unwrap();
+    all.sort();
+    assert_eq!(
+        queued,
+        all[..50].to_vec(),
+        "held and queued in the order of the IDs"
+    );
+    assert_eq!(out["more"], json!(true));
+}
+
+#[test]
+fn switching_on_holds_and_reads_again_before_it_refuses() {
+    // the queue takes NeedsRepair off between the hook's read and its question: the right asked
+    // for on the first read no longer fits, held and read again the project is queued anew
+    let f = Fake::new();
+    let p = with_deactivated_member(&f, true);
+    set_needs_repair(&f, &p, json!({}));
+    f.state
+        .borrow_mut()
+        .needs_repair_taken_off
+        .insert(p.clone());
+    f.set_deactivated("dee", false);
+    let out = account_updated(&f, "dee", json!({ "deactivated": false })).unwrap();
+    assert_eq!(out["queued"], json!([p]), "{out}");
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    assert_eq!(
+        f.obj(&p).attrs[NEEDS_REPAIR]["repairReason"],
+        json!(super::repair::REASON_SEATS)
+    );
+}
+
+#[test]
+fn switching_on_a_step_lead_queues_the_whole_repair_which_seats_it() {
+    // lee leads the step of `built` without a party in the project: its seat on the step's read
+    // room went while it was deactivated, and only the step's unit gives it back
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let read = f.refs(&s, "attachedRoom")[0].clone();
+    assert!(
+        f.seat_holders_of(&read, "informed")
+            .contains(&"lee".to_string())
+    );
+    f.set_deactivated("lee", true);
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    sys.order(&json!([{ "op": "unseat", "room": read, "seat": "informed", "holder": "lee" }]))
+        .unwrap();
+    f.set_deactivated("lee", false);
+    let out = account_updated(&f, "lee", json!({ "deactivated": false })).unwrap();
+    assert_eq!(out["queued"], json!([p]), "{out}");
+    assert_ne!(
+        f.obj(&p).attrs[NEEDS_REPAIR]["position"],
+        json!(super::repair::SEATS_ONLY)
+    );
+    drain(&f);
+    assert!(
+        f.seat_holders_of(&read, "informed")
+            .contains(&"lee".to_string())
+    );
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+#[test]
+fn a_deactivated_account_does_not_become_the_manager() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    person(&f, "dee");
+    f.set_deactivated("dee", true);
+    f.state.borrow_mut().refuse_deactivated = true;
+    let room = f.refs(&p, "room")[0].clone();
+    let e = op(&f, "handOverProject", json!({ "project": p, "to": "dee" })).unwrap_err();
+    assert_eq!(error_id(&e), "seat.holder_invalid");
+    let v: Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(v["status"], 400);
+    assert_eq!(v["params"]["reason"], json!("deactivated"));
+    assert_eq!(v["params"]["holder"], json!("dee"));
+    assert_eq!(f.seat_holders_of(&room, "manager"), vec!["me"]);
+    // on a kernel that would seat it (before 0.13.0-beta.6) the module refuses the same
+    f.state.borrow_mut().refuse_deactivated = false;
+    let e = op(&f, "handOverProject", json!({ "project": p, "to": "dee" })).unwrap_err();
+    assert_eq!(error_id(&e), "seat.holder_invalid");
+    // the direct relink of who of the manager party, as handOverProject writes it: checkParties
+    // refuses the end state, in which dee holds no seat `manager`
+    let mgr = manager_party(&f, &p);
+    f.caller()
+        .order(&json!([{ "op": "link", "reference": "projects:Party.who", "from": mgr, "to": "dee", "replace": true }]))
+        .unwrap();
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    let e = dispatch(sys.as_ref(), "checkParties", &tx(PARTY, &mgr, &["link"])).unwrap_err();
+    assert_eq!(error_id(&e), "seat.holder_invalid", "{e}");
+    // switched on, it takes a project over
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    person(&f, "dee");
+    f.set_deactivated("dee", true);
+    f.set_deactivated("dee", false);
+    op(&f, "handOverProject", json!({ "project": p, "to": "dee" })).unwrap();
+    let room = f.refs(&p, "room")[0].clone();
+    assert_eq!(f.seat_holders_of(&room, "manager"), vec!["dee"]);
+}
+
+#[test]
+fn a_manager_deactivated_later_keeps_the_project_changeable() {
+    // the manager party may still change while its deactivated who holds the seat already
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    op(&f, "handOverProject", json!({ "project": p, "to": "ann" })).unwrap();
+    // an administrator of projects goes on: the caller is no longer the manager
+    f.admin();
+    f.set_deactivated("ann", true);
+    f.state.borrow_mut().refuse_deactivated = true;
+    op(&f, "handOverProject", json!({ "project": p, "to": "ann" })).unwrap();
+    let mgr = manager_party(&f, &p);
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    dispatch(sys.as_ref(), "checkParties", &tx(PARTY, &mgr, &["update"])).unwrap();
+    op(&f, "handOverProject", json!({ "project": p, "to": "lee" })).unwrap();
+    let room = f.refs(&p, "room")[0].clone();
+    assert_eq!(f.seat_holders_of(&room, "manager"), vec!["lee"]);
 }
 
 #[test]
