@@ -11,7 +11,6 @@
 //! progress.
 
 use super::*;
-use access::{LEAD, find_group};
 use std::cell::Cell;
 
 /// Most reads (`get`, `ends`, `query`, `may`, `room-children`, each call one) of one call of
@@ -24,12 +23,12 @@ const PAGE_SMALL: u32 = 40;
 const CLEAR_PAGE: u32 = 500;
 
 /// What deleting one step costs in the write budget beyond its dependencies and `PER_MEMBER` for
-/// each lead: the step, its group `lead` with its membership in `participants` and its
-/// assignments, its two rooms and the placements that end with them. The kernel ends these with
-/// what is deleted, and they count as writes all the same.
+/// each holder of a seat of its rooms: the step, the seats of its rooms with their assignments,
+/// its two rooms and the placements that end with them. The kernel ends these with what is
+/// deleted, and they count as writes all the same.
 const STEP_COST: usize = 10;
-/// What one carrier named at `projectMembers`, `projectManager` or `stepLead` adds to the deletion
-/// that ends its group: its membership there, and room for what else ends with it.
+/// What one holder of a seat of the step's rooms adds to the deletion that ends the seat: its
+/// membership there, and room for what else ends with it.
 const PER_MEMBER: usize = 3;
 /// What deleting one dependency costs in the write budget. The kernel's work for a delete (the
 /// dependency, its links, the check of what still points at it, the versions of its whole) is
@@ -78,6 +77,10 @@ impl Host for Counted<'_> {
         self.tick();
         self.inner.get(id)
     }
+    fn get_with(&self, id: &str, ends: &[&str]) -> Result<Value, String> {
+        self.tick();
+        self.inner.get_with(id, ends)
+    }
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
         self.tick();
         self.inner.ends(id, end, offset, limit)
@@ -103,6 +106,14 @@ impl Host for Counted<'_> {
     fn blockers(&self, ids: &[String]) -> Result<Value, String> {
         self.tick();
         self.inner.blockers(ids)
+    }
+    fn seat_holders(&self, room: &str) -> Result<Value, String> {
+        self.tick();
+        self.inner.seat_holders(room)
+    }
+    fn seats_of(&self, carrier: &str) -> Result<Value, String> {
+        self.tick();
+        self.inner.seats_of(carrier)
     }
     fn system(&self) -> Result<Box<dyn Host + '_>, String> {
         self.inner.system()
@@ -657,10 +668,24 @@ fn left(spend: &Spend) -> usize {
     BUDGET.saturating_sub(spend.spent).max(1)
 }
 
-/// The memberships of a group `lead` (in `participants` and wherever else it belongs): they are
-/// deleted with the group. Read page by page.
-fn lead_memberships(sys: &dyn Host, lead: &str) -> Result<Vec<String>, String> {
-    all_ends(sys, lead, "groupMemberships")
+/// The seat groups of the kernel that lie in `room` (`base:Group.seat`): they end with the room.
+/// Read from the first page of the room, which is all a room holds once it is emptied.
+fn seat_groups(sys: &dyn Host, room: &str) -> Result<Vec<String>, String> {
+    let page = sys.room_children(room, CLEAR_PAGE, "")?;
+    let mut out = vec![];
+    for o in page["objects"].as_array().into_iter().flatten() {
+        let group = o["types"].as_array().is_some_and(|a| {
+            a.iter()
+                .any(|t| t.as_str().or_else(|| t["type"].as_str()) == Some("base:Group"))
+        });
+        if let Some(id) = o["id"].as_str().filter(|_| group)
+            && get_live(sys, id)?
+                .is_some_and(|v| attr_str(&v, "base:Group", "seat").is_some_and(|x| !x.is_empty()))
+        {
+            out.push(id.to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// The first call of a removal checks every entry of `expectVersions` against the live objects
@@ -750,13 +775,13 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 /// dependencies of other steps on it are deleted by the removal and pass), as the kernel's
 /// `blockers` names them to the caller, before anything is written; frozen items and weak
 /// references do not count (from `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 on an item's
-/// `concerns` and a task's assignees are weak: the kernel ends those links with the step or the
-/// group); (2) moving (`move:…`): what lies only in the step room
+/// `concerns` and a task's assignees are weak: the kernel ends those links with the step or its
+/// seats); (2) moving (`move:…`): what lies only in the step room
 /// goes into the project room, what lies only in the step's read room into the module room
 /// `projects/attached` (read by the carrier only), and rooms below them are hung there as well;
 /// (3) deleting (`continue`): the step's dependencies, on both sides, and in the last call the
-/// step's group `lead` with its membership in `participants`, the step, its read room and its step
-/// room, with the assignments in the rooms. Just before the rooms are deleted, the last call reads
+/// step, its read room and its step room (the kernel ends the seats of the rooms with them); the
+/// step's lead then leaves the project's `participants` unless it sits there for another reason. Just before the rooms are deleted, the last call reads
 /// them again and refuses with `projects.rooms_not_empty` if something lies only there (it came
 /// after the move, or the cursor skipped it): nothing is deleted that was not moved. What lies
 /// there and elsewhere as well loses its placement with the rooms; when that would go past the
@@ -765,8 +790,8 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 /// Every state between two calls is a valid step with less in its rooms and fewer dependencies.
 /// Each call that deletes asks `blockers` again right after its deletes and refuses with
 /// `projects.referenced` (its order goes back) while a live reference that protects points at
-/// what it deletes: the step, its dependencies, its group `lead` or its rooms. Tasks assigned to
-/// the group `lead` lose that assignee with it (weak); the last call counts them first, as far as
+/// what it deletes: the step, its dependencies, its seats or its rooms. Tasks assigned to a seat
+/// group of its rooms lose that assignee with it (weak); the last call counts them first, as far as
 /// the module's account reads them, at most 200 (`unassignedTasksCapped` beyond), and answers the
 /// count as `unassignedTasks`, `null` when that read failed: the count never stops the delete.
 ///
@@ -783,7 +808,7 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the step"))?;
     let step = get_kind(host, id, STEP, "id")?;
-    let project_id = one_ref(&step, "stepProject").ok_or("step has no project")?;
+    let project_id = one_ref(&step, "stepProject").ok_or_else(|| project_unseen(id, "delete"))?;
     // a closed project first, for a caller who reads the step: frozen with the project, the step
     // refuses every right below, which would answer `projects.not_permitted`; and before the
     // cursor is read, so that any cursor gets the same answer
@@ -876,9 +901,8 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     };
     // (1) the check, reading only: what else points at the step stays live and would keep the
     // kernel from deleting it (`object.referenced` at the end of the order), so it is refused
-    // before anything moves. The kernel deletes the step and its group `lead` on trial for it (a
-    // protecting reference to the group keeps it); the dependencies of other steps on this one are
-    // passed over, the removal deletes them. The rooms wait for the check after the deletes. A
+    // before anything moves. The kernel deletes the step on trial for it; the dependencies of
+    // other steps on this one are passed over, the removal deletes them. The rooms wait for the check after the deletes. A
     // cursor of a later phase is taken as it comes: each call that deletes asks again right after
     // its deletes
     let mut phase = phase;
@@ -891,14 +915,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 "pass the cursor the previous call answered, or leave it out to start",
             ));
         }
-        let mut ask = vec![id.to_string()];
-        // the group only where the caller reads it: the kernel answers `object.not_found` for an
-        // id the caller cannot read; the check after the deletes covers it all the same
-        if let Some(lead) = find_group(&sys, id, LEAD)?
-            && get_live(host, &lead)?.is_some()
-        {
-            ask.push(lead);
-        }
+        let ask = vec![id.to_string()];
         refuse_referenced(
             host,
             &ask,
@@ -987,7 +1004,7 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 let Some(view) = get_live(&sys, oid)? else {
                     continue;
                 };
-                // the group `lead`, its memberships and the assignments end with the step's rooms
+                // the seat groups, their memberships and assignments end with the step's rooms
                 if is_access(&view) || rooms_of(&view).iter().any(|r| !own.contains(r)) {
                     continue;
                 }
@@ -1040,7 +1057,13 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // the rooms, which counts; too much of it is taken out first, over calls of its own
     let mut last = false;
     if complete {
-        let leads = all_ends(&sys, id, "stepLead")?.len();
+        let mut leads = 0;
+        for r in &step_rooms {
+            leads += super::seats::seats_at(&sys, r)?
+                .values()
+                .map(Vec::len)
+                .sum::<usize>();
+        }
         let deleted: BTreeSet<String> = std::iter::once(id.to_string())
             .chain(outgoing.iter().cloned())
             .chain(incoming.iter().cloned())
@@ -1065,19 +1088,19 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
     }
     let mut unassigned = Unassigned::default();
+    let mut leads: Vec<String> = vec![];
     if last {
+        if let Some(r) = one_ref(&step_sys, "room") {
+            leads = super::seats::holders(&sys, &r, super::seats::SEAT_LEAD)?;
+        }
         let mut tail = vec![];
-        // the group first: while it exists, the hook guardDelete refuses deleting the step. Tasks
-        // assigned to it lose that assignee with it (a weak reference): counted for the answer,
-        // at most two pages, read through the counted handle like every read of the call
-        if let Some(lead) = find_group(&sys, id, LEAD)? {
-            unassigned.count(&sys, &lead);
-            for m in lead_memberships(&sys, &lead)? {
-                tail.push(json!({ "op": "delete", "id": m }));
-                gone.insert(m);
+        // the seats of the step's rooms end with the rooms, as the kernel ends them. Tasks
+        // assigned to a seat group lose that assignee with it (a weak reference): counted for the
+        // answer, at most two pages, read through the counted handle like every read of the call
+        for r in &step_rooms {
+            for g in seat_groups(&sys, r)? {
+                unassigned.count(&sys, &g);
             }
-            tail.push(json!({ "op": "delete", "id": lead }));
-            gone.insert(lead);
         }
         tail.extend(super::repair::task_off(&sys, id)?);
         tail.push(json!({ "op": "delete", "id": id }));
@@ -1105,9 +1128,13 @@ pub fn remove_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             &[],
             &[id],
             &[],
-            "live references point at what the removal deletes: objects whose references protect the step, its dependencies, its group or its rooms",
+            "live references point at what the removal deletes: objects whose references protect the step, its dependencies, its seats or its rooms",
             REFERENCED_HINT,
         )?;
+    }
+    // the step's lead leaves the project's participants unless it sits there for another reason
+    for l in &leads {
+        super::seats::settle_project(&sys, &project_id, Some(l))?;
     }
     let mut out = answer(
         (!last).then_some(Phase::Delete),

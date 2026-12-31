@@ -1,14 +1,16 @@
 //! The full reconciliation of a project: target state against actual state, creating what is
 //! missing and ending what is too much (operation `repairAccess`, lifecycle hook `upgradeAccess`).
 //!
-//! The hooks write only the difference their trigger asks for; drift (a group deleted by hand, a
+//! The hooks write only the difference their trigger asks for; drift (someone unseated by hand, a
 //! room hung elsewhere, data from 0.4.0) does not heal by itself. This module brings one project at
-//! a time to the state the hooks would have built: its project room and read room in their place,
-//! the project lying of its own in its project room only, the groups `members`, `manager` and
-//! `participants` with exactly the memberships the project names, the module's assignments, and
-//! every item at `attachments` with a placement of the module's own in the read room; then each
-//! step the same way (step room, read room, group `lead`, its assignments and memberships, `lead`
-//! in `participants`, the step and its dependencies lying of their own in the project room only).
+//! a time to the state the hooks would have built: its project room and read room in their place
+//! (each made with its kind where missing), the project lying of its own in its project room only,
+//! the seats of its rooms and area rooms exactly as its parties give them (`seats`, in parts bounded
+//! by the time of the call, the position staying at the core until none is left), the group
+//! `archived` while it is archived, and every item at `attachments` with a placement of the
+//! module's own in the read room; then each step the same way (step room, read room, the seats
+//! that follow its lead, the step and its dependencies lying of their own in the project room
+//! only).
 //!
 //! A project, step or dependency whose room or own placement lies outside the module room
 //! `projects` is out of the reach of the module's account, which can move and remove only there: it
@@ -16,20 +18,18 @@
 //! and the run goes on. The tenant administrator hangs the room back, then a repair heals it.
 //!
 //! The work goes in small units, each with a position to go on from: the project's core, its
-//! attachments one by one, each step's core and its attachments one by one, the memberships of
-//! `participants` page by page, and the counting of what the rooms hold page by page. Every unit is
-//! idempotent: it finds what exists by the room ends and by the group name, so a unit cut short and
-//! run again ends in the same state. A call stops before a unit would go past the budget, which
+//! attachments one by one, each step's core and its attachments one by one, and the counting of
+//! what the rooms hold page by page. Every unit is idempotent: it finds what exists by the room
+//! ends and the seats, so a unit cut short and run again ends in the same state. The seats are
+//! settled as the hooks settle them, outside the budget (a write per seat that changes) and only
+//! when writing; counting mode counts rooms and placements. A call stops before a unit would go past the budget, which
 //! counts writes, reads and every unit looked at, and answers where to go on; every state between
 //! two calls is a valid one. Counting mode (`count: true`) runs the same code and writes nothing.
 
 use super::*;
-use access::{
-    GENERAL, GROUP, MANAGER, MEMBERS, MODULE_PROFILES, PROFILE_ADMIN, PROFILE_ARCHIVED,
-    PROFILE_ATTACHED_READER, PROFILE_LEAD, PROFILE_MANAGER, PROFILE_MEMBER, PROFILE_PLAN_READER,
-    assignment_ops, assignments, group_name, membership_ops, memberships,
-};
+use access::{GENERAL, PROFILE_ADMIN};
 use remove::is_plan_or_access;
+use seats::{KIND_ATTACHED, KIND_GENERAL, KIND_PROJECT, KIND_STEP, KIND_STEP_ATTACHED};
 use std::collections::BTreeMap;
 
 /// Most writes one call of `removeStep`, `repairAccess` or one section of
@@ -37,8 +37,8 @@ use std::collections::BTreeMap;
 pub const BUDGET: usize = 50;
 /// Writes one work run of the schedule `repairQueue` may cause: more than a call of `repairAccess`,
 /// since an attempt takes a run of its own each minute, and a party costs few reads since its hooks
-/// settle only the account it names.
-pub const QUEUE_BUDGET: usize = 200;
+/// settle only the account it names; bounded so that the run's hold stays short (`HELD_LIMIT`).
+pub const QUEUE_BUDGET: usize = 100;
 /// Time after which a call starts no further unit once it wrote (or counts only): the kernel ends
 /// module code after 10 s, the reads and the hooks of its writes included (`module.timeout`, which
 /// takes the call back and counts as a failed run of a schedule). A call aims at 5 s at most, half
@@ -48,14 +48,17 @@ pub const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// that only read (a large project that fits) is cut there. Safe, since every such unit moves the
 /// position on, so the next call goes on after it.
 pub const HARD_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+/// `TIME_LIMIT` and `HARD_LIMIT` of a call that holds its project (a run of the queue, a call of
+/// `repairAccess` that writes), counted from the hold: a change of the project waits for the hold
+/// until the call commits, and that wait counts against the kernel's 10 s of the change. With the
+/// unit begun before the limit and the commit the hold lasts about 3 s at most, as long as the
+/// seats of such a call take (`seats::REPAIR_SEAT_TIME`).
+pub const HELD_LIMIT: std::time::Duration = std::time::Duration::from_millis(1_500);
+pub const HELD_HARD_LIMIT: std::time::Duration = std::time::Duration::from_millis(2_000);
 /// Reads after which a call starts no further unit, whatever the budget of writes says: a read is
 /// a tenth of a write in the budget, but takes the kernel 12 to 15 ms, so a call that reads much
 /// is cut here, at some 3 to 4 s, before the clock does it.
 pub const READ_MAX: usize = 250;
-/// The memberships one page of `Pos::Fill` or `Pos::Trim` looks at: each costs up to some seven
-/// reads, and a page is cut between two of them once the call is past its limits.
-const MEMBER_PAGE: u32 = 10;
-
 /// The reconciliation counts in tenths of a write: a write is 10, a read 1, a unit looked at 2
 /// (a project or step that needs nothing costs a fifth of a write besides its reads).
 const WRITE: usize = 10;
@@ -91,8 +94,6 @@ struct Counts {
     created: usize,
     ended: usize,
     moved: usize,
-    duplicate_groups: usize,
-    decoy_groups: usize,
     stranded: usize,
     orphan_rooms: usize,
     legacy_filed: usize,
@@ -101,12 +102,10 @@ struct Counts {
     failed: usize,
 }
 
-const COUNT_KEYS: [&str; 11] = [
+const COUNT_KEYS: [&str; 9] = [
     "created",
     "ended",
     "moved",
-    "duplicateGroups",
-    "decoyGroups",
     "strandedItems",
     "orphanRooms",
     "legacyFiled",
@@ -116,13 +115,11 @@ const COUNT_KEYS: [&str; 11] = [
 ];
 
 impl Counts {
-    fn fields(&mut self) -> [&mut usize; 11] {
+    fn fields(&mut self) -> [&mut usize; 9] {
         [
             &mut self.created,
             &mut self.ended,
             &mut self.moved,
-            &mut self.duplicate_groups,
-            &mut self.decoy_groups,
             &mut self.stranded,
             &mut self.orphan_rooms,
             &mut self.legacy_filed,
@@ -174,9 +171,6 @@ struct Rec<'a> {
     order_failed: bool,
     n: Counts,
     failed: Vec<Value>,
-    duplicates: Vec<String>,
-    /// The groups that stay the module's where duplicates of their name lie beside them.
-    kept: Vec<String>,
     /// The unit in progress wrote (cleared when a unit ends without error): an error after that
     /// would leave a project half written in a section the kernel commits.
     unit_wrote: bool,
@@ -188,21 +182,23 @@ struct Rec<'a> {
     room_owner: BTreeMap<String, Option<(String, bool)>>,
     /// Per call: whether a room lies below the module room `projects` (or is it).
     reach: BTreeMap<String, bool>,
-    /// The project in progress is closed: access to it ends through the groups the administrator
-    /// keeps, so nothing that gives access is created again (no group, membership or assignment
-    /// but the block); what is too much still ends, and counting counts the same.
+    /// The project in progress is closed: nothing that gives access is written there.
     closed: bool,
-    /// Parties a unit of the conversion creates at most.
-    chunk: usize,
-    /// When the call began, for `TIME_LIMIT`.
+    /// When the call began (a call that holds its project: when it took the hold), for
+    /// `TIME_LIMIT`, and the limits themselves (`held`).
     started: std::time::Instant,
+    time_limit: std::time::Duration,
+    hard_limit: std::time::Duration,
     /// Reads of the call so far (in the units of `spend`), for `READ_MAX`.
     reads: usize,
-    /// Per call: the key of a role (its ID to `key`), and the module role of a key.
-    role_keys: BTreeMap<String, Option<String>>,
-    key_roles: BTreeMap<String, Option<String>>,
-    /// Per call: memberships (group, member) created or, counting, counted.
-    made: BTreeSet<(String, String)>,
+    /// Failed attempts before this call (the repair queue's), for the share of the seats
+    /// (`seats::RepairLimit`).
+    failures: usize,
+    /// The project's core left seat changes for the next call (`seats::settle_project_repair`).
+    seats_open: bool,
+    /// The repair ends with the project's core (a project queued for its seats alone,
+    /// `seats_only`): nothing after it is looked at.
+    core_only: bool,
 }
 
 impl<'a> Rec<'a> {
@@ -226,8 +222,6 @@ impl<'a> Rec<'a> {
             order_failed: false,
             n: Counts::default(),
             failed: vec![],
-            duplicates: vec![],
-            kept: vec![],
             unit_wrote: false,
             at: String::new(),
             at_step: None,
@@ -235,12 +229,23 @@ impl<'a> Rec<'a> {
             room_owner: BTreeMap::new(),
             reach: BTreeMap::new(),
             closed: false,
-            chunk: CONVERT_CHUNK,
             started,
+            time_limit: TIME_LIMIT,
+            hard_limit: HARD_LIMIT,
             reads: 0,
-            role_keys: BTreeMap::new(),
-            key_roles: BTreeMap::new(),
-            made: BTreeSet::new(),
+            failures: 0,
+            seats_open: false,
+            core_only: false,
+        }
+    }
+
+    /// As `since`, for a call that holds its project from `held` on: the shorter limits of a hold
+    /// (`HELD_LIMIT`, `HELD_HARD_LIMIT`), counted from it.
+    fn held(sys: &'a dyn Host, held: std::time::Instant) -> Self {
+        Rec {
+            time_limit: HELD_LIMIT,
+            hard_limit: HELD_HARD_LIMIT,
+            ..Self::since(sys, false, held)
         }
     }
 
@@ -332,72 +337,6 @@ impl<'a> Rec<'a> {
         Ok(self.view(room)?.and_then(|v| one_ref(&v, "parent")))
     }
 
-    /// The key of a role, read once per call.
-    fn role_key(&mut self, role: &str) -> Result<Option<String>, String> {
-        if let Some(k) = self.role_keys.get(role) {
-            return Ok(k.clone());
-        }
-        let k = self
-            .view(role)?
-            .and_then(|r| attr_str(&r, ROLE_KIND, "key").map(String::from));
-        self.role_keys.insert(role.to_string(), k.clone());
-        Ok(k)
-    }
-
-    /// The module role of a key, looked up once per call.
-    fn key_role(&mut self, key: &str) -> Result<Option<String>, String> {
-        if let Some(r) = self.key_roles.get(key) {
-            return Ok(r.clone());
-        }
-        self.read()?;
-        let r = parties::find_role(self.sys, key)?;
-        self.key_roles.insert(key.to_string(), r.clone());
-        Ok(r)
-    }
-
-    /// The memberships of `member` in `group`, read through both sides' IDs (two reads).
-    fn memberships_of(&mut self, group: &str, member: &str) -> Result<Vec<String>, String> {
-        if dry_id(group) || dry_id(member) {
-            return Ok(vec![]);
-        }
-        self.spend(2 * READ)?;
-        access::linking(self.sys, group, "memberships", member, "groupMemberships")
-    }
-
-    /// A page of `MEMBER_PAGE` IDs at an end, from `offset`.
-    fn page(&mut self, id: &str, end: &str, offset: usize) -> Result<Vec<String>, String> {
-        if dry_id(id) {
-            return Ok(vec![]);
-        }
-        self.read()?;
-        self.sys.ends(id, end, offset as u32, MEMBER_PAGE)
-    }
-
-    /// Whether a page of memberships stops before its next item, `done` items in: once the call
-    /// is past its limits, after the first item at the earliest (so that every call gets on).
-    /// Safe, since such a page returns where it stopped as its position.
-    fn cut_page(&self, done: usize) -> bool {
-        done > 0 && self.past_limits()
-    }
-
-    fn memberships(&mut self, group: &str) -> Result<Vec<(String, String)>, String> {
-        if dry_id(group) {
-            return Ok(vec![]);
-        }
-        let out = memberships(self.sys, group)?;
-        self.spend(READ * (out.len() + 1))?;
-        Ok(out)
-    }
-
-    fn assignments(&mut self, holder: &str) -> Result<Vec<(String, String, String)>, String> {
-        if dry_id(holder) {
-            return Ok(vec![]);
-        }
-        let out = assignments(self.sys, holder)?;
-        self.spend(READ * (out.len() + 1))?;
-        Ok(out)
-    }
-
     /// Run one unit; `false` if the budget cut it short (its read counts are taken back). Every
     /// unit costs `QUIET` besides its reads and writes.
     fn unit(&mut self, f: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<bool, String> {
@@ -444,7 +383,7 @@ impl<'a> Rec<'a> {
         if let Some(at) = TIME_UP_AT.with(std::cell::Cell::get) {
             return self.spent >= at;
         }
-        self.started.elapsed() > TIME_LIMIT
+        self.started.elapsed() > self.time_limit
     }
 
     /// Whether the call ran past `HARD_LIMIT`. The tests set the point in spent tenths instead.
@@ -453,7 +392,7 @@ impl<'a> Rec<'a> {
         if let Some(at) = HARD_UP_AT.with(std::cell::Cell::get) {
             return self.spent >= at;
         }
-        self.started.elapsed() > HARD_LIMIT
+        self.started.elapsed() > self.hard_limit
     }
 
     /// A project or step left out with its error; the run goes on.
@@ -559,6 +498,14 @@ fn refuse_unreached(sys: &dyn Host, project: &str, art: &str) -> Result<(), Stri
     if sys.may(project, art)? {
         return Ok(());
     }
+    if let Some(room) = protected_room(sys, project)? {
+        return Err(error(
+            "room.protected",
+            "the project's room, or a room above it, is protected against writing: the kernel refuses every write there, the module's as well",
+            json!({ "project": project, "room": room, "art": art }),
+            "ask the tenant administrator to lift the protection (unprotect), then try again; the repair queue goes on with the project by itself",
+        ));
+    }
     Err(unreached(project, art))
 }
 
@@ -575,49 +522,9 @@ pub(crate) fn is_error(e: &str, id: &str) -> bool {
     serde_json::from_str::<Value>(e).is_ok_and(|v| v["error_id"] == id)
 }
 
-/// The groups named after `role` of `owner`: those with a placement of their own in `room` (the
-/// module's; more than one would be a duplicate), and how many lie elsewhere (decoys: someone
-/// else made them, and their name keeps the module from creating its own).
-fn groups_named(
-    rec: &mut Rec,
-    owner: &str,
-    role: &str,
-    room: Option<&str>,
-) -> Result<(Vec<String>, usize), String> {
-    rec.read()?;
-    let found = rec.sys.query(
-        GROUP,
-        &json!({ "equals": { "name": group_name(owner, role) } }),
-    )?;
-    let mut ids: Vec<String> = found
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|g| g["id"].as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    ids.sort_unstable();
-    let (mut real, mut decoys) = (vec![], 0);
-    for g in ids {
-        let here = match room {
-            Some(r) if !dry_id(r) => {
-                rec.read()?;
-                own_rooms(&rec.sys.get(&g)?).iter().any(|x| x == r)
-            }
-            _ => false,
-        };
-        if here {
-            real.push(g);
-        } else {
-            decoys += 1;
-        }
-    }
-    Ok((real, decoys))
-}
-
 /// The room at `end` of `holder` directly below `parent`: hung there if it hangs elsewhere, created
-/// if there is none.
+/// with its kind `kind` if there is none. A room of an earlier build without a kind keeps none: only
+/// the module's lifecycle hooks give a room its kind.
 fn sync_room(
     rec: &mut Rec,
     holder: &str,
@@ -625,6 +532,7 @@ fn sync_room(
     end: &str,
     reference: &str,
     parent: &str,
+    kind: &str,
 ) -> Result<String, String> {
     if let Some(r) = one_ref(view, end) {
         if !dry_id(parent) && rec.parent_of(&r)?.as_deref() != Some(parent) {
@@ -650,7 +558,7 @@ fn sync_room(
         holder,
     );
     let out = rec.write(json!([
-        { "op": "create", "ref": r, "room": parent, "types": { "base:Room": { "name": name } } },
+        { "op": "create", "ref": r, "room": parent, "types": { "base:Room": { "name": name, "kind": kind } } },
         { "op": "link", "reference": "base:Room.parent", "from": r, "to": parent },
         { "op": "link", "reference": reference, "from": holder, "to": r },
     ]))?;
@@ -724,132 +632,15 @@ fn ensure_placed(rec: &mut Rec, item: &str, room: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The module's group `role` of `owner` in `room`: the one there is, or a new one. `None` when a
-/// decoy of the same name blocks it; that is counted, not attempted. Of two or more groups of the
-/// name in `room` (which the kernel's unique names rule out) the one with the lowest ID stays; the
-/// others lose the module's assignments and are reported.
-fn sync_group(
-    rec: &mut Rec,
-    owner: &str,
-    role: &str,
-    room: &str,
-) -> Result<Option<String>, String> {
-    let (real, decoys) = groups_named(rec, owner, role, Some(room))?;
-    rec.n.decoy_groups += decoys;
-    let mut real = real.into_iter();
-    if let Some(g) = real.next() {
-        let extras: Vec<String> = real.collect();
-        if !extras.is_empty() && rec.kept.len() < MAX_LISTED && !rec.kept.contains(&g) {
-            rec.kept.push(g.clone());
-        }
-        for extra in extras {
-            rec.n.duplicate_groups += 1;
-            if rec.duplicates.len() < MAX_LISTED && !rec.duplicates.contains(&extra) {
-                rec.duplicates.push(extra.clone());
-            }
-            sync_assignments(rec, &extra, &[])?;
-        }
-        return Ok(Some(g));
-    }
-    // a closed project gets no group again: one deleted by hand stands for access ended
-    if decoys > 0 || rec.closed {
-        return Ok(None);
-    }
-    let g = local("group", owner);
-    let out = rec.write(json!([
-        { "op": "create", "ref": g, "room": room, "types": { GROUP: { "name": group_name(owner, role) } } },
-    ]))?;
-    rec.n.created += 1;
-    Ok(out[g.as_str()].as_str().map(String::from))
-}
-
-/// The group's members are exactly `want`: missing memberships are created (in `room`), those of
-/// anyone else and second ones of the same member end.
-fn sync_members(rec: &mut Rec, group: &str, room: &str, want: &[String]) -> Result<(), String> {
-    let current = rec.memberships(group)?;
-    add_members(rec, group, room, want, &current)?;
-    let mut kept = BTreeSet::new();
-    for (m, member) in &current {
-        if !want.contains(member) || !kept.insert(member.clone()) {
-            rec.write(json!([{ "op": "delete", "id": m }]))?;
-            rec.n.ended += 1;
-        }
-    }
-    Ok(())
-}
-
-/// Memberships of `want` in the group, created where missing; none at a closed project, where one
-/// ended by hand stays ended.
-fn add_members(
-    rec: &mut Rec,
-    group: &str,
-    room: &str,
-    want: &[String],
-    current: &[(String, String)],
-) -> Result<(), String> {
-    if rec.closed {
-        return Ok(());
-    }
-    let mut done = BTreeSet::new();
-    for w in want {
-        if done.insert(w.clone()) && !current.iter().any(|(_, m)| m == w) {
-            rec.write(Value::Array(membership_ops(group, w, room)))?;
-            rec.n.created += 1;
-        }
-    }
-    Ok(())
-}
-
-/// The group holds exactly the module's assignments `want` (profile, room): missing ones are
-/// created, each alone in its order; other assignments of the module's profiles and second ones
-/// end. Assignments of other profiles stay. At a closed project only the block is created again,
-/// which takes rights away: an assignment ended by hand stays ended.
-fn sync_assignments(rec: &mut Rec, holder: &str, want: &[(&str, &str)]) -> Result<(), String> {
-    let current = rec.assignments(holder)?;
-    for (profile, room) in want {
-        if rec.closed && *profile != PROFILE_ARCHIVED {
-            continue;
-        }
-        if !current.iter().any(|(_, p, r)| p == profile && r == room) {
-            rec.write(Value::Array(assignment_ops(profile, room, holder)))?;
-            rec.n.created += 1;
-        }
-    }
-    let mut kept = BTreeSet::new();
-    for (a, profile, room) in &current {
-        if !MODULE_PROFILES.contains(&profile.as_str()) {
-            continue;
-        }
-        let wanted = want.iter().any(|(p, r)| p == profile && r == room);
-        // the assignments at folder rooms are kept in step by the hooks of the folders
-        if !wanted
-            && !dry_id(room)
-            && rec
-                .view(room)?
-                .is_some_and(|v| one_ref(&v, "roomFolder").is_some())
-        {
-            continue;
-        }
-        if !wanted || !kept.insert((profile.clone(), room.clone())) {
-            rec.write(json!([{ "op": "delete", "id": a }]))?;
-            rec.n.ended += 1;
-        }
-    }
-    Ok(())
-}
-
 /// What the later units of a project need of it.
 struct Ctx {
     room: String,
     read: String,
-    participants: Option<String>,
-    members: Option<String>,
-    manager: Option<String>,
 }
 
-/// The project's core unit: rooms, its own placement, groups, the memberships of `members` and
-/// `manager` and of these two in `participants`, assignments. The rest of `participants` (the
-/// steps' `lead`) is settled by the step units and the cleaning of `participants`.
+/// The project's core unit: rooms, its own placement, and (when writing) the seats of its rooms
+/// and area rooms and the group `archived` (`seats::settle_project`). The seats the steps' leads
+/// give follow in the step units. Nothing that gives access at a closed project.
 fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
     let Some(p) = rec.view(id)? else {
         return Ok(None);
@@ -874,6 +665,25 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
     if let Some(r) = rec.first_out_of_reach(&mine)? {
         return Err(out_of_reach(id, None, id, &r));
     }
+    // a room of an earlier build has no kind and so no seats: the kernel would refuse the first
+    // seat with a bare `seat.unknown`; left out before anything is written, and reported
+    for (end, kind) in [
+        ("room", KIND_PROJECT),
+        ("attachedRoom", KIND_ATTACHED),
+        ("generalRoom", KIND_GENERAL),
+    ] {
+        if let Some(r) = one_ref(&p, end)
+            && let Some(v) = rec.view(&r)?
+            && attr_str(&v, "base:Room", "kind") != Some(kind)
+        {
+            return Err(error(
+                "projects.room_without_kind",
+                "a room of the project has no kind, or another one, so it has no seats; it comes from a build before the seats",
+                json!({ "project": id, "room": r, "end": end, "kind": kind }),
+                "projects from builds before 0.8.0-alpha.2 are not converted yet; recreate the project",
+            ));
+        }
+    }
     // linking a room end runs the room check on the end state of the order, which also wants the
     // project in its room: rooms and placement land in the same call
     let room_now = one_ref(&p, "room").unwrap_or_default();
@@ -886,7 +696,15 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
             0
         };
     rec.reserve(need)?;
-    let room = sync_room(rec, id, &p, "room", "projects:Project.room", &parent)?;
+    let room = sync_room(
+        rec,
+        id,
+        &p,
+        "room",
+        "projects:Project.room",
+        &parent,
+        KIND_PROJECT,
+    )?;
     let read = sync_room(
         rec,
         id,
@@ -894,9 +712,10 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
         "attachedRoom",
         "projects:Project.attachedRoom",
         &attached,
+        KIND_ATTACHED,
     )?;
     sync_own_placement(rec, id, &own, &room)?;
-    // the room "General" for content without a folder, below the project room
+    // the room "General" for content without an area, below the project room
     sync_room(
         rec,
         id,
@@ -904,183 +723,24 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
         "generalRoom",
         "projects:Project.generalRoom",
         &room,
+        KIND_GENERAL,
     )?;
-    let members = sync_group(rec, id, MEMBERS, &room)?;
-    let manager = sync_group(rec, id, MANAGER, &room)?;
-    let participants = sync_group(rec, id, PARTICIPANTS, &room)?;
-    // the memberships of `members` and `manager` follow in units of their own (`Pos::Fill`,
-    // `Pos::Trim`), a page each: a large project would not fit one call
-    if let Some(g) = &participants {
-        for w in members.iter().chain(manager.iter()) {
-            ensure_membership(rec, g, w, &room)?;
-        }
-    }
-    if let Some(g) = &members {
-        sync_assignments(
-            rec,
-            g,
-            &[(PROFILE_MEMBER, &room), (PROFILE_ATTACHED_READER, &read)],
-        )?;
-    }
-    if let Some(g) = &manager {
-        sync_assignments(
-            rec,
-            g,
-            &[(PROFILE_MANAGER, &room), (PROFILE_ATTACHED_READER, &read)],
-        )?;
-    }
-    if let Some(g) = &participants {
-        let mut want = vec![(PROFILE_PLAN_READER, room.as_str())];
-        if archived(&p) {
-            want.push((PROFILE_ARCHIVED, room.as_str()));
-        }
-        sync_assignments(rec, g, &want)?;
-    }
-    // the folder rooms: groups, memberships and assignments, the block included. Only when
-    // writing; these writes are outside the budget (one per change, few per project)
+    // the seats of the project's rooms and area rooms, and the group `archived`: only when
+    // writing; these writes are outside the budget (one per seat that changes) and bounded by the
+    // time of the call: what does not fit stays for the next call, which starts at the core again
+    // (`seats_open`). At an archived project `settle_project` settles the group itself; at any
+    // other a group left over is ended.
     if !rec.dry {
-        folders::settle_folders(rec.sys, id)?;
-    }
-    Ok(Some(Ctx {
-        room,
-        read,
-        participants,
-        members,
-        manager,
-    }))
-}
-
-/// A membership of `member` in `group`, created unless there is one; none at a closed project,
-/// where one ended by hand stays ended. Counted once per call and pair.
-fn ensure_membership(rec: &mut Rec, group: &str, member: &str, room: &str) -> Result<(), String> {
-    if rec.closed {
-        return Ok(());
-    }
-    let pair = (group.to_string(), member.to_string());
-    if rec.made.contains(&pair) {
-        return Ok(());
-    }
-    match rec.memberships_of(group, member) {
-        Ok(found) if !found.is_empty() => return Ok(()),
-        Ok(_) => {}
-        // not an account or a group (a party may name anything): it holds no membership, and
-        // the parties' check refuses a role with access filled so. The group's side is always one
-        // of the project's groups, which has `memberships`, so the unknown end is the member's
-        // `groupMemberships`
-        Err(e) if is_error(&e, "reference.unknown_end") => return Ok(()),
-        Err(e) => return Err(e),
-    }
-    rec.write(Value::Array(membership_ops(group, member, room)))?;
-    rec.n.created += 1;
-    rec.made.insert(pair);
-    Ok(())
-}
-
-/// The ends whose targets `Pos::Fill` makes members, by stage: the project's parties, then the
-/// deprecated `projectMembers` and `projectManager`.
-const FILL_ENDS: [&str; 3] = ["parties", "projectMembers", "projectManager"];
-
-/// One page of `Pos::Fill`: whom the page names gets its membership in `members` or `manager`.
-/// Returns how many IDs the page held (0: the stage is done), or how many it went through before
-/// the call's limits cut it.
-fn fill_unit(
-    rec: &mut Rec,
-    ctx: &Ctx,
-    id: &str,
-    stage: usize,
-    offset: usize,
-) -> Result<usize, String> {
-    let page = rec.page(id, FILL_ENDS[stage], offset)?;
-    for (done, x) in page.iter().enumerate() {
-        if rec.cut_page(done) {
-            return Ok(done);
-        }
-        let (group, who) = match stage {
-            0 => {
-                let Some(v) = rec.view(x)? else {
-                    continue;
-                };
-                if one_ref(&v, "folder").is_some() {
-                    continue;
-                }
-                let (Some(role), Some(who)) = (one_ref(&v, "role"), one_ref(&v, "who")) else {
-                    continue;
-                };
-                let group = match rec.role_key(&role)?.as_deref() {
-                    Some(KEY_MEMBER) => &ctx.members,
-                    Some(KEY_MANAGER) => &ctx.manager,
-                    _ => continue,
-                };
-                (group, who)
-            }
-            1 => (&ctx.members, x.clone()),
-            _ => (&ctx.manager, x.clone()),
+        let limit = seats::RepairLimit {
+            started: rec.started,
+            failures: rec.failures,
         };
-        if let Some(g) = group {
-            ensure_membership(rec, g, &who, &ctx.room)?;
+        rec.seats_open = seats::settle_project_repair(rec.sys, id, limit)? > 0;
+        if !state::archived(&p) {
+            seats::settle_archive(rec.sys, id, None)?;
         }
     }
-    Ok(page.len())
-}
-
-/// Whether `who` belongs in the group of the module role `key`: a party of the project in that
-/// role names it (read through both sides' IDs), or the deprecated end of the role does.
-fn wanted_in(rec: &mut Rec, project: &str, key: &str, who: &str) -> Result<bool, String> {
-    if let Some(role) = rec.key_role(key)? {
-        rec.spend(3 * READ)?;
-        if parties::party_of(rec.sys, project, &role, who)? {
-            return Ok(true);
-        }
-    }
-    let legacy = if key == KEY_MANAGER {
-        "managedProjects"
-    } else {
-        "projectMemberships"
-    };
-    Ok(rec.ends(who, legacy)?.iter().any(|p| p == project))
-}
-
-/// One page of `Pos::Trim` for the group of `key`: memberships of anyone not wanted there, and
-/// second ones of the same member, end. Returns the memberships kept (the next offset moves by
-/// those) and whether the page was empty.
-fn trim_unit(
-    rec: &mut Rec,
-    project: &str,
-    group: &str,
-    key: &str,
-    offset: usize,
-) -> Result<(usize, bool), String> {
-    let page = rec.page(group, "memberships", offset)?;
-    let mut kept = 0;
-    for (done, m) in page.iter().enumerate() {
-        // cut between two memberships: the next page starts after those kept so far
-        if rec.cut_page(done) {
-            return Ok((kept, false));
-        }
-        // a membership the module's account cannot read is not its to end: it stays
-        let Some(v) = rec.view(m)? else {
-            kept += 1;
-            continue;
-        };
-        let keep = match one_ref(&v, "member") {
-            Some(w) => {
-                let first = rec.memberships_of(group, &w)?.first() == Some(m);
-                first && wanted_in(rec, project, key, &w)?
-            }
-            None => false,
-        };
-        if keep {
-            kept += 1;
-            continue;
-        }
-        if rec.dry {
-            kept += 1;
-        } else {
-            rec.write(json!([{ "op": "delete", "id": m }]))?;
-        }
-        rec.n.ended += 1;
-    }
-    Ok((kept, page.is_empty()))
+    Ok(Some(Ctx { room, read }))
 }
 
 /// The context of a project whose core unit ran in an earlier call. `None` when the project is
@@ -1099,27 +759,11 @@ fn project_ctx(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
         ),
         _ => return Ok(None),
     };
-    let mut groups = vec![];
-    for role in [PARTICIPANTS, MEMBERS, MANAGER] {
-        let (real, decoys) = groups_named(rec, id, role, Some(&room))?;
-        groups.push(match real.into_iter().next() {
-            Some(g) => Some(g),
-            None if rec.dry && decoys == 0 => Some(format!("{DRY}{role}")),
-            None => None,
-        });
-    }
-    let mut groups = groups.into_iter();
-    Ok(Some(Ctx {
-        room,
-        read,
-        participants: groups.next().flatten(),
-        members: groups.next().flatten(),
-        manager: groups.next().flatten(),
-    }))
+    Ok(Some(Ctx { room, read }))
 }
 
-/// A step's core unit: its own placement and those of its dependencies, its rooms, the group `lead`
-/// with its assignments and memberships, `lead` in `participants`. A step that breaks a schedule
+/// A step's core unit: its own placement and those of its dependencies, its rooms, and (when
+/// writing) the seats that follow its lead (`seats::settle_step`). A step that breaks a schedule
 /// rule is left out: writing its rooms would set off the schedule check, which would refuse the
 /// whole order; it is reported in `failed`. So is a step with a room or own placement outside
 /// `projects`, or with a dependency placed there. Returns `false` for a step left out: its
@@ -1165,106 +809,32 @@ fn sync_step(rec: &mut Rec, ctx: &Ctx, project: &str, id: &str) -> Result<bool, 
         + room_writes(rec, &s, "attachedRoom", &ctx.read)?;
     rec.reserve(need)?;
     sync_own_placement(rec, id, &own, &ctx.room)?;
-    let room = sync_room(rec, id, &s, "room", "projects:Step.room", &ctx.room)?;
-    let read = sync_room(
+    sync_room(
+        rec,
+        id,
+        &s,
+        "room",
+        "projects:Step.room",
+        &ctx.room,
+        KIND_STEP,
+    )?;
+    sync_room(
         rec,
         id,
         &s,
         "attachedRoom",
         "projects:Step.attachedRoom",
         &ctx.read,
+        KIND_STEP_ATTACHED,
     )?;
     for (d, rooms) in &deps {
         sync_own_placement(rec, d, rooms, &ctx.room)?;
     }
-    if let Some(lead) = sync_group(rec, id, LEAD, &room)? {
-        sync_assignments(
-            rec,
-            &lead,
-            &[(PROFILE_LEAD, &room), (PROFILE_ATTACHED_READER, &read)],
-        )?;
-        let want = rec.ends(id, "stepLead")?;
-        sync_members(rec, &lead, &room, &want)?;
-        if let Some(pg) = &ctx.participants
-            && !rec.closed
-            && !in_group(rec, &lead, pg)?
-        {
-            rec.write(Value::Array(membership_ops(pg, &lead, &ctx.room)))?;
-            rec.n.created += 1;
-        }
+    if !rec.dry && !rec.closed {
+        seats::settle_step(rec.sys, id)?;
     }
     rec.n.steps += 1;
     Ok(true)
-}
-
-/// Whether `member` (a group) has a membership in `group`, read from the member's side, which holds
-/// few.
-fn in_group(rec: &mut Rec, member: &str, group: &str) -> Result<bool, String> {
-    if dry_id(member) || dry_id(group) {
-        return Ok(false);
-    }
-    for m in rec.ends(member, "groupMemberships")? {
-        if rec.view(&m)?.and_then(|v| one_ref(&v, "group")).as_deref() == Some(group) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// One membership of `participants`: it stays if its member is the project's `members` or
-/// `manager` or the group `lead` of one of its steps, and is the first membership of that member
-/// there; otherwise it ends. Returns whether it ended.
-fn clean_participant(rec: &mut Rec, ctx: &Ctx, project: &str, m: &str) -> Result<bool, String> {
-    let Some(pg) = &ctx.participants else {
-        return Ok(false);
-    };
-    let Some(member) = rec.view(m)?.and_then(|v| one_ref(&v, "member")) else {
-        return Ok(false);
-    };
-    let wanted = ctx.members.as_deref() == Some(member.as_str())
-        || ctx.manager.as_deref() == Some(member.as_str())
-        || is_lead_of_project(rec, &member, project)?;
-    let mut first = true;
-    if wanted {
-        // a second membership of the same member ends; the lowest ID stays
-        for other in rec.ends(&member, "groupMemberships")? {
-            if other.as_str() < m
-                && rec
-                    .view(&other)?
-                    .and_then(|v| one_ref(&v, "group"))
-                    .as_deref()
-                    == Some(pg)
-            {
-                first = false;
-                break;
-            }
-        }
-    }
-    if wanted && first {
-        return Ok(false);
-    }
-    rec.write(json!([{ "op": "delete", "id": m }]))?;
-    rec.n.ended += 1;
-    Ok(true)
-}
-
-/// Whether `group` is the module's group `lead` of a step of `project`, in that step's room.
-fn is_lead_of_project(rec: &mut Rec, group: &str, project: &str) -> Result<bool, String> {
-    let Some(v) = rec.view(group)? else {
-        return Ok(false);
-    };
-    let name = attr_str(&v, GROUP, "name").unwrap_or("");
-    let Some(step) = name
-        .strip_prefix("projects:")
-        .and_then(|r| r.strip_suffix(":lead"))
-    else {
-        return Ok(false);
-    };
-    if rec.project_of(step)?.as_deref() != Some(project) {
-        return Ok(false);
-    }
-    let room = rec.view(step)?.and_then(|s| one_ref(&s, "room"));
-    Ok(room.is_some_and(|r| own_rooms(&v).contains(&r)))
 }
 
 /// Where a project's reconciliation stands. The cursor of `repairAccess` and the `step` of the
@@ -1273,20 +843,12 @@ fn is_lead_of_project(rec: &mut Rec, group: &str, project: &str) -> Result<bool,
 enum Pos {
     /// The project's core is next.
     Core,
-    /// The memberships of `members` and `manager` from what names them: stage 0 the parties,
-    /// 1 `projectMembers`, 2 `projectManager`, from this offset.
-    Fill(usize, usize),
-    /// The memberships of `members` (0) and `manager` (1) against what names them, from this
-    /// offset among those kept.
-    Trim(usize, usize),
     /// The project's attachments, after this item.
     Attach(Option<String>),
     /// The steps by ID, after this step.
     Steps(Option<String>),
     /// This step's attachments, after this item; its core is done.
     StepAttach(String, Option<String>),
-    /// The memberships of `participants`, from this offset among those kept.
-    Clean(usize),
     /// Counting what the rooms hold: holder (the project or one of its steps), kind (`o` rooms
     /// below the project's rooms, `r` objects in the read room, `w` objects in the working room)
     /// and where in it (an index for `o`, the kernel's page cursor otherwise).
@@ -1298,12 +860,9 @@ impl Pos {
         let opt = |o: &Option<String>| o.clone().unwrap_or_default();
         match self {
             Pos::Core => "core".into(),
-            Pos::Fill(st, n) => format!("f:{st}|{n}"),
-            Pos::Trim(g, n) => format!("g:{g}|{n}"),
             Pos::Attach(a) => format!("a:{}", opt(a)),
             Pos::Steps(a) => format!("s:{}", opt(a)),
             Pos::StepAttach(s, a) => format!("t:{s}|{}", opt(a)),
-            Pos::Clean(n) => format!("c:{n}"),
             Pos::Count(h, k, at) => format!("k:{h}|{k}|{at}"),
         }
     }
@@ -1323,18 +882,6 @@ impl Pos {
             "t" => {
                 let (step, item) = rest.split_once('|')?;
                 Pos::StepAttach(step.to_string(), some(item))
-            }
-            "c" => Pos::Clean(rest.parse().ok()?),
-            "f" | "g" => {
-                let (a, n) = rest.split_once('|')?;
-                let (a, n) = (a.parse::<usize>().ok()?, n.parse::<usize>().ok()?);
-                if tag == "f" && a < 3 {
-                    Pos::Fill(a, n)
-                } else if tag == "g" && a < 2 {
-                    Pos::Trim(a, n)
-                } else {
-                    return None;
-                }
             }
             "k" => {
                 let mut it = rest.splitn(3, '|');
@@ -1430,7 +977,13 @@ fn attached_to(rec: &mut Rec, item: &str, holder: &str) -> Result<bool, String> 
 /// Whether the version an upgrade comes from is older than 0.5.0; `false` when it is missing or
 /// cannot be read.
 fn from_before_050(from: Option<&str>) -> bool {
-    let Some(from) = from else {
+    before(from, (0, 5))
+}
+
+/// Whether `version` (`major.minor…`) is older than `major.minor`; `false` without one or for one
+/// that does not parse.
+fn before(version: Option<&str>, than: (u64, u64)) -> bool {
+    let Some(from) = version else {
         return false;
     };
     let mut it = from.trim_start_matches('v').split('.');
@@ -1442,20 +995,24 @@ fn from_before_050(from: Option<&str>) -> bool {
     ) else {
         return false;
     };
-    (major, minor) < (0, 5)
+    (major, minor) < than
 }
 
 /// One project in full, from `pos` on, unit by unit, until the budget stops it. Returns where it
 /// stands if not done. With `legacy` the counting also counts what 0.4.0 filed into the project's
-/// working rooms.
+/// working rooms. `resume`: where a repair the queue had taken past the core goes on once the core
+/// is done (`queue_op` sent it back to the core for seats); else the core goes on with the
+/// attachments.
 fn reconcile_project(
     rec: &mut Rec,
     id: &str,
     pos: Pos,
+    resume: Option<Pos>,
     legacy: bool,
     relink: bool,
 ) -> Result<Option<Pos>, String> {
     let mut pos = pos;
+    let mut resume = resume;
     let mut ctx: Option<Ctx> = None;
     let mut steps: Option<Vec<String>> = None;
     loop {
@@ -1494,7 +1051,10 @@ fn reconcile_project(
                     Ok(())
                 }) {
                     // left out before anything of it was written, and reported
-                    Err(e) if is_error(&e, "projects.out_of_reach") => {
+                    Err(e)
+                        if is_error(&e, "projects.out_of_reach")
+                            || is_error(&e, "projects.room_without_kind") =>
+                    {
                         rec.fail(id, None, &e);
                         return Ok(None);
                     }
@@ -1506,56 +1066,17 @@ fn reconcile_project(
                 let Some(c) = out else {
                     return Ok(None);
                 };
+                // seats left for the next call: it starts at the core again, so that nothing
+                // else of the project goes before them
+                if rec.seats_open {
+                    return Ok(Some(Pos::Core));
+                }
+                // queued for its seats alone: with the seats settled, the repair is done
+                if rec.core_only {
+                    return Ok(None);
+                }
                 ctx = Some(c);
-                Pos::Fill(0, 0)
-            }
-            Pos::Fill(stage, offset) => {
-                let (stage, offset) = (*stage, *offset);
-                let c = ctx.as_ref().expect("context of the project");
-                let mut n = 0;
-                if !rec.unit(|rec| {
-                    n = fill_unit(rec, c, id, stage, offset)?;
-                    Ok(())
-                })? {
-                    return Ok(Some(pos));
-                }
-                match (n, stage) {
-                    (0, 2) => Pos::Trim(0, 0),
-                    (0, _) => Pos::Fill(stage + 1, 0),
-                    _ => Pos::Fill(stage, offset + n),
-                }
-            }
-            Pos::Trim(g, offset) => {
-                let (g, offset) = (*g, *offset);
-                let c = ctx.as_ref().expect("context of the project");
-                let (group, key) = if g == 0 {
-                    (c.members.clone(), KEY_MEMBER)
-                } else {
-                    (c.manager.clone(), KEY_MANAGER)
-                };
-                let next = |g: usize| {
-                    if g == 0 {
-                        Pos::Trim(1, 0)
-                    } else {
-                        Pos::Attach(None)
-                    }
-                };
-                match group {
-                    None => next(g),
-                    Some(group) => {
-                        let mut out = (0, true);
-                        if !rec.unit(|rec| {
-                            out = trim_unit(rec, id, &group, key, offset)?;
-                            Ok(())
-                        })? {
-                            return Ok(Some(pos));
-                        }
-                        match out {
-                            (_, true) => next(g),
-                            (kept, false) => Pos::Trim(g, offset + kept),
-                        }
-                    }
-                }
+                resume.take().unwrap_or(Pos::Attach(None))
             }
             Pos::Attach(at) => {
                 let read = ctx.as_ref().map(|c| c.read.clone()).unwrap_or_default();
@@ -1572,7 +1093,7 @@ fn reconcile_project(
                     steps = Some(s);
                 }
                 match next_after(steps.as_deref().unwrap_or_default(), after.as_deref()) {
-                    None => Pos::Clean(0),
+                    None => Pos::Count(id.to_string(), 'o', String::new()),
                     Some(step) => {
                         let c = ctx.as_ref().expect("context of the project");
                         rec.at_step = Some(step.clone());
@@ -1599,34 +1120,6 @@ fn reconcile_project(
                     AttachStep::Stop => return Ok(Some(pos)),
                     AttachStep::Next(at) => Pos::StepAttach(step.clone(), Some(at)),
                     AttachStep::Done => Pos::Steps(Some(step.clone())),
-                }
-            }
-            Pos::Clean(offset) => {
-                let c = ctx.as_ref().expect("context of the project");
-                let page = match &c.participants {
-                    Some(pg) if !dry_id(pg) => {
-                        rec.read()?;
-                        rec.sys
-                            .ends(pg, "memberships", *offset as u32, COUNT_PAGE)?
-                    }
-                    _ => vec![],
-                };
-                if page.is_empty() {
-                    Pos::Count(id.to_string(), 'o', String::new())
-                } else {
-                    let mut kept = 0;
-                    if !rec.unit(|rec| {
-                        for m in &page {
-                            // counting mode ends nothing, so every membership stays in the list
-                            if !clean_participant(rec, c, id, m)? || rec.dry {
-                                kept += 1;
-                            }
-                        }
-                        Ok(())
-                    })? {
-                        return Ok(Some(pos));
-                    }
-                    Pos::Clean(offset + kept)
                 }
             }
             Pos::Count(holder, kind, at) => {
@@ -1823,7 +1316,7 @@ fn scan_unit(rec: &mut Rec, stage: usize, at: &str) -> Result<Option<(usize, Str
             ROOM_ARCHIVE,
             ROOM_ATTACHED,
             parties::ROOM_ROLES,
-            folders::ROOM_FOLDERS,
+            areas::ROOM_AREAS,
         ]
         .iter()
         .filter_map(|n| module_room(rec.sys, n).ok().flatten())
@@ -1929,12 +1422,10 @@ fn not_admin(id: Option<&str>) -> String {
 }
 
 /// The counts one answer of `repairAccess` names.
-const REPAIR_KEYS: [&str; 8] = [
+const REPAIR_KEYS: [&str; 6] = [
     "created",
     "ended",
     "moved",
-    "duplicateGroups",
-    "decoyGroups",
     "strandedItems",
     "orphanRooms",
     "failed",
@@ -1947,8 +1438,6 @@ fn answer(rec: &Rec, keys: &[&str]) -> Map<String, Value> {
         .map(|k| (k.to_string(), all[*k].clone()))
         .collect();
     out.insert("failedItems".into(), json!(rec.failed));
-    out.insert("duplicateGroupIds".into(), json!(rec.duplicates));
-    out.insert("keptGroupIds".into(), json!(rec.kept));
     out
 }
 
@@ -1985,17 +1474,19 @@ fn check_cursor(sys: &dyn Host, project: &str, pos: &Pos) -> Result<bool, String
 /// With `project`: the full reconciliation of that project in sections (see the module's
 /// description). A project or step with a room or own placement outside `projects` is left out
 /// before anything of it is written and listed in `failedItems` with `projects.out_of_reach`.
-/// Returns `{done, cursor, created, ended, moved, duplicateGroups, decoyGroups, strandedItems,
-/// orphanRooms, failed, failedItems, duplicateGroupIds}` for this call; while `done` is `false`,
+/// Returns `{done, cursor, created, ended, moved, strandedItems, orphanRooms, failed,
+/// failedItems}` for this call; while `done` is `false`,
 /// call again with `cursor`. `count: true` writes nothing and counts the same way, also
 /// in sections. After a complete run a second one gives `created: 0, ended: 0, moved: 0`.
 ///
 /// Without `project`: writes nothing and counts in sections along `cursor`: per project, the
-/// projects without their group `participants` (`withoutParticipants`, the first 50 in `items`)
-/// and groups of the module's name outside their owner's room (`decoyGroups`), then the module
-/// rooms' orphan rooms and stranded items. A project whose counting fails is listed in
+/// projects whose project room is missing or has no kind, so that it has no seats
+/// (`withoutSeats`, the first 50 in `items`), then the module rooms' orphan rooms and stranded
+/// items. A project whose counting fails is listed in
 /// `failedItems` and left out.
 pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    // the time of the call counts from here: the checks, the hold and its wait take some of it
+    let started = std::time::Instant::now();
     let sys = host.system()?;
     let cursor = param_str(params, "cursor");
     let count = match &params["count"] {
@@ -2021,6 +1512,15 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return tenant_counts(sys.as_ref(), cursor).and_then(|v| v.ok_or_else(bad_cursor));
     };
     may_repair(host, sys.as_ref(), project)?;
+    // every call that writes holds the project before it reads anything of it (`lock_project`):
+    // a change that leaves seats for the queue waits for this call, or this call for it, and
+    // `NeedsRepair` goes only under this hold. A project the module's account may not write (out
+    // of reach) is not held; nothing of it is written either
+    let mut held = None;
+    if !count && sys.may(project, &format!("write@{PROJECT}"))? {
+        lock_project(sys.as_ref(), project)?;
+        held = Some(std::time::Instant::now());
+    }
     // a cursor starting with `!`: an earlier call of this run left something out
     let (left_out, cursor) = match cursor.and_then(|c| c.strip_prefix('!')) {
         Some(rest) => (true, (!rest.is_empty()).then_some(rest)),
@@ -2035,13 +1535,31 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         parties::ensure_roles(sys.as_ref())?;
     }
     // as the queue: a project the upgrade from before 0.5.0 queued links what `concerns` names
-    let relink = relinks(&sys.get(project)?);
-    let mut rec = Rec::new(sys.as_ref(), count);
-    let next = reconcile_project(&mut rec, project, pos, true, relink)?;
+    let view = sys.get(project)?;
+    let relink = relinks(&view);
+    let queued = !count
+        && carries(&view, NEEDS_REPAIR)
+        && sys.may(project, &format!("write@{NEEDS_REPAIR}"))?;
+    let from_core = pos == Pos::Core;
+    // a call that holds the project keeps the hold short: its limits count from the hold
+    let mut rec = match held {
+        Some(at) => Rec::held(sys.as_ref(), at),
+        None => Rec::since(sys.as_ref(), count, started),
+    };
+    let next = reconcile_project(&mut rec, project, pos, None, true, relink)?;
+    if queued && from_core && rec.failed.is_empty() {
+        mark_core_done(sys.as_ref(), project, next.as_ref())?;
+    }
     let left_out = left_out || !rec.failed.is_empty();
-    // the run is complete and no call of it left anything out: the project needs no repair any more
+    // the run is complete and no call of it left anything out: the project needs no repair any
+    // more, unless a change left seats for the queue after this run's core (between an earlier
+    // call and this one, which held the project only from its start): the queue settles them and
+    // then takes `NeedsRepair` off
     if !count && next.is_none() && !left_out {
-        repaired(sys.as_ref(), project)?;
+        let late = !from_core && get_live(sys.as_ref(), project)?.is_some_and(|v| seats_queued(&v));
+        if !late {
+            repaired(sys.as_ref(), project)?;
+        }
     }
     let mut out = answer(&rec, &REPAIR_KEYS);
     out.insert("done".into(), json!(next.is_none()));
@@ -2080,14 +1598,13 @@ fn tenant_counts(sys: &dyn Host, cursor: Option<&str>) -> Result<Option<Value>, 
         let mut missing = false;
         let out = rec.unit(|rec| {
             let room = rec.view(&project)?.and_then(|v| one_ref(&v, "room"));
-            for role in [MEMBERS, MANAGER, PARTICIPANTS] {
-                let (real, decoys) = groups_named(rec, &project, role, room.as_deref())?;
-                rec.n.decoy_groups += decoys;
-                rec.n.duplicate_groups += real.len().saturating_sub(1);
-                if role == PARTICIPANTS && real.is_empty() {
-                    missing = true;
-                }
-            }
+            let kind = match room {
+                Some(r) => rec
+                    .view(&r)?
+                    .and_then(|v| attr_str(&v, "base:Room", "kind").map(String::from)),
+                None => None,
+            };
+            missing = kind.as_deref() != Some(KIND_PROJECT);
             Ok(())
         });
         match out {
@@ -2114,20 +1631,30 @@ fn tenant_counts(sys: &dyn Host, cursor: Option<&str>) -> Result<Option<Value>, 
     let mut out = answer(&rec, &REPAIR_KEYS);
     out.insert("done".into(), json!(next.is_none()));
     out.insert("cursor".into(), json!(next));
-    out.insert("withoutParticipants".into(), json!(without));
+    out.insert("withoutSeats".into(), json!(without));
     out.insert("items".into(), json!(items));
     Ok(Some(Value::Object(out)))
 }
 
-/// The project after `after` by ID, or the first.
+/// The project after `after` by ID, or the first. A page of one ID may come without its view (a
+/// project the module's account does not read): then the next page, after the kernel's `next`;
+/// only a page without `next` ends the search.
 fn next_project(sys: &dyn Host, after: Option<&str>) -> Result<Option<String>, String> {
-    let mut filter = json!({ "limit": 1 });
-    if let Some(a) = after.filter(|a| !a.is_empty()) {
-        filter["after"] = json!(a);
+    let mut after = after.unwrap_or("").to_string();
+    loop {
+        let mut filter = json!({ "limit": 1 });
+        if !after.is_empty() {
+            filter["after"] = json!(after);
+        }
+        let found = sys.query(PROJECT, &filter)?;
+        if let Some(id) = found["items"][0]["id"].as_str() {
+            return Ok(Some(id.to_string()));
+        }
+        match found["next"].as_str() {
+            Some(n) if !n.is_empty() => after = n.to_string(),
+            _ => return Ok(None),
+        }
     }
-    Ok(sys.query(PROJECT, &filter)?["items"][0]["id"]
-        .as_str()
-        .map(String::from))
 }
 
 /// A project the upgrade leaves out because the module's account may not attach or write
@@ -2137,6 +1664,53 @@ fn out_of_reach_upgrade(failed: &mut u64, items: &mut Vec<Value>, project: &str)
     if items.len() < MAX_LISTED {
         items.push(json!({ "project": project, "errorId": "projects.out_of_reach" }));
     }
+}
+
+/// An upgrade from a version before 0.8.0, a pre-release of 0.8.0 included, to 0.8.0 or later
+/// fails while the tenant has a project (`projects.upgrade_unsupported`): 0.8.0 replaces the
+/// folders of 0.6.0 and 0.7.0 by the kernel's folders and access areas, and the groups of earlier
+/// builds by the seats of rooms with a kind; the seats of the rooms changed again during the 0.8.0
+/// pre-releases (`readers` and `writers` became roles). The kernel does not bring the kinds of
+/// existing rooms up to date on an update and lists only declared seats, and the module cannot
+/// empty a seat that is no longer declared, so a holder of an old seat would keep its rights
+/// unseen; the conversion of existing projects is not built yet. The kernel keeps the new package,
+/// leaves the module's sync of the tenant undone and holds the module there
+/// (`module.upgrade_pending`) until the hook succeeds: the data stays, nobody gains rights; the
+/// operator installs the earlier package again or restores the backup. The same version installed
+/// again is no upgrade and goes on. Without `to`, the upgrade counts as one to this version.
+fn refuse_upgrade_to_folders(sys: &dyn Host, params: &Value) -> Result<(), String> {
+    let from = params["from"].as_str();
+    let to = params["to"].as_str();
+    if !before_final(from) || (to.is_some() && before(to, (0, 8))) {
+        return Ok(());
+    }
+    let bare = |v: Option<&str>| v.map(|v| v.trim_start_matches('v').to_string());
+    if to.is_some() && bare(from) == bare(to) {
+        return Ok(());
+    }
+    if next_project(sys, None)?.is_none() {
+        return Ok(());
+    }
+    Err(error(
+        "projects.upgrade_unsupported",
+        "this version replaces the folders and seats of earlier versions and pre-releases and cannot take over existing projects yet",
+        json!({ "from": from, "to": to }),
+        "keep the earlier version on a tenant with projects; install this one on a tenant without project data",
+    ))
+}
+
+/// Whether `version` comes before 0.8.0 final: older than 0.8.0, or a pre-release of 0.8.0
+/// (`0.8.0-alpha.N` comes before `0.8.0`). `false` without one or for one that does not parse.
+pub(crate) fn before_final(version: Option<&str>) -> bool {
+    if before(version, (0, 8)) {
+        return true;
+    }
+    let Some(v) = version.map(|v| v.trim_start_matches('v')) else {
+        return false;
+    };
+    let core = v.split('+').next().unwrap_or("");
+    core.strip_prefix("0.8.0-")
+        .is_some_and(|pre| !pre.is_empty())
 }
 
 /// Projects one section of `upgradeAccess` looks at at most.
@@ -2173,6 +1747,9 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
         boxed.as_ref()
     };
     let state = &params["state"];
+    if state.is_null() {
+        refuse_upgrade_to_folders(sys, params)?;
+    }
     let reason = if from_before_050(params["from"].as_str()) {
         REASON_UPGRADE_RELINK
     } else {
@@ -2222,6 +1799,19 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
                 None
             }
         };
+        // a project whose `NeedsRepair` the upgrade writes is held before the read its write
+        // follows (`lock_project`), as every other writer of `NeedsRepair` holds it: a change
+        // that leaves seats for the queue meanwhile either committed before (and the read sees
+        // its seats open) or waits for the upgrade's call. Read once before, so that only those
+        // it writes are held; one the module's account may not write is not held (a refused hold
+        // would take back the whole call) and is listed below
+        let view = match view {
+            Some(v) if upgrade_writes(&v) && sys.may(&project, &format!("write@{PROJECT}"))? => {
+                lock_project(sys, &project)?;
+                get_live(sys, &project)?
+            }
+            v => v,
+        };
         if let Some(v) = view {
             projects += 1;
             if state::closed(&v) {
@@ -2249,6 +1839,21 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
                     requeued += 1;
                     writes += 1;
                 }
+                // queued for its seats alone, it would end with its core: the upgrade needs the
+                // whole repair after it (`SEATS_ONLY`)
+                if seats_only(&v) && sys.may(&project, &format!("write@{NEEDS_REPAIR}"))? {
+                    let seats_reason = if reason == REASON_UPGRADE_RELINK {
+                        REASON_SEATS_RELINK
+                    } else {
+                        REASON_SEATS
+                    };
+                    let resume = format!("{CORE_THEN}{}", Pos::Attach(None).encode());
+                    sys.order(
+                        &json!([{ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
+                        "repairReason": seats_reason, "position": resume } } }]),
+                    )?;
+                    writes += 1;
+                }
             } else if !sys.may(&project, &format!("create@{NEEDS_REPAIR}"))? {
                 // a refused order would take back the whole upgrade and hold the module: a
                 // project the module's account does not reach (its room hangs outside
@@ -2274,16 +1879,18 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
     }))
 }
 
+/// Whether `upgrade_access` may write `NeedsRepair` of the project (viewed as `view`): an open
+/// project without it, one the queue gave up on, or one queued for its seats alone.
+fn upgrade_writes(view: &Value) -> bool {
+    !state::closed(view)
+        && (!carries(view, NEEDS_REPAIR)
+            || given_up(view)
+            || attr(view, NEEDS_REPAIR, "findingState").is_some()
+            || seats_only(view))
+}
+
 // ---------- converting the form of an earlier build ----------
 
-/// Parties a unit of the conversion creates at most.
-const CONVERT_CHUNK: usize = 3;
-/// What the hooks write for one party created (memberships of the role's group), as counted.
-const PARTY_HOOK_WRITES: usize = 3;
-/// What the hooks read for one party created and its deprecated link ended (some 40 calls of the
-/// kernel, measured on the stand-in): counted toward `READ_MAX`, which the hooks' reads, made
-/// inside the order, would not reach otherwise.
-const PARTY_HOOK_READS: usize = 40;
 /// The finding a project carries: a `tasks:Task` part with the role `projects:admin`.
 const FINDING_ORIGIN: &str = "projects";
 const FINDING_SUBJECT: &str = "Project needs an administrator of projects";
@@ -2485,13 +2092,11 @@ fn clear_point(view: &Value, id: &str, key: &str) -> Vec<Value> {
     ]
 }
 
-/// Whether the project still has the form of an earlier build: a deprecated `status`, a removal
-/// begun, or someone named at `projectManager` or `projectMembers`.
+/// Whether the project still has the form of an earlier build: a deprecated `status` or a removal
+/// begun. (`projectManager` and `projectMembers` derive from the seats now.)
 pub(crate) fn legacy_form(view: &Value) -> bool {
     attr_str(view, PROJECT, "status").is_some_and(|v| !v.is_empty())
         || attr(view, PROJECT, "removal").is_some()
-        || one_ref(view, "projectManager").is_some()
-        || one_ref(view, "projectMembers").is_some()
 }
 
 /// Converts a project of an earlier build, step by step, each step a unit that first looks whether
@@ -2499,10 +2104,7 @@ pub(crate) fn legacy_form(view: &Value) -> bool {
 /// 1. a removal begun: cleared, `Archived` attached, the point `removal` in the finding;
 /// 2. a deprecated `status` of `on_hold`, `cancelled` or `archived`: the state type attached (one
 ///    the project carries already stays, so an archived project that carries `OnHold` keeps both),
-///    then `status` cleared (other values are cleared only);
-/// 3. `projectManager`: a party in the role `projects:manager`, then the link ended;
-/// 4. `projectMembers`: a party in the role `projects:member` each, one per account, then the
-///    links ended (up to `CONVERT_CHUNK` per unit).
+///    then `status` cleared (other values are cleared only).
 ///
 /// The room "General" and moving the project room's own content there follow in the
 /// reconciliation. A closed project is left as it is: it cannot change. `false` when the budget
@@ -2581,46 +2183,6 @@ fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
         rec.n.created += 1;
         return Ok(true);
     }
-    for (end, key) in [
-        ("projectManager", KEY_MANAGER),
-        ("projectMembers", KEY_MEMBER),
-    ] {
-        let named = rec.ends(id, end)?;
-        if named.is_empty() {
-            continue;
-        }
-        let role = parties::module_role(rec.sys, key)?;
-        rec.read()?;
-        let room = one_ref(&v, "room");
-        let mut ops = vec![];
-        let mut seen: Vec<&String> = vec![];
-        let mut hooks = 0;
-        for w in named.iter().take(rec.chunk) {
-            // whether a party names it already, read from its side: a large project's parties
-            // are not read again for every unit
-            rec.read()?;
-            let present = parties::party_of(rec.sys, id, &role, w)?;
-            if !present && !seen.contains(&w) {
-                let x = local("party", id);
-                ops.push(match &room {
-                    Some(r) => json!({ "op": "create", "ref": x, "room": r, "types": { PARTY: {} } }),
-                    None => json!({ "op": "create", "ref": x, "sameRoomsAs": id, "types": { PARTY: {} } }),
-                });
-                ops.push(json!({ "op": "link", "reference": "projects:Party.partyProject", "from": x, "to": id }));
-                ops.push(json!({ "op": "link", "reference": "projects:Party.role", "from": x, "to": role }));
-                ops.push(
-                    json!({ "op": "link", "reference": "projects:Party.who", "from": x, "to": w }),
-                );
-                rec.n.created += 1;
-                hooks += PARTY_HOOK_WRITES;
-                rec.reads += PARTY_HOOK_READS;
-            }
-            seen.push(w);
-            ops.push(json!({ "op": "unlink", "id": id, "end": end, "target": w }));
-        }
-        rec.write_with_hooks(Value::Array(ops), hooks)?;
-        return Ok(true);
-    }
     Ok(false)
 }
 
@@ -2636,21 +2198,189 @@ pub const FAILURE_LIMIT: i64 = 5;
 /// and the kernel never sees three failed runs in a row (it lets the generator rest then).
 pub const ATTEMPT_MINUTE_SECS: i64 = 60;
 /// Every attribute of a fresh `NeedsRepair`: the kernel brings back the values of a type that
-/// was attached to the object before, so an attachment names them all.
+/// was attached to the object before, so an attachment names them all, the cursor of the queue's
+/// reading of areas (`seatsFrom`, `unseatsFrom`, `unseatsLeft`, `seats::Cursor`) included.
 pub(crate) fn fresh_needs_repair(reason: &str) -> Value {
     json!({ "repairReason": reason, "failures": null, "lastError": null, "attemptAt": null,
-        "position": null, "findingState": null })
+        "position": null, "findingState": null, "turns": null, "yieldedAt": null,
+        "seatsFrom": null, "unseatsFrom": null, "unseatsLeft": null })
 }
+
+/// The attributes of `fresh_needs_repair` an attachment by hand need not name (`guardState`):
+/// they only share the runs of the queue out (`turns`, `yieldedAt`) or say where its reading of
+/// areas stands (the cursor), which the module's own attachments clear.
+pub(crate) const NEEDS_REPAIR_OPTIONAL: [&str; 5] = [
+    "turns",
+    "yieldedAt",
+    "seatsFrom",
+    "unseatsFrom",
+    "unseatsLeft",
+];
 
 /// `repairReason` of the upgrade; the second also links what `concerns` names at `attachments`
 /// (an upgrade from before 0.5.0).
 pub const REASON_UPGRADE: &str = "upgrade";
 pub const REASON_UPGRADE_RELINK: &str = "upgrade from before 0.5.0";
 
+/// `repairReason` of a project whose seats a change left partly for the queue: a person removed
+/// from more area rooms than one order unseats (`seats::settle_project`), or an area whose removal
+/// was cancelled with more seats to give back than one order seats (`removeArea` with `cancel`).
+/// The second for a project the upgrade from before 0.5.0 had queued: its repair still links what
+/// `concerns` names.
+pub const REASON_SEATS: &str = "seats left for the queue";
+pub const REASON_SEATS_RELINK: &str = "seats left for the queue, upgrade from before 0.5.0";
+
+/// Whether the repair queue has seats of the project (viewed as `p`) open: it carries
+/// `NeedsRepair` for seats (`REASON_SEATS`), its repair stands at the core (where the seats are
+/// settled; `core>…` keeps where it goes on afterwards, `queue_pos`) and the queue has not given
+/// it up. The filter `repairSeats` of `module.ts` asks the same.
+pub(crate) fn seats_queued(p: &Value) -> bool {
+    let reason = attr_str(p, NEEDS_REPAIR, "repairReason");
+    let position = attr_str(p, NEEDS_REPAIR, "position");
+    carries(p, NEEDS_REPAIR)
+        && matches!(reason, Some(REASON_SEATS | REASON_SEATS_RELINK))
+        && position.is_none_or(|x| x.is_empty() || x.starts_with("core"))
+        && !given_up(p)
+}
+
+/// Whether the queue gave the project (viewed as `p`) up: `FAILURE_LIMIT` failures, or a finding
+/// state set.
+fn given_up(p: &Value) -> bool {
+    needs(p, "failures")
+        .and_then(|v| v.as_i64())
+        .is_some_and(|f| f >= FAILURE_LIMIT)
+        || needs(p, "findingState").is_some_and(|v| !v.is_null())
+}
+
+/// The prefix of a position that stands at the core for seats and goes on at the position after
+/// it once they are settled (`queue_op`).
+const CORE_THEN: &str = "core>";
+
+/// The position of a project queued for its seats alone (`queue_op` on a project without
+/// `NeedsRepair`): the core, and nothing after it. The run that settles the last seat takes
+/// `NeedsRepair` off at once, and so does a `repairAccess` that settled the core
+/// (`mark_core_done`). An upgrade that finds such a project turns it into a full repair
+/// (`upgrade_access`: `core>a:`).
+pub(crate) const SEATS_ONLY: &str = "core>.";
+
+/// Whether the project (viewed as `view`) is queued for its seats alone (`SEATS_ONLY`).
+pub(crate) fn seats_only(view: &Value) -> bool {
+    carries(view, NEEDS_REPAIR)
+        && attr_str(view, NEEDS_REPAIR, "repairReason") == Some(REASON_SEATS)
+        && attr_str(view, NEEDS_REPAIR, "position") == Some(SEATS_ONLY)
+}
+
+/// Where the queue's repair of the project (viewed as `view`) stands: the position, and for
+/// `core>…` the core with the position it goes on at after the core (`queue_op`).
+fn queue_pos(view: &Value) -> (Pos, Option<Pos>) {
+    let raw = needs(view, "position").and_then(|v| v.as_str().map(String::from));
+    match raw.as_deref().and_then(|p| p.strip_prefix(CORE_THEN)) {
+        Some(rest) => (
+            Pos::Core,
+            Pos::decode(Some(rest)).filter(|p| *p != Pos::Core),
+        ),
+        None => (Pos::decode(raw.as_deref()).unwrap_or(Pos::Core), None),
+    }
+}
+
+/// What a change left to the repair queue (`queue_op`): seats, unseats, or both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Left {
+    pub seats: bool,
+    pub unseats: bool,
+}
+
+impl Left {
+    /// Both: where it is not known which (`seats::reseat_area`, a write the time cut off).
+    pub(crate) const BOTH: Left = Left {
+        seats: true,
+        unseats: true,
+    };
+}
+
+/// The operation that puts the project (viewed as `p`) into the repair queue for seats a change
+/// left over (`left`, which starts the queue's reading of seats anew or a sweep for unseats,
+/// `seats::Cursor`), as the module's account. Its runs settle the project's seats first, in bounded parts
+/// (`settle_project_repair`), and go on with the rest of the project only once none is open; the
+/// filter `repairSeats` takes such projects before the rest of the queue. A project already in the
+/// queue becomes one for seats (a project the upgrade from before 0.5.0 queued keeps its linking);
+/// one past its core goes back to the core and keeps its position for afterwards (`core>…`), and
+/// one the queue gave up on goes back into it (failures, mark, last error and finding state
+/// cleared, as `retryRepair` clears them); any other keeps counting its failures. The operation
+/// always writes `NeedsRepair`, also where nothing changes. The change that sends it held the
+/// project before it read `p` (`lock_project`), so no run of the queue or `repairAccess` works on
+/// the project between that read and its commit.
+pub(crate) fn queue_op(p: &Value, project: &str, left: Left) -> Value {
+    if !carries(p, NEEDS_REPAIR) {
+        let mut values = fresh_needs_repair(REASON_SEATS);
+        values["position"] = json!(SEATS_ONLY);
+        if left.unseats {
+            values["unseatsLeft"] = json!(seats::SWEEP_ALL);
+        }
+        return json!({ "op": "attach", "id": project, "type": NEEDS_REPAIR, "values": values });
+    }
+    let reason = if relinks(p) {
+        REASON_SEATS_RELINK
+    } else {
+        REASON_SEATS
+    };
+    let mut values = json!({ "repairReason": reason });
+    // the queue's reading of seats starts again at the first area where seats were left (or the
+    // project was not at its core for seats), and a sweep for unseats starts its round anew from
+    // where it stands where unseats were left (`seats::Cursor`)
+    if left.seats || !seats_queued(p) {
+        values["seatsFrom"] = Value::Null;
+    }
+    if left.unseats {
+        values["unseatsLeft"] = json!(seats::SWEEP_ALL);
+    }
+    let (pos, _) = queue_pos(p);
+    if pos != Pos::Core {
+        values["position"] = json!(format!("{CORE_THEN}{}", pos.encode()));
+    }
+    if given_up(p) {
+        for k in ["failures", "lastError", "attemptAt", "findingState"] {
+            values[k] = Value::Null;
+        }
+    }
+    json!({ "op": "update", "id": project, "types": { NEEDS_REPAIR: values } })
+}
+
+/// As `queue_op`, for the whole repair after the seats: once the core has settled them, the runs
+/// go on with the attachments and the steps (each step's unit settles the seats that follow its
+/// lead, `seats::settle_step`), as the upgrade turns a project queued for its seats alone into a
+/// full repair. A position past the core starts again at the attachments.
+pub(crate) fn queue_whole_op(p: &Value, project: &str, left: Left) -> Value {
+    let mut op = queue_op(p, project, left);
+    let resume = json!(format!("{CORE_THEN}{}", Pos::Attach(None).encode()));
+    if op["op"] == "attach" {
+        op["values"]["position"] = resume;
+    } else {
+        op["types"][NEEDS_REPAIR]["position"] = resume;
+    }
+    op
+}
+
+/// Holds the project (`hold`: a row lock until the request commits, no new version) before
+/// anything of it is read. Every order of a request runs in one database transaction, so the
+/// lock lasts for the rest of the request, also when the hold is an order of its own. The
+/// repair (`repairAccess`, a run of the queue) and every change that may leave seats for the
+/// queue (`queue_op`) hold first and read after: one of them waits for the other (at most the
+/// kernel's lock wait, then `order.retry`) and reads what it committed, so no seat left for the
+/// queue is lost and `NeedsRepair` never goes while seats are open. No expected version: inside
+/// an explicit transaction the kernel checks those only at its end, against the version before
+/// the transaction's first write, which a change of the same transaction would never match.
+pub(crate) fn lock_project(sys: &dyn Host, id: &str) -> Result<(), String> {
+    sys.order(&json!([{ "op": "hold", "id": id }])).map(|_| ())
+}
+
 /// Whether the repair of the project links what `concerns` names at `attachments`: only for a
 /// project the upgrade from before 0.5.0 queued.
 fn relinks(view: &Value) -> bool {
-    attr_str(view, NEEDS_REPAIR, "repairReason") == Some(REASON_UPGRADE_RELINK)
+    matches!(
+        attr_str(view, NEEDS_REPAIR, "repairReason"),
+        Some(REASON_UPGRADE_RELINK | REASON_SEATS_RELINK)
+    )
 }
 
 fn needs(view: &Value, key: &str) -> Option<Value> {
@@ -2778,23 +2508,69 @@ pub const QUEUE_LOOK_MAX: u64 = 500;
 /// What a run of the queue passed over.
 #[derive(Default)]
 struct Look {
-    /// the first of them (at most `MAX_LISTED`)
+    /// the first of those out of reach (at most `MAX_LISTED`)
     listed: Vec<Value>,
     /// how many, each once
     count: u64,
+    /// the first of those in a room protected against writing (`room.protected`, at most
+    /// `MAX_LISTED`), and how many
+    protected: Vec<Value>,
+    protected_count: u64,
     seen: BTreeSet<String>,
     /// the run stopped at `QUEUE_LOOK_MAX`
     more: bool,
 }
 
-/// The first project of a named filter, by ID, that the module's account writes `NeedsRepair`
-/// of (`may`, `write` and `delete`), read page by page after the last ID; those passed over go
-/// into `look`, up to `QUEUE_LOOK_MAX` in one run.
+/// Why the module's account may not write the project `id`: `None` where it lies out of reach (it
+/// does not read it, or its room hangs outside `projects`), else the project's room, which lies
+/// below `projects` and so is protected against writing, itself or through a room above it (a
+/// block of an administrator on the module's account would look the same; the module sets
+/// none). Read with the project and the rooms up to `projects`, without the kernel's
+/// `room-protection`, which needs a later kernel than the module's `minKernel`.
+pub(crate) fn protected_room(sys: &dyn Host, id: &str) -> Result<Option<String>, String> {
+    let Some(room) = live_with(sys, id, &["room"])?.and_then(|v| one_ref(&v, "room")) else {
+        return Ok(None);
+    };
+    let top = need_module_room(sys, ROOM_PROJECTS)?;
+    let mut cur = room.clone();
+    for _ in 0..64 {
+        if cur == top {
+            return Ok(Some(room));
+        }
+        match live_with(sys, &cur, &["parent"])?.and_then(|v| one_ref(&v, "parent")) {
+            Some(p) => cur = p,
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// The entry of a project the run passed over for a protected room (`room.protected`).
+pub(crate) fn protected_entry(project: &str, room: &str) -> Value {
+    json!({ "project": project, "room": room, "errorId": "room.protected" })
+}
+
+/// The first project of a named filter, by ID, that `accept` takes and the module's account
+/// writes `NeedsRepair` of (`may`, `write` and `delete`), read page by page after the kernel's
+/// `next`; those out of reach go into `look`, up to `QUEUE_LOOK_MAX` in one run.
 fn first_reachable(
     sys: &dyn Host,
     filter: &str,
     look: &mut Look,
+    accept: &dyn Fn(&str) -> Result<bool, String>,
 ) -> Result<Option<String>, String> {
+    Ok(reachable(sys, filter, look, accept, 1)?.into_iter().next())
+}
+
+/// As `first_reachable`, the first `max` such projects.
+fn reachable(
+    sys: &dyn Host,
+    filter: &str,
+    look: &mut Look,
+    accept: &dyn Fn(&str) -> Result<bool, String>,
+    max: usize,
+) -> Result<Vec<String>, String> {
+    let mut out = vec![];
     let mut after = String::new();
     loop {
         let mut q = json!({ "where": format!("@projects:{filter}"), "limit": QUEUE_PAGE });
@@ -2807,26 +2583,48 @@ fn first_reachable(
             let Some(id) = item["id"].as_str() else {
                 continue;
             };
-            after = id.to_string();
+            if !accept(id)? {
+                continue;
+            }
             if sys.may(id, &format!("write@{NEEDS_REPAIR}"))?
                 && sys.may(id, &format!("delete@{NEEDS_REPAIR}"))?
             {
-                return Ok(Some(id.to_string()));
+                out.push(id.to_string());
+                if out.len() >= max {
+                    return Ok(out);
+                }
+                continue;
             }
             if look.seen.insert(id.to_string()) {
-                look.count += 1;
-                if look.listed.len() < MAX_LISTED {
-                    look.listed
-                        .push(json!({ "project": id, "errorId": "projects.out_of_reach" }));
+                // a protected room is passed over as one out of reach, but named as such: the
+                // kernel refuses every write there, the module's `NeedsRepair` and finding
+                // included, so the run's answer is where it shows; the run after the protection
+                // is lifted goes on with the project
+                match protected_room(sys, id)? {
+                    Some(room) => {
+                        look.protected_count += 1;
+                        if look.protected.len() < MAX_LISTED {
+                            look.protected.push(protected_entry(id, &room));
+                        }
+                    }
+                    None => {
+                        look.count += 1;
+                        if look.listed.len() < MAX_LISTED {
+                            look.listed
+                                .push(json!({ "project": id, "errorId": "projects.out_of_reach" }));
+                        }
+                    }
                 }
             }
-            if look.count >= QUEUE_LOOK_MAX {
+            if look.count + look.protected_count >= QUEUE_LOOK_MAX {
                 look.more = true;
-                return Ok(None);
+                return Ok(out);
             }
         }
-        if items.len() < QUEUE_PAGE as usize {
-            return Ok(None);
+        // only `next` ends the pages: a full page of IDs may carry fewer views, even none
+        match found["next"].as_str() {
+            Some(n) if !n.is_empty() => after = n.to_string(),
+            _ => return Ok(out),
         }
     }
 }
@@ -2838,7 +2636,8 @@ fn first_reachable(
 /// - a run in the minute after the mark (`attempt`, by whole minutes of the schedule) does the
 ///   work: the conversion and the full reconciliation, as far as the budget goes. Done, it takes
 ///   `NeedsRepair` off and the point `repair` out of the finding; not done, it keeps the position
-///   in `position` for the next attempt. Either way the failures go back to none. After a failure
+///   in `position` for the next attempt, and the failures halve (`seats::RepairLimit` grows back
+///   step by step). After a failure
 ///   it works in smaller pieces (one party per unit, a fifth of the budget), so that a slow project
 ///   is not given up for its size;
 /// - a run that finds an older mark counts the attempt as failed (its run was taken back), and
@@ -2846,15 +2645,30 @@ fn first_reachable(
 ///   names the error).
 ///
 /// A project with a mark comes first (by ID), so that the mark of one project does not grow old
-/// while another is worked on; then a project whose finding is pending (`finding_run`); then the
-/// queue by ID. Refused, writing nothing, for an account that may not create rooms in `projects`
-/// as the module's account may: a request of a person runs nothing here.
+/// while another is worked on; then a project whose finding is pending (`finding_run`); then a
+/// project whose seats are open (`repairSeats`, `queue_op`), in rounds (`seats_turn`); then the
+/// queue by ID. A project past its core that ends a section while a project with seats open waits
+/// gives way: it keeps its position without a mark (`yielded`). The project's seats go in parts
+/// bounded by the time of the run (`seats::RepairLimit`); while seats are left the position stays
+/// at the core (`core>…` where the repair goes on past it afterwards, `queue_pos`), and such a
+/// section is progress, not a failure. After `SEAT_TURNS` such sections in a row a project with
+/// seats open gives way to any other project of the queue that waits (`yielded`, with seats open
+/// or not): the next project with seats open that has not had its turns, and once each had them,
+/// one run for the rest of the queue. The run holds its project before it reads it
+/// (`lock_project`) and keeps the hold until it commits. The hold is kept short, since a change of
+/// the project waits for it and the wait counts against the change's 10 s: the seats take at most
+/// `REPAIR_SEAT_TIME` (2.3 s) from the hold, the units after the core start only within
+/// `HELD_LIMIT` of it, so the hold lasts about 3 s at most. A change of the project meanwhile
+/// waits for the run (the kernel's lock wait is 5 s; past it the change is refused with
+/// `order.retry` and is repeated), and a run waits for a change the same way, which costs it no
+/// failure; a run whose project a `repairAccess`
+/// took out of the queue while it waited ends without writing (`{project: null}`). Refused,
+/// writing nothing, for an account that may not create rooms in `projects` as the module's
+/// account may: a request of a person runs nothing here.
 ///
 /// Answers `{project, phase}` (`phase`: `marked`, `section`, `done`, `failed`, `given_up`,
 /// `finding`, `finding_failed`), or `{project: null}` when no project waits.
 pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
-    // the time of the run counts from here: finding the project and the roles take some of it
-    let started = std::time::Instant::now();
     let sys = host;
     let top = need_module_room(sys, ROOM_PROJECTS)?;
     if !sys.may(&top, "create@base:Room")? {
@@ -2871,17 +2685,47 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     // (that is a write to it as well); the answer lists it, and an administrator mends it
     let mut look = Look::default();
     let mut id = None;
-    for filter in ["repairInProgress", "repairFindings", "repairQueue"] {
-        id = first_reachable(sys, filter, &mut look)?;
+    // whether the project with seats open starts a new row of turns (`seats_turn`)
+    let mut new_row = false;
+    for filter in [
+        "repairInProgress",
+        "repairFindings",
+        "repairSeats",
+        "repairQueue",
+    ] {
+        id = if filter == "repairSeats" {
+            let turn = seats_turn(sys, &mut look)?;
+            new_row = turn.as_ref().is_some_and(|t| t.1);
+            turn.map(|t| t.0)
+        } else {
+            first_reachable(sys, filter, &mut look, &|_| Ok(true))?
+        };
         if id.is_some() || look.more {
             break;
         }
     }
     let Some(id) = id else {
-        return Ok(json!({ "project": null, "outOfReach": look.listed,
-            "outOfReachCount": look.count, "more": look.more }));
+        let mut out = json!({ "project": null, "outOfReach": look.listed,
+            "outOfReachCount": look.count, "more": look.more });
+        if look.protected_count > 0 {
+            out["protected"] = json!(look.protected);
+            out["protectedCount"] = json!(look.protected_count);
+        }
+        return Ok(out);
     };
-    let Some(view) = get_live(sys, &id)? else {
+    // held before its view is read (`lock_project`; a second hold in the same request is free):
+    // a change that leaves seats for the queue waits for this run, or this run for it, and every
+    // write of the run below follows the state the change committed. A project deleted while the
+    // run waited answers the hold with `object.not_found`, and the kernel takes back the run (a
+    // failed order aborts it whatever the code answers): it wrote nothing, and the next run does
+    // not find the project
+    lock_project(sys, &id)?;
+    // the run's limits count from here: a change of the project waits for this hold until the
+    // run commits (`Rec::held`, `seats::RepairLimit`)
+    let held = std::time::Instant::now();
+    // a `repairAccess` that committed while this run waited may have taken `NeedsRepair` off: then
+    // nothing waits here any more, and the run ends without writing
+    let Some(view) = get_live(sys, &id)?.filter(|v| carries(v, NEEDS_REPAIR)) else {
         return Ok(json!({ "project": null }));
     };
     if needs(&view, "findingState").and_then(|v| v.as_str().map(String::from))
@@ -2908,23 +2752,21 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
         Attempt::Work => {}
     }
     let relink = relinks(&view);
-    let pos = needs(&view, "position")
-        .and_then(|v| v.as_str().map(String::from))
-        .and_then(|p| Pos::decode(Some(&p)))
-        .unwrap_or(Pos::Core);
+    let (pos, resume) = queue_pos(&view);
+    let core_only = seats_only(&view);
     parties::ensure_roles(sys)?;
-    let mut rec = Rec::since(sys, false, started);
-    if needs(&view, "failures")
+    let mut rec = Rec::held(sys, held);
+    rec.core_only = core_only;
+    let failures = needs(&view, "failures")
         .and_then(|v| v.as_i64())
-        .unwrap_or(0)
-        > 0
-    {
-        rec.chunk = 1;
+        .unwrap_or(0);
+    rec.failures = usize::try_from(failures).unwrap_or(0);
+    if failures > 0 {
         rec.limit = BUDGET / 5 * WRITE;
     } else {
         rec.limit = QUEUE_BUDGET * WRITE;
     }
-    let out = reconcile_project(&mut rec, &id, pos, true, relink);
+    let out = reconcile_project(&mut rec, &id, pos, resume.clone(), true, relink);
     let next = match out {
         Ok(next) => next,
         // a refused order: the kernel takes back the run; the next run counts it
@@ -2943,10 +2785,51 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     }
     match next {
         Some(p) => {
-            // the next section is the next attempt, marked now: the run of the next minute works
-            sys.order(&json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: {
-                "attemptAt": now, "failures": null, "lastError": null, "position": p.encode() } } }]))?;
-            Ok(json!({ "project": id, "phase": "section", "position": p.encode() }))
+            // the next section is the next attempt, marked now: the run of the next minute works.
+            // A project whose seats are settled gives way to one whose seats are open: it keeps
+            // its position without a mark, and the queue comes back to it after them. A project
+            // whose seats are still open counts its turns: after `SEAT_TURNS` sections in a row it
+            // gives way to the rest of the queue for one run (`repair_queue` takes that first);
+            // chosen again after it had its turns (`seats_turn`), it starts a new row
+            let seats_left = p == Pos::Core;
+            let turn = match (seats_left, new_row) {
+                (false, _) => 0,
+                (true, true) => 1,
+                (true, false) => turns(&view) + 1,
+            };
+            let yields = if seats_left {
+                turn >= SEAT_TURNS && any_waiting(sys, &id)?
+            } else {
+                seats_waiting(sys, &id)?
+            };
+            let at = if yields { Value::Null } else { json!(now) };
+            let position = match (&p, &resume) {
+                (Pos::Core, _) if core_only => SEATS_ONLY.to_string(),
+                (Pos::Core, Some(r)) => format!("{CORE_THEN}{}", r.encode()),
+                _ => p.encode(),
+            };
+            // a success after failures takes the next sections back up step by step: the failures
+            // halve, and with them the share of the time the seats take (`seats::RepairLimit`)
+            let left = failures / 2;
+            let mut values = json!({ "attemptAt": at, "position": position,
+                "turns": if turn > 0 { json!(turn) } else { Value::Null } });
+            // the time the project gave way, with seats open after its turns or as the rest's
+            // project for one with seats open: the order of the next turns (`seats_turn`)
+            if yields {
+                values["yieldedAt"] = json!(now);
+            }
+            if left == 0 {
+                values["failures"] = Value::Null;
+                values["lastError"] = Value::Null;
+            } else {
+                values["failures"] = json!(left);
+            }
+            sys.order(&json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: values } }]))?;
+            let mut out = json!({ "project": id, "phase": "section", "position": position });
+            if yields {
+                out["yielded"] = json!(true);
+            }
+            Ok(out)
         }
         None => {
             let mut ops = vec![json!({ "op": "detach", "id": id, "type": NEEDS_REPAIR })];
@@ -2957,8 +2840,118 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     }
 }
 
+/// Whether a project other than `id` waits in the queue with seats open (`repairSeats`) that the
+/// module's account writes.
+fn seats_waiting(sys: &dyn Host, id: &str) -> Result<bool, String> {
+    let mut look = Look::default();
+    Ok(first_reachable(sys, "repairSeats", &mut look, &|x| Ok(x != id))?.is_some())
+}
+
+/// Sections in a row a project with seats open gets while another project of the queue waits
+/// (with seats open or not); then it gives way (`repair_queue`, `seats_turn`).
+pub const SEAT_TURNS: i64 = 3;
+
+/// Most projects with seats open `seats_turn` reads to find the one that gave way first, by ID:
+/// beyond that many at once, those after the first 200 by ID wait until fewer are open.
+const TIRED_READ_MAX: usize = 200;
+
+/// Whether a project other than `id` waits in the queue (with seats open or not) that the
+/// module's account writes.
+fn any_waiting(sys: &dyn Host, id: &str) -> Result<bool, String> {
+    let mut look = Look::default();
+    Ok(first_reachable(sys, "repairQueue", &mut look, &|x| Ok(x != id))?.is_some())
+}
+
+/// The project with seats open whose turn it is, and whether it starts a new row of turns. First
+/// one that has not had its `SEAT_TURNS` sections in a row yet (by ID). Where every one had them,
+/// the one that gave way first (`yieldedAt`; never is first, then by ID) starts a new row, unless
+/// the first project of the rest of the queue (without seats open, `other_waiting`) gave way
+/// before all of them had theirs since: then the rest gets its run. So the projects with seats
+/// open take turns oldest first, every one of them however many there are (up to
+/// `TIRED_READ_MAX`), and the rest gets a run once each of them had a row. Nothing is written
+/// or held here: `turns` and `yieldedAt` only share the runs out, and the run holds the project it
+/// takes (`lock_project`) and writes its new row under that hold (`repair_queue`). Where a
+/// project has had its turns with nothing else waiting, it keeps its row.
+fn seats_turn(sys: &dyn Host, look: &mut Look) -> Result<Option<(String, bool)>, String> {
+    let fresh = first_reachable(sys, "repairSeats", look, &|x| {
+        Ok(get_live(sys, x)?.is_some_and(|v| turns(&v) < SEAT_TURNS))
+    })?;
+    if fresh.is_some() || look.more {
+        return Ok(fresh.map(|f| (f, false)));
+    }
+    let tired = reachable(sys, "repairSeats", look, &|_| Ok(true), TIRED_READ_MAX)?;
+    let mut by_age = vec![];
+    for t in tired {
+        if let Some(v) = get_live(sys, &t)?.filter(|v| carries(v, NEEDS_REPAIR)) {
+            by_age.push((yielded_at(&v), t));
+        }
+    }
+    by_age.sort();
+    let Some((oldest, first)) = by_age.first().cloned() else {
+        return Ok(None);
+    };
+    let rest = other_waiting(sys, &first, look)?;
+    if let Some(r) = &rest
+        && let Some(v) = get_live(sys, r)?.filter(|v| carries(v, NEEDS_REPAIR))
+        && yielded_at(&v) < oldest
+    {
+        return Ok(Some((r.clone(), false)));
+    }
+    Ok(Some((first, by_age.len() > 1 || rest.is_some())))
+}
+
+/// When the project (viewed as `view`) last gave way (`yieldedAt`); empty for never, which sorts
+/// first.
+fn yielded_at(view: &Value) -> String {
+    needs(view, "yieldedAt")
+        .and_then(|x| x.as_str().map(String::from))
+        .unwrap_or_default()
+}
+
+/// The sections in a row the project (viewed as `view`) had with seats open (`turns`).
+fn turns(view: &Value) -> i64 {
+    needs(view, "turns").and_then(|v| v.as_i64()).unwrap_or(0)
+}
+
+/// The first project of the queue other than `id`, without seats open, that the module's account
+/// writes.
+fn other_waiting(sys: &dyn Host, id: &str, look: &mut Look) -> Result<Option<String>, String> {
+    first_reachable(sys, "repairQueue", look, &|x| {
+        Ok(x != id && get_live(sys, x)?.is_none_or(|v| !seats_queued(&v)))
+    })
+}
+
+/// After a call of `repairAccess` that settled the core of a project the queue has seats of open,
+/// left nothing out and goes on past the core (`next`): the queue's position follows (the seats
+/// are settled) to where the queue itself goes on after the core (`core>X`: `X`), or to the
+/// project's attachments, never to the call's own cursor; so the seats open again only when a
+/// change leaves some for the queue later (`queue_op`). A project queued for its seats alone
+/// (`SEATS_ONLY`) needs nothing more: `NeedsRepair` goes. Runs under the call's hold.
+fn mark_core_done(sys: &dyn Host, id: &str, next: Option<&Pos>) -> Result<(), String> {
+    if next.is_none_or(|p| *p == Pos::Core) {
+        return Ok(());
+    }
+    let Some(view) = get_live(sys, id)?.filter(seats_queued) else {
+        return Ok(());
+    };
+    // queued for its seats alone: they are settled, so nothing is left to repair
+    if seats_only(&view) {
+        let mut ops = vec![json!({ "op": "detach", "id": id, "type": NEEDS_REPAIR })];
+        ops.extend(clear_point(&view, id, POINT_REPAIR));
+        sys.order(&Value::Array(ops))?;
+        return Ok(());
+    }
+    let resume = queue_pos(&view).1.unwrap_or(Pos::Attach(None));
+    sys.order(
+        &json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: {
+        "position": resume.encode(), "turns": null } } }]),
+    )?;
+    Ok(())
+}
+
 /// After a complete `repairAccess` that left nothing out: `NeedsRepair` off, the point `repair`
-/// out of the finding. Nothing at a closed project (it carries no `NeedsRepair`).
+/// out of the finding. Only under the hold the call took first (`lock_project`). Nothing at a
+/// closed project (it carries no `NeedsRepair`).
 fn repaired(sys: &dyn Host, id: &str) -> Result<(), String> {
     let Some(view) = get_live(sys, id)? else {
         return Ok(());

@@ -47,7 +47,7 @@ flowchart TB
    on its end state, with every project, step and dependency the order changed, and checks the
    schedule rules, the room rules and the manager rule ([developer/hooks.md](developer/hooks.md)).
    One broken rule refuses the whole order.
-4. Hooks of phase `after` settle derived values in the same order: the rooms, groups, memberships
+4. Hooks of phase `after` settle derived values in the same order: the rooms, seats, memberships
    and assignments of the project, the block and the place of an archived project's room, and the
    placement of attached items. At the end of the order the kernel applies the module's placement
    rule `stepInRoom`. Nothing stores a project's progress: it is computed from the steps when asked
@@ -68,15 +68,15 @@ and `projects/folders`.
 ```text
 projects                  module room
 ├── <project>             project room: the project, its steps, dependencies, parties and
-│   │                     folders
-│   ├── General           the project's content without a folder (documents, mails, tasks)
+│   │                     areas, the project folder and its folders
+│   ├── General           the project's content without an area (documents, mails, tasks)
 │   ├── <step>            step room: what belongs to the step
 │   └── <step>
 ├── archive               archived project rooms lie below it
 ├── roles                 the catalog of roles
-├── folders               the folder rooms of every project, side by side
-│   ├── <folder>
-│   └── <folder>
+├── folders               the area rooms of every project, side by side
+│   ├── <area>
+│   └── <area>
 └── attached              root of the read rooms
     └── <project>         read room of the project: items attached to it
         └── <step>        read room of the step: items attached to it
@@ -98,10 +98,10 @@ projects                  module room
 - An item lies in several rooms at once. Filing an item into a project (`fileItem`) places it in
   the project's room "General" or in the step room in addition to where it lies; attaching it
   places it in a read room.
-- Folder rooms lie below `projects/folders`, not below the project room: rights flow down the room
+- Area rooms lie below `projects/folders`, not below the project room: rights flow down the room
   tree and are only ever added, so below the project room every role that reads the project would
-  read the folder too, and no entry could narrow it. The module assigns at each folder room what
-  the roles, the entries and the folder's parties give there
+  read the area too, and no entry could narrow it. The module assigns at each area room what
+  the roles, the entries and the area's parties give there
   ([decision 0019](decisions/0019-folders-have-rooms-beside-the-project-room.md)).
 
 ## Rights
@@ -112,28 +112,28 @@ at rooms, and they flow down the room tree; rights on a whole apply to its parts
 
 - Who takes part is data: the parties of a project (`projects:Party`), each in a role of the
   catalog `projects:RoleKind` (module room `projects/roles`) with an access `none`, `read` or
-  `write`. Each project room holds one group per role with access (`manager`, `members`,
-  `contributors`, `role-<id>` for further roles) and `participants` (those groups and the `lead`
-  group of every step); each step room holds a group `lead`. Their memberships follow the parties
-  (and, on projects of earlier builds, the deprecated `projectMembers` and `projectManager`) and
-  `stepLead`. The hook `checkParties` checks on the end state of every order that a project has
+  `write`. The hook `checkParties` checks on the end state of every order that a project has
   exactly one manager and fits the cardinality and minimum of every role.
-- The module's account assigns the profiles `member`, `contributor`, `manager`, `lead`, `planReader`,
-  `attachedReader` and, while a project is archived, the block `archived` to these groups at the
-  project room, the step rooms and the read rooms. The table is in
-  [tenant-admin/README.md](tenant-admin/README.md#who-gets-which-profile).
+- Every room the module makes has a kind with seats (kernel features `room-kinds` and `seats`):
+  the project room (`manager`, `members`, `participants`), "General" (`editors`), a step room
+  (`lead`), the read rooms (`informed`) and an area room (`manager`, `informed`, `editors`). A
+  seat is a role at a room, not a right: each seat carries every profile its role needs, and a
+  person sits on the one seat of their role there (an editor of an area on `editors` only). The
+  module's account seats the parties and step leads there; the kernel keeps a group per seat with
+  the seat's profiles (`member`, `contributor`, `manager`, `lead`, `planReader`, `attachedReader`)
+  assigned at its room, and derives `projectManager`, `projectMembers` and `stepLead` from the
+  seats. The table is in [tenant-admin/README.md](tenant-admin/README.md#who-gets-which-profile).
+- While a project is archived, a group of the module's own, `projects:<id>:archived`, holds the
+  block `archived` at the project room and every area room; its members are the seat holders of
+  the project's rooms
+  ([decision 0026](decisions/0026-seats-of-room-kinds-replace-the-modules-groups.md)).
 - The tenant administrator assigns only `planner`, `admin` and `directory`.
-- Groups are found by name. The kernel keeps group names unique in a tenant, so each name carries
-  the ID of the project or step: `projects:<id>:members`, `projects:<id>:manager`,
-  `projects:<id>:participants`, `projects:<step id>:lead`
-  ([decision 0012](decisions/0012-group-names-carry-the-project-or-step-id.md)).
 
-**Built:** the profiles, the rooms, the module's account with the rights it needs, creating the
-groups, keeping their memberships and assigning the profiles (`settleAccess`), the rule that a
-project is created only with the caller or one of its groups as manager (the manager rule in
-`checkPlan`), and the rule on who may change `projectMembers`, `projectManager` and
-`stepLead`: the project's manager or an administrator, for a lead also a member, because such a
-link grants rights ([developer/hooks.md](developer/hooks.md#who-may-appoint)), and the full
+**Built:** the profiles, the rooms with their kinds, the module's account with the rights it
+needs, filling the seats (`settleAccess`, `setStepLead`), the rule that a project is created only
+with the caller or one of its groups as manager (the manager rule in `checkPlan`), and the rule on
+who may name parties and step leads: the project's manager or an administrator, for a lead also a
+member, because naming grants rights ([developer/hooks.md](developer/hooks.md#who-may-assign-roles)), and the full
 reconciliation. The hooks write only the difference a single change asks for, so drift does not
 heal by itself: an administrator repairs a project with `repairAccess`, and the lifecycle hook
 `upgradeAccess` reconciles every project when a new version comes into a tenant, the upgrade from
@@ -171,7 +171,7 @@ they write in the caller's identity what the caller may write directly
 0.6.0). The module's account `projects:system` creates, moves and deletes the rooms, groups,
 memberships and assignments and places and removes items in read rooms. It reads every type in the
 root room. It acts only inside hooks and inside three operations that first ask the caller for a
-right of its profiles (`removeStep`, `removeFolder`, `repairAccess`). A second account,
+right of its profiles (`removeStep`, `removeArea`, `repairAccess`). A second account,
 `projects:clerk`, never grants:
 after an operation has checked the caller, it places documents and tasks into a project's room
 "General" or a step room (`fileItem`) and a step into the project room it moves to (`moveStep`),
@@ -180,7 +180,7 @@ freezes an archived project for good (`closeProject`), the things the kernel off
 right for yet ([decision 0009](decisions/0009-check-the-caller-first-then-act-as-the-module.md)).
 No operation asks whether the caller is a person: each asks for a right of a profile (`freeze` on
 the project for `closeProject`, `delete` on the state type for `reopenProject` and
-`resumeProject`, read past the block of the archive, `delete` on the step or folder, `create` on
+`resumeProject`, read past the block of the archive, `delete` on the step or area, `create` on
 the catalog of roles for `repairAccess`;
 [decision 0023](decisions/0023-profile-rights-instead-of-human-only-operations.md)). Agents get
 rights by assignment; the kernel keeps invited agents from granting.
@@ -214,7 +214,7 @@ Archiving is attaching `Archived` (`archiveProject`, or directly by the manager)
 `settleAccess` then hangs the room below `projects/archive` and assigns the block; a placement rule
 cannot do it, because a rule triggers only on an attribute or a data end of its own type, not on a
 type attached to the object. `reopenProject` takes `Archived` off as the clerk, for a
-member of the project's group `manager` or a holder of `projects:admin` at the project (an unmasked
+holder of the project's seat `manager` or a holder of `projects:admin` at the project (an unmasked
 assignment at the project's room or a room above it); the block ends and the room hangs below
 `projects` again. A cancelled project is not blocked: it stays readable and writable until it is
 archived, and it stays cancelled. An archived project can be closed for good (`closeProject`): the

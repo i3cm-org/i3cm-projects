@@ -35,7 +35,7 @@ itself is described in the kernel's
 
 | Requirement | Value |
 |---|---|
-| Kernel | 0.13.0 (0.13.0-alpha.1 or later) for 0.5.0 to 0.6.1; 0.13.0-beta.3 or later, with the features `blockers`, `clone` and `weak-references`, for 0.7.0 and 0.7.1; the 0.11 line for 0.4.0 |
+| Kernel | 0.13.0 (0.13.0-alpha.1 or later) for 0.5.0 to 0.6.1; 0.13.0-beta.3 or later, with the features `blockers`, `clone` and `weak-references`, for 0.7.0 and 0.7.1; for 0.8.0 0.13.0-beta.5 or later, additionally with the features `folders`, `room-kinds`, `seats`, `link-replace`, `get-with` and `query-room`; the 0.11 line for 0.4.0 |
 | Required modules | `base`, `tasks`, `dms` (the kernel brings all three) |
 | Languages | German and English texts (`de`, `en`) |
 | Configuration | none |
@@ -64,6 +64,37 @@ instance started for development.
 
 ## Upgrades
 
+**Do not install 0.8.0 on an instance whose tenants have project data from 0.7.0 or earlier, or
+from any 0.8.0 pre-release build.** 0.8.0 replaces the folders of 0.6.0 and 0.7.0 by the kernel's
+folders and access areas, and the module's groups by the seats of room kinds; the seats
+themselves changed during the 0.8.0 pre-releases (earlier pre-release builds seated `readers`
+and `writers`). The kernel does not bring the kind of an existing room up to date on an update,
+`GET /rooms/{id}/seats` lists only the seats its kind declares, and the module cannot empty a
+seat that is no longer declared: whoever held an old seat would keep its rights unseen. 0.8.0
+cannot take over existing projects yet. Its upgrade hook (`upgradeAccess`) therefore fails for an
+upgrade from any version before 0.8.0, every 0.8.0 pre-release included (also from one
+pre-release to the next, and from the last pre-release to 0.8.0), while the tenant has any project
+(`projects.upgrade_unsupported`); the same version installed again is no upgrade and is not
+refused. The kernel does not take the new package back: the module's sync
+of that tenant stays undone, retried at every start, and until it succeeds the module is held
+there. Its operations and schedules answer `module.upgrade_pending` (409), and so do other
+modules' orders that would run its hooks: in that tenant projects cannot be used, and hanging any
+folder below another is refused as well, since the module's hook on `base:Folder` runs for it. The
+data stays as it was and nobody gains rights. **How to see the lock:** `GET /v1/modules` already
+names the new version (active and loaded) while the tenant is held; only the module's calls
+(`module.upgrade_pending`), `/health` (`failed` above 0) and the server log (`module sync failed
+… projects.upgrade_unsupported`) show it. The way out: restore the backup taken before the
+install, or install the earlier package again (the kernel installs a package with another
+version name again; the upgrade hook of 0.8.0 then no longer runs, and the held module is
+released in its next sync). **Installing the earlier package again applies to the whole kernel,
+not to the held tenant alone:** every tenant then runs on the earlier version, also one whose
+projects already carry the seats of the new one, and neither the kernel nor the module refuses
+that; such a tenant then runs on data the earlier version does not know (its seats unseen, its
+people keeping rights the earlier version would not give). So install the earlier package again
+only while no tenant has used the new version with projects, that is, right after a failed
+install; once any tenant has, restore the backup instead. Install 0.8.0 only on instances without
+project data, or wait for the release that converts existing projects.
+
 Upgrading the package follows the kernel's procedure for modules. The upgrade from 0.4.0 to 0.5.0
 comes with the kernel's upgrade to the 0.12 line, which runs per tenant the module's `upgrade` hook
 first and then the placement rules for the stock. The hook is **built** and unit-tested against
@@ -79,7 +110,8 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
 - The module's schedule `repairQueue` runs every minute in every tenant as the module's account
   `projects:system`, one project carrying `NeedsRepair` per run, in one order. A run marks an
   attempt (`attemptAt`); the next run does the work: it converts a project of an earlier build
-  (a removal begun, the deprecated `status`, `projectManager` and `projectMembers`), then
+  (a removal begun, the deprecated `status`; up to 0.8.0-alpha.1 also `projectManager` and
+  `projectMembers`), then
   reconciles it in full as `repairAccess` does, as far as the write budget goes. A project that
   does not fit goes on in later attempts from the position kept in `position`, one each minute
   (a section marks the next attempt). A work run stops starting new work after 3 s, well below
@@ -94,7 +126,11 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
   schedule's runs, not in `lastError`. The same `lastError` ("did not finish") appears when no run
   came in the minute after the mark at all, for example while the scheduler was down: the attempt
   is counted all the same, and the next one goes on. A project or step left out (`projects.out_of_reach`, a step
-  that breaks a schedule rule) counts as a failure with its error in `lastError`. After 5 failures
+  that breaks a schedule rule) counts as a failure with its error in `lastError`. A project whose
+  room is protected against writing (kernel 0.13.0-beta.6 on) is passed over without a count, since
+  nothing can be written there: the run's answer lists it in `protected` (`room.protected`, the
+  room), and it waits until the protection is lifted. A deactivated account holds up no run: it
+  gets no new seat until it is switched on again. After 5 failures
   in a row the queue leaves the project: it keeps `NeedsRepair` (`findingState` `pending`), and
   the next two runs write its finding (a `tasks:Task` part of the project with the role
   `projects:admin`, see below) with the point `repair` (`findingState` `raised`). If that cannot be
@@ -165,11 +201,11 @@ so a run taken back or cut short and run again ends in the same state):
    type the project carries already stays, so an archived project that carries `OnHold` keeps
    both. Which state an archived project had before is not stored by earlier builds and cannot be
    recovered;
-3. `projectManager`: a party in the role `projects:manager`, then the link ended;
-4. `projectMembers`: a party in the role `projects:member` each, one per account, then the links
-   ended;
-5. the groups follow the parties (`settleAccess`);
-6. the room "General" is created and what lies of its own in the project room and is not of the
+3. up to 0.8.0-alpha.1: `projectManager` and `projectMembers` became parties in the roles
+   `projects:manager` and `projects:member`, and the groups followed the parties. From
+   0.8.0-alpha.2 these ends derive from the seats, and an upgrade from an earlier build with
+   projects is refused ([Upgrades](#upgrades));
+4. the room "General" is created and what lies of its own in the project room and is not of the
    plan (documents, mails, tasks) moves there; steps, dependencies and the project stay.
 
 The reconciliation as in 0.5.0:
@@ -194,9 +230,8 @@ The reconciliation as in 0.5.0:
   the last committed section. A run that starts over ends in the same state.
 - `repairAccess` without `project` counts what the module rooms hold: `orphanRooms` (rooms that
   belong to no project or step, such as step rooms of steps deleted in 0.4.0; they stay, and an
-  administrator can remove them by hand), `strandedItems`, and per project `decoyGroups` (groups
-  that carry the name of one of the module's groups but lie elsewhere; the tenant administrator
-  removes them, then an administrator of projects runs `repairAccess` for the project).
+  administrator can remove them by hand), `strandedItems`, and (from 0.8.0-alpha.2) `withoutSeats`, the projects whose
+  project room is missing or has no kind; up to 0.8.0-alpha.1 it counted `decoyGroups` instead.
 - **Kernels up to 0.12.8.** A repair or upgrade that recreates a group deleted earlier (for example
   after a removal) fails there with `value.not_unique`, because the kernel keeps the unique name
   of the deleted group. Kernel 0.13.0, which 0.5.0 needs, has this fixed.

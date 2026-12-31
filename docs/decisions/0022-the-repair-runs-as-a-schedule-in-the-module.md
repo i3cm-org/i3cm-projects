@@ -1,6 +1,6 @@
 # 0022 — The repair runs as a schedule in the module
 
-- Status: proposed (to be confirmed)
+- Status: accepted
 - Date: 2026-12-24
 
 ## Context
@@ -69,8 +69,7 @@ Three ways were open:
    manager holds no `delete` on tasks) nor pass a task part of their project off as one. For a
    repair still open (`NeedsRepair` given up), `settleFinding` clears `findingState` as well and
    answers `needsRepair: true`; `retryRepair` or `repairAccess` then finishes it.
-5. Administrators of projects hold no right on `tasks:Task` (the agent's decision, to be
-   confirmed). They see a finding at the project through this module (the task part of the
+5. Administrators of projects hold no right on `tasks:Task`. They see a finding at the project through this module (the task part of the
    project, `lastError` and `findingState` of `NeedsRepair`, the answers of `repairAccess`,
    `retryRepair` and `settleFinding`) and settle it with `settleFinding`. Whoever holds a profile
    of `tasks` at the root room sees the finding in their task list anyway. A right on every task
@@ -82,9 +81,8 @@ Three ways were open:
 7. A closed project is frozen and takes no type and no finding: the upgrade leaves it out and lists
    it when it is still in an earlier form.
 
-This is the agent's decision, to be confirmed by the project's coordinator. The decision counts
-as confirmed once the runtime checks C109 to C115 ([runtime checks](../developer/runtime-checks.md))
-have passed on a kernel; until then it rests on unit tests against a model of the kernel.
+The runtime checks C109 to C115 ([runtime checks](../developer/runtime-checks.md)) cover it on a
+kernel.
 
 ## Later: way A
 

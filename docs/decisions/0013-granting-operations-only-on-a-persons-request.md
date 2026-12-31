@@ -45,7 +45,7 @@ module's account. The kernel refuses that grant with `grant.reserved` only in th
 invited agent. A drone or a module's agent account that holds `planner` can still create a project
 by a plain order, and the module then builds its groups and assignments. Who may name members, the
 manager and leads is checked by the module whoever writes
-([developer/hooks.md](../developer/hooks.md#who-may-appoint)); keeping `planner` away from such
+([developer/hooks.md](../developer/hooks.md#who-may-assign-roles)); keeping `planner` away from such
 accounts is the tenant administrator's part.
 
 **Update of 2026-12-24.** `removeProject` is gone ([0016](0016-projects-are-never-deleted-plan-checks-run-as-a-transaction-hook.md)); the person-only operations

@@ -1,583 +1,712 @@
-//! Folders of a project (`projects:Folder`, part of the project) and the access a role has in a
-//! folder (`projects:FolderAccess`, part of the folder).
+//! The folders of a project: the project folder (`projects:ProjectFolder`, a folder type of the
+//! kernel's `base:Folder` and a part of the project) and the folders in it (`projects:Folder`,
+//! sub-folders over `base:Folder.parent`, each a part of its parent folder).
 //!
-//! Each folder has a room of its own below the module room `projects/folders`, not below the
-//! project room: rights flow down the room tree and the kernel grants only plus rights, so a room
-//! below the project room would give every role that reads the project room the folder's content
-//! as well, and no entry could narrow it. The rooms of all folders lie side by side; the order of
-//! folders is `parentFolder`. Content without a folder lies in the project's room "General" below
-//! the project room.
+//! A folder orders documents, mails and tasks without giving rights: filing is a link in
+//! `base:Folder.items` (`@weak`), which needs write on the folder and read on the object; the
+//! object stays in its rooms. The folders lie where the project lies, in the project room, as
+//! parts of the project. A folder that names an area at `defaultArea` lies in the area's room as
+//! well, through the placement rule `folderInArea`; its sub-folders go along as its parts.
 //!
-//! The module assigns at every folder room, from scratch on each change (`settle_folders`):
-//! - the project's group `manager` the profile `manager` (the manager reaches every folder);
-//! - the group of every role of the project its access there (`member` for read, `contributor`
-//!   for write, nothing for none): the folder's entry for the role, else the one of the folder
-//!   above, up to the role's own access;
-//! - the group of the parties named for a folder in a role (`projects:<folder id>:role-<role id>`,
-//!   in that folder's room) the same access, in that folder and its subfolders only;
-//! - while the project is archived, the block `archived` to every group that gets access there.
+//! The module creates the project folder with the project (hook `settleAccess` on the project's
+//! create), moves a cloned folder into the copy's project room, and keeps folders below the
+//! project folder of their project (hook `guardFolder`). Who files into which folder follows from
+//! the profiles: the manager writes every folder of the project, a role with access write the
+//! folders in its areas.
 
-use super::access::{
-    ACCESS_SUPERTYPES, GROUP, MANAGER, PROFILE_ARCHIVED, PROFILE_CONTRIBUTOR, PROFILE_MANAGER,
-    PROFILE_MEMBER, assignment_ops, assignments, ensure_group, find_group, membership_ops,
-    memberships, new_room,
-};
-use super::parties::{self, KEY_MANAGER, Role, is_carrier, read_role, role_group};
 use super::*;
 
+/// The folder type of the module: one per project, a part of it.
+pub const PROJECT_FOLDER: &str = "projects:ProjectFolder";
+/// A folder in the folder of a project.
 pub const FOLDER: &str = "projects:Folder";
-pub const FOLDER_ACCESS: &str = "projects:FolderAccess";
-pub(crate) const ROOM_FOLDERS: &str = "projects/folders";
+/// The kernel's folder type, which holds `parent` and `items`.
+pub(crate) const BASE_FOLDER: &str = "base:Folder";
 
-/// The profiles the module assigns at folder rooms.
-const FOLDER_PROFILES: [&str; 4] = [
-    PROFILE_MANAGER,
-    PROFILE_MEMBER,
-    PROFILE_CONTRIBUTOR,
-    PROFILE_ARCHIVED,
-];
+/// Most levels the module walks up a chain of folders to find its project folder.
+const MAX_LEVELS: usize = 256;
+/// Most sub-folders (at every level below it) a folder may bring along when it is hung into a
+/// project or moved within one or into another (`moveFolder`): the walk reads each one and its
+/// ends, and the kernel moves the placements of each (a move of 200 took 4 to 5.7 s and 6 900 to
+/// 8 400 statements).
+pub(crate) const MAX_SUB_FOLDERS: usize = 200;
+/// Most sub-folders (at every level below it) `removeFolder` deletes with a folder: the kernel
+/// deletes each with its checks and the delete hook of each, which passes after one read when its
+/// folder is deleted with it. That took about 69 statements and 0.04 s per sub-folder (200 in 8.0
+/// to 8.3 s at moderate load, too near the kernel's limit of 10 s for one call), so the bound is
+/// lower than that of a move: 150, about 6 s.
+pub(crate) const MAX_REMOVED_FOLDERS: usize = 150;
 
-/// Most folders of one project the module keeps in step in one go.
-const MAX_FOLDERS: usize = 200;
-
-/// A folder as the module reads it.
-#[derive(Clone)]
-pub(crate) struct FolderRow {
-    pub id: String,
-    pub parent: Option<String>,
-    pub room: Option<String>,
-    /// `(role, access)` of its entries.
-    pub entries: Vec<(String, String)>,
+/// The live project folder of `project`, if it has one.
+pub(crate) fn project_folder(sys: &dyn Host, project: &str) -> Result<Option<String>, String> {
+    for x in all_ends(sys, project, "projectFolder")? {
+        if bare(sys, &x)?.is_some() {
+            return Ok(Some(x));
+        }
+    }
+    Ok(None)
 }
 
-/// The live folders of a project, with their entries.
-pub(crate) fn folders(sys: &dyn Host, project: &str) -> Result<Vec<FolderRow>, String> {
-    let ids = all_ends(sys, project, "folders")?;
-    if ids.len() > MAX_FOLDERS {
+/// The project folder of a new project, in the project room and linked to the project, named as
+/// the project. Created with its folder type only (the kernel adds `base:Folder` as the supertype),
+/// so that `projects:ProjectFolder` is the type it was created with. Nothing while the project has
+/// one or has no room yet.
+pub(crate) fn ensure_project_folder(sys: &dyn Host, project: &str) -> Result<(), String> {
+    let Some(p) = live_with(sys, project, &["room"])? else {
+        return Ok(());
+    };
+    if project_folder(sys, project)?.is_some() {
+        return Ok(());
+    }
+    let Some(room) = one_ref(&p, "room") else {
+        return Ok(());
+    };
+    let name = attr_str(&p, PROJECT, "name").unwrap_or(project).to_string();
+    let x = local("projectFolder", project);
+    sys.order(&json!([
+        { "op": "create", "ref": x, "room": room, "types": { PROJECT_FOLDER: { "name": name } } },
+        { "op": "link", "reference": "projects:ProjectFolder.project", "from": x, "to": project },
+    ]))?;
+    Ok(())
+}
+
+/// The project folder at the top of the chain of folders `id` lies in (`id` itself when it is
+/// one), as `sys` reads it; `None` for a folder that is not below the folder of a project.
+pub(crate) fn top_of(sys: &dyn Host, id: &str) -> Result<Option<String>, String> {
+    let mut seen: Vec<String> = vec![];
+    let mut next = Some(id.to_string());
+    while let Some(x) = next {
+        if seen.contains(&x) || seen.len() >= MAX_LEVELS {
+            return Ok(None);
+        }
+        // the end `parent` only: a folder's full view lists its sub-folders and what it files,
+        // each checked for read
+        let Some(v) = live_with(sys, &x, &["parent"])? else {
+            return Ok(None);
+        };
+        if carries(&v, PROJECT_FOLDER) {
+            return Ok(Some(x));
+        }
+        seen.push(x);
+        next = one_ref(&v, "parent");
+    }
+    Ok(None)
+}
+
+/// The project of a folder of projects (or of the project folder), if it lies below one.
+pub(crate) fn project_of_folder(sys: &dyn Host, id: &str) -> Result<Option<String>, String> {
+    let Some(top) = top_of(sys, id)? else {
+        return Ok(None);
+    };
+    Ok(live_with(sys, &top, &["project"])?.and_then(|v| one_ref(&v, "project")))
+}
+
+/// A cloned project folder or folder (hook `settleAccess` on create with `clonedFrom`): the
+/// kernel creates every object of a clone in `projects`; the folder moves into the project room of
+/// the copy it belongs to. Nothing for a folder of no project.
+pub(crate) fn settle_cloned_folder(
+    host: &dyn Host,
+    sys: &dyn Host,
+    id: &str,
+    lone: bool,
+) -> Result<(), String> {
+    // a cloned project folder is the folder of the copied project, and its only one: a clone of
+    // the folder alone (which hangs at the same project) or of one without a project is refused
+    if let Some(v) = live_with(sys, id, &["project"])?
+        && carries(&v, PROJECT_FOLDER)
+    {
+        // refused where the copy has no project or a project folder besides this one
+        let not_the_only_one = match one_ref(&v, "project") {
+            Some(p) => all_ends(sys, &p, "projectFolder")?.len() > 1,
+            None => true,
+        };
+        if not_the_only_one {
+            return Err(made_by_module("clone"));
+        }
+    }
+    let Some(project) = project_of_folder(sys, id)? else {
+        return Ok(());
+    };
+    // a copy of a folder alone hangs below its source's parent without a link event: hanging a
+    // folder into a project is the manager's (a folder copied with its project lands in the copy)
+    if lone && host.me() != sys.me() {
+        manages(host, sys, &project, id, "create")?;
+    }
+    if let Some(room) = one_end(sys, &project, "room")? {
+        access::lie_only_in(sys, id, &room)?;
+    }
+    Ok(())
+}
+
+/// `settleAccess` for a folder of projects created other than as a copy. A plain create links
+/// nothing; a create with `sameWholeAs` hangs the folder below the model's parent (or makes it a
+/// part of the model's whole over `of`) inside the create, and the kernel runs no link hook for
+/// that. The rules of `guardFolder` for hanging a new folder in run here, as the writer: `of` is
+/// the module's (`projects.end_fixed`), a folder below a project is hung in by its manager or an
+/// administrator of projects, lying of its own only in rooms its parent lies in.
+pub(crate) fn settle_new_folder(host: &dyn Host, sys: &dyn Host, id: &str) -> Result<(), String> {
+    if host.me() == sys.me() {
+        return Ok(());
+    }
+    let Some(v) = live_with(sys, id, &["of", "parent"])? else {
+        return Ok(());
+    };
+    if !refs_of(&v, "of").is_empty() {
         return Err(error(
-            "projects.too_many_folders",
-            "the project has more folders than the module keeps in step",
-            json!({ "project": project, "max": MAX_FOLDERS }),
-            "merge folders, or split the project",
+            "projects.end_fixed",
+            "this reference is kept by the module",
+            json!({ "type": FOLDER, "id": id, "end": "of" }),
+            "create the folder below a folder of the project (parent) instead",
         ));
     }
-    let mut out = vec![];
-    for id in ids {
-        let Some(v) = get_live(sys, &id)? else {
-            continue;
-        };
-        let mut entries = vec![];
-        for e in all_ends(sys, &id, "accessEntries")? {
-            if let Some(ev) = get_live(sys, &e)?
-                && let Some(r) = one_ref(&ev, "accessRole")
-            {
-                let a = attr_str(&ev, FOLDER_ACCESS, "access").unwrap_or("none");
-                entries.push((r, a.to_string()));
-            }
-        }
-        out.push(FolderRow {
-            id,
-            parent: one_ref(&v, "parentFolder"),
-            room: one_ref(&v, "room"),
-            entries,
-        });
-    }
-    Ok(out)
+    let Some(parent) = sole_ref(&v, "parent")? else {
+        return Ok(());
+    };
+    let Some(project) = project_of_folder(sys, &parent)? else {
+        return Err(moves(id, "parent"));
+    };
+    manages(host, sys, &project, id, "create")?;
+    in_parent_rooms(sys, id, &v, &parent)
 }
 
-/// The folder and the folders above it, nearest first (a cycle ends the walk).
-fn chain<'a>(all: &'a [FolderRow], id: &str) -> Vec<&'a FolderRow> {
-    let mut out: Vec<&FolderRow> = vec![];
-    let mut next = Some(id.to_string());
-    while let Some(n) = next {
-        let Some(f) = all.iter().find(|f| f.id == n) else {
-            break;
-        };
-        if out.iter().any(|x| x.id == f.id) {
-            break;
+/// Refused (`projects.folder_room`) where the folder lies of its own in a room its parent does not
+/// lie in, of any origin.
+fn in_parent_rooms(sys: &dyn Host, id: &str, v: &Value, parent: &str) -> Result<(), String> {
+    let allowed = bare(sys, parent)?
+        .map(|t| rooms_any(&t))
+        .unwrap_or_default();
+    let own = access::own_rooms(v);
+    if own.iter().any(|r| !allowed.contains(r)) {
+        return Err(error(
+            "projects.folder_room",
+            "a folder hung into a project lies of its own only in rooms its parent folder lies in",
+            json!({ "id": id, "rooms": own, "allowed": allowed }),
+            "create it in the project room, or in another room its parent folder lies in; name a default area to have it lie in an area's room as well",
+        ));
+    }
+    Ok(())
+}
+
+/// Hook `checkFolders` (phase `transaction`, on the module's folder types for `part`, as the
+/// module's first carrier): every folder below a folder of projects is a `projects:Folder`
+/// (`projects.folder_plain`). A folder created with `sameWholeAs` a folder of projects hangs below
+/// that folder's parent inside the create, without the link event the hook on linking `parent`
+/// (`guardFolder`) sees; the kernel notes the whole as changed (`part`), and this check reads its
+/// sub-folders on the end state. It runs on the module's own folder types only, so it stops no
+/// other module's folders.
+pub fn check_folders(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let list = params["changed"].as_array().ok_or_else(|| {
+        bad_params(
+            "changed",
+            "transaction hooks are called by the kernel with the changed objects",
+        )
+    })?;
+    for c in list {
+        if c["deleted"] == true {
+            continue;
         }
-        out.push(f);
-        next = f.parent.clone();
+        let Some(id) = c["id"].as_str() else {
+            continue;
+        };
+        // a folder of projects unlinked from its parent (moved within its project) ends the order
+        // below a new one. A folder that hung nowhere before (created, not hung in yet) has an
+        // `unlink` here only when an item is unfiled from it in the same order; such an order
+        // hangs it in first
+        let unlinked = c["kinds"]
+            .as_array()
+            .is_some_and(|k| k.iter().any(|x| x == "unlink"));
+        if unlinked
+            && let Some(v) = live_with(host, id, &["parent"])?
+            && carries(&v, FOLDER)
+            && refs_of(&v, "parent").is_empty()
+        {
+            return Err(error(
+                "projects.folder_moves",
+                "a folder stays below the folder of its project",
+                json!({ "id": id, "end": "parent" }),
+                "move a folder with a link of its new parent with replace: true",
+            ));
+        }
+        for child in all_ends(host, id, "children")? {
+            if let Some(v) = bare(host, &child)?
+                && !carries(&v, FOLDER)
+            {
+                return Err(plain(&child, id));
+            }
+        }
+    }
+    Ok(json!({}))
+}
+
+/// A project folder created or attached other than by the module or as the folder of a copied
+/// project (`how`: `create`, `attach` or `clone`).
+fn made_by_module(how: &str) -> String {
+    error(
+        "projects.folder_fixed",
+        "the folder of a project is created by the module with its project, or along with a copy of the project",
+        json!({ "type": PROJECT_FOLDER, "op": how }),
+        "create folders in the project folder as projects:Folder; copy the whole project to copy its folder",
+    )
+}
+
+/// Hook `guardFolder` on the create of a project folder (phase `before`, also for an attach and
+/// for each object of a clone): only the module's account creates one, and a clone (`clonedFrom`)
+/// takes one along; `settleAccess` checks after the clone that it is the folder of the copied
+/// project. Attaching the type to an object is refused to everyone else: the module would then
+/// keep that object from being deleted.
+fn guard_folder_create(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let sys = host.system()?;
+    if host.me() == sys.me() {
+        return Ok(json!({}));
+    }
+    if params["op"]["op"] == "attach" {
+        return Err(made_by_module("attach"));
+    }
+    if params["clonedFrom"].is_string() {
+        return Ok(json!({}));
+    }
+    Err(made_by_module("create"))
+}
+
+/// `linked`: whether the project folder is linked to a project already (an existing one hung
+/// below another folder), or a new one (created as a sub-folder with that type named).
+fn fixed(id: &str, end: &str, linked: bool) -> String {
+    error(
+        "projects.folder_fixed",
+        "the folder of a project belongs to its project, is created and deleted with it, and hangs below no other folder",
+        json!({ "id": id, "end": end }),
+        match (end, linked) {
+            ("parent", false) => {
+                "create folders in it as projects:Folder (the route for sub-folders does so by default)"
+            }
+            ("parent", true) => {
+                "the project folder stays at the top of its project's folders; move a projects:Folder instead"
+            }
+            _ => "file into the project folder, or create folders in it",
+        },
+    )
+}
+
+fn moves(id: &str, end: &str) -> String {
+    error(
+        "projects.folder_moves",
+        "a folder stays below the folder of its project",
+        json!({ "id": id, "end": end }),
+        "link parent to the project folder or to another folder of the same project",
+    )
+}
+
+/// Refused unless the writer manages the project or administers projects.
+fn manages(
+    host: &dyn Host,
+    sys: &dyn Host,
+    project: &str,
+    id: &str,
+    what: &str,
+) -> Result<(), String> {
+    if access::role_or_right(sys, host, project, &format!("write@{PROJECT}"), false)? {
+        return Ok(());
+    }
+    Err(error(
+        "projects.not_permitted",
+        "only the project's manager or an administrator of projects renames, moves and deletes its folders",
+        json!({ "id": id, "art": what }),
+        "ask the project's manager or an administrator of projects",
+    ))
+}
+
+fn plain(id: &str, target: &str) -> String {
+    error(
+        "projects.folder_plain",
+        "only folders of projects (projects:Folder) hang below the module's folders",
+        json!({ "id": id, "parent": target }),
+        "create it as projects:Folder: the route for sub-folders does so by default below the module's folders",
+    )
+}
+
+/// The rooms a viewed object lies in, of every origin (its own, by a rule, through a whole).
+fn rooms_any(view: &Value) -> Vec<String> {
+    let mut out = rooms_of(view);
+    for p in view["placements"].as_array().into_iter().flatten() {
+        if let Some(r) = p["room"].as_str()
+            && !out.iter().any(|x| x == r)
+        {
+            out.push(r.to_string());
+        }
     }
     out
 }
 
-/// The access `role` has in folder `id`: the nearest entry for it, up the folders, else its own.
-pub(crate) fn access_in(all: &[FolderRow], id: &str, role: &Role) -> String {
-    for f in chain(all, id) {
-        if let Some((_, a)) = f.entries.iter().find(|(r, _)| *r == role.id) {
-            return a.clone();
-        }
-    }
-    if role.gives_access() {
-        role.access.clone()
-    } else {
-        "none".to_string()
-    }
-}
-
-/// Whether `role` reaches some folder of the project through an entry.
-pub(crate) fn reaches_folder(all: &[FolderRow], role: &str) -> bool {
-    all.iter()
-        .any(|f| f.entries.iter().any(|(r, a)| r == role && a != "none"))
-}
-
-/// A party named for a folder: `(id, role, who, folder)`.
-pub(crate) type FolderParty = (String, Option<String>, Option<String>, String);
-
-/// The live parties of the project named for a folder.
-pub(crate) fn folder_parties(sys: &dyn Host, project: &str) -> Result<Vec<FolderParty>, String> {
-    Ok(parties::split_parties(sys, project)?.1)
-}
-
-fn profile_for(access: &str) -> Option<&'static str> {
-    match access {
-        "read" => Some(PROFILE_MEMBER),
-        "write" => Some(PROFILE_CONTRIBUTOR),
-        _ => None,
-    }
-}
-
-/// The room of a new folder below `projects/folders`, the folder placed in it. Nothing while the
-/// folder has a room or no project.
-pub(crate) fn build_folder(sys: &dyn Host, id: &str) -> Result<(), String> {
-    let Some(f) = get_live(sys, id)? else {
-        return Ok(());
-    };
-    if one_ref(&f, "room").is_some() || one_ref(&f, "folderProject").is_none() {
-        return Ok(());
-    }
-    let parent = need_module_room(sys, ROOM_FOLDERS)?;
-    let name = attr_str(&f, FOLDER, "name").unwrap_or(id).to_string();
-    let room = new_room(sys, &name, &parent, "projects:Folder.room", id)?;
-    sys.order(&json!([{ "op": "place", "id": id, "room": room }]))?;
-    Ok(())
-}
-
-/// Brings every folder room of the project in step (see the module comment): the groups of the
-/// folder parties and their members, and the module's assignments at each folder room. What is
-/// not wanted any more ends; assignments of other profiles stay. At a closed project nothing that
-/// gives access is created again (no group, membership or assignment but the block): access there
-/// ends through the groups the administrator keeps, and what was ended by hand stays ended.
-pub(crate) fn settle_folders(sys: &dyn Host, project: &str) -> Result<(), String> {
-    let Some(p) = get_live(sys, project)? else {
-        return Ok(());
-    };
-    let grow = !state::closed(&p);
-    let all = folders(sys, project)?;
-    // without folders there is no folder room to keep in step (every write below is per folder
-    // room); this keeps a change of one party from reading all parties of a large project
-    if all.is_empty() {
-        return Ok(());
-    }
-    let named = folder_parties(sys, project)?;
-    let is_archived = archived(&p);
-    // the groups of the project's roles
-    let mut role_groups: Vec<(Role, String)> = vec![];
-    let mut role_ids: Vec<String> = vec![];
-    for (_, r, _) in parties::parties(sys, project)? {
-        if let Some(r) = r
-            && !role_ids.contains(&r)
-        {
-            role_ids.push(r);
-        }
-    }
-    for key in [parties::KEY_MANAGER, parties::KEY_MEMBER] {
-        if let Some(r) = parties::find_role(sys, key)?
-            && !role_ids.contains(&r)
-        {
-            role_ids.push(r);
-        }
-    }
-    for r in &role_ids {
-        if let Some(role) = read_role(sys, r)?
-            && let Some(g) = find_group(sys, project, &role_group(&role))?
-        {
-            role_groups.push((role, g));
-        }
-    }
-    let manager = find_group(sys, project, MANAGER)?;
-    // the groups of the folder parties, one per folder and role, with their members: those the
-    // parties name and those already in the folder room (a party unlinked from the folder, moved
-    // to another folder or given another role leaves its old group behind, which ends empty)
-    let mut party_groups: Vec<(String, Option<Role>, String)> = vec![];
-    for f in &all {
-        let Some(room) = &f.room else {
-            continue;
-        };
-        let mut roles: Vec<String> = vec![];
-        let prefix = format!("projects:{}:role-", f.id);
-        for (oid, types) in room_objects(sys, room)? {
-            if types.iter().any(|t| t == GROUP)
-                && let Some(v) = get_live(sys, &oid)?
-                && let Some(r) = attr_str(&v, GROUP, "name").and_then(|n| n.strip_prefix(&prefix))
-                && !roles.contains(&r.to_string())
-            {
-                roles.push(r.to_string());
-            }
-        }
-        for (_, r, _, pf) in &named {
-            if *pf == f.id
-                && let Some(r) = r
-                && !roles.contains(r)
-            {
-                roles.push(r.clone());
-            }
-        }
-        for r in roles {
-            let role = read_role(sys, &r)?;
-            let want: Vec<String> = named
-                .iter()
-                .filter(|(_, pr, _, pf)| *pf == f.id && pr.as_deref() == Some(r.as_str()))
-                .filter_map(|(_, _, w, _)| w.clone())
-                .collect();
-            let name = format!("role-{r}");
-            let group = match find_group(sys, &f.id, &name)? {
-                Some(g) => g,
-                None if want.is_empty() || !grow => continue,
-                None => ensure_group(sys, &f.id, &name, room)?.0,
-            };
-            let current = memberships(sys, &group)?;
-            let gone: Vec<Value> = current
-                .iter()
-                .filter(|(_, m)| !want.contains(m))
-                .map(|(id, _)| json!({ "op": "delete", "id": id }))
-                .collect();
-            if !gone.is_empty() {
-                sys.order(&Value::Array(gone))?;
-            }
-            for w in want.iter().filter(|_| grow) {
-                if !current.iter().any(|(_, m)| m == w) {
-                    sys.order(&Value::Array(membership_ops(&group, w, room)))?;
+/// Refused (`projects.folder_plain`) if a folder below `id`, at any depth, is not a
+/// `projects:Folder`: a folder hung into a project brings only folders of projects along, also
+/// one that got its type after its sub-folders hung below it. A folder with more than
+/// [`MAX_SUB_FOLDERS`] sub-folders is refused (`projects.too_many_folders`), counted as
+/// `more_below` counts (a sub-folder that cannot be read or was deleted in the open order
+/// included). A folder below it
+/// that names a default area names one of `project` (`projects.area_foreign`): a folder moved out
+/// of one project and into another (`unlink parent`, then `link parent`) brings no area of the
+/// first along.
+fn only_folders_below(sys: &dyn Host, id: &str, project: &str) -> Result<(), String> {
+    let mut seen: BTreeSet<String> = BTreeSet::from([id.to_string()]);
+    let mut subs = 0usize;
+    let mut level = vec![id.to_string()];
+    while !level.is_empty() {
+        let mut next = vec![];
+        for x in &level {
+            for c in all_ends(sys, x, "children")? {
+                if !seen.insert(c.clone()) {
+                    continue;
                 }
-            }
-            party_groups.push((f.id.clone(), role, group));
-        }
-    }
-    // every holder that may hold an assignment at a folder room
-    let mut holders: Vec<String> = vec![];
-    for g in manager
-        .iter()
-        .chain(role_groups.iter().map(|(_, g)| g))
-        .chain(party_groups.iter().map(|(_, _, g)| g))
-    {
-        if !holders.contains(g) {
-            holders.push(g.clone());
-        }
-    }
-    let rooms: Vec<String> = all.iter().filter_map(|f| f.room.clone()).collect();
-    let mut current: Vec<(String, String, String, String)> = vec![];
-    for h in &holders {
-        for (a, profile, room) in assignments(sys, h)? {
-            if rooms.contains(&room) && FOLDER_PROFILES.contains(&profile.as_str()) {
-                current.push((a, h.clone(), profile, room));
+                // counted as `more_below` counts: a sub-folder the module's account does not
+                // read, or one deleted in the open order, counts against the bound as well, and
+                // nothing below it is looked at
+                subs += 1;
+                if subs > MAX_SUB_FOLDERS {
+                    return Err(too_many_folders(id));
+                }
+                let Some(cv) = live_with(sys, &c, &["defaultArea"])? else {
+                    continue;
+                };
+                if !carries(&cv, FOLDER) {
+                    return Err(plain(&c, x));
+                }
+                area_fits(sys, &c, &cv, project)?;
+                next.push(c);
             }
         }
-    }
-    let mut wanted: Vec<(String, &'static str, String)> = vec![];
-    for f in &all {
-        let Some(room) = &f.room else {
-            continue;
-        };
-        let mut here: Vec<(String, &'static str)> = vec![];
-        if let Some(m) = &manager {
-            here.push((m.clone(), PROFILE_MANAGER));
-        }
-        for (role, g) in &role_groups {
-            if Some(g) == manager.as_ref() {
-                continue;
-            }
-            if let Some(profile) = profile_for(&access_in(&all, &f.id, role)) {
-                here.push((g.clone(), profile));
-            }
-        }
-        let above: Vec<String> = chain(&all, &f.id).iter().map(|x| x.id.clone()).collect();
-        for (pf, role, g) in &party_groups {
-            if above.contains(pf)
-                && let Some(role) = role
-                && let Some(profile) = profile_for(&access_in(&all, &f.id, role))
-            {
-                here.push((g.clone(), profile));
-            }
-        }
-        if is_archived {
-            let reached: Vec<String> = here.iter().map(|(g, _)| g.clone()).collect();
-            for g in reached {
-                here.push((g, PROFILE_ARCHIVED));
-            }
-        }
-        for (g, profile) in here {
-            if !wanted
-                .iter()
-                .any(|(wg, wp, wr)| *wg == g && *wp == profile && wr == room)
-            {
-                wanted.push((g, profile, room.clone()));
-            }
-        }
-    }
-    let gone: Vec<Value> = current
-        .iter()
-        .filter(|(_, h, p, r)| {
-            !wanted
-                .iter()
-                .any(|(wg, wp, wr)| wg == h && wp == p && wr == r)
-        })
-        .map(|(a, _, _, _)| json!({ "op": "delete", "id": a }))
-        .collect();
-    if !gone.is_empty() {
-        sys.order(&Value::Array(gone))?;
-    }
-    for (g, profile, room) in &wanted {
-        if (grow || *profile == PROFILE_ARCHIVED)
-            && !current
-                .iter()
-                .any(|(_, h, p, r)| h == g && p == profile && r == room)
-        {
-            sys.order(&Value::Array(assignment_ops(profile, room, g)))?;
-        }
+        level = next;
     }
     Ok(())
 }
 
-/// The project of a folder, if it has one.
-pub(crate) fn project_of_folder(sys: &dyn Host, folder: &str) -> Result<Option<String>, String> {
-    Ok(get_live(sys, folder)?.and_then(|v| one_ref(&v, "folderProject")))
-}
-
-/// The parties named for a folder against the project: the folder is one of this project's, the
-/// role is not the manager's, and someone named where the role has access in the folder is an
-/// account or a group. A subfolder's parent is a folder of the same project.
-pub(crate) fn check_folder_parties(
-    sys: &dyn Host,
-    project: &str,
-    all: &[FolderRow],
-    named: Vec<FolderParty>,
-) -> Result<(), String> {
-    for f in all {
-        if let Some(parent) = &f.parent
-            && !all.iter().any(|x| x.id == *parent)
-        {
-            return Err(foreign_folder(project, &f.id, parent));
-        }
-    }
-    let manager = parties::find_role(sys, KEY_MANAGER)?;
-    for (pid, role, who, folder) in named {
-        if !all.iter().any(|f| f.id == folder) {
-            return Err(foreign_folder(project, &pid, &folder));
-        }
-        let Some(r) = role else {
-            continue;
-        };
-        if manager.as_deref() == Some(r.as_str()) {
-            return Err(error(
-                "projects.folder_manager",
-                "the manager takes part in the whole project, never in a folder only",
-                json!({ "project": project, "party": pid, "folder": folder }),
-                "unlink folder of the party, or name the person in another role",
-            ));
-        }
-        if let Some(w) = who
-            && let Some(role) = read_role(sys, &r)?
-            && access_in(all, &folder, &role) != "none"
-            && !get_live(sys, &w)?.is_some_and(|v| is_carrier(&v))
-        {
-            return Err(error(
-                "projects.party_needs_account",
-                "a role with access is filled by an account or a group",
-                json!({ "project": project, "party": pid, "role": role.key, "who": w, "folder": folder }),
-                "name an account or a group, or give the person a role without access",
-            ));
-        }
+/// Refused (`projects.too_many_folders`) when more than [`MAX_SUB_FOLDERS`] folders hang below
+/// `id`, at any depth: a folder moved within its project takes them along, as one hung in does.
+fn count_below(sys: &dyn Host, id: &str) -> Result<(), String> {
+    if more_below(sys, id, MAX_SUB_FOLDERS)? {
+        return Err(too_many_folders(id));
     }
     Ok(())
 }
 
-fn foreign_folder(project: &str, id: &str, folder: &str) -> String {
+/// Whether more than `max` folders hang below `id`, at any depth. Reads only the ends `children`
+/// (every folder below a folder of a project is a `projects:Folder` already), and stops past the
+/// bound.
+fn more_below(sys: &dyn Host, id: &str, max: usize) -> Result<bool, String> {
+    let mut seen: BTreeSet<String> = BTreeSet::from([id.to_string()]);
+    let mut level = vec![id.to_string()];
+    while !level.is_empty() {
+        let mut next = vec![];
+        for x in &level {
+            for c in all_ends(sys, x, "children")? {
+                if !seen.insert(c.clone()) {
+                    continue;
+                }
+                if seen.len() - 1 > max {
+                    return Ok(true);
+                }
+                next.push(c);
+            }
+        }
+        level = next;
+    }
+    Ok(false)
+}
+
+fn too_many_folders(id: &str) -> String {
     error(
-        "projects.folder_foreign",
-        "the folder belongs to another project",
-        json!({ "project": project, "id": id, "folder": folder }),
-        "name a folder of the same project",
+        "projects.too_many_folders",
+        "the folder has more sub-folders than a folder hung into a project or moved within it may bring along",
+        json!({ "id": id, "max": MAX_SUB_FOLDERS }),
+        "move its sub-folders in smaller parts, or create the folders where they belong",
     )
 }
 
-/// `settleAccess` for a folder, an entry, or a party's `folder`: a folder linked to its first
-/// project gets its room; then the role groups and every folder room of the project are brought in
-/// step. Changing an entry, like naming someone in a role, needs the right to grant at the project.
-pub(crate) fn settle_folder_change(
-    host: &dyn Host,
-    sys: &dyn Host,
-    t: &str,
-    id: &str,
-    end: &str,
-    other: Option<&str>,
-) -> Result<(), String> {
-    let from_other = |e: &str| (end == e).then(|| other.map(String::from)).flatten();
-    let project = match t {
-        FOLDER => {
-            if end == "folderProject" {
-                build_folder(sys, id)?;
-            }
-            project_of_folder(sys, id)?.or_else(|| from_other("folderProject"))
-        }
-        FOLDER_ACCESS => {
-            let folder = get_live(sys, id)?
-                .and_then(|v| one_ref(&v, "accessFolder"))
-                .or_else(|| from_other("accessFolder"));
-            match folder {
-                Some(f) => project_of_folder(sys, &f)?,
-                None => None,
-            }
-        }
-        _ => get_live(sys, id)?.and_then(|v| one_ref(&v, "partyProject")),
-    };
-    let Some(project) = project else {
+/// Refused (`projects.area_foreign`) when the folder viewed as `v` names a default area that is
+/// not one of `project`.
+fn area_fits(sys: &dyn Host, id: &str, v: &Value, project: &str) -> Result<(), String> {
+    let Some(area) = one_ref(v, "defaultArea") else {
         return Ok(());
     };
-    let named =
-        t == parties::PARTY && get_live(sys, id)?.is_some_and(|v| one_ref(&v, "who").is_some());
-    if t == FOLDER_ACCESS || named {
-        access::check_appoint(host, sys, &project, None, end)?;
+    if areas::project_of_area(sys, &area)?.as_deref() == Some(project) {
+        return Ok(());
     }
-    if t != FOLDER {
-        parties::settle_project_roles(sys, &project)?;
-    }
-    settle_folders(sys, &project)
+    Err(error(
+        "projects.area_foreign",
+        "the area belongs to another project",
+        json!({ "project": project, "id": id, "area": area }),
+        "unlink the folder's defaultArea first, in the same order, or name an area of the same project",
+    ))
 }
 
-/// Hook `guardFolder` (phase `before`): a folder stays in its project and an entry at its folder
-/// (`projects.folder_moves`); a folder is deleted only through `removeFolder`, also one without
-/// its room (`projects.use_operation`; the manager and administrators of projects hold `delete` on
-/// folders only for the operation's check); an entry is unlinked from its folder before it is deleted, so that
-/// the change reaches the rooms (`projects.entry_linked`). The module's account passes the last two.
+fn other_end(params: &Value) -> Result<&str, String> {
+    param_str(params, "other")
+        .ok_or_else(|| bad_params("other", "hooks on links are called with the other end"))
+}
+
+/// Whether the hook runs on a folder of projects (`projects:Folder`, the hook on that type) deleted
+/// along with the folder the order deletes (`deletedWith`, a delete, not a detach): a sub-folder of
+/// a folder of projects (or of a project folder) is one of its parts, below it in the same
+/// project, and `guardFolder` judged the delete of that folder already, in the same identity,
+/// before the kernel runs the hooks of its parts. Judging every sub-folder again would walk the
+/// chain above it and ask for the manager once per sub-folder (about 140 statements and 0.1 s
+/// each, beyond the time of one call at 50 to 100 sub-folders). Reads the deleted folder alone; a
+/// part deleted with anything else (a project, an object of another type) is judged as usual, and
+/// so is the hook on `projects:ProjectFolder`: a project folder is deleted by the module's account
+/// only, also when it hangs below another folder. This leans on `guardTypes`: a folder of
+/// projects carries no other main type of the module and is a part of no object of another
+/// module, so skipping this hook skips no judgement of a project, step or project folder carried
+/// by the same object (their own hooks run for those types).
+fn deleted_with_its_folder(sys: &dyn Host, params: &Value) -> Result<bool, String> {
+    let Some(whole) = params["deletedWith"].as_str() else {
+        return Ok(false);
+    };
+    if params["type"] != FOLDER
+        || params["op"]["op"] != "delete"
+        || params["id"].as_str() == Some(whole)
+    {
+        return Ok(false);
+    }
+    Ok(bare(sys, whole)?.is_some_and(|w| carries(&w, FOLDER) || carries(&w, PROJECT_FOLDER)))
+}
+
+/// Hook `guardFolder` (phase `before`), in the writer's identity; the module's account passes.
+/// It runs on `base:Folder` only for `link parent` (every folder of the tenant, the module's own
+/// included), and on the module's folder types for their own ends, `parent`, updates and deletes:
+/// - a folder of another type (a plain `base:Folder` included) is not hung below one of the
+///   module's folders, in a project or not yet (`projects.folder_plain`); with a new parent that is
+///   none of the module's folders it passes after one read. The kernel checks the parent itself
+///   (writable, not frozen, no cycle), not this: it keeps every folder of a project a
+///   `projects:Folder`, which the profiles' rights reach at every level, while the kernel carries
+///   a right on a folder type through `parent` one level down only;
+/// - the project folder (`projects:ProjectFolder`) is created and attached by the module only, or
+///   taken along by a clone of its project (`projects.folder_fixed`); it is linked to its project and unlinked from it,
+///   deleted and hung below another folder by the module only (`projects.folder_fixed`); renamed
+///   by the project's manager or an administrator of projects;
+/// - a folder (`projects:Folder`) hangs below the project folder of a project or below another
+///   folder of it (`projects.folder_moves`). Only the project's
+///   manager or an administrator of projects hangs a new folder in (one that lies of its own only
+///   in rooms its new parent lies in, `projects.folder_room` otherwise, and has only
+///   `projects:Folder`s below it, `projects.folder_plain` otherwise), moves it (with at most
+///   `MAX_SUB_FOLDERS` below it, as hanging in: `projects.too_many_folders`), renames it, or links or
+///   unlinks its `defaultArea` (`projects.not_permitted`), an area of the same project
+///   (`projects.area_foreign`), one at a time (`projects.end_taken` while one is linked, for
+///   everyone); `of` is linked and unlinked by the module's account only (`projects.end_fixed`);
+///   a move is a link of the new parent with `replace: true` (the kernel refuses a second parent
+///   with `cardinality.violated`, and unlinking the only parent of a folder that lies nowhere else
+///   with `object.last_room`): its unlink of the old parent is asked of who manages the folder's
+///   project, its link of who manages the new parent's project, so a move into another project
+///   needs both and is judged as hanging a folder in (rooms, folders below, default areas: one of
+///   the first project is `projects.area_foreign`); `checkFolders` refuses a folder left without
+///   a parent at the end of an order;
+///   the type is not detached (`projects.folder_type_fixed`); a plain delete passes.
 pub fn guard_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    if params["on"] == "create" {
+        return guard_folder_create(host, params);
+    }
     let id = hook_id(params)?;
-    let sys = host.system()?;
-    let carrier = host.me() == sys.me();
-    let Some(v) = get_live(sys.as_ref(), id)? else {
+    let boxed = host.system()?;
+    // the chain of folders above is read once per call, also where a move reads it for both ends
+    let memo = super::memo::Memo::new(boxed.as_ref());
+    let sys: &dyn Host = &memo;
+    let on = params["on"].as_str().unwrap_or("");
+    let end = params["end"].as_str().unwrap_or("");
+    if on == "delete" && deleted_with_its_folder(sys, params)? {
+        return Ok(json!({}));
+    }
+    // the policy of a folder's end first, the module's account included: `of` is the module's,
+    // a second default area is refused whatever else the folder names (a project folder's ends
+    // are all the module's: `projects.folder_fixed` below)
+    let replace = replacing(params);
+    if (on == "link" || on == "unlink") && params["type"] == FOLDER {
+        super::ends::check(host, sys, FOLDER, on, end, id, replace)?;
+    }
+    if host.me() == sys.me() {
+        return Ok(json!({}));
+    }
+    // the ends the rules below look at; a folder's full view lists its sub-folders and what it
+    // files, each checked for read
+    let Some(v) = live_with(sys, id, &["project", "defaultArea"])? else {
+        if on != "link" {
+            return Ok(json!({}));
+        }
+        // the new folder of a create with `sameWholeAs` or of a clone (the kernel runs the link
+        // hooks of its links before the folder is made, naming it in `new`): judged by the types
+        // of the operation. Hung below one of the module's folders only as a projects:Folder, and
+        // only by who manages that folder's project; what hangs below it, and its rooms, are
+        // checked again after the create (`checkFolders`, `settleAccess`). Any other folder the
+        // module's account does not read: on `base:Folder.parent`, judged by its types as the
+        // writer sees them (as `guardTypes` does): refused where nobody reads it or the writer
+        // sees one of the module's folder types, otherwise a folder of another module (in a room
+        // the module does not read, a parked one) that moves freely unless its new parent is one
+        // of the module's folders. A link at any other end is refused
+        if new_end(params) != Some("id") {
+            if (on, end) != ("link", "parent") {
+                return Err(super::unseen_link(id, end));
+            }
+            let seen = super::ends::types_seen(host, sys, id)?;
+            if seen.is_empty() || seen.iter().any(|t| t.starts_with("projects:")) {
+                return Err(super::unseen_link(id, end));
+            }
+            let target = other_end(params)?;
+            if bare(sys, target)?
+                .is_some_and(|t| carries(&t, PROJECT_FOLDER) || carries(&t, FOLDER))
+            {
+                return Err(plain(id, target));
+            }
+            return Ok(json!({}));
+        }
+        if (on, end) == ("link", "parent") {
+            let target = other_end(params)?;
+            let types = super::ends::op_types(params);
+            let ours = |t: &str| types.iter().any(|x| x == t);
+            let target_ours = bare(sys, target)?
+                .is_some_and(|t| carries(&t, PROJECT_FOLDER) || carries(&t, FOLDER));
+            if ours(FOLDER) {
+                let Some(to) = project_of_folder(sys, target)? else {
+                    return Err(moves(id, "parent"));
+                };
+                manages(host, sys, &to, id, "create")?;
+            } else if target_ours {
+                return Err(plain(id, target));
+            }
+        }
         return Ok(json!({}));
     };
-    let on = params["on"].as_str().unwrap_or("");
-    let t = params["type"].as_str().unwrap_or("");
-    let moves = |end: &str| {
-        error(
-            "projects.folder_moves",
-            "a folder stays in its project, and an entry at its folder",
-            json!({ "id": id, "end": end }),
-            "create a new folder or entry where you need it, and remove this one",
-        )
-    };
-    match (t, on) {
-        (FOLDER, "link") if one_ref(&v, "folderProject").is_some() => Err(moves("folderProject")),
-        (FOLDER, "unlink") => Err(moves("folderProject")),
-        (FOLDER_ACCESS, "link") if one_ref(&v, "accessFolder").is_some() => {
-            Err(moves("accessFolder"))
+    let detach = params["op"]["op"] == "detach";
+    if !carries(&v, PROJECT_FOLDER) && !carries(&v, FOLDER) {
+        // a folder of another type (the hook on `base:Folder` runs only for `link parent`): kept
+        // out of the module's folders, also of one that is in no project yet (it could be hung
+        // in later). The new parent decides: one that is none of the module's folders ends the
+        // check after one read
+        if (on, end) != ("link", "parent") {
+            return Ok(json!({}));
         }
-        (FOLDER, "delete") if !carrier => Err(error(
-            "projects.use_operation",
-            "folders are deleted through the module's operation",
-            json!({ "id": id, "operation": "projects:removeFolder" }),
-            "call removeFolder; it removes the folder's room and groups as well",
+        let target = other_end(params)?;
+        let ours =
+            bare(sys, target)?.is_some_and(|t| carries(&t, PROJECT_FOLDER) || carries(&t, FOLDER));
+        if ours {
+            return Err(plain(id, target));
+        }
+        return Ok(json!({}));
+    }
+    if carries(&v, PROJECT_FOLDER) {
+        return match (on, end) {
+            ("update", _) => match one_ref(&v, "project") {
+                Some(project) => manages(host, sys, &project, id, "rename").map(|_| json!({})),
+                None => Ok(json!({})),
+            },
+            _ => Err(fixed(id, end, one_ref(&v, "project").is_some())),
+        };
+    }
+    let current = project_of_folder(sys, id)?;
+    match (on, end) {
+        ("delete", _) if detach => Err(error(
+            "projects.folder_type_fixed",
+            "a folder of a project keeps its type projects:Folder",
+            json!({ "id": id }),
+            "delete the folder instead (removeFolder), or move it within the project",
         )),
-        (FOLDER_ACCESS, "delete") if !carrier && one_ref(&v, "accessFolder").is_some() => {
-            Err(error(
-                "projects.entry_linked",
-                "an entry is unlinked from its folder before it is deleted",
-                json!({ "id": id }),
-                "unlink accessFolder of the entry first, in the same order",
-            ))
+        // a folder of a project goes by its manager or an administrator of projects (removeFolder
+        // deletes as the caller), not by a profile given directly at the project room. The same
+        // for a sub-folder deleted along with its parent: the kernel's `parent` is foreign to the
+        // module, so its delete hooks run for every folder below (`deletedWith` the folder deleted)
+        ("delete", _) => match current {
+            Some(project) if host.me() != sys.me() => {
+                manages(host, sys, &project, id, "delete").map(|_| json!({}))
+            }
+            _ => Ok(json!({})),
+        },
+        ("link", "parent") => {
+            let target = other_end(params)?;
+            let Some(to) = project_of_folder(sys, target)? else {
+                return Err(moves(id, "parent"));
+            };
+            match current {
+                // a folder that hangs in a project already: moved within it, by its manager. A
+                // plain link beside its parent is refused by the kernel (`cardinality.violated`);
+                // into another project only with `replace` (below)
+                Some(from) if from != to && !replace => Err(moves(id, "parent")),
+                Some(from) if from == to => {
+                    manages(host, sys, &from, id, "move")?;
+                    // a move takes the sub-folders along as hanging in does: the same bound
+                    count_below(sys, id)?;
+                    Ok(json!({}))
+                }
+                // a folder hung in (a new one, or one that was in no project), or moved into
+                // another project with `replace` (the unlink of its old parent, guarded below,
+                // runs first and asks who manages the old project): by the new project's manager,
+                // lying of its own only where its new parent lies, with only folders of projects
+                // below it and no default area of another project
+                _ => {
+                    manages(host, sys, &to, id, "create")?;
+                    // the rooms the parent lies in, of every origin: the kernel ends the new
+                    // folder's own placements there once `parent` is linked (it lies there through
+                    // its parent then); one elsewhere would stay. The kernel's route for
+                    // sub-folders creates it where the parent lies of its own, else through its
+                    // whole (the project room)
+                    area_fits(sys, id, &v, &to)?;
+                    in_parent_rooms(sys, id, &v, target)?;
+                    only_folders_below(sys, id, &to)?;
+                    Ok(json!({}))
+                }
+            }
         }
+        // moved: the unlink of a link with `replace` (the new parent is linked in the same step),
+        // or an explicit unlink (the kernel refuses unlinking the only parent of a folder that lies
+        // nowhere else); by who manages the project, and it ends the order below a folder of
+        // projects (`checkFolders`)
+        ("unlink", "parent") => match current {
+            Some(from) => manages(host, sys, &from, id, "move").map(|_| json!({})),
+            None => Err(moves(id, "parent")),
+        },
+        ("link", "defaultArea") => {
+            let area = other_end(params)?;
+            let Some(project) = current else {
+                return Err(moves(id, "parent"));
+            };
+            if areas::project_of_area(sys, area)?.as_deref() != Some(project.as_str()) {
+                return Err(error(
+                    "projects.area_foreign",
+                    "the area belongs to another project",
+                    json!({ "project": project, "id": id, "area": area }),
+                    "name an area of the same project",
+                ));
+            }
+            areas::refuse_removing(sys, area)?;
+            manages(host, sys, &project, id, "defaultArea").map(|_| json!({}))
+        }
+        ("unlink", "defaultArea") | ("update", _) => match current {
+            Some(project) => manages(
+                host,
+                sys,
+                &project,
+                id,
+                if on == "update" {
+                    "rename"
+                } else {
+                    "defaultArea"
+                },
+            )
+            .map(|_| json!({})),
+            None => Ok(json!({})),
+        },
         _ => Ok(json!({})),
     }
 }
 
-/// What lies of its own in a room: `(id, types)`, all pages.
-fn room_objects(sys: &dyn Host, room: &str) -> Result<Vec<(String, Vec<String>)>, String> {
-    let mut out = vec![];
-    let mut cursor = String::new();
-    loop {
-        let page = sys.room_children(room, PAGE, &cursor)?;
-        for o in page["objects"].as_array().into_iter().flatten() {
-            let Some(oid) = o["id"].as_str() else {
-                continue;
-            };
-            // the kernel lists the types by name, supertypes included (a group with `base:Carrier`)
-            let types: Vec<String> = o["types"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|t| t.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            out.push((oid.to_string(), types));
-        }
-        match page["next"].as_str() {
-            Some(n) if !n.is_empty() => cursor = n.to_string(),
-            _ => break,
-        }
-    }
-    Ok(out)
-}
-
-/// Whether an object of these types, not a group, is the module's structure (memberships,
-/// assignments, the module's own types) rather than content. An account (`base:PersonAccount`
-/// beside `base:Carrier`) is content. Groups are told apart by name (`own_group`).
-fn structure(types: &[String]) -> bool {
-    let own = |t: &String| ACCESS_TYPES.contains(&t.as_str()) || t.starts_with("projects:");
-    types.iter().any(own)
-        && types
-            .iter()
-            .all(|t| own(t) || ACCESS_SUPERTYPES.contains(&t.as_str()))
-}
-
-/// Whether `group` in the room of `folder` is one the module made for it: its name starts with
-/// `projects:<folder>:` (group names are unique in a tenant).
-fn own_group(sys: &dyn Host, folder: &str, group: &str) -> Result<bool, String> {
-    let prefix = format!("projects:{folder}:");
-    Ok(get_live(sys, group)?
-        .is_some_and(|v| attr_str(&v, GROUP, "name").is_some_and(|n| n.starts_with(&prefix))))
-}
-
-/// `removeFolder`: `id`, optional `moveContent` (boolean), `expectVersions` (the folder). Whoever
-/// holds `delete` on the folder (projects:manager, projects:admin; the hook guardFolder refuses
-/// deleting it directly) removes a folder without subfolders
-/// (`projects.folder_not_empty`); content in its room (documents, mails, tasks) is refused too,
-/// unless `moveContent` is true: then it moves to the project's room "General" in the same order,
-/// where more roles may see it. The parties named for the folder are emptied and deleted, the
-/// groups and assignments in its room end, then the folder (with its entries) and its room are
-/// deleted, all in one order (memberships end with their groups, assignments with the room). Not
-/// in an archived project. Refused with `projects.referenced` (the order goes back) while a live
-/// reference from outside that protects its target points at what it deletes, as `blockers`
-/// names it to the caller right after the deletes; weak references (from `tasks` 0.8.0-alpha.8
-/// and `dms` 0.7.0-alpha.22 on an item's `concerns` and a task's assignees) end with it instead.
-/// Tasks assigned to one of the folder's groups lose that assignee: counted first, as far as the
-/// module's account reads them (as in removeStep: capped, `null` when the read fails). A group in
-/// the folder's room that the module did not make (not named for the folder) is refused as
-/// `projects.folder_not_empty` with `params.groups`, also with `moveContent`: the kernel keeps a
-/// group in its room. Returns `{folder, project, moved, unassignedTasks}`.
+/// `removeFolder`: `id` (a folder of a project), `expectVersions` (the folder). Deletes the folder
+/// with its sub-folders as the caller, who needs `delete` on it (the project's manager, an
+/// administrator of projects); what they file stays where it lies, only the filing ends. The
+/// project folder goes only with its project (`projects.wrong_type`: it is no `projects:Folder`).
+/// A folder with more than [`MAX_REMOVED_FOLDERS`] sub-folders is refused (`projects.too_large`).
+/// Returns `{folder, project}`.
 pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id =
         param_str(params, "id").ok_or_else(|| bad_params("id", "give the ID of the folder"))?;
-    get_kind(host, id, FOLDER, "id")?;
+    // the folder alone: its full view lists its sub-folders and what it files, each checked for
+    // read
+    peek_kind(host, id, FOLDER, "id")?;
     let expect = expected(params, &[id])?;
-    let move_content = match &params["moveContent"] {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        _ => {
-            return Err(bad_params(
-                "moveContent",
-                "give true to move the folder's content to General, or leave it out",
-            ));
-        }
-    };
-    let sys = host.system()?;
-    let sys = sys.as_ref();
-    let Some(project) = project_of_folder(sys, id)? else {
-        return Err(bad_params("id", "the folder belongs to no project"));
-    };
-    // the right of the caller's profiles; the block of an archived project names `delete`, so
-    // nobody taking part in one holds it there
     if !host.may(id, "delete")? {
         return Err(error(
             "projects.not_permitted",
@@ -586,120 +715,175 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "ask the project's manager or an administrator of projects; in an archived project, reopen it first",
         ));
     }
-    let p = sys.get(&project)?;
-    if archived(&p) {
+    // the kernel deletes the sub-folders with it, each with its checks, within the time of one
+    // call: fewer than a move takes along, as a delete costs more per sub-folder
+    if more_below(host, id, MAX_REMOVED_FOLDERS)? {
+        return Err(error(
+            "projects.too_large",
+            "the folder has more sub-folders than one call deletes",
+            json!({ "id": id, "max": MAX_REMOVED_FOLDERS }),
+            "remove some of its sub-folders first (removeFolder on each), then the folder",
+        ));
+    }
+    // as far as the caller reads the folders above
+    let project = project_of_folder(host, id)?;
+    host.order(&with_versions(
+        json!([{ "op": "delete", "id": id }]),
+        expect,
+    ))?;
+    Ok(json!({ "folder": id, "project": project }))
+}
+
+/// `moveFolder`: `folder` (a `projects:Folder`), `parent` (the project folder or a folder of a
+/// project, the new parent); optional `expectVersions` (the folder, the new parent). Moves the
+/// folder with its
+/// sub-folders below `parent`, within its project or into another one. No profile of people holds
+/// `place`, which the kernel asks for in every room the new parent lies in that the folder does
+/// not lie in yet (another project's room, an area's room): the operation checks the caller and
+/// then links the new parent as the module's account `system` (a link with `replace: true`),
+/// which `guardFolder` lets through. Checked as the caller: it reads the folder and the new
+/// parent, manages the folder's project and the new parent's project (the seat `manager`, also
+/// through groups, or an administrator of projects; `projects.not_permitted`), neither project
+/// archived or closed (`projects.closed`); the folder does not come below itself
+/// (`projects.folder_cycle`) and brings at most [`MAX_SUB_FOLDERS`] sub-folders along
+/// (`projects.too_many_folders`, as `guardFolder`). Into another project, as hanging
+/// a folder in: it lies of its own only in rooms its new parent lies in
+/// (`projects.folder_room`), has only `projects:Folder`s below it (`projects.folder_plain`), and
+/// neither it nor a folder below it names a default area of the old project
+/// (`projects.area_foreign`). Returns `{folder, parent, project, moved}`; `moved` is false where
+/// the folder hangs below `parent` already. The state of both projects is checked first: a closed
+/// project answers `projects.closed` (an archived one `projects.not_permitted`) even where the folder
+/// hangs below `parent` already and nothing would change.
+pub fn move_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = param_str(params, "folder")
+        .ok_or_else(|| bad_params("folder", "give the ID of the folder to move"))?;
+    let parent = param_str(params, "parent").ok_or_else(|| {
+        bad_params(
+            "parent",
+            "give the ID of the new parent: the project folder or a folder of a project",
+        )
+    })?;
+    // the caller reads both, each without its references (a folder's full view lists its
+    // sub-folders and what it files, each checked for read); the project folder is no
+    // `projects:Folder` and never moves
+    peek_kind(host, id, FOLDER, "folder")?;
+    let target = match bare(host, parent)? {
+        Some(v) => v,
+        // as the kernel answers an object the caller does not read
+        None => host.get(parent)?,
+    };
+    if !carries(&target, FOLDER) && !carries(&target, PROJECT_FOLDER) {
+        return Err(error(
+            "projects.wrong_type",
+            "the object is not of the expected type",
+            json!({ "param": "parent", "id": parent, "type": FOLDER }),
+            "pass the ID of the project folder or of a folder of a project",
+        ));
+    }
+    let expect = expected(params, &[id, parent])?;
+    let boxed = host.system()?;
+    let memo = super::memo::Memo::new(boxed.as_ref());
+    let sys: &dyn Host = &memo;
+    let Some(from) = project_of_folder(sys, id)? else {
+        return Err(moves(id, "parent"));
+    };
+    let Some(to) = project_of_folder(sys, parent)? else {
+        return Err(moves(id, "parent"));
+    };
+    manages(host, sys, &from, id, "move")?;
+    if to != from {
+        manages(host, sys, &to, id, "move")?;
+    }
+    // a closed project (frozen with its parts) answers so before the kernel would refuse the
+    // link with `object.frozen`; an archived one keeps its folders where they are
+    for p in [&from, &to] {
+        if let Some(v) = bare(sys, p)? {
+            state::refuse_closed(p, &v)?;
+            if state::archived(&v) {
+                return Err(moving_archived(p));
+            }
+        }
+    }
+    let Some(v) = live_with(sys, id, &["parent", "defaultArea"])? else {
+        return Err(moves(id, "parent"));
+    };
+    if refs_of(&v, "parent").iter().any(|x| x == parent) {
+        return Ok(json!({ "folder": id, "parent": parent, "project": to, "moved": false }));
+    }
+    if below_or_same(sys, parent, id)? {
+        return Err(error(
+            "projects.folder_cycle",
+            "a folder does not move below itself or one of its sub-folders",
+            json!({ "id": id, "parent": parent }),
+            "name a parent that is not the folder and does not hang below it",
+        ));
+    }
+    // at most `MAX_SUB_FOLDERS` sub-folders come along, as `guardFolder` bounds a move and a
+    // folder hung in (`projects.too_many_folders`): within the project counted alone, into
+    // another project while each sub-folder is judged as hung in
+    if to == from {
+        count_below(sys, id)?;
+    } else {
+        area_fits(sys, id, &v, &to)?;
+        in_parent_rooms(sys, id, &v, parent)?;
+        only_folders_below(sys, id, &to)?;
+    }
+    // as the module's account, which holds `place` in the module's rooms; `guardFolder` lets it
+    // through, `checkFolders` still sees the folder below a parent at the end of the order
+    boxed.order(&with_versions(
+        json!([
+            { "op": "link", "reference": "base:Folder.parent", "from": id, "to": parent, "replace": true },
+        ]),
+        expect,
+    ))?;
+    Ok(json!({ "folder": id, "parent": parent, "project": to, "moved": true }))
+}
+
+/// Whether `x` is `id` or hangs below it, at any depth, as `sys` reads the chain above `x`.
+fn below_or_same(sys: &dyn Host, x: &str, id: &str) -> Result<bool, String> {
+    let mut seen: Vec<String> = vec![];
+    let mut next = Some(x.to_string());
+    while let Some(c) = next {
+        if c == id {
+            return Ok(true);
+        }
+        if seen.contains(&c) || seen.len() >= MAX_LEVELS {
+            return Ok(false);
+        }
+        let Some(v) = live_with(sys, &c, &["parent"])? else {
+            return Ok(false);
+        };
+        seen.push(c);
+        next = one_ref(&v, "parent");
+    }
+    Ok(false)
+}
+
+/// A folder `folder` that `fileItem` files into: a folder of `project` (`projects.folder_foreign`)
+/// that the caller may write (`projects.not_permitted`). Returns its `defaultArea`, if it names one.
+pub(crate) fn check_target_folder(
+    host: &dyn Host,
+    sys: &dyn Host,
+    folder: &str,
+    project: &str,
+) -> Result<Option<String>, String> {
+    if project_of_folder(sys, folder)?.as_deref() != Some(project) {
+        return Err(error(
+            "projects.folder_foreign",
+            "the folder is not a folder of the project",
+            json!({ "project": project, "folder": folder }),
+            "name the project folder or a folder in it",
+        ));
+    }
+    // filing needs write on the folder part (`base:Folder`), which the right on the module's
+    // folder type covers
+    if !host.may(folder, &format!("write@{BASE_FOLDER}"))? {
         return Err(error(
             "projects.not_permitted",
-            "nothing is removed from an archived project",
-            json!({ "id": id, "art": "removeFolder" }),
-            "reopen the project first",
+            "only who may write the folder files into it",
+            json!({ "id": folder, "art": "write" }),
+            "the project's manager files into every folder, a role with write access into the folders of its areas; file without folder, or ask the project's manager",
         ));
     }
-    let mut subfolders = 0;
-    for s in all_ends(sys, id, "subfolders")? {
-        if get_live(sys, &s)?.is_some() {
-            subfolders += 1;
-        }
-    }
-    let room = get_live(sys, id)?.and_then(|v| one_ref(&v, "room"));
-    let inside = match &room {
-        Some(r) => room_objects(sys, r)?,
-        None => vec![],
-    };
-    // groups in the folder room: the module's own (named for the folder) are its structure,
-    // whatever other modules attach to them (`tasks:Tray`); a group someone else made there is
-    // content that cannot move (the kernel keeps a group in its room)
-    let mut own_groups: Vec<String> = vec![];
-    let mut foreign_groups: Vec<String> = vec![];
-    for (oid, types) in &inside {
-        if types.iter().any(|t| t == GROUP) {
-            if own_group(sys, id, oid)? {
-                own_groups.push(oid.clone());
-            } else {
-                foreign_groups.push(oid.clone());
-            }
-        }
-    }
-    let content: Vec<&String> = inside
-        .iter()
-        .filter(|(oid, types)| oid != id && !types.iter().any(|t| t == GROUP) && !structure(types))
-        .map(|(oid, _)| oid)
-        .collect();
-    if !foreign_groups.is_empty() {
-        return Err(error(
-            "projects.folder_not_empty",
-            "a group the module did not make lies in the folder's room",
-            json!({ "id": id, "subfolders": subfolders, "content": content.len(), "groups": foreign_groups }),
-            "move or delete that group first: a group does not move with moveContent",
-        ));
-    }
-    if subfolders > 0 || (!content.is_empty() && !move_content) {
-        return Err(error(
-            "projects.folder_not_empty",
-            "the folder holds subfolders or content",
-            json!({ "id": id, "subfolders": subfolders, "content": content.len() }),
-            "remove the subfolders first; give moveContent true to move the content to General",
-        ));
-    }
-    let mut ops: Vec<Value> = vec![];
-    if !content.is_empty() {
-        let general = one_ref(&p, "generalRoom").ok_or_else(|| {
-            error(
-                "projects.general_missing",
-                "the project has no room General yet",
-                json!({ "project": project }),
-                "ask an administrator of projects to run repairAccess for the project",
-            )
-        })?;
-        for c in &content {
-            // what lies elsewhere as well only leaves the folder; what lies only here moves
-            let elsewhere = get_live(sys, c)?
-                .is_some_and(|v| own_rooms(&v).iter().any(|r| Some(r) != room.as_ref()));
-            if elsewhere {
-                ops.push(json!({ "op": "remove", "id": c, "room": room }));
-            } else {
-                ops.push(json!({ "op": "move", "id": c, "room": general, "from": room }));
-            }
-        }
-    }
-    // the parties named for the folder go with it, emptied first
-    for (pid, _, who, f) in folder_parties(sys, &project)? {
-        if f == id {
-            if let Some(w) = who {
-                ops.push(json!({ "op": "unlink", "id": pid, "end": "who", "target": w }));
-            }
-            ops.extend(super::repair::task_off(sys, &pid)?);
-            ops.push(json!({ "op": "delete", "id": pid }));
-        }
-    }
-    // the groups of the folder's parties, their memberships with them; the assignments at the
-    // room end with the room. Tasks assigned to a group lose that assignee with it (a weak
-    // reference): counted for the answer
-    let mut unassigned = Unassigned::default();
-    for g in &own_groups {
-        unassigned.count(sys, g);
-        ops.push(json!({ "op": "delete", "id": g }));
-    }
-    ops.extend(super::repair::task_off(sys, id)?);
-    ops.push(json!({ "op": "delete", "id": id }));
-    if let Some(r) = &room {
-        ops.push(json!({ "op": "delete", "id": r }));
-    }
-    let moved = ops.iter().filter(|o| o["op"] == "move").count();
-    sys.order(&with_versions(Value::Array(ops), expect))?;
-    // the kernel keeps the links of what is deleted and refuses the order at its end while a live
-    // reference that protects (not `@weak`) points at it: asked right after the deletes about the whole order (the folder's
-    // entries and the memberships that went along included), by the caller's rights, so that the
-    // answer says what is in the way
-    refuse_referenced(
-        host,
-        &[],
-        &[id],
-        &[],
-        "live references point at the folder, its parties, groups or room: objects whose references protect them",
-        "release or delete what points at the folder or its groups first (the blockers name it)",
-    )?;
-    let mut out = json!({ "folder": id, "project": project, "moved": moved });
-    unassigned.answer(&mut out);
-    Ok(out)
+    Ok(live_with(sys, folder, &["defaultArea"])?.and_then(|v| one_ref(&v, "defaultArea")))
 }

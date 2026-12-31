@@ -1,6 +1,6 @@
-# CI of the projects module: every push is checked (lint, clippy, build, test; typecat once
-# enabled); a tag v<x.y.z> also packs the module and signs and publishes it. Built on the shared
-# workflows of i3cm-org/.github.
+# CI of the projects module: every push is checked (lint, clippy, build, test, and typecat
+# against the kernel, for which the shared workflow packs the module once); a tag v<x.y.z> also
+# packs the module and signs and publishes it. Built on the shared workflows of i3cm-org/.github.
 name: ci
 
 on:
@@ -14,9 +14,11 @@ permissions:
 
 # One source for the kernel and the required modules, for the checks and the branch package.
 env:
-  # the kernel release the module needs: `object.referenced`, `blockers`, `clone` and weak
-  # references (typecat knows `@noClone`, `@notClonable` and `@weak` from there)
-  KERNEL_REF: v0.13.0-beta.3
+  # the kernel the module needs: `object.referenced`, `blockers`, `clone`, weak references and
+  # folders (typecat knows `@noClone`, `@notClonable`, `@weak`, `base:Folder` and `folderTypes`
+  # from there). Pinned to the kernel's tag v0.13.0-beta.5 (commit e7da31e8bb12), the first
+  # release with folders, room kinds and seats, as `minKernel` in module.ts.
+  KERNEL_REF: v0.13.0-beta.5
   # packages of the required modules tasks and dms (URL and SHA-256): typecat and pack.mjs build
   # the catalog with them, so a release can be packed
   MODULE_DEPS: |
@@ -36,7 +38,7 @@ jobs:
 
   ci:
     needs: config
-    uses: i3cm-org/.github/.github/workflows/push.yml@29bc570e83d6ad6dc507e58fe564dd6b85eaf7f2
+    uses: i3cm-org/.github/.github/workflows/push.yml@fc33d99b1bb1b0bdc4be16c7c1a18efa057a2d04
     with:
       kind: module
       public: true                       # public repository: never the self-hosted runners
@@ -53,7 +55,8 @@ jobs:
       clippy-args: -p projects-logic --all-targets -- -D warnings
 
   # An unsigned package of every push to a branch other than the default one, and of a manual
-  # run on any branch, for runtime checks before a tag: the shared workflow packs only tags. The
+  # run on any branch, for runtime checks before a tag: the shared workflow packs for its kernel
+  # check, and this job keeps the downloadable artifact the runtime checks install. The
   # tag path below is unchanged; this package is never signed or released. Same kernel tools,
   # dependencies and version as module.ts names.
   package:
@@ -120,7 +123,7 @@ jobs:
   release:
     needs: ci
     if: github.ref_type == 'tag' && github.event_name == 'push'
-    uses: i3cm-org/.github/.github/workflows/release.yml@29bc570e83d6ad6dc507e58fe564dd6b85eaf7f2
+    uses: i3cm-org/.github/.github/workflows/release.yml@fc33d99b1bb1b0bdc4be16c7c1a18efa057a2d04
     permissions:
       contents: write
       packages: write                  # requested by the image jobs of release.yml (skipped for modules)

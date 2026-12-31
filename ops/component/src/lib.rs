@@ -36,6 +36,11 @@ impl Host for Kernel<'_> {
         parse(self.conn().get(id))
     }
 
+    fn get_with(&self, id: &str, ends: &[&str]) -> Result<Value, String> {
+        let options = serde_json::json!({ "ends": ends }).to_string();
+        parse(self.conn().get_with(id, &options))
+    }
+
     fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
         parse(self.conn().query(t, &filter.to_string()))
     }
@@ -69,6 +74,14 @@ impl Host for Kernel<'_> {
 
     fn blockers(&self, ids: &[String]) -> Result<Value, String> {
         parse(self.conn().blockers(ids))
+    }
+
+    fn seat_holders(&self, room: &str) -> Result<Value, String> {
+        parse(self.conn().seat_holders(room, None))
+    }
+
+    fn seats_of(&self, carrier: &str) -> Result<Value, String> {
+        parse(self.conn().seats_of(carrier))
     }
 
     fn system(&self) -> Result<Box<dyn Host + '_>, String> {

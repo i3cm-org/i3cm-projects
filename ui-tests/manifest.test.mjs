@@ -1,11 +1,11 @@
 // Invariants of the module manifest (i3cm/module.ts) that the rights design rests on.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { profiles, operations, hooks, rooms, placements, carriers, schedules } from "../i3cm/module.ts";
+import { profiles, operations, hooks, rooms, placements, carriers, schedules, folderTypes, roomKinds } from "../i3cm/module.ts";
 
 const byName = Object.fromEntries(profiles.map((p) => [p.name, p]));
 const assigned = ["member", "contributor", "manager", "lead", "planReader", "attachedReader"];
-const data = [...assigned, "archived"];
+const data = ["archived"];
 const within = (room, outer) => outer === "root" || room === outer || room.startsWith(`${outer}/`);
 const grants = (p) => p.rights.filter((r) => r.sign === "+");
 
@@ -16,12 +16,27 @@ test("profiles carry no conditions and no minus rights", () => {
   }
 });
 
-test("profiles the module assigns name no room and are meant for data; the others name one", () => {
+test("seat profiles and the block name no room; only the block is meant for data; the others name one", () => {
   for (const p of profiles) {
     const isData = data.includes(p.name);
+    const roomless = isData || assigned.includes(p.name);
     assert.equal(p.assign, isData ? "data" : undefined, `${p.name}: assign`);
-    for (const r of p.rights) assert.equal(r.room === undefined, isData, `${p.name}: room ${r.room}`);
+    for (const r of p.rights) assert.equal(r.room === undefined, roomless, `${p.name}: room ${r.room}`);
   }
+});
+
+test("every seat is filled by the module's operations and holds seat profiles only", () => {
+  const seatProfiles = new Set();
+  for (const k of roomKinds) for (const s of k.seats) {
+    assert.equal(s.fill, "operation", `${k.name}/${s.name}: fill`);
+    for (const p of s.profiles) {
+      assert.ok(assigned.includes(p), `${k.name}/${s.name}: ${p} is no seat profile`);
+      seatProfiles.add(p);
+    }
+    if (s.operation) assert.ok(operations.some((o) => o.name === s.operation && !o.hookOnly), `${k.name}/${s.name}: operation ${s.operation}`);
+  }
+  assert.deepEqual([...seatProfiles].sort(), [...assigned].sort());
+  assert.deepEqual(roomKinds.map((k) => k.name), ["project", "general", "step", "attached", "stepAttached", "area"]);
 });
 
 test("the module account holds every right of each profile it assigns, in every room below projects", () => {
@@ -34,8 +49,8 @@ test("the module account holds every right of each profile it assigns, in every 
 });
 
 test("only the manager, administrators and the module account delete steps and folders; nobody is granted deleting projects", () => {
-  // removeStep and removeFolder ask the caller for `delete` on the step or folder; the hooks
-  // guardDelete and guardFolder refuse deleting them directly
+  // removeStep and removeFolder ask the caller for `delete` on the step or folder; the hook
+  // guardDelete refuses deleting a step directly
   for (const p of profiles) for (const r of grants(p)) if (r.art.includes("delete") || r.art.includes("*")) {
     for (const t of ["projects:Project", "*"]) assert.ok(!r.types.includes(t), `${p.name} may delete ${t}`);
     if (!["manager", "admin", "system"].includes(p.name)) {
@@ -89,6 +104,9 @@ test("exactly the operations that act through the clerk declare it", () => {
 });
 
 test("no user profile places or removes; the clerk places only documents, tasks and steps", () => {
+  // a folder that follows its new parent into other rooms moves through moveFolder, as `system`:
+  // a `place` right of people would let them put any folder or dependency they read into the
+  // rooms of their projects, unseen by every hook
   for (const p of profiles) {
     if (["system", "clerk"].includes(p.name)) continue;
     for (const r of grants(p)) for (const a of ["place", "remove", "*"]) assert.ok(!r.art.includes(a), `${p.name} has ${a}`);
@@ -125,15 +143,17 @@ test("hook handlers are hook-only and each has a hook; requests reach only the o
   for (const h of hooks) assert.ok(operations.some((o) => o.name === h.op), `hook op ${h.op} is not an operation`);
 });
 
-test("the granting account acts in hooks and in seven operations; no operation asks for a person; the clerk never grants", () => {
-  // removeStep, removeFolder and repairAccess act through `system` on rooms, groups, assignments
+test("the granting account acts in hooks and in ten operations; no operation asks for a person; the clerk never grants", () => {
+  // removeStep, removeArea and repairAccess act through `system` on rooms, groups, assignments
   // and content in ways no direct right covers yet, retryRepair on NeedsRepair, settleFinding on
   // the finding (tasks lets nobody close a task with a role), cloneProject on the copy's parts in
   // rooms the same order builds, each after asking
   // the caller's right; every other operation writes as the caller, or through the clerk where the
   // kernel offers the caller no right. Whoever holds the right of a profile runs the operation, a
   // person or an agent alike
-  const viaSystem = ["cloneProject", "createProject", "removeStep", "removeFolder", "repairAccess", "retryRepair", "settleFinding"];
+  // addStep and setStepLead seat a step's lead, which only the module's operations may;
+  // moveFolder links a folder's new parent, which asks `place` in its rooms
+  const viaSystem = ["addStep", "cloneProject", "createProject", "moveFolder", "removeStep", "removeArea", "repairAccess", "retryRepair", "settleFinding", "setStepLead"];
   for (const o of operations) {
     const imp = o.impersonates ?? [];
     if (!o.hookOnly) assert.equal(imp.includes("system"), viaSystem.includes(o.name), `${o.name}: impersonates system`);
@@ -182,7 +202,7 @@ test("placement rules have unique names and aim at the module's rooms or at room
 
 test("parties: settleAccess follows every end of a party, checkParties runs once per order, a filled party is not deleted directly", () => {
   const settled = new Set(hooks.filter((h) => h.op === "settleAccess" && h.type === "projects:Party").map((h) => `${h.on} ${h.end}`));
-  for (const end of ["partyProject", "role", "who", "folder"]) for (const on of ["link", "unlink"]) assert.ok(settled.has(`${on} ${end}`), `settleAccess lacks ${on} ${end}`);
+  for (const end of ["partyProject", "role", "who", "area"]) for (const on of ["link", "unlink"]) assert.ok(settled.has(`${on} ${end}`), `settleAccess lacks ${on} ${end}`);
   const check = hooks.find((h) => h.op === "checkParties");
   assert.equal(check.phase, "transaction");
   assert.equal(check.type, "projects:Project");
@@ -200,30 +220,72 @@ test("parties: settleAccess follows every end of a party, checkParties runs once
   }
 });
 
-test("folders: settleAccess follows folders and entries, guardFolder keeps them in place, only the manager, administrators and the module account create them", () => {
+test("areas: settleAccess follows areas and entries, guardArea keeps them in place, only the manager, administrators and the module account create them", () => {
   const settled = (t) => new Set(hooks.filter((h) => h.op === "settleAccess" && h.type === t).map((h) => `${h.on} ${h.end ?? ""}`.trim()));
-  const folder = settled("projects:Folder");
-  for (const end of ["folderProject", "parentFolder"]) for (const on of ["link", "unlink"]) assert.ok(folder.has(`${on} ${end}`), `settleAccess lacks Folder ${on} ${end}`);
-  const entry = settled("projects:FolderAccess");
-  for (const end of ["accessFolder", "accessRole"]) for (const on of ["link", "unlink"]) assert.ok(entry.has(`${on} ${end}`), `settleAccess lacks FolderAccess ${on} ${end}`);
-  assert.ok(entry.has("update"), "settleAccess lacks FolderAccess update");
-  for (const t of ["projects:Folder", "projects:FolderAccess"]) {
-    assert.ok(hooks.some((h) => h.op === "guardFolder" && h.type === t && h.on === "delete" && h.phase === "before"), `guardFolder on deleting ${t}`);
+  const area = settled("projects:Area");
+  for (const on of ["link", "unlink"]) assert.ok(area.has(`${on} areaProject`), `settleAccess lacks Area ${on} areaProject`);
+  const entry = settled("projects:AreaAccess");
+  for (const end of ["accessArea", "accessRole"]) for (const on of ["link", "unlink"]) assert.ok(entry.has(`${on} ${end}`), `settleAccess lacks AreaAccess ${on} ${end}`);
+  assert.ok(entry.has("update"), "settleAccess lacks AreaAccess update");
+  for (const t of ["projects:Area", "projects:AreaAccess"]) {
+    assert.ok(hooks.some((h) => h.op === "guardArea" && h.type === t && h.on === "delete" && h.phase === "before"), `guardArea on deleting ${t}`);
     assert.ok(hooks.some((h) => h.op === "checkParties" && h.type === t && h.phase === "transaction"), `checkParties on ${t}`);
   }
   assert.ok(rooms.includes("projects/folders"));
-  // the manager deletes entries (unlinked first); folders only through removeFolder
-  assert.ok(grants(byName.manager).some((r) => r.art.includes("delete") && r.types.includes("projects:FolderAccess")), "manager deletes entries");
-  assert.ok(grants(byName.system).some((r) => r.art.includes("delete") && r.types.includes("projects:FolderAccess")), "system deletes entries");
+  // the manager deletes entries (unlinked first); areas only through removeArea
+  assert.ok(grants(byName.manager).some((r) => r.art.includes("delete") && r.types.includes("projects:AreaAccess")), "manager deletes entries");
+  assert.ok(grants(byName.system).some((r) => r.art.includes("delete") && r.types.includes("projects:AreaAccess")), "system deletes entries");
   for (const p of profiles) for (const r of grants(p)) {
     if (!["manager", "admin", "system"].includes(p.name) && (r.art.includes("create") || r.art.includes("delete"))) {
-      for (const t of ["projects:Folder", "projects:FolderAccess"]) assert.ok(!r.types.includes(t), `${p.name} may change ${t}`);
+      for (const t of ["projects:Area", "projects:AreaAccess"]) assert.ok(!r.types.includes(t), `${p.name} may change ${t}`);
+    }
+  }
+});
+
+test("folders: the project folder is the module's folder type, made with the project; guardFolder keeps folders in their project", () => {
+  assert.deepEqual(folderTypes, [{ type: "ProjectFolder", children: "projects:Folder" }]);
+  const after = (t) => hooks.some((h) => h.op === "settleAccess" && h.type === t && h.on === "create" && h.phase === "after");
+  for (const t of ["projects:ProjectFolder", "projects:Folder"]) assert.ok(after(t), `settleAccess on creating ${t}`);
+  const guarded = (t) => new Set(hooks.filter((h) => h.op === "guardFolder" && h.type === t && h.phase === "before").map((h) => `${h.on} ${h.end ?? ""}`.trim()));
+  // on base:Folder only `link parent`, so that no plain folder hangs in a project: every hook on
+  // base:Folder runs for every module's folders, and stops them while the module is held
+  assert.deepEqual([...guarded("base:Folder")], ["link parent"]);
+  const top = guarded("projects:ProjectFolder");
+  for (const x of ["create", "link project", "unlink project", "unlink parent", "update", "delete"]) assert.ok(top.has(x), `guardFolder lacks ProjectFolder ${x}`);
+  const folder = guarded("projects:Folder");
+  for (const x of ["unlink parent", "update", "link defaultArea", "unlink defaultArea", "delete"]) assert.ok(folder.has(x), `guardFolder lacks Folder ${x}`);
+  // a folder with a default area lies in the area's room as well
+  const rule = placements.find((r) => r.name === "folderInArea");
+  assert.equal(rule?.type, "projects:Folder");
+  assert.equal(rule?.target, "defaultArea.room");
+  // nobody but the module account deletes a project folder. It is created by the module account
+  // and, for a direct copy of a project (the kernel's clone creates every part with the caller's
+  // rights), by the administrator of projects, who creates every part of a project; guardFolder
+  // refuses every other create and every attach of the type. The planner creates projects only:
+  // it could not create their parties, steps and folders in a copy either
+  const createsFolders = (p) => grants(p).some((r) => r.art.includes("create") && r.types.includes("projects:ProjectFolder"));
+  for (const p of profiles) for (const r of grants(p)) {
+    if (p.name !== "system" && (r.art.includes("delete") || r.art.includes("*"))) {
+      assert.ok(!r.types.includes("projects:ProjectFolder"), `${p.name} may delete project folders`);
+    }
+  }
+  assert.deepEqual(profiles.filter(createsFolders).map((p) => p.name).sort(), ["admin", "system"]);
+  for (const t of ["projects:Party", "projects:Step", "projects:Dependency", "projects:Folder"]) {
+    assert.ok(grants(profiles.find((p) => p.name === "admin")).some((r) => r.art.includes("create") && r.types.includes(t)), `admin creates ${t} for a copy`);
+  }
+  // the right on the module's folder types covers their base:Folder part: no profile names
+  // base:Folder, which would reach the folders of every module in the same rooms
+  for (const p of profiles) for (const r of p.rights) assert.ok(!r.types.includes("base:Folder"), `${p.name} names base:Folder`);
+  // only the manager, administrators and the module account create folders
+  for (const p of profiles) for (const r of grants(p)) {
+    if (!["manager", "admin", "system"].includes(p.name) && r.art.includes("create")) {
+      for (const t of ["projects:Folder", "base:Folder"]) assert.ok(!r.types.includes(t), `${p.name} may create ${t}`);
     }
   }
 });
 
 test("guardFreeze sees every freeze of the project, its parts and the roles; only closeProject freezes, through the clerk", () => {
-  for (const t of ["Project", "Step", "Dependency", "Party", "Folder", "FolderAccess", "RoleKind"]) {
+  for (const t of ["Project", "Step", "Dependency", "Party", "ProjectFolder", "Folder", "Area", "AreaAccess", "RoleKind"]) {
     assert.ok(hooks.some((h) => h.op === "guardFreeze" && h.type === `projects:${t}` && h.on === "freeze" && h.phase === "before"), `guardFreeze on ${t}`);
   }
   const close = operations.find((o) => o.name === "closeProject");

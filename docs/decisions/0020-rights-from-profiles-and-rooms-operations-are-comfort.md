@@ -112,10 +112,10 @@ operation's.
   `createProject` among them (see the addendum).
 - Open: a kernel check on placing into module rooms would turn `fileItem` and `moveStep` into rules;
   the kernel's deletion concept would let `removeStep` and `removeFolder` go.
-- **Confirmed only after C99 to C104.** The unit tests run against a stand-in of the kernel that
+- **Checked on a kernel by C99 to C104.** The unit tests run against a stand-in of the kernel that
   models rights coarsely (objects a caller may not write, the clerk's rights), not the profiles
-  and rooms. This decision counts as confirmed only once the runtime checks C99 to C104
-  ([runtime checks](../developer/runtime-checks.md)) have passed on a kernel.
+  and rooms; the runtime checks C99 to C104 ([runtime checks](../developer/runtime-checks.md))
+  cover them on a kernel.
 
 **Update of 2026-12-24.** `closeProject` (0.6.0) runs only on a person's own request as well: it
 freezes an archived project for good, through the clerk

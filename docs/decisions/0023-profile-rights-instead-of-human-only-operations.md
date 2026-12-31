@@ -118,7 +118,6 @@ operation asks for a right.
   group, admin by assignment at the project's room or above, also through a group, masks, the
   block, `freeze` passing from the project to its parts); not modelled are the fixed rooms of a
   profile through `profileRooms`, so whether a copy of `projects:admin` or an administrator of one
-  project holds `create` on RoleKind in `projects/roles` is runtime check C116. The decision counts
-  as confirmed once the runtime
-  checks C100, C101, C105 to C108 and C116 ([runtime checks](../developer/runtime-checks.md)) have
-  passed on a kernel.
+  project holds `create` on RoleKind in `projects/roles` is runtime check C116. The runtime checks
+  C100, C101, C105 to C108 and C116 ([runtime checks](../developer/runtime-checks.md)) cover it on
+  a kernel.

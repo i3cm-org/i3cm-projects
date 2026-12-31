@@ -15,10 +15,12 @@ use super::*;
 /// `place` and `remove`; the caller's profiles hold neither for steps and parties. So the clone
 /// also takes over values the caller could not read; the caller reads the copy no further than its
 /// roles reach. The copy takes the values of the project, its steps with their
-/// dependencies and its parties (the same people in the same roles); it is active, without state
-/// types, `NeedsRepair`, attachments, folders and the parties named for a folder. The hook
-/// `settleAccess` builds its rooms and groups when the copy is created, and each cloned step's
-/// rooms and group `lead` and each cloned party's memberships when that part is created (the
+/// dependencies, its parties (the same people in the same roles) and its project folder with the
+/// folders in it, without what they file (`items` is `@noClone`) and without their `defaultArea`;
+/// it is active, without state types, `NeedsRepair`, attachments, areas and the parties named for
+/// an area. The hook
+/// `settleAccess` builds its rooms and seats when the copy is created, and each cloned step's
+/// rooms and seat `lead` and each cloned party's seats when that part is created (the
 /// kernel creates the whole before its parts). Refused for a project an earlier build left in its
 /// old form (`projects.not_converted`), while it carries its finding (`projects.open_finding`;
 /// `settleFinding` takes it off) and while a step has subtasks (`projects.clone_has_subtasks`:
@@ -75,9 +77,7 @@ pub fn clone_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     let legacy = attr_str(&p, PROJECT, "status").is_some_and(|v| !v.is_empty())
-        || attr(&p, PROJECT, "removal").is_some()
-        || !all_ends(sys, id, "projectManager")?.is_empty()
-        || !all_ends(sys, id, "projectMembers")?.is_empty();
+        || attr(&p, PROJECT, "removal").is_some();
     if legacy {
         return Err(error(
             "projects.not_converted",
@@ -127,7 +127,7 @@ pub fn clone_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({ "project": copy, "from": id, "room": room }))
 }
 
-/// The parts of `project` a clone takes along (folders are not cloned): its steps with their
+/// The parts of `project` a clone takes along that may carry a task: its steps with their
 /// dependencies (`predecessorLinks`, parts of the successor) and its parties.
 fn clone_parts(sys: &dyn Host, project: &str) -> Result<Vec<String>, String> {
     let mut out = vec![];

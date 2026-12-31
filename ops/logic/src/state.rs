@@ -14,7 +14,7 @@
 //! `projects:clerk`, which holds no `grant`.
 //!
 //! Closing (`closeProject`) freezes an archived project for good, with its parts (parties, steps,
-//! dependencies, folders and their entries): the kernel binds its links to the state of that
+//! dependencies, the project folder with its folders, areas and their entries): the kernel binds its links to the state of that
 //! moment, and nothing attaches a type to it, takes one off or writes it any more. Work goes on in a
 //! copy. Freezing is done by the clerk only, after the operation checked the caller; the hook
 //! `guardFreeze` refuses every other freeze of the module's types.
@@ -152,14 +152,15 @@ pub(crate) fn refuse_closed(id: &str, project: &Value) -> Result<(), String> {
 fn begin(host: &dyn Host, params: &Value) -> Result<(String, Value), String> {
     let id = param_str(params, "project")
         .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
-    let p = get_kind(host, id, PROJECT, "project")?;
+    // its state only: the project's full view lists every step and party
+    let p = peek_kind(host, id, PROJECT, "project")?;
     Ok((id.to_string(), p))
 }
 
 /// The module's carrier `projects:clerk` (no `grant`), for a change the block of an archived
 /// project stops its manager from writing directly (taking `Archived` or `OnHold` off), once the
 /// caller holds `delete` on Archived and OnHold through its profiles: projects:manager (through the
-/// group `manager`) or projects:admin, the only profiles of people that hold it
+/// seat `manager`) or projects:admin, the only profiles of people that hold it
 /// (`manager_or_admin`, read as the clerk, from the assignments). `may` cannot ask it: the block
 /// of the archived project names `delete` and stops everyone taking part, the manager too, and
 /// ending that block is what the clerk is for. An agent a person invited passes with a copy of
@@ -266,13 +267,13 @@ pub(crate) fn settle_by(host: &dyn Host, sys: &dyn Host, t: &str, id: &str) -> R
     if writer == sys.me() || writer == host.clerk()?.me() {
         return Ok(());
     }
-    let Some(p) = get_live(sys, id)? else {
+    let Some(p) = peek(sys, id, PROJECT)? else {
         return Ok(());
     };
     if !carries(&p, t) || !all_ends(sys, id, end)?.is_empty() {
         return Ok(());
     }
-    if get_live(sys, &writer)?.is_none() {
+    if !reads(sys, &writer)? {
         return Ok(());
     }
     sys.order(
@@ -455,7 +456,7 @@ pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     refuse_closed(&id, &p)?;
     let clerk = clerk_for(host, &id, "reopens", ARCHIVED)?;
     // the clerk reads every part, also a removal the caller may not see
-    let p = clerk.get(&id)?;
+    let p = peek_kind(clerk.as_ref(), &id, PROJECT, "project")?;
     let mut ops = vec![];
     if carries(&p, ARCHIVED) {
         ops.extend(detach_ops(ARCHIVED, &id));
@@ -511,9 +512,7 @@ pub fn close_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     let legacy = attr_str(&p, PROJECT, "status").is_some_and(|v| !v.is_empty())
-        || attr(&p, PROJECT, "removal").is_some()
-        || !all_ends(clerk.as_ref(), &id, "projectManager")?.is_empty()
-        || !all_ends(clerk.as_ref(), &id, "projectMembers")?.is_empty();
+        || attr(&p, PROJECT, "removal").is_some();
     // a finding still at the project: frozen with it, it could never be settled
     if repair::is_finding(&p) {
         return Err(error(
@@ -563,20 +562,22 @@ fn may_freeze(host: &dyn Host, clerk: &dyn Host, id: &str) -> Result<(), String>
 }
 
 /// The module's types whose freezing `guardFreeze` sees: the project, its parts, the roles.
-pub(crate) const FREEZE_GUARDED: [&str; 7] = [
+pub(crate) const FREEZE_GUARDED: [&str; 9] = [
     PROJECT,
     STEP,
     DEPENDENCY,
     PARTY,
+    PROJECT_FOLDER,
     FOLDER,
-    FOLDER_ACCESS,
+    AREA,
+    AREA_ACCESS,
     ROLE_KIND,
 ];
 
 /// Hook `guardFreeze` (phase `before`, on `freeze` of the module's types; the kernel runs it for
 /// the object named, not for the parts frozen with it, and only for a writer who may freeze it):
 /// - a project is frozen only by `closeProject`, which acts as the clerk (`projects.use_operation`);
-/// - a party, step, dependency, folder or folder entry only with its project
+/// - a party, step, dependency, folder, area or area entry only with its project
 ///   (`projects.freeze_with_project`);
 /// - a role of the catalog never (`projects.role_frozen`).
 pub fn guard_freeze(host: &dyn Host, params: &Value) -> Result<Value, String> {
@@ -663,7 +664,7 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // a closed project is frozen: the kernel refuses the change; the answer says why, but only to
     // a writer who reads the project (read with the writer's own handle): to anyone else it would
     // tell whether the ID names a closed project, so the rights check below answers them
-    if let Some(p) = get_live(host, id)? {
+    if let Some(p) = peek(host, id, PROJECT)? {
         refuse_closed(id, &p)?;
     }
     // the module's carriers: `system`, and `clerk` in the operations that checked the caller
@@ -694,15 +695,23 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
         // the kernel brings back the values of a type attached before: a NeedsRepair attached by
         // hand names every attribute, so that no count or position of an earlier queue returns
         if t == NEEDS_REPAIR && on == "create" {
-            // the kernel passes an attach as `{op: "attach", id, types: {T: values}}`
-            let values = &params["op"]["types"][NEEDS_REPAIR];
+            // the kernel passes an attach as `{op: "attach", id, types: {T: values}}`; a value may
+            // stand under another type key of the operation (`op_value`)
             let fresh = super::repair::fresh_needs_repair("");
-            let missing: Vec<&String> = fresh
+            let mut missing: Vec<&String> = vec![];
+            // `turns` and `yieldedAt` only share the runs of the queue out, and a cursor that
+            // comes back with the type only moves where the queue's reading of areas starts: they
+            // need not be named (`repair::NEEDS_REPAIR_OPTIONAL`)
+            for k in fresh
                 .as_object()
                 .into_iter()
                 .flat_map(|o| o.keys())
-                .filter(|k| values.get(k.as_str()).is_none())
-                .collect();
+                .filter(|k| !super::repair::NEEDS_REPAIR_OPTIONAL.contains(&k.as_str()))
+            {
+                if op_value(params, NEEDS_REPAIR, k, &[TASK])?.is_none() {
+                    missing.push(k);
+                }
+            }
             if !missing.is_empty() {
                 return Err(error(
                     "projects.needs_repair_incomplete",
@@ -714,7 +723,7 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
     }
     if on == "create" {
-        let Some(p) = get_live(sys.as_ref(), id)? else {
+        let Some(p) = peek(sys.as_ref(), id, PROJECT)? else {
             return Ok(json!({}));
         };
         let st = states(&p);
@@ -760,8 +769,8 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// - `archived` and `on_hold` are cleared only by the project's manager, an administrator of
 ///   projects or the module's account (`projects.not_permitted`).
 fn guard_status(host: &dyn Host, params: &Value, on: &str) -> Result<Value, String> {
-    let values = &params["op"]["types"][PROJECT];
-    let Some(new) = values.get("status") else {
+    // `tasks:Task.status` (the finding attached to a project) is another attribute
+    let Some(new) = op_value(params, PROJECT, "status", &[TASK])? else {
         return Ok(json!({}));
     };
     let sys = host.system()?;

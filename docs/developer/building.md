@@ -11,10 +11,10 @@ and `ui/`.
   Cargo fetches.
 - Node 22.18 or later for the kernel's tools and the UI tests.
 - Checkouts of the base and of the required modules `tasks` and `dms`.
-- To run the module: kernel 0.13.0-beta.3 or later with the features `blockers`, `clone` and
-  `weak-references` (`minKernel` and `kernelFeatures` in the manifest; CI checks out the kernel
-  at the tag v0.13.0-beta.3, `kernel-ref` in `.github/workflows/ci.yml`, for its tools typecat
-  and `pack.mjs`) ([operator/README.md](../operator/README.md#requirements)).
+- To run the module: kernel 0.13.0-beta.5 or later with the features `folders`, `room-kinds`,
+  `seats`, `blockers`, `clone`, `weak-references`, `link-replace`, `get-with` and `query-room`
+  (`minKernel` and `kernelFeatures` in the manifest; CI checks out the kernel at its tag
+  v0.13.0-beta.5, `KERNEL_REF` in `.github/workflows/ci.yml`, for its tools typecat and `pack.mjs`) ([operator/README.md](../operator/README.md#requirements)).
   Earlier kernels kept the local names of an order (`ref` of `create`) for the whole order instead
   of one `order` call, which the module still works around (see
   [Local names](#local-names-in-orders)), and did not let a unique name (such as a group name) be
@@ -27,8 +27,9 @@ and `ui/`.
 | `projects-logic` | `ops/logic/` | operations and hooks in plain Rust behind a small host trait; all unit tests live here |
 | `projects-ops` | `ops/component/` | the WebAssembly component (`cdylib`) that implements the trait with the kernel's WIT world; builds only for `wasm32-wasip2` |
 
-`ops/wit/` holds a copy of the kernel's WIT world `i3cm:module` 0.13.0 (kernel v0.13.0-beta.3,
-unchanged since v0.13.0-beta.1). CI checks against the kernel v0.13.0-beta.3.
+`ops/wit/` holds a copy of the kernel's WIT world `i3cm:module` 0.13.0 (kernel v0.13.0-beta.5,
+with `blockers`, `get-with`, `seat-holders`, `seats-of` and `may-caller`). CI checks against the
+kernel v0.13.0-beta.5.
 
 ## Local names in orders
 
@@ -82,9 +83,9 @@ profile it assigns; only the module's account deletes projects and steps; no use
 removes, and the clerk places only documents, renditions, tasks, deadlines and steps; only the
 profile `archived` blocks; rights name only the module's rooms or the root, and `includes` name the
 module's profiles with their namespace (`projects:directory`); every hook-only operation has a
-hook, and no other operation is called by one; exactly `removeStep`, `removeFolder`,
+hook, and no other operation is called by one; exactly `removeStep`, `removeArea`,
 `repairAccess`, `retryRepair`, `settleFinding`, `createProject` and `cloneProject` act as the granting account `system`, and no operation is
-`humanOnly`; only the manager, administrators and the module's account delete steps and folders;
+`humanOnly`; only the manager, administrators and the module's account delete steps and areas;
 of the profiles of people only `admin` creates roles (the right `repairAccess`, `retryRepair` and
 `settleFinding` ask for); the clerk holds no `grant`, creates nothing, writes only projects and freezes only
 projects; only the manager, administrators and `system` freeze besides it, and only the project
@@ -122,13 +123,14 @@ manifest writes each profile and operation out in full.
 > From 0.6.0 no operation is `humanOnly`
 > ([decision 0023](../decisions/0023-profile-rights-instead-of-human-only-operations.md)): each asks
 > the caller for a right of its profiles. `createProject` (for the parties it names),
-> `cloneProject` (the copy),
-> `removeStep`, `removeFolder`, `repairAccess`,
+> `cloneProject` (the copy), `addStep`, `setStepLead`,
+> `removeStep`, `moveFolder`, `removeArea`, `repairAccess`,
 > `retryRepair` and `settleFinding` act as the granting account `system`, so the type compiler warns `operation.grants_without_human` for
-> them; the kernel refuses the grants such an operation would make for an invited agent itself
+> these ten; `removeFolder` runs as the caller and brings no such warning. The kernel refuses the
+> grants such an operation would make for an invited agent itself
 > (`grant.reserved`). It also warns `profile.user_moves` for `manager` and `admin`, which freeze
 > for the check of `closeProject`; the hook `guardFreeze` refuses every direct freeze. The type
-> compiler of kernel v0.13.0-alpha.1 reports these six warnings and no error; `freeze` is given
+> compiler of kernel 0.13.0-beta.5 reports these warnings and no error; `freeze` is given
 > on the project and its state types only, not on `NeedsRepair` (`@noFreeze`).
 
 ```sh

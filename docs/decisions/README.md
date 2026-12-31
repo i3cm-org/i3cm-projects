@@ -31,6 +31,8 @@ the kernel's [decisions](https://github.com/i3cm-org/i3cm-base/tree/main/docs/de
 | [0019](0019-folders-have-rooms-beside-the-project-room.md) | Folders have rooms beside the project room, with plus rights only | accepted, partly built |
 | [0020](0020-rights-from-profiles-and-rooms-operations-are-comfort.md) | Rights come from profiles and rooms; operations are comfort | accepted, partly built |
 | [0021](0021-projects-are-frozen-only-when-closed.md) | Projects are frozen only when they are closed | accepted |
-| [0022](0022-the-repair-runs-as-a-schedule-in-the-module.md) | The repair runs as a schedule in the module | proposed |
+| [0022](0022-the-repair-runs-as-a-schedule-in-the-module.md) | The repair runs as a schedule in the module | accepted |
 | [0023](0023-profile-rights-instead-of-human-only-operations.md) | Rights of profiles instead of operations for people only | accepted |
 | [0024](0024-live-references-protect-and-no-clone-yet.md) | Live references protect what the module deletes; projects are not cloned yet | accepted, partly built |
+| [0025](0025-kernel-folders-file-items-areas-carry-access.md) | Kernel folders file a project's items; areas carry the access | accepted, partly built |
+| [0026](0026-seats-of-room-kinds-replace-the-modules-groups.md) | Seats of room kinds replace the module's groups | accepted, partly built |

@@ -13,12 +13,15 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 type EndsKey = (String, String, u32, u32);
+type WithKey = (String, Vec<String>);
 
 pub(crate) struct Memo<'a> {
     inner: &'a dyn Host,
     gets: RefCell<BTreeMap<String, Value>>,
+    withs: RefCell<BTreeMap<WithKey, Value>>,
     ends: RefCell<BTreeMap<EndsKey, Vec<String>>>,
     rooms: RefCell<Option<Value>>,
+    seats: RefCell<BTreeMap<String, Value>>,
 }
 
 impl<'a> Memo<'a> {
@@ -26,16 +29,20 @@ impl<'a> Memo<'a> {
         Memo {
             inner,
             gets: RefCell::new(BTreeMap::new()),
+            withs: RefCell::new(BTreeMap::new()),
             ends: RefCell::new(BTreeMap::new()),
             rooms: RefCell::new(None),
+            seats: RefCell::new(BTreeMap::new()),
         }
     }
 
     /// Forgets everything read so far.
     pub(crate) fn forget(&self) {
         self.gets.borrow_mut().clear();
+        self.withs.borrow_mut().clear();
         self.ends.borrow_mut().clear();
         self.rooms.borrow_mut().take();
+        self.seats.borrow_mut().clear();
     }
 }
 
@@ -49,6 +56,19 @@ impl Host for Memo<'_> {
         }
         let v = self.inner.get(id)?;
         self.gets.borrow_mut().insert(id.to_string(), v.clone());
+        Ok(v)
+    }
+    fn get_with(&self, id: &str, ends: &[&str]) -> Result<Value, String> {
+        // a full view read before holds every end
+        if let Some(v) = self.gets.borrow().get(id) {
+            return Ok(v.clone());
+        }
+        let key = (id.to_string(), ends.iter().map(|e| e.to_string()).collect());
+        if let Some(v) = self.withs.borrow().get(&key) {
+            return Ok(v.clone());
+        }
+        let v = self.inner.get_with(id, ends)?;
+        self.withs.borrow_mut().insert(key, v.clone());
         Ok(v)
     }
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
@@ -75,6 +95,17 @@ impl Host for Memo<'_> {
         let v = self.inner.rooms()?;
         self.rooms.borrow_mut().replace(v.clone());
         Ok(v)
+    }
+    fn seat_holders(&self, room: &str) -> Result<Value, String> {
+        if let Some(v) = self.seats.borrow().get(room) {
+            return Ok(v.clone());
+        }
+        let v = self.inner.seat_holders(room)?;
+        self.seats.borrow_mut().insert(room.to_string(), v.clone());
+        Ok(v)
+    }
+    fn seats_of(&self, carrier: &str) -> Result<Value, String> {
+        self.inner.seats_of(carrier)
     }
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
         self.inner.may(id, art)
@@ -116,6 +147,9 @@ impl Host for Forgetting<'_, '_> {
     fn get(&self, id: &str) -> Result<Value, String> {
         self.inner.get(id)
     }
+    fn get_with(&self, id: &str, ends: &[&str]) -> Result<Value, String> {
+        self.inner.get_with(id, ends)
+    }
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
         self.inner.ends(id, end, offset, limit)
     }
@@ -129,6 +163,12 @@ impl Host for Forgetting<'_, '_> {
     }
     fn rooms(&self) -> Result<Value, String> {
         self.inner.rooms()
+    }
+    fn seat_holders(&self, room: &str) -> Result<Value, String> {
+        self.inner.seat_holders(room)
+    }
+    fn seats_of(&self, carrier: &str) -> Result<Value, String> {
+        self.inner.seats_of(carrier)
     }
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
         self.inner.may(id, art)
@@ -168,6 +208,7 @@ mod tests {
         gets: Cell<usize>,
         ends: Cell<usize>,
         rooms: Cell<usize>,
+        seats: Cell<usize>,
         orders: Cell<usize>,
         fail_reads: Cell<bool>,
         fail_orders: Cell<bool>,
@@ -223,6 +264,13 @@ mod tests {
         }
         fn blockers(&self, _: &[String]) -> Result<Value, String> {
             Ok(json!({ "items": [] }))
+        }
+        fn seat_holders(&self, _: &str) -> Result<Value, String> {
+            self.0.read(&self.0.seats)?;
+            Ok(json!({ "seats": [], "n": self.0.seats.get() }))
+        }
+        fn seats_of(&self, _: &str) -> Result<Value, String> {
+            Ok(json!({ "seats": [] }))
         }
         fn system(&self) -> Result<Box<dyn Host + '_>, String> {
             Ok(Box::new(Handle(self.0)))
@@ -312,6 +360,32 @@ mod tests {
         read_all(&m);
         assert_eq!(stub.reads(), (6, 4, 4));
         assert_eq!(stub.orders.get(), 3);
+    }
+
+    #[test]
+    fn the_seat_holders_are_remembered_until_an_order() {
+        let stub = Stub::default();
+        let h = Handle(&stub);
+        let m = Memo::new(&h);
+        let first = m.seat_holders("r").unwrap();
+        assert_eq!(m.seat_holders("r").unwrap(), first);
+        assert_eq!(stub.seats.get(), 1);
+        // another room is a read of its own
+        m.seat_holders("q").unwrap();
+        assert_eq!(stub.seats.get(), 2);
+        // an order through the memo forgets them
+        m.order(&json!([])).unwrap();
+        assert_ne!(m.seat_holders("r").unwrap(), first);
+        assert_eq!(stub.seats.get(), 3);
+        // so does one through a carrier handle, which reads without remembering
+        {
+            let sys = m.system().unwrap();
+            sys.seat_holders("r").unwrap();
+            sys.order(&json!([])).unwrap();
+        }
+        m.seat_holders("r").unwrap();
+        m.seat_holders("r").unwrap();
+        assert_eq!(stub.seats.get(), 5);
     }
 
     #[test]

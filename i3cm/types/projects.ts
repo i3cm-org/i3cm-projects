@@ -1,23 +1,26 @@
-import { ns, indexed, unique, partOf, noFreeze, noClone, notClonable, requires, weak, Ref, Text, LocalDate, DateTime, Int, Enum, AnyObject } from "@i3cm/lib";
-import { Carrier, Room } from "@i3cm/base";
+import { ns, indexed, unique, partOf, noFreeze, noClone, notClonable, requires, weak, seat, Ref, Text, LocalDate, DateTime, Int, Enum, AnyObject } from "@i3cm/lib";
+import { Carrier, Room, Folder as BaseFolder } from "@i3cm/base";
 
 /**
  * A project. The module gives it two rooms when it is created: the project room below `projects`
  * (below `projects/archive` while archived), where the project, its steps and dependencies and the
  * project's own documents and tasks lie, and a read room below `projects/attached`, where items
  * attached to the project lie for reading. Who takes part, and in which role, are its parties
- * (`Party`); access comes from groups in the project room, one per role with access, that the
- * module keeps in step with the parties.
+ * (`Party`); access comes from the seats of the project's rooms (room kinds `project`, `general`,
+ * `attached`), which the module fills from the parties.
  * Its state is a set of types attached to it: `OnHold`, `Cancelled`, `Archived`.
  * Frozen only when it is closed (closeProject): an archived project frozen for good with its
  * parties, steps, dependencies and folders. Its links then show the state of that moment; nothing
  * is attached to it any more. Work goes on in a copy.
+ * Every project has one project folder (`ProjectFolder`), created with it: a folder that orders the
+ * project's documents, mails and tasks without giving rights. Areas (`Area`) give rights other
+ * than the project's, in rooms beside the project room.
  * Copied through `cloneProject` (the kernel's `clone`): the copy takes the project's values, steps,
- * dependencies and parties, and the module builds its rooms, groups and access in the create hooks
- * (`clonedFrom`), so the references to the source's rooms, its attachments and the deprecated
- * manager and members are `@noClone`. The state types and `NeedsRepair` are `@noClone` too: a copy
- * is active. Folders and their entries are not copied yet (`@notClonable`), nor the parties named
- * for a folder.
+ * dependencies and parties, and its project folder with the folders in it but without what they
+ * file; the module builds its rooms and seats in the create hooks (`clonedFrom`), so the
+ * references to the source's rooms and its attachments are `@noClone`, and the manager and
+ * members derive from the copy's seats. The state types and `NeedsRepair` are `@noClone` too: a copy is active. Areas and
+ * their entries are not copied (`@notClonable`), nor the parties named for an area.
  */
 @ns("projects")
 export class Project {
@@ -45,15 +48,17 @@ export class Project {
    */
   @noClone generalRoom?: Ref<Room, "generalOfProject", "0..1">;
   /**
-   * Deprecated: the manager is the party in the role `projects:manager`. Projects of earlier builds
-   * keep the link until they are converted; until then it counts as a manager party.
+   * Who holds the seat `manager` of the project room: the account or group of the manager party.
+   * Derived by the kernel from the seat, read only; the manager is named through the parties
+   * (`handOverProject`).
    */
-  @noClone projectManager?: Ref<Carrier, "managedProjects">;
+  @noClone @seat("project", "manager") projectManager?: Ref<Carrier, "managedProjects">[];
   /**
-   * Deprecated: members are parties in the role `projects:member`. Projects of earlier builds keep
-   * the links until they are converted; until then each counts as a member party.
+   * Who holds the seat `members` of the project room: everyone who reads the project through a
+   * role, other than the manager's (the filled parties of the roles with access read or write).
+   * Derived by the kernel from the seat, read only.
    */
-  @noClone projectMembers?: Ref<Carrier, "projectMemberships">[];
+  @noClone @seat("project", "members") projectMembers?: Ref<Carrier, "projectMemberships">[];
   /**
    * Whether a step's current lead may hand the step over, changing `stepLead` itself. Missing means
    * no: then only the manager, a member and an administrator of projects name a step's lead.
@@ -75,9 +80,9 @@ export class Project {
 /**
  * A step of a project, with dates. `start` and `finish` are calendar days, both inclusive; a
  * milestone is a step with `milestone` set and `start` equal to `finish`. The person or group
- * leading the step (`stepLead`) writes the step and what lies in its room. The step room is a
- * child of the project room, its read room a child of the project's read room. Part of its
- * project: deleted with it, frozen with it when the project is closed.
+ * leading the step (the seat `lead` of the step room, `stepLead`) writes the step and what lies in
+ * its room. The step room is a child of the project room, its read room a child of the project's
+ * read room. Part of its project: deleted with it, frozen with it when the project is closed.
  */
 @ns("projects")
 export class Step {
@@ -90,7 +95,11 @@ export class Step {
   @indexed status!: Enum<"planned" | "active" | "done" | "cancelled">;
   /** Progress in percent, 0 to 100. Set to 100 by the module when the step becomes done. */
   progress?: Int;
-  stepLead?: Ref<Carrier, "ledSteps">;
+  /**
+   * Who leads the step: the holder of the seat `lead` of the step room, derived by the kernel, read
+   * only. Set with the operation setStepLead (and `stepLead` of addStep).
+   */
+  @noClone @seat("step", "lead") stepLead?: Ref<Carrier, "ledSteps">[];
   /** The step room; set by the module only. */
   @noClone room!: Ref<Room, "roomStep", "0..1">;
   /** The read room of the step; set by the module only, optional as at the project. */
@@ -175,19 +184,29 @@ export class Archived {
 export class NeedsRepair {
   /** Why: `upgrade` (and `upgrade from before 0.5.0`) from the upgrade, or what an administrator wrote. */
   repairReason!: string;
-  /** Failed attempts in a row; the schedule repairQueue leaves the project to people at 5. */
+  /** Failed attempts, halved by each attempt that ends well; the schedule repairQueue leaves the project to people at 5. */
   failures?: Int;
   /** The error of the last failed attempt, as far as it is known. */
   lastError?: string;
   /** When the schedule marked the attempt in progress; the next run works on it. */
   attemptAt?: DateTime;
-  /** Where the repair goes on: set by the schedule when a run did not finish the project. */
+  /** Where the repair goes on: set by the schedule when a run did not finish the project; `core>…` is the core (seats left for the queue) and then that position. */
   position?: string;
   /**
    * The finding of a project the schedule gave up on: `pending` until a run writes it, `raised`
    * once written, `failed` when it could not be written (`lastError` says why).
    */
   findingState?: Enum<"pending" | "raised" | "failed">;
+  /** Sections in a row the schedule gave the project while its seats were open; at 3 it gives way to another project of the queue that waits. */
+  turns?: Int;
+  /** When the project last gave way to another project of the queue (after its turns with seats open, or as one of the rest for a project with seats open); of the projects with seats open that all had their turns, the one that gave way first goes next, and the rest gets a run once each of them gave way since it last did. */
+  yieldedAt?: DateTime;
+  /** The area (its ID) where the schedule's reading of seats goes on: the areas before it were settled when it read them. A change that leaves seats to the queue takes it back to the first area (empty). */
+  seatsFrom?: string;
+  /** The area (its ID) where the schedule's sweep for unseats goes on: a change that leaves unseats to the queue starts a round over every area from here, and the schedule reads for unseats ahead of any seat until the round is through. */
+  unseatsFrom?: string;
+  /** How many areas the sweep for unseats still reads; empty when no sweep is on. */
+  unseatsLeft?: Int;
 }
 
 /**
@@ -228,10 +247,10 @@ export class Party {
   until?: LocalDate;
   note?: Text<"MD">;
   /**
-   * A folder of the same project: the party takes its role in this folder and its subfolders
-   * only, not in the project. Never for the manager.
+   * An area of the same project: the party takes its role in this area only, not in the project.
+   * Never for the manager.
    */
-  folder?: Ref<Folder, "folderParties">;
+  area?: Ref<Area, "areaParties">;
   /**
    * Set by the module on the manager party it gives the creator of a project that names no
    * manager. A manager party added to the project later replaces it, rather than standing beside it.
@@ -240,33 +259,69 @@ export class Party {
 }
 
 /**
- * A folder of a project ("Costs", "Reports"): part of the project, with a room of its own below
- * `projects/folders`, where the folder lies and where documents, mails and tasks are filed into
- * it. They do not become parts of the folder or the project. A subfolder names its parent at
- * `parentFolder`; the rooms of all folders lie side by side. Access in a folder follows the roles
- * of the project unless an entry (`FolderAccess`) gives a role other access there; the manager
- * reaches every folder. Deleted through `removeFolder`, empty.
+ * The folder of a project: created with the project (`createProject`, or any create of a project),
+ * a part of it, and the top of the project's folders. A folder orders documents, mails and tasks
+ * without giving rights: filing an object (`base:Folder.items`) needs write on the folder and read
+ * on the object, and the object stays in its rooms. The project folder lies in the project's rooms
+ * as a part of the project; it goes only with the project, so never (projects are not deleted).
+ * Copied with the project, with its folders and without what they file.
  */
 @ns("projects")
-@notClonable
-export class Folder {
-  @partOf folderProject!: Ref<Project, "folders">;
-  /** The folder this one is a subfolder of, of the same project. Missing: directly in the project. */
-  parentFolder?: Ref<Folder, "subfolders">;
-  @indexed name!: string;
-  /** The folder room below `projects/folders`; set by the module only. */
-  room!: Ref<Room, "roomFolder", "0..1">;
+export class ProjectFolder extends BaseFolder {
+  /** The project; set by the module when it creates the folder. */
+  @partOf project?: Ref<Project, "projectFolder", "0..1">;
 }
 
 /**
- * The access a role has in a folder and, unless they have an entry of their own, its subfolders,
- * instead of the access it has above: narrower (none) or wider. Part of its folder. Only plus
- * rights: someone in two roles has the wider access.
+ * A folder in the folder of a project ("Costs", "Reports"): a sub-folder (`base:Folder.parent`)
+ * of the project folder or of another folder of the same project, and a part of it, so it lies
+ * where the project folder lies, the project room. It stays below the project folder of its
+ * project; the project's manager and administrators of projects rename and move it. Naming an
+ * area at `defaultArea` places the folder in that area's room as well (the placement rule
+ * `folderInArea`): who takes part only in the area sees the folder there, and `fileItem` places
+ * what it files into the folder in that area unless told otherwise. Deleting a folder deletes its
+ * sub-folders; what they file stays where it lies.
+ */
+@ns("projects")
+export class Folder extends BaseFolder {
+  /**
+   * The area this folder lies in as well, and where fileItem places what it files into this
+   * folder. An area of the same project. Not copied; ends when the area is deleted.
+   */
+  @weak @noClone defaultArea?: Ref<Area, "defaultFolders">;
+}
+
+/**
+ * An area of a project ("Costs", "Board"): a room of its own below `projects/folders` (room kind
+ * `area`), beside the project room, where roles get other access than in the project. Part of the project. Access in
+ * an area follows the roles of the project unless an entry (`AreaAccess`) gives a role other
+ * access there; parties named for the area (`Party.area`) take their role there only; the manager
+ * reaches every area. Areas lie side by side and inherit nothing from each other. Documents and
+ * tasks lie in an area when they are created there or filed there (`fileItem`); they do not
+ * become parts of the area or the project. Deleted through `removeArea`.
  */
 @ns("projects")
 @notClonable
-export class FolderAccess {
-  @partOf accessFolder!: Ref<Folder, "accessEntries">;
-  accessRole!: Ref<RoleKind, "folderAccessEntries">;
+export class Area {
+  @partOf areaProject!: Ref<Project, "areas">;
+  @indexed name!: string;
+  /** The area room below `projects/folders`; set by the module only. */
+  room!: Ref<Room, "roomArea", "0..1">;
+  /**
+   * Set by `removeArea` only, while it takes the seats of a large area's room off in parts: from
+   * then on the hooks seat nobody new there, and the call that fits deletes the area. Not copied.
+   */
+  @noClone removing?: boolean;
+}
+
+/**
+ * The access a role has in an area instead of the access it has in the project: narrower (none) or
+ * wider. Part of its area. Only plus rights: someone in two roles has the wider access.
+ */
+@ns("projects")
+@notClonable
+export class AreaAccess {
+  @partOf accessArea!: Ref<Area, "accessEntries">;
+  accessRole!: Ref<RoleKind, "areaAccessEntries">;
   access!: Enum<"none" | "read" | "write">;
 }

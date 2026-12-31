@@ -6,7 +6,7 @@
 //! identity what the caller may write directly, and the hooks check those writes as they check any
 //! order. The module's carrier `projects:system`, which grants, writes only in hooks (rooms,
 //! groups, memberships, assignments, placements in read rooms), in the schedule `repairQueue` and in
-//! four operations, after asking the caller's right of its profiles (`removeStep`, `removeFolder`,
+//! four operations, after asking the caller's right of its profiles (`removeStep`, `removeArea`,
 //! `repairAccess`, `retryRepair`); no operation asks whether the caller is a person. The carrier `projects:clerk`, which
 //! never grants, does in some operations, after they checked the caller, what the kernel offers
 //! the caller no right for: placing filed items and moved steps, taking a state type off an
@@ -32,20 +32,24 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod access;
+mod areas;
 mod copy;
+mod ends;
 mod folders;
 mod memo;
 mod parties;
 mod remove;
 mod repair;
+mod seats;
 mod state;
 #[cfg(test)]
 mod tests;
 
-use access::{ACCESS_TYPES, LEAD, PARTICIPANTS, own_rooms};
+use access::{ACCESS_TYPES, own_rooms};
 pub use access::{guard_delete, settle_access};
+pub use areas::{AREA, AREA_ACCESS, guard_area, remove_area};
 pub use copy::clone_project;
-pub use folders::{FOLDER, FOLDER_ACCESS, guard_folder, remove_folder};
+pub use folders::{FOLDER, PROJECT_FOLDER, guard_folder, move_folder, remove_folder};
 pub use parties::{
     KEY_CONTRIBUTOR, KEY_MANAGER, KEY_MEMBER, PARTY, ROLE_KIND, check_parties, guard_party,
     guard_role, hand_over_project, setup_roles,
@@ -126,6 +130,15 @@ pub trait Host {
     /// One object: `room`, `types` (`[{type, implied}]`), `parts` (`[{type, attributes}]`),
     /// `references` (`{end: [id, …]}`, at most 100 per end) and `referencesTruncated`.
     fn get(&self, id: &str) -> Result<Value, String>;
+    /// One object as `get`, with `references` for the ends named in `ends` only (none for an
+    /// empty list; the kernel's `get-with`). `get` checks read on every target of every end, which
+    /// for an object many others point at (an account, a group, a folder with many sub-folders)
+    /// costs hundreds of statements; naming the ends needed reads only those. A handle without
+    /// `get-with` answers the full view, which holds the ends named as well.
+    fn get_with(&self, id: &str, ends: &[&str]) -> Result<Value, String> {
+        let _ = ends;
+        self.get(id)
+    }
     /// IDs at a reference end, from `offset`, at most `limit` (1 to 500).
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String>;
     /// Objects of a type; `{"equals": {attr: value}}` answers an array of at most 200.
@@ -149,8 +162,18 @@ pub trait Host {
     /// `blockers.unavailable` where it would name what the identity cannot read. Read-only: never
     /// aborts the order.
     fn blockers(&self, ids: &[String]) -> Result<Value, String>;
+    /// The seats of a room with their direct holders (`seat-holders`, kernel feature `seats`):
+    /// `{"seats": [{"name", "holders": [{"id", "type"}]}]}`, `type` `account` or `group`; a room
+    /// without a kind answers no seats, one the handle's identity does not read
+    /// `object.not_found`.
+    fn seat_holders(&self, room: &str) -> Result<Value, String>;
+    /// The seats `carrier` (an account or a group) holds (`seats-of`, kernel feature `seats`),
+    /// itself or through groups it belongs to: `{"seats": [{"room", "seat", "kind", "via"?}]}`,
+    /// `via` the group of its own it holds the seat through; rooms the handle's identity reads
+    /// only.
+    fn seats_of(&self, carrier: &str) -> Result<Value, String>;
     /// A handle acting as the module's carrier `projects:system`, which grants: only hooks use it
-    /// (and removeStep, removeFolder and repairAccess, after checking the caller's right).
+    /// (and removeStep, removeArea and repairAccess, after checking the caller's right).
     fn system(&self) -> Result<Box<dyn Host + '_>, String>;
     /// A handle acting as the module's carrier `projects:clerk`, which reads, places items and
     /// steps, and takes state types off an archived project, and never grants.
@@ -163,7 +186,9 @@ pub trait Host {
 }
 
 /// The HTTP status a module error answers with; 400 for `projects.bad_params`,
-/// `projects.wrong_type` and `projects.unknown_operation`.
+/// `projects.wrong_type` and `projects.unknown_operation`. The kernel lets a module answer 400,
+/// 404, 409 or 422 only (403 becomes 400), so `room.protected`, which the module writes with the
+/// kernel's id, answers 400 as well.
 fn status_of(id: &str) -> u16 {
     match id {
         "projects.not_permitted" => 404,
@@ -178,12 +203,28 @@ fn status_of(id: &str) -> u16 {
         | "projects.role_in_use"
         | "projects.module_role"
         | "projects.party_filled"
-        | "projects.folder_manager"
+        | "projects.ambiguous"
+        | "projects.end_fixed"
+        | "projects.end_set"
+        | "projects.end_taken"
+        | "projects.area_manager"
+        | "projects.area_foreign"
+        | "projects.area_moves"
+        | "projects.area_not_empty"
+        | "projects.area_removing"
+        | "projects.seats_changed"
+        | "projects.entry_linked"
+        | "projects.too_many_areas"
+        | "projects.too_many_folders"
         | "projects.folder_foreign"
         | "projects.folder_moves"
-        | "projects.folder_not_empty"
-        | "projects.entry_linked"
-        | "projects.too_many_folders"
+        | "projects.folder_fixed"
+        | "projects.folder_plain"
+        | "projects.folder_room"
+        | "projects.folder_cycle"
+        | "projects.folder_type_fixed"
+        | "projects.upgrade_unsupported"
+        | "projects.area_room_missing"
         | "projects.general_missing"
         | "projects.dependency_exists"
         | "projects.rooms_not_empty"
@@ -198,9 +239,10 @@ fn status_of(id: &str) -> u16 {
         | "projects.clone_refused"
         | "projects.freeze_with_project"
         | "projects.role_frozen"
-        | "projects.group_missing"
+        | "projects.too_large"
         | "projects.no_read_room"
         | "projects.out_of_reach"
+        | "projects.queue_refused"
         | "version.changed" => 409,
         "projects.schedule_violated"
         | "projects.dependency_cycle"
@@ -209,6 +251,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.foreign_room"
         | "projects.too_many_groups"
         | "projects.needs_repair_incomplete"
+        | "projects.ambiguous_value"
         | "projects.party_needs_account" => 422,
         _ => 400,
     }
@@ -232,6 +275,21 @@ pub(crate) fn refuse_referenced(
     description: &str,
     hint: &str,
 ) -> Result<(), String> {
+    refuse_referenced_except(host, ask, named, skip, &[], description, hint)
+}
+
+/// As `refuse_referenced`, passing over the blockers `objects` as well (objects the caller deletes
+/// itself later, such as the parties named for an area).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn refuse_referenced_except(
+    host: &dyn Host,
+    ask: &[String],
+    named: &[&str],
+    skip: &[(&str, &str)],
+    objects: &[String],
+    description: &str,
+    hint: &str,
+) -> Result<(), String> {
     let answer = host.blockers(ask)?;
     let listed = answer["blockers"].as_array().cloned().unwrap_or_default();
     let n = listed.len();
@@ -241,6 +299,9 @@ pub(crate) fn refuse_referenced(
             !skip
                 .iter()
                 .any(|(t, f)| b["type"] == *t && b["field"] == *f)
+                && !b["object"]
+                    .as_str()
+                    .is_some_and(|o| objects.iter().any(|x| x == o))
         })
         .collect();
     let hidden = answer["more_hidden"] == true;
@@ -290,10 +351,13 @@ fn is_deleted(view: &Value) -> bool {
 
 /// Run an operation or hook by name.
 pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, String> {
+    // the time of the call counts from here (`seats::unseats_in_time`)
+    let _clock = seats::CallClock::begin();
     match op {
         "createProject" => create_project(host, params),
         "cloneProject" => clone_project(host, params),
         "addStep" => add_step(host, params),
+        "setStepLead" => set_step_lead(host, params),
         "addDependency" => add_dependency(host, params),
         "moveStep" => move_step(host, params),
         "removeStep" => remove_step(host, params),
@@ -310,6 +374,7 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "repairQueue" => repair_queue(host, params),
         "retryRepair" => retry_repair(host, params),
         "settleFinding" => repair::settle_finding(host, params),
+        "settleAccount" => seats::settle_account(host, params),
         "settleAccess" => settle_access(host, params),
         "guardDelete" => guard_delete(host, params),
         "settleAttachments" => settle_attachments(host, params),
@@ -322,7 +387,13 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "guardParty" => guard_party(host, params),
         "handOverProject" => hand_over_project(host, params),
         "removeFolder" => remove_folder(host, params),
+        "moveFolder" => move_folder(host, params),
         "guardFolder" => guard_folder(host, params),
+        "removeArea" => remove_area(host, params),
+        "guardArea" => guard_area(host, params),
+        "guardEnds" => ends::guard_ends(host, params),
+        "guardTypes" => ends::guard_types(host, params),
+        "checkFolders" => folders::check_folders(host, params),
         "setupRoles" => setup_roles(host, params),
         other => Err(error(
             "projects.unknown_operation",
@@ -519,15 +590,63 @@ fn ends_at_most(
 /// object's types lack, and for an empty end. Unlike `get_live`, an object the open order deleted
 /// still answers its link (as the kernel lists it); callers use it where that cannot happen or
 /// does not matter.
+///
+/// The ends read this way hold one target at the end of every order; within an order the kernel
+/// adds a second row for a second link and checks the cardinality only at its end. Two targets
+/// are refused here (`projects.ambiguous`) rather than one of them taken: a check that read the
+/// first target only could be run on another object than the one that counts.
 fn one_end(host: &dyn Host, id: &str, end: &str) -> Result<Option<String>, String> {
-    match host.ends(id, end, 0, 1) {
+    match host.ends(id, end, 0, 2) {
+        Ok(ids) if ids.len() > 1 && ids[0] != ids[1] => Err(ambiguous(id, end, &ids)),
         Ok(ids) => Ok(ids.into_iter().next()),
         Err(e) if is_not_found(&e) || e.contains("\"reference.unknown_end\"") => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-/// The one ID at a reference end of a viewed object (`stepProject`, `room`, …).
+/// An end of a single target that names more than one within the open order.
+fn ambiguous(id: &str, end: &str, targets: &[String]) -> String {
+    error(
+        "projects.ambiguous",
+        "a reference of one target names more than one",
+        json!({ "id": id, "end": end, "targets": targets }),
+        "unlink the current target first, in the same order, then link the new one",
+    )
+}
+
+/// The one ID at an end of one target of a viewed object, for the ends access is read from
+/// (`partyProject`, `who`, `area`, `accessArea`, `areaProject`, …): `None` for an empty end, and
+/// `projects.ambiguous` for an end that names more than one target, as `one_end`.
+fn sole_ref(view: &Value, end: &str) -> Result<Option<String>, String> {
+    let Some(list) = view["references"][end].as_array() else {
+        return Ok(None);
+    };
+    let mut ids: Vec<String> = vec![];
+    for x in list.iter().filter_map(|x| x.as_str()) {
+        if !ids.iter().any(|i| i == x) {
+            ids.push(x.to_string());
+        }
+    }
+    if ids.len() > 1 {
+        return Err(ambiguous(view["id"].as_str().unwrap_or(""), end, &ids));
+    }
+    Ok(ids.into_iter().next())
+}
+
+/// Every ID at an end of a viewed object.
+fn refs_of(view: &Value, end: &str) -> Vec<String> {
+    view["references"][end]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The first ID at a reference end of a viewed object (`stepProject`, `room`, …). For the ends
+/// access is read from, `sole_ref` instead: it refuses an end that names two targets.
 fn one_ref(view: &Value, end: &str) -> Option<String> {
     view["references"][end]
         .as_array()?
@@ -589,6 +708,17 @@ fn write_art(host: &dyn Host, id: &str) -> Result<String, String> {
     })
 }
 
+/// A step whose project the caller does not read (its view names no `stepProject`): the caller
+/// may not change the project's plan through it. A step always has a project.
+fn project_unseen(step: &str, art: &str) -> String {
+    error(
+        "projects.not_permitted",
+        "the caller does not read the step's project",
+        json!({ "id": step, "art": art }),
+        "ask the project's manager",
+    )
+}
+
 /// The optional `expectVersions` of an operation, limited to the objects the operation writes
 /// (only those the kernel checks); any other entry is refused rather than ignored.
 fn expected(params: &Value, checked: &[&str]) -> Result<Option<Map<String, Value>>, String> {
@@ -628,6 +758,15 @@ fn with_versions(ops: Value, expect: Option<Map<String, Value>>) -> Value {
     match expect {
         Some(m) => json!({ "ops": ops, "expectVersions": m }),
         None => ops,
+    }
+}
+
+/// As `get_kind`, without the references (`peek`), for a call that needs the object's attributes
+/// and types only; an object the query does not answer is read with `get`, for its error.
+fn peek_kind(host: &dyn Host, id: &str, t: &str, param: &str) -> Result<Value, String> {
+    match peek(host, id, t)? {
+        Some(v) => Ok(v),
+        None => get_kind(host, id, t, param),
     }
 }
 
@@ -844,9 +983,9 @@ const MAX_NEW_MEMBERS: usize = 10;
 /// `createProject`: `name`, optional `projectManager` (one ID), `projectMembers` (one ID or a list
 /// of at most 10) and `leadMayHandOver` (a boolean). The project is written as the caller, with the
 /// caller's rights, in `projects` (the profile `projects:planner`); the hook `settleAccess` builds
-/// its rooms, groups and assignments in the same order, moves it into its project room and makes
-/// the caller its manager (a default party). The rights of a call are fixed when it starts: the
-/// manager's group the hook gave the caller acts only from the caller's next call. So the module's
+/// its rooms with their kinds in the same order, moves it into its project room and makes the
+/// caller its manager (a default party, which seats it). The rights of a call are fixed when it
+/// starts: the manager's seat the hook gave the caller acts only from the caller's next call. So the module's
 /// account writes the parties for a `projectManager` other than the caller and for each member
 /// (roles `projects:manager` and `projects:member`) in the project room, for the caller who has
 /// just become the manager of the project it created; a manager named so replaces the default
@@ -935,14 +1074,14 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
                 json!({ "op": "link", "reference": "projects:Party.who", "from": x, "to": who }),
             );
         }
-        // the caller manages the project it has just created, through a group its rights of this
+        // the caller manages the project it has just created, through a seat its rights of this
         // call do not hold yet: the module's account writes the parties, once it has read that
         // the caller is the manager (the default party settleAccess gave it)
         let sys = host.system()?;
         if !access::manages(sys.as_ref(), &host.me(), &project)? {
             return Err(error(
                 "projects.not_permitted",
-                "only the manager of the new project names its parties",
+                "only the manager of the new project assigns its roles",
                 json!({ "project": project }),
                 "create the project first, then add the parties as its manager",
             ));
@@ -954,10 +1093,10 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
 }
 
 /// `addStep`: `project`, `name`, `start`, `finish`, optional `status` (default `planned`),
-/// `milestone` and `stepLead`. The caller needs write on the project. Creates the step in the
-/// project room and links it, all as the caller: the same order a client may send directly. The
-/// hook `settleAccess` builds its step room, read room, group and assignments in the same order.
-/// Returns `{step, room}`; `room` is the step room, or null for a caller who may not read it.
+/// `milestone` and `stepLead` (an account or group). The caller needs write on the project.
+/// Creates the step in the project room and links it to the project, as the caller; `settleAccess`
+/// builds its rooms in the same order. A `stepLead` is then seated as in `setStepLead`, with the
+/// same check of who may name a lead. Returns `{step, room}`.
 pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let project_id = param_str(params, "project")
         .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
@@ -984,25 +1123,197 @@ pub fn add_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "write",
         "ask the project's manager to add the step",
     )?;
+    let lead = param_str(params, "stepLead");
+    if let Some(l) = lead
+        && !reads(host, l)?
+    {
+        return Err(bad_params(
+            "stepLead",
+            "name an account or group you can read",
+        ));
+    }
     let expect = expected(params, &[project_id])?;
     let s = local("step", project_id);
     // in the project room, the one room the project lies in of its own (checkPlan holds that)
-    let mut ops = vec![
+    let ops = vec![
         json!({ "op": "create", "ref": s, "sameRoomsAs": project_id, "types": { STEP: values } }),
         json!({ "op": "link", "reference": "projects:Step.stepProject", "from": s, "to": project_id }),
     ];
-    if let Some(lead) = param_str(params, "stepLead") {
-        ops.push(
-            json!({ "op": "link", "reference": "projects:Step.stepLead", "from": s, "to": lead }),
-        );
-    }
     let out = host.order(&with_versions(Value::Array(ops), expect))?;
     let step = out[s.as_str()]
         .as_str()
         .ok_or("order returned no step")?
         .to_string();
+    if let Some(l) = lead {
+        let sys = host.system()?;
+        access::check_assign_roles(host, sys.as_ref(), project_id, Some(&step), "stepLead")?;
+        lead_writes(host, sys.as_ref(), project_id, &step)?;
+        seat_lead(sys.as_ref(), &step, Some(l))?;
+    }
     let room = get_live(host, &step)?.and_then(|v| one_ref(&v, "room"));
     Ok(json!({ "step": step, "room": room }))
+}
+
+/// Besides `access::check_assign_roles`, whoever names a step's lead must write the step, as linking
+/// `stepLead` did before the seats; while no manager party of the project names anyone (where the
+/// role assignment check lets anyone through) also the project. The module's account is not asked.
+fn lead_writes(host: &dyn Host, sys: &dyn Host, project: &str, step: &str) -> Result<(), String> {
+    if host.me() == sys.me() {
+        return Ok(());
+    }
+    require(
+        host,
+        step,
+        "write",
+        "ask the project's manager or the step's lead to assign the lead",
+    )?;
+    if !parties::manager_authority(sys, project, None)?.0 {
+        require(
+            host,
+            project,
+            "write",
+            "the project has no manager: ask an administrator of projects to name one",
+        )?;
+    }
+    Ok(())
+}
+
+/// Seats `lead` (or nobody) on the step room's seat `lead`, as the module's carrier; refused with
+/// `projects.party_needs_account` for anything but an account or a group the carrier reads.
+fn seat_lead(sys: &dyn Host, step: &str, lead: Option<&str>) -> Result<(), String> {
+    if let Some(l) = lead
+        && !carrier(sys, l)?
+    {
+        return Err(error(
+            "projects.party_needs_account",
+            "a step's lead is an account or a group",
+            json!({ "step": step, "who": l }),
+            "name an account or a group",
+        ));
+    }
+    seats::set_lead(sys, step, lead)
+}
+
+/// `setStepLead`: `step`, `lead` (an account or group; missing or `null`: nobody leads the step).
+/// Sets the seat `lead` of the step's room, which the module alone fills; the kernel derives
+/// `stepLead` from it. Who may: the module's account, the project's manager, an administrator of
+/// projects, a member of the project and, where the project has `leadMayHandOver`, the step's
+/// current lead (`access::check_assign_roles`); besides, the caller must write the step, and while the
+/// project has no filled manager party the project as well. Refused at a closed project
+/// (`projects.closed`) and, at an archived one, for anyone the block stops writing the step. The
+/// step's read room and the project's `participants` follow in the same call. Also takes what the
+/// kernel passes for a seat's operation (`room`, `seat`, `holder`, `change` `seat` or `unseat`):
+/// `seat` needs a `holder` (the operation picks nobody itself); an `unseat` of someone who is not
+/// the step's lead changes nothing and checks nothing, one without `holder` clears the lead.
+/// A caller who does not read the project is refused with the step's ID only
+/// (`projects.not_permitted`, for every refusal after the lead is found readable), also at a
+/// closed project; a caller who does not read the step named by `room` is answered as for a room
+/// of no step. Returns `{step, lead}`.
+pub fn set_step_lead(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let sys_box = host.system()?;
+    let sys = sys_box.as_ref();
+    // the step, from the parameters or from the seat's room
+    let (step, lead) = match (param_str(params, "step"), param_str(params, "room")) {
+        (Some(s), _) => (s.to_string(), param_str(params, "lead").map(String::from)),
+        (None, Some(room)) => {
+            let Some(s) = get_live(host, room)?
+                .and_then(|r| one_ref(&r, "roomStep"))
+                .or(one_end(sys, room, "roomStep").ok().flatten())
+            else {
+                return Err(bad_params("room", "name the room of a step"));
+            };
+            // the step was found as the module's account: a caller who does not read it is
+            // answered as for a room of no step, before anything about the step or its lead
+            if host.me() != sys.me() && peek(host, &s, STEP)?.is_none() {
+                return Err(bad_params("room", "name the room of a step"));
+            }
+            let holder = param_str(params, "holder").map(String::from);
+            let lead = match params["change"].as_str() {
+                Some("unseat") => {
+                    // removing someone who does not lead the step changes nothing
+                    let current = seats::holders(sys, room, seats::SEAT_LEAD)?;
+                    if let Some(h) = &holder
+                        && !current.contains(h)
+                    {
+                        return Ok(json!({ "step": s, "lead": current.first() }));
+                    }
+                    None
+                }
+                Some("seat") => match holder {
+                    Some(h) => Some(h),
+                    None => {
+                        return Err(bad_params(
+                            "holder",
+                            "name the account or group that leads the step",
+                        ));
+                    }
+                },
+                _ => return Err(bad_params("change", "give `seat` or `unseat`")),
+            };
+            (s, lead)
+        }
+        _ => return Err(bad_params("step", "give the ID of the step")),
+    };
+    if !params["lead"].is_null() && !params["lead"].is_string() {
+        return Err(bad_params(
+            "lead",
+            "give the account or group that leads the step, or leave it out for nobody",
+        ));
+    }
+    let view = get_kind(host, &step, STEP, "step")?;
+    // read as the module's account: a caller who writes the step but does not read its project
+    // sees no `stepProject`, and is answered by the check of who may name the lead below
+    let project = match one_ref(&view, "stepProject") {
+        Some(p) => p,
+        None => one_end(sys, &step, "stepProject")?
+            .ok_or_else(|| bad_params("step", "the step belongs to no project"))?,
+    };
+    // a caller who does not read the project learns neither its ID nor whether it is closed: the
+    // refusals that name the project answer with the step alone
+    let hidden = host.me() != sys.me() && peek(host, &project, PROJECT)?.is_none();
+    // every refusal while hidden, the kernel's own included (a read or a right asked of the
+    // project in `lead_writes`)
+    let conceal = |r: Result<(), String>| -> Result<(), String> {
+        match r {
+            Err(_) if hidden => Err(error(
+                "projects.not_permitted",
+                "the caller may not assign this step's lead",
+                json!({ "id": step, "art": "assignRoles", "end": "stepLead" }),
+                "ask the project's manager to assign the step's lead",
+            )),
+            r => r,
+        }
+    };
+    // the lead first: whether it is readable must not depend on the project's state, which a
+    // hidden caller would learn from the order of the answers
+    if let Some(l) = &lead
+        && !reads(host, l)?
+    {
+        return Err(bad_params("lead", "name an account or group you can read"));
+    }
+    conceal(state::refuse_closed(&project, &view))?;
+    if let Some(p) = peek(sys, &project, PROJECT)? {
+        conceal(state::refuse_closed(&project, &p))?;
+        if archived(&p) {
+            conceal(require(
+                host,
+                &step,
+                "write",
+                "reopen the project first, or ask an administrator of projects",
+            ))?;
+        }
+    }
+    conceal(access::check_assign_roles(
+        host,
+        sys,
+        &project,
+        Some(&step),
+        "stepLead",
+    ))?;
+    conceal(lead_writes(host, sys, &project, &step))?;
+    // the lead's own refusals too (not an account or group): a hidden caller learns nothing more
+    conceal(seat_lead(sys, &step, lead.as_deref()))?;
+    Ok(json!({ "step": step, "lead": lead }))
 }
 
 /// `addDependency`: `predecessor`, `successor`, optional `kind` (default `finish_start`) and `lag`
@@ -1026,7 +1337,8 @@ pub fn add_dependency(host: &dyn Host, params: &Value) -> Result<Value, String> 
         ));
     }
     let succ = get_kind(host, succ_id, STEP, "successor")?;
-    let project_id = one_ref(&succ, "stepProject").ok_or("successor has no project")?;
+    let project_id =
+        one_ref(&succ, "stepProject").ok_or_else(|| project_unseen(succ_id, "write"))?;
     require(
         host,
         &project_id,
@@ -1114,6 +1426,9 @@ fn reaches(sys: &dyn Host, from: &str, target: &str) -> Result<bool, String> {
 
 /// `moveStep`: `step`, `project` (the project it moves to), optional `expectVersions`. The caller
 /// needs write on both projects; neither may be archived, and the step must have no dependency.
+/// A step with a lead carries the lead onto the new project's `participants`: the caller needs the
+/// right to assign roles there as well, for the step's lead (`access::check_carry_lead`: the new project's
+/// manager, a member, an administrator of projects), not the step's own lead.
 /// The module's carrier `projects:clerk` (no `grant`) places the step in the new project room, the
 /// one thing the caller has no right for: a step is a part of its project, and linking it to a
 /// whole it does not lie with yet needs `place` there, which no profile of the module hands out
@@ -1121,7 +1436,7 @@ fn reaches(sys: &dyn Host, from: &str, target: &str) -> Result<bool, String> {
 /// relinks `stepProject` in its own identity, which `guardPlan` checks (write on both projects,
 /// none archived); the hook `settleAccess` ends the step's own placement in the old project room,
 /// hangs its step room and read room below the new project's rooms with everything in them, and
-/// moves the group `lead` from the old project's `participants` to the new one's. Returns
+/// moves the step's lead from the old project's seat `participants` to the new one's. Returns
 /// `{step, project, room}`.
 pub fn move_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let step_id = param_str(params, "step")
@@ -1129,7 +1444,7 @@ pub fn move_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let new_id = param_str(params, "project")
         .ok_or_else(|| bad_params("project", "give the ID of the project the step moves to"))?;
     let step = get_kind(host, step_id, STEP, "step")?;
-    let old_id = one_ref(&step, "stepProject").ok_or("step has no project")?;
+    let old_id = one_ref(&step, "stepProject").ok_or_else(|| project_unseen(step_id, "write"))?;
     let new_project = get_kind(host, new_id, PROJECT, "project")?;
     let hint = "moving a step to another project needs write on both projects";
     require(host, &old_id, "write", hint)?;
@@ -1162,16 +1477,23 @@ pub fn move_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "remove the step's dependencies before moving it to another project",
         ));
     }
-    // the new project room as the clerk reads it: the caller may not read the room object
+    // the step's lead comes to sit on the new project's participants: a role assignment there, so
+    // write on both projects is not enough (settleAccess checks the same after the link). The
+    // clerk reads the seats, parties and assignments for the check, and the new project room
+    // (the caller may not read the room object)
     let clerk = host.clerk()?;
+    if access::carries_seats(clerk.as_ref(), &step)? {
+        access::check_carry_lead(host, clerk.as_ref(), new_id, step_id)?;
+    }
     let new_room = one_ref(&clerk.get(new_id)?, "room").ok_or("project has no project room")?;
     // first a placement of its own in the new project room, so that linking the step to its new
     // whole needs no `place` of the caller and the step never lies in no room
     clerk.order(&json!([{ "op": "place", "id": step_id, "room": new_room }]))?;
+    // one link with `replace: true`: the kernel ends the link to the old project in the same step
+    // (its unlink hooks run first, as for an explicit unlink)
     host.order(&with_versions(
         json!([
-            { "op": "unlink", "id": step_id, "end": "stepProject", "target": old_id },
-            { "op": "link", "reference": "projects:Step.stepProject", "from": step_id, "to": new_id },
+            { "op": "link", "reference": "projects:Step.stepProject", "from": step_id, "to": new_id, "replace": true },
         ]),
         expect,
     ))?;
@@ -1254,8 +1576,16 @@ fn linked_to(host: &dyn Host, id: &str, end: &str, target: &str) -> Result<bool,
 /// `"already"` means it lies in the room. A frozen item can no longer be linked through its own
 /// `concerns`: it is linked at the target's `attachments` instead, which needs only read on it, and
 /// shared for reading (`"frozen"`), also when it was linked through `concerns` before.
-/// `linked` tells whether this call made the link. Returns `{linked, placed, room}` or
-/// `{linked, placed: false, reason}`.
+/// `linked` tells whether this call made the link.
+///
+/// Optional `folder`: the project folder of the target's project or a folder in it
+/// (`projects.folder_foreign` otherwise). The caller needs write on the folder
+/// (`projects.not_permitted`); the item is filed into it (`base:Folder.items`) as the caller, also a
+/// frozen one; `filed` (only with `folder`) tells whether this call filed it. Optional `area`: an area of the target's
+/// project (`projects.area_foreign`), for the project's manager or an administrator of projects
+/// (`projects.not_permitted`). The item is placed in the area's room, else in the `defaultArea` of
+/// the folder, else in "General" or the step room. Returns `{linked, placed, room, filed}` or
+/// `{linked, placed: false, reason, filed}`.
 pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let item_id = param_str(params, "item")
         .ok_or_else(|| bad_params("item", "give the ID of a document or task"))?;
@@ -1291,6 +1621,8 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "write",
         "only who may change the project or step files items to it",
     )?;
+    // the folder to file into and the room to place in, checked before anything is written
+    let (folder, area_room) = file_targets(host, params, target_id)?;
     if item["frozen"] == true {
         // also where it was linked through its own `concerns` before it was frozen: that link
         // places nothing, the link at `attachments` shares it for reading
@@ -1303,7 +1635,11 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 expect,
             ))?;
         }
-        return Ok(json!({ "linked": !already, "placed": false, "reason": "frozen" }));
+        let filed = file_into(host, folder.as_deref(), item_id)?;
+        return Ok(with_filed(
+            json!({ "linked": !already, "placed": false, "reason": "frozen" }),
+            filed,
+        ));
     }
     require(
         host,
@@ -1331,11 +1667,15 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let sys = host.clerk()?;
     let item_sys = sys.get(item_id)?;
     let place_into = if placeable(&item_sys) {
-        // a project's content goes to its room "General", a step's to its step room
+        // an area's content goes to its room; a project's content to its room "General", a step's
+        // to its step room
         let target = sys.get(target_id)?;
-        let room = one_ref(&target, "generalRoom")
-            .or_else(|| one_ref(&target, "room"))
-            .ok_or("the target has no room")?;
+        let room = match &area_room {
+            Some(r) => r.clone(),
+            None => one_ref(&target, "generalRoom")
+                .or_else(|| one_ref(&target, "room"))
+                .ok_or("the target has no room")?,
+        };
         let here = rooms_of(&item_sys).contains(&room);
         Some((room, !here))
     } else {
@@ -1354,22 +1694,143 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
             expect.take(),
         ))?;
     }
+    let filed = file_into(host, folder.as_deref(), item_id)?;
     let Some((room, must_place)) = place_into else {
         let reason = if only_placeable_types(&item_sys) {
             "part"
         } else {
             "subtype"
         };
-        return Ok(json!({ "linked": !already, "placed": false, "reason": reason }));
+        return Ok(with_filed(
+            json!({ "linked": !already, "placed": false, "reason": reason }),
+            filed,
+        ));
     };
     if !must_place {
-        return Ok(json!({ "linked": !already, "placed": false, "reason": "already" }));
+        return Ok(with_filed(
+            json!({ "linked": !already, "placed": false, "reason": "already" }),
+            filed,
+        ));
     }
     sys.order(&with_versions(
         json!([{ "op": "place", "id": item_id, "room": room }]),
         expect,
     ))?;
-    Ok(json!({ "linked": !already, "placed": true, "room": room }))
+    Ok(with_filed(
+        json!({ "linked": !already, "placed": true, "room": room }),
+        filed,
+    ))
+}
+
+/// The folder `fileItem` files into (`folder`) and the area room it places in (`area`, else the
+/// folder's `defaultArea`), checked against the target's project and the caller, read as the
+/// clerk.
+fn file_targets(
+    host: &dyn Host,
+    params: &Value,
+    target_id: &str,
+) -> Result<(Option<String>, Option<String>), String> {
+    let folder = match &params["folder"] {
+        Value::Null => None,
+        Value::String(f) if !f.is_empty() => Some(f.clone()),
+        _ => {
+            return Err(bad_params(
+                "folder",
+                "give the ID of a folder of the project, or leave it out",
+            ));
+        }
+    };
+    let area = match &params["area"] {
+        Value::Null => None,
+        Value::String(a) if !a.is_empty() => Some(a.clone()),
+        _ => {
+            return Err(bad_params(
+                "area",
+                "give the ID of an area of the project, or leave it out",
+            ));
+        }
+    };
+    if folder.is_none() && area.is_none() {
+        return Ok((None, None));
+    }
+    let clerk = host.clerk()?;
+    let sys = clerk.as_ref();
+    let target = sys.get(target_id)?;
+    let project = if carries(&target, PROJECT) {
+        target_id.to_string()
+    } else {
+        one_ref(&target, "stepProject")
+            .ok_or_else(|| bad_params("target", "the step belongs to no project"))?
+    };
+    let default_area = match &folder {
+        Some(f) => folders::check_target_folder(host, sys, f, &project)?,
+        None => None,
+    };
+    let area = match area {
+        Some(a) => {
+            if areas::project_of_area(sys, &a)?.as_deref() != Some(project.as_str()) {
+                return Err(error(
+                    "projects.area_foreign",
+                    "the area belongs to another project",
+                    json!({ "project": project, "area": a }),
+                    "name an area of the project or step the item is filed to",
+                ));
+            }
+            if !access::role_or_right(sys, host, &project, &format!("write@{PROJECT}"), false)? {
+                return Err(error(
+                    "projects.not_permitted",
+                    "only the project's manager or an administrator of projects files items into an area",
+                    json!({ "id": a, "art": "fileItem" }),
+                    "file into a folder that names the area, or ask the project's manager",
+                ));
+            }
+            Some(a)
+        }
+        None => default_area,
+    };
+    // nothing goes into an area `removeArea` takes apart
+    if let Some(a) = &area {
+        areas::refuse_removing(sys, a)?;
+    }
+    let room = match &area {
+        Some(a) => Some(
+            get_live(sys, a)?
+                .and_then(|v| one_ref(&v, "room"))
+                .ok_or_else(|| {
+                    error(
+                        "projects.area_room_missing",
+                        "the area has no room yet",
+                        json!({ "area": a }),
+                        "ask an administrator of projects to run repairAccess for the project",
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    Ok((folder, room))
+}
+
+/// Files `item` into `folder` as the caller (write on the folder, read on the item), unless it is
+/// filed there already; whether this call filed it, `None` without a folder.
+fn file_into(host: &dyn Host, folder: Option<&str>, item: &str) -> Result<Option<bool>, String> {
+    let Some(folder) = folder else {
+        return Ok(None);
+    };
+    if linked_to(host, folder, "items", item)? {
+        return Ok(Some(false));
+    }
+    host.order(
+        &json!([{ "op": "link", "reference": "base:Folder.items", "from": folder, "to": item }]),
+    )?;
+    Ok(Some(true))
+}
+
+/// The answer of `fileItem`, with `filed` when a folder was given.
+fn with_filed(mut answer: Value, filed: Option<bool>) -> Value {
+    if let (Some(filed), Some(o)) = (filed, answer.as_object_mut()) {
+        o.insert("filed".into(), json!(filed));
+    }
+    answer
 }
 
 // ---------- hooks ----------
@@ -1377,6 +1838,85 @@ pub fn file_item(host: &dyn Host, params: &Value) -> Result<Value, String> {
 fn hook_id(params: &Value) -> Result<&str, String> {
     param_str(params, "id")
         .ok_or_else(|| bad_params("id", "hooks are called by the kernel with the object's ID"))
+}
+
+/// In a `before` link hook for a link the kernel makes for a new object (a create with
+/// `sameWholeAs`, an object of a clone), the end that does not exist yet: `"id"` (the object at the
+/// hook's end) or `"other"`. `None` for explicit links and in the other phases.
+pub(crate) fn new_end(params: &Value) -> Option<&str> {
+    params["new"].as_str()
+}
+
+/// Whether the hook runs for a `link` with `replace: true`: its unlink events end the links at a
+/// full end, its link event makes the new one in the same step. A `before` hook of the link still
+/// sees the links it ends (nothing has changed yet); their unlink hooks run first, as for an
+/// explicit unlink. In the `after` phase the new link is in place for the unlink events as well.
+pub(crate) fn replacing(params: &Value) -> bool {
+    params["op"]["op"] == "link" && params["op"]["replace"] == true
+}
+
+/// The value the operation of a `before` hook (`create`, `update`, `attach`) gives the attribute
+/// `key` of the type `owner`: under `op.types[owner]`, or where the operation does not name the
+/// owner, under any other type key of the operation but those in `skip`. The kernel may list the
+/// attributes of a supertype under the key of the subtype the object carries, so a guard that read
+/// the owner's key alone would miss a value written through a subtype. Where the owner's key gives
+/// the attribute, its value applies, and an attribute of the same name under a type of another
+/// module is that type's own; only another type of this module (`projects:`) that gives it a
+/// different value is refused, as is a value given differently under several keys without the
+/// owner's (`projects.ambiguous_value`): the kernel writes the one of the key it takes last, which
+/// a guard cannot tell. `skip` names types of other modules that carry an attribute of the same
+/// name (`tasks:Task.status` beside `projects:Project.status`).
+pub(crate) fn op_value<'a>(
+    params: &'a Value,
+    owner: &str,
+    key: &str,
+    skip: &[&str],
+) -> Result<Option<&'a Value>, String> {
+    let Some(types) = params["op"]["types"].as_object() else {
+        return Ok(None);
+    };
+    let owned = types.get(owner).and_then(|m| m.get(key));
+    let mut found = owned;
+    let mut keys: Vec<&str> = owned.map(|_| owner).into_iter().collect();
+    for (t, m) in types {
+        if t == owner || skip.contains(&t.as_str()) {
+            continue;
+        }
+        // assumed: no other module declares a subtype of a type of this module, so a key outside
+        // `projects:` never carries the owner's attribute; where the owner's key gives it, such a
+        // key's attribute of the same name is that type's own and the owner's value wins
+        if owned.is_some() && !t.starts_with("projects:") {
+            continue;
+        }
+        let Some(v) = m.get(key) else {
+            continue;
+        };
+        keys.push(t);
+        match found {
+            Some(f) if f != v => {
+                return Err(error(
+                    "projects.ambiguous_value",
+                    "the operation gives the attribute different values under several type keys",
+                    json!({ "attribute": key, "type": owner, "keys": keys }),
+                    "give the attribute once, under the type that declares it",
+                ));
+            }
+            _ => found = Some(v),
+        }
+    }
+    Ok(found)
+}
+
+/// A link hook for an object the module's account does not read (gone, or never readable) that
+/// is not the new object of a create or clone (`new_end`): refused rather than judged as an object
+/// without links.
+pub(crate) fn unseen_link(id: &str, end: &str) -> String {
+    error(
+        "projects.not_permitted",
+        "the module does not read the object at this end",
+        json!({ "id": id, "art": "link", "end": end }),
+        "link objects that exist; a create or a copy links its new object itself",
+    )
 }
 
 /// The object's view, or `None` if it is gone: not found, or deleted by the open order.
@@ -1387,6 +1927,73 @@ fn get_live(sys: &dyn Host, id: &str) -> Result<Option<Value>, String> {
         Err(e) if is_not_found(&e) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// The view of `id` as an object of type `t` the handle reads, without its references; `None`
+/// where the handle does not read it, it is not of that type, or it is gone. `get` lists every
+/// reference end with up to 100 targets, each checked for read: for an object many others point
+/// at (an account with its memberships and parties, a role with its parties in every project) that
+/// costs hundreds of statements. `get-with` without ends reads the object alone. (A query by ID,
+/// `after` the ID just below and one object, read the same, but the kernel pages it over every
+/// readable object of the type in the rooms the handle reads: about 18 ms a call over the
+/// accounts and groups of a tenant of 3 000.)
+pub(crate) fn peek(host: &dyn Host, id: &str, t: &str) -> Result<Option<Value>, String> {
+    Ok(bare(host, id)?.filter(|v| carries(v, t)))
+}
+
+/// The view of `id` without references (`get-with` without ends), `None` if the handle does not
+/// read it or it is gone (deleted by the open order).
+pub(crate) fn bare(host: &dyn Host, id: &str) -> Result<Option<Value>, String> {
+    live_with(host, id, &[])
+}
+
+/// The view of `id` with the references of `ends` only (`get-with`), `None` if the handle does not
+/// read it or it is gone (deleted by the open order).
+pub(crate) fn live_with(host: &dyn Host, id: &str, ends: &[&str]) -> Result<Option<Value>, String> {
+    match host.get_with(id, ends) {
+        Ok(v) if is_deleted(&v) => Ok(None),
+        Ok(v) => Ok(Some(v)),
+        Err(e) if is_not_found(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The project's view for the hooks that keep its rooms and seats: its attributes, types and state,
+/// and of its references only its rooms (`room`, `generalRoom`, `attachedRoom`), in one
+/// `get-with`. A project's full view lists its steps, parties, areas and the holders of its
+/// seats, each checked for read, and the hooks read it again after every write of theirs.
+pub(crate) fn project_view(sys: &dyn Host, project: &str) -> Result<Option<Value>, String> {
+    Ok(
+        live_with(sys, project, &["room", "generalRoom", "attachedRoom"])?
+            .filter(|v| carries(v, PROJECT)),
+    )
+}
+
+/// Whether `id` is an account or a group the handle reads (`parties::is_carrier`), from its view
+/// without references (`bare`).
+pub(crate) fn carrier(host: &dyn Host, id: &str) -> Result<bool, String> {
+    Ok(bare(host, id)?.is_some_and(|v| parties::is_carrier(&v)))
+}
+
+/// Whether the viewed account is deactivated (`deactivated: true`, which the kernel keeps in the
+/// part `base:Account` whichever account type it was written through). From kernel 0.13.0-beta.6
+/// on `seat` refuses such an account (`seat.holder_invalid`, `reason: deactivated`) unless it holds
+/// the seat already; the module seats it nowhere new on any kernel, so that one deactivated person
+/// never stops the seats of everyone else in an order or a run of the repair queue.
+pub(crate) fn deactivated(view: &Value) -> bool {
+    view["parts"].as_array().is_some_and(|a| {
+        a.iter().any(|p| {
+            p["type"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("base:") && t.ends_with("Account"))
+                && p["attributes"]["deactivated"] == true
+        })
+    })
+}
+
+/// Whether the handle reads `id` at all, from its view without references (`bare`).
+pub(crate) fn reads(host: &dyn Host, id: &str) -> Result<bool, String> {
+    Ok(bare(host, id)?.is_some())
 }
 
 /// An item was linked at or unlinked from `attachments` of a project or step (phase `after`): as
@@ -1517,7 +2124,7 @@ const ROOM_ENDS: [&str; 6] = [
     "roomStep",
     "attachedOfStep",
     "generalOfProject",
-    "roomFolder",
+    "roomArea",
 ];
 
 fn foreign_room(holder: &str, room: &str, hint: &str) -> String {
@@ -1556,7 +2163,7 @@ fn room_in_place(
 /// project is archived; its read room lies directly below `projects/attached`. Each is the room of
 /// this project only, and the project lies of its own in its project room only.
 fn check_project_rooms(sys: &dyn Host, project: &str) -> Result<(), String> {
-    let Some(p) = get_live(sys, project)? else {
+    let Some(p) = project_view(sys, project)? else {
         return Ok(());
     };
     if let Some(room) = one_ref(&p, "room") {
@@ -1606,7 +2213,7 @@ fn check_step_rooms(sys: &dyn Host, step_id: &str) -> Result<(), String> {
     let Some(project) = one_ref(&step, "stepProject") else {
         return Ok(());
     };
-    let Some(p) = get_live(sys, &project)? else {
+    let Some(p) = project_view(sys, &project)? else {
         return Ok(());
     };
     if let Some(project_room) = one_ref(&p, "room")
@@ -1696,15 +2303,21 @@ fn project_of(sys: &dyn Host, step: &str) -> Result<Option<String>, String> {
     one_end(sys, step, "stepProject")
 }
 
-/// Hook `guardPlan` (phase `before`), in the identity of the order: who changes the plan. Linking a
+/// Hook `guardPlan` (phase `before`), in the identity of the order: who changes the plan. A step
+/// names one project and a dependency one successor and one predecessor: a link while one is
+/// linked is refused for everyone (`projects.end_taken`). Linking a
 /// step to a project or unlinking it from one needs write on that project, so moving a step needs
 /// write on both (a step's lead writes the step, not the projects). Updating a dependency or
-/// linking one of its ends needs write on the project of its successor: a lead writes the step and
+/// linking or unlinking one of its ends needs write on the project of its successor: a lead writes the step and
 /// with it the dependencies that are its parts, but does not free the step from its predecessors.
 /// A step that has its rooms never moves into or out of an archived project, for anyone but the
 /// module's account: an administrator of projects, whom the block does not stop, included.
 /// A transaction hook reads as the module's account and cannot ask the writer's rights, so these
-/// rules run here, before each write.
+/// rules run here, before each write. A link with `replace: true` takes the place of the unlink and
+/// the link: its unlink hooks ask for the old project or step as an unlink does, and the one-target
+/// rule lets it through. The links of a new step or dependency of a create with `sameWholeAs` or a
+/// copy (the hook parameter `new`) are judged from the other end; a link to a project or step the
+/// module's account does not read is refused (`projects.not_permitted`, `params.art: "link"`).
 pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     let other = param_str(params, "other");
@@ -1719,6 +2332,19 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
             let Some(project) = other else {
                 return Ok(json!({}));
             };
+            // a step the module's account does not read: refused, unless it is the new step of a
+            // create or copy (`new`), as the other end below
+            if params["on"] == "link" && new_end(params) != Some("id") && bare(sys, id)?.is_none() {
+                return Err(unseen_link(id, "stepProject"));
+            }
+            // a link to a project the module's account does not read: refused, unless it is the
+            // project a copy makes in the same step (`new`), whose create the kernel checks
+            if params["on"] == "link" && get_live(sys, project)?.is_none() {
+                if new_end(params) == Some("other") {
+                    return Ok(json!({}));
+                }
+                return Err(unseen_link(project, "stepProject"));
+            }
             caller_writes(
                 host,
                 sys,
@@ -1742,6 +2368,17 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
             // successor is linked, the predecessor linked now stands in (checkPlan wants both in
             // the same project)
             let linked_successor = params["on"] == "link" && params["end"] == "successor";
+            // a dependency the module's account does not read: refused, unless it is the new
+            // dependency of a create or copy (`new`)
+            if params["on"] == "link" && new_end(params) != Some("id") && bare(sys, id)?.is_none() {
+                return Err(unseen_link(id, params["end"].as_str().unwrap_or("")));
+            }
+            // a link to a step the module's account does not read: refused (below, with the read
+            // of its project), unless it is a step a copy makes in the same step (`new`), checked
+            // with its own project
+            let strict = (params["on"] == "link" && new_end(params) != Some("other"))
+                .then_some(other)
+                .flatten();
             let successor = if linked_successor {
                 other.map(String::from)
             } else {
@@ -1755,6 +2392,16 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 None => None,
             };
             let project = match step {
+                Some(s) if strict == Some(s.as_str()) => match sys.ends(&s, "stepProject", 0, 2) {
+                    Ok(ids) if ids.len() > 1 && ids[0] != ids[1] => {
+                        return Err(ambiguous(&s, "stepProject", &ids));
+                    }
+                    Ok(ids) => ids.into_iter().next(),
+                    Err(e) if is_not_found(&e) => {
+                        return Err(unseen_link(&s, params["end"].as_str().unwrap_or("")));
+                    }
+                    Err(e) => return Err(e),
+                },
                 Some(s) => project_of(sys, &s)?,
                 None => None,
             };
@@ -1772,7 +2419,52 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         _ => {}
     }
+    // one project per step, one successor and one predecessor per dependency, whoever links: a
+    // change is an unlink and a link (`projects.end_taken`), after the writer's rights above
+    if let (Some(t), Some(on @ ("link" | "unlink")), Some(end)) = (
+        params["type"].as_str(),
+        params["on"].as_str(),
+        params["end"].as_str(),
+    ) {
+        ends::check(host, sys, t, on, end, id, replacing(params))?;
+    }
     Ok(json!({}))
+}
+
+/// The rules `guardPlan` holds for linking a step's project or a dependency's successor, for a
+/// step or dependency that has it from its create: a create with `sameWholeAs` and a copy link
+/// their whole inside the create, without a link event, so no link hook runs for it. Write on the
+/// project (`caller_writes`), the plan of a cancelled project kept, one target
+/// (`projects.ambiguous`). Nothing for an object without its whole.
+fn check_new_part_of_plan(
+    host: &dyn Host,
+    sys: &dyn Host,
+    t: &str,
+    id: &str,
+) -> Result<Option<String>, String> {
+    let project = match t {
+        STEP => one_end(sys, id, "stepProject")?,
+        DEPENDENCY => match one_end(sys, id, "successor")? {
+            Some(s) => project_of(sys, &s)?,
+            None => None,
+        },
+        _ => None,
+    };
+    let Some(project) = project else {
+        return Ok(None);
+    };
+    if host.me() != sys.me() {
+        caller_writes(
+            host,
+            sys,
+            &project,
+            json!({ "id": project, "art": "write", "created": id }),
+            "the caller may not add to this project's plan",
+            "ask the project's manager to add it",
+        )?;
+        refuse_cancelled_plan(host, sys, &project)?;
+    }
+    Ok(Some(project))
 }
 
 /// One entry of `changed` of a transaction hook: the object, what happened to it in the order, the
@@ -1880,7 +2572,7 @@ pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     // the module's account created many objects (parties, roles, parts of
                     // copies), and attaching `projects:Project` to one of them stays checked
                     let made_by_module = c.has("create")
-                        && get_live(sys, &c.id)?
+                        && peek(sys, &c.id, PROJECT)?
                             .is_some_and(|v| v["created_by"].as_str() == Some(own.as_str()));
                     if !made_by_module {
                         for account in c.by.iter().filter(|a| **a != own) {
@@ -1899,7 +2591,7 @@ pub fn check_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
                         .iter()
                         .chain(&c.detached)
                         .any(|t| t == NEEDS_REPAIR)
-                        || get_live(sys, &c.id)?.is_some_and(|v| carries(&v, NEEDS_REPAIR)));
+                        || peek(sys, &c.id, PROJECT)?.is_some_and(|v| carries(&v, NEEDS_REPAIR)));
                 if !repairing {
                     check_project_rooms(sys, &c.id)?;
                 }
