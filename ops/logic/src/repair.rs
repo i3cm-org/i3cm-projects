@@ -498,6 +498,14 @@ fn refuse_unreached(sys: &dyn Host, project: &str, art: &str) -> Result<(), Stri
     if sys.may(project, art)? {
         return Ok(());
     }
+    if let Some(room) = protected_room(sys, project)? {
+        return Err(error(
+            "room.protected",
+            "the project's room, or a room above it, is protected against writing: the kernel refuses every write there, the module's as well",
+            json!({ "project": project, "room": room, "art": art }),
+            "ask the tenant administrator to lift the protection (unprotect), then try again; the repair queue goes on with the project by itself",
+        ));
+    }
     Err(unreached(project, art))
 }
 
@@ -2485,13 +2493,46 @@ pub const QUEUE_LOOK_MAX: u64 = 500;
 /// What a run of the queue passed over.
 #[derive(Default)]
 struct Look {
-    /// the first of them (at most `MAX_LISTED`)
+    /// the first of those out of reach (at most `MAX_LISTED`)
     listed: Vec<Value>,
     /// how many, each once
     count: u64,
+    /// the first of those in a room protected against writing (`room.protected`, at most
+    /// `MAX_LISTED`), and how many
+    protected: Vec<Value>,
+    protected_count: u64,
     seen: BTreeSet<String>,
     /// the run stopped at `QUEUE_LOOK_MAX`
     more: bool,
+}
+
+/// Why the module's account may not write the project `id`: `None` where it lies out of reach (it
+/// does not read it, or its room hangs outside `projects`), else the project's room, which lies
+/// below `projects` and so is protected against writing, itself or through a room above it (a
+/// block of an administrator on the module's account would look the same; the module sets
+/// none). Read with the project and the rooms up to `projects`, without the kernel's
+/// `room-protection`, which needs a later kernel than the module's `minKernel`.
+fn protected_room(sys: &dyn Host, id: &str) -> Result<Option<String>, String> {
+    let Some(room) = live_with(sys, id, &["room"])?.and_then(|v| one_ref(&v, "room")) else {
+        return Ok(None);
+    };
+    let top = need_module_room(sys, ROOM_PROJECTS)?;
+    let mut cur = room.clone();
+    for _ in 0..64 {
+        if cur == top {
+            return Ok(Some(room));
+        }
+        match live_with(sys, &cur, &["parent"])?.and_then(|v| one_ref(&v, "parent")) {
+            Some(p) => cur = p,
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// The entry of a project the run passed over for a protected room (`room.protected`).
+fn protected_entry(project: &str, room: &str) -> Value {
+    json!({ "project": project, "room": room, "errorId": "room.protected" })
 }
 
 /// The first project of a named filter, by ID, that `accept` takes and the module's account
@@ -2540,13 +2581,27 @@ fn reachable(
                 continue;
             }
             if look.seen.insert(id.to_string()) {
-                look.count += 1;
-                if look.listed.len() < MAX_LISTED {
-                    look.listed
-                        .push(json!({ "project": id, "errorId": "projects.out_of_reach" }));
+                // a protected room is passed over as one out of reach, but named as such: the
+                // kernel refuses every write there, the module's `NeedsRepair` and finding
+                // included, so the run's answer is where it shows; the run after the protection
+                // is lifted goes on with the project
+                match protected_room(sys, id)? {
+                    Some(room) => {
+                        look.protected_count += 1;
+                        if look.protected.len() < MAX_LISTED {
+                            look.protected.push(protected_entry(id, &room));
+                        }
+                    }
+                    None => {
+                        look.count += 1;
+                        if look.listed.len() < MAX_LISTED {
+                            look.listed
+                                .push(json!({ "project": id, "errorId": "projects.out_of_reach" }));
+                        }
+                    }
                 }
             }
-            if look.count >= QUEUE_LOOK_MAX {
+            if look.count + look.protected_count >= QUEUE_LOOK_MAX {
                 look.more = true;
                 return Ok(out);
             }
@@ -2635,8 +2690,13 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
         }
     }
     let Some(id) = id else {
-        return Ok(json!({ "project": null, "outOfReach": look.listed,
-            "outOfReachCount": look.count, "more": look.more }));
+        let mut out = json!({ "project": null, "outOfReach": look.listed,
+            "outOfReachCount": look.count, "more": look.more });
+        if look.protected_count > 0 {
+            out["protected"] = json!(look.protected);
+            out["protectedCount"] = json!(look.protected_count);
+        }
+        return Ok(out);
     };
     // held before its view is read (`lock_project`; a second hold in the same request is free):
     // a change that leaves seats for the queue waits for this run, or this run for it, and every

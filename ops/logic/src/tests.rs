@@ -404,6 +404,14 @@ struct State {
     /// Orders refused so far: the kernel aborts the whole order of a call in which one was
     /// refused, even when the module goes on and answers success.
     refused_orders: u32,
+    /// As the kernel from 0.13.0-beta.6 on: `seat` refuses a deactivated account that does not
+    /// hold the seat yet (`seat.holder_invalid`, `reason: deactivated`). Off: as 0.13.0-beta.5,
+    /// which seats it.
+    refuse_deactivated: bool,
+    /// Rooms protected against writing (`protect`): every write to an object that lies only in
+    /// them or below them, and every seat change there, is refused with `room.protected`, the
+    /// module's account included; reading stays.
+    protected: BTreeSet<String>,
     /// Accounts in the park room of `base` (invited agents'): the module's carriers do not read
     /// them, and linking one at a lookup end needs read on it (the account itself needs none).
     park: BTreeSet<String>,
@@ -1188,6 +1196,27 @@ impl Fake {
         Ok(())
     }
 
+    /// As the kernel from 0.13.0-beta.6 on (`refuse_deactivated`): a deactivated account that does
+    /// not hold the seat yet is refused; seating it again changes nothing.
+    fn refuse_deactivated(&self, room: &str, seat: &str, holder: &str) -> Result<(), String> {
+        let off = self.exists(holder)
+            && self
+                .obj(holder)
+                .attrs
+                .get("base:Account")
+                .is_some_and(|a| a.get("deactivated") == Some(&json!(true)));
+        if self.state.borrow().refuse_deactivated
+            && off
+            && !self.seat_holders_of(room, seat).iter().any(|h| h == holder)
+        {
+            return Err(kernel_error(
+                "seat.holder_invalid",
+                json!({ "holder": holder, "reason": "deactivated" }),
+            ));
+        }
+        Ok(())
+    }
+
     /// Takes `holder` off `seat` at `room` (`seat.not_holder` otherwise).
     fn unseat(&self, room: &str, seat: &str, holder: &str) -> Result<(), String> {
         let group = self.seat_group(room, seat);
@@ -1562,7 +1591,53 @@ impl Fake {
         self.obj(id)
             .placements()
             .iter()
-            .any(|r| self.under_projects(r))
+            .any(|r| self.under_projects(r) && self.protecting(r).is_none())
+    }
+
+    /// The nearest protected room on the path of `room` (the room itself first), if any.
+    fn protecting(&self, room: &str) -> Option<String> {
+        let mut r = room.to_string();
+        for _ in 0..32 {
+            if self.state.borrow().protected.contains(&r) {
+                return Some(r);
+            }
+            if !self.exists(&r) {
+                return None;
+            }
+            r = self.obj(&r).room;
+            if r.is_empty() {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// The protected room that keeps every placement of `id` from writing, if every one lies in
+    /// a protected area (`None` for an unknown object or one with a placement outside).
+    fn write_protected(&self, id: &str) -> Option<String> {
+        if !self.exists(id) {
+            return None;
+        }
+        let mut first = None;
+        for r in self.obj(id).placements() {
+            let p = self.protecting(&r)?;
+            first.get_or_insert(p);
+        }
+        first
+    }
+
+    /// Marks an account deactivated or active again, as the kernel keeps it: in `base:Account`.
+    fn set_deactivated(&self, id: &str, on: bool) {
+        self.state
+            .borrow_mut()
+            .objects
+            .get_mut(id)
+            .unwrap()
+            .attrs
+            .insert(
+                "base:Account".into(),
+                json!({ "deactivated": on }).as_object().unwrap().clone(),
+            );
     }
 
     fn rehang(&self, room: &str, parent: &str) {
@@ -2153,7 +2228,14 @@ impl Handle<'_> {
                         json!({ "id": room, "art": "grant", "type": "base:GroupMembership" }),
                     ));
                 }
+                if let Some(p) = self.fake.protecting(&room) {
+                    return Err(kernel_error(
+                        "room.protected",
+                        json!({ "room": p, "art": "grant" }),
+                    ));
+                }
                 if op["op"] == "seat" {
+                    self.fake.refuse_deactivated(&room, &seat, &holder)?;
                     self.fake.seat(&room, &seat, &holder)?;
                 } else {
                     self.fake.unseat(&room, &seat, &holder)?;
@@ -3712,6 +3794,19 @@ impl Host for Handle<'_> {
             let mut created = Map::new();
             let list = if ops.is_object() { &ops["ops"] } else { ops };
             let all = list.as_array().unwrap();
+            // as the kernel: a write to an object that lies only in protected rooms is refused
+            for o in all {
+                let id = o["id"].as_str().unwrap_or("");
+                if matches!(
+                    o["op"].as_str(),
+                    Some("update" | "attach" | "detach" | "delete")
+                ) && let Some(r) = self.fake.write_protected(id)
+                {
+                    return Err(json!({ "error_id": "room.protected", "status": 403,
+                        "params": { "room": r, "art": "write" } })
+                    .to_string());
+                }
+            }
             // as tasks (`tasks.status_reserved`): nobody, the carriers included, closes a task with a
             // role; the module that attached it detaches it
             for o in all {
@@ -20978,4 +21073,248 @@ fn a_refusal_for_size_says_whether_waiting_for_the_queue_helps() {
         "{hint}"
     );
     assert!(check_area_cost_queued("p", 0, 60, None, true, true).is_ok());
+}
+
+// ---------- deactivated accounts and protected rooms ----------
+
+/// A project of `built` with dee as a further member, dee then deactivated; `beta6` as the kernel
+/// from 0.13.0-beta.6 on, which refuses a new seat for dee.
+fn with_deactivated_member(f: &Fake, beta6: bool) -> String {
+    let (p, _) = built(f);
+    person(f, "dee");
+    let member = role_of(f, KEY_MEMBER);
+    f.caller()
+        .order(&party(f, &p, &member, Some("dee")))
+        .unwrap();
+    let room = f.refs(&p, "room")[0].clone();
+    assert!(
+        f.seat_holders_of(&room, "members")
+            .contains(&"dee".to_string())
+    );
+    f.set_deactivated("dee", true);
+    f.state.borrow_mut().refuse_deactivated = beta6;
+    p
+}
+
+/// The settle of an update of an account as the kernel runs the hook: `values` as the update
+/// wrote them.
+fn account_updated(f: &Fake, id: &str, values: Value) -> Result<Value, String> {
+    dispatch(
+        &f.caller(),
+        "settleAccount",
+        &json!({ "phase": "after", "on": "update", "type": "base:Account", "id": id,
+            "op": { "op": "update", "id": id, "types": { "base:PersonAccount": values } } }),
+    )
+}
+
+#[test]
+fn a_deactivated_member_takes_no_new_seat_and_holds_up_no_one_else() {
+    // on either kernel: the new area seats everyone but dee, and dee keeps the seats held before
+    for beta6 in [true, false] {
+        let f = Fake::new();
+        let p = with_deactivated_member(&f, beta6);
+        let a = area(&f, &p, "New");
+        let r = f.refs(&a, "room")[0].clone();
+        let informed = f.seat_holders_of(&r, "informed");
+        assert!(
+            informed.contains(&"ann".to_string()),
+            "{beta6}: {informed:?}"
+        );
+        assert!(
+            !informed.contains(&"dee".to_string()),
+            "{beta6}: {informed:?}"
+        );
+        let room = f.refs(&p, "room")[0].clone();
+        assert!(
+            f.seat_holders_of(&room, "members")
+                .contains(&"dee".to_string())
+        );
+        // a second party for dee (a role that writes): no seat, no refusal
+        let contributor = role_of(&f, KEY_CONTRIBUTOR);
+        f.caller()
+            .order(&party(&f, &p, &contributor, Some("dee")))
+            .unwrap();
+        let general = f.refs(&p, "generalRoom")[0].clone();
+        assert!(
+            !f.seat_holders_of(&general, "editors")
+                .contains(&"dee".to_string())
+        );
+        assert!(
+            !f.seat_holders_of(&r, "editors")
+                .contains(&"dee".to_string())
+        );
+        assert!(!f.obj(&p).has(NEEDS_REPAIR), "{beta6}");
+    }
+}
+
+#[test]
+fn a_move_up_passes_a_deactivated_member_over_and_a_removal_still_takes_its_seat() {
+    let f = Fake::new();
+    let p = with_deactivated_member(&f, false);
+    // dee sits among the informed of an area made before it was deactivated
+    f.set_deactivated("dee", false);
+    let a = area(&f, &p, "Old");
+    let r = f.refs(&a, "room")[0].clone();
+    assert!(
+        f.seat_holders_of(&r, "informed")
+            .contains(&"dee".to_string())
+    );
+    f.set_deactivated("dee", true);
+    f.state.borrow_mut().refuse_deactivated = true;
+    // members may write there: everyone moves up but dee, which keeps its seat
+    let member = role_of(&f, KEY_MEMBER);
+    entry(&f, &a, &member, "write").unwrap();
+    let editors = f.seat_holders_of(&r, "editors");
+    assert!(editors.contains(&"ann".to_string()), "{editors:?}");
+    assert!(!editors.contains(&"dee".to_string()), "{editors:?}");
+    assert!(
+        f.seat_holders_of(&r, "informed")
+            .contains(&"dee".to_string())
+    );
+    // dee's party removed: its seats go as anyone's
+    let x = party_id(&f, &p, KEY_MEMBER, "dee");
+    f.caller()
+        .order(&json!([{ "op": "unlink", "id": x, "end": "who", "target": "dee" }]))
+        .unwrap();
+    drain(&f);
+    assert!(
+        !f.seat_holders_of(&r, "informed")
+            .contains(&"dee".to_string())
+    );
+    let room = f.refs(&p, "room")[0].clone();
+    assert!(
+        !f.seat_holders_of(&room, "members")
+            .contains(&"dee".to_string())
+    );
+}
+
+#[test]
+fn the_queue_seats_everyone_but_a_deactivated_account_and_seats_it_once_it_is_switched_on() {
+    let f = Fake::new();
+    let p = with_deactivated_member(&f, true);
+    let a = area(&f, &p, "Late");
+    let r = f.refs(&a, "room")[0].clone();
+    // everyone's area seat lost by hand, then the project queued for a repair
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    for h in f.seat_holders_of(&r, "informed") {
+        sys.order(&json!([{ "op": "unseat", "room": r, "seat": "informed", "holder": h }]))
+            .unwrap();
+    }
+    set_needs_repair(&f, &p, json!({}));
+    let runs = drain(&f);
+    assert!(
+        runs.iter()
+            .all(|x| !matches!(x["phase"].as_str(), Some("failed" | "given_up"))),
+        "{runs:?}"
+    );
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    let informed = f.seat_holders_of(&r, "informed");
+    assert!(informed.contains(&"ann".to_string()), "{informed:?}");
+    assert!(!informed.contains(&"dee".to_string()), "{informed:?}");
+    // an update that does not switch the account on passes at once
+    assert_eq!(
+        account_updated(&f, "dee", json!({ "name": "Dee" })).unwrap(),
+        json!({})
+    );
+    // switched on: its project goes into the queue, which seats it
+    f.set_deactivated("dee", false);
+    let out = account_updated(&f, "dee", json!({ "deactivated": false })).unwrap();
+    assert_eq!(out["queued"], json!([p]));
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    drain(&f);
+    assert!(
+        f.seat_holders_of(&r, "informed")
+            .contains(&"dee".to_string())
+    );
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+#[test]
+fn switching_off_queues_nothing_and_a_closed_or_protected_project_is_passed_over() {
+    let f = Fake::new();
+    let p = with_deactivated_member(&f, true);
+    // the update that deactivates: nothing to do
+    assert_eq!(
+        account_updated(&f, "dee", json!({ "deactivated": true })).unwrap(),
+        json!({})
+    );
+    // switched on while its project room is protected: the project is passed over
+    f.set_deactivated("dee", false);
+    let room = f.refs(&p, "room")[0].clone();
+    f.state.borrow_mut().protected.insert(room.clone());
+    let out = account_updated(&f, "dee", json!({ "deactivated": false })).unwrap();
+    assert_eq!(out["queued"], json!([]));
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+#[test]
+fn a_protected_project_room_is_named_in_the_queue_and_the_run_after_the_lift_goes_on() {
+    let f = Fake::new();
+    f.admin();
+    let (p, _) = built(&f);
+    set_needs_repair(&f, &p, json!({}));
+    let room = f.refs(&p, "room")[0].clone();
+    f.state.borrow_mut().protected.insert(room.clone());
+    // every run passes it over without a refused order, so the schedule never rests
+    for _ in 0..4 {
+        let refused = f.state.borrow().refused_orders;
+        assert!(drain_until(&f, |_| true).is_empty(), "no project worked on");
+        assert_eq!(f.state.borrow().refused_orders, refused, "nothing refused");
+    }
+    let sys = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+        made: Default::default(),
+    };
+    let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    assert_eq!(out["project"], Value::Null);
+    assert_eq!(out["outOfReachCount"], json!(0));
+    assert_eq!(out["protectedCount"], json!(1));
+    assert_eq!(
+        out["protected"],
+        json!([{ "project": p, "room": room, "errorId": "room.protected" }])
+    );
+    // retryRepair names the protection, not a room hung elsewhere
+    let e = dispatch(&f.caller(), "retryRepair", &json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "room.protected");
+    // lifted: the queue goes on with the project and ends it
+    f.state.borrow_mut().protected.clear();
+    drain(&f);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+}
+
+#[test]
+fn a_project_hung_outside_is_still_listed_out_of_reach_not_protected() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    set_needs_repair(&f, &p, json!({}));
+    f.put("room-out", room_obj("room-root"));
+    let room = f.refs(&p, "room")[0].clone();
+    f.rehang(&room, "room-out");
+    f.state.borrow_mut().protected.insert("room-out".into());
+    let sys = Handle {
+        fake: &f,
+        carrier: true,
+        clerk: false,
+        made: Default::default(),
+    };
+    let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
+    assert_eq!(out["outOfReach"][0]["errorId"], "projects.out_of_reach");
+    assert!(out.get("protected").is_none(), "{out}");
+}
+
+#[test]
+fn deactivated_reads_the_flag_the_kernel_keeps_in_base_account() {
+    let v = json!({ "parts": [
+        { "type": "base:PersonAccount", "attributes": {} },
+        { "type": "base:Account", "attributes": { "deactivated": true } } ] });
+    assert!(super::deactivated(&v));
+    let v =
+        json!({ "parts": [{ "type": "base:Account", "attributes": { "deactivated": false } }] });
+    assert!(!super::deactivated(&v));
+    let v =
+        json!({ "parts": [{ "type": "projects:Project", "attributes": { "deactivated": true } }] });
+    assert!(!super::deactivated(&v));
 }

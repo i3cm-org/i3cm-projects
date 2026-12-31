@@ -36,7 +36,7 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * archived project finds the direct holders of seat profiles with `query` by room (the
  * assignments at each room of the project), without listing what else lies there.
  */
-export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.8.0-alpha.4",
+export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.8.0-alpha.5",
   minKernel: "0.13.0-beta.5", kernelFeatures: ["folders", "room-kinds", "seats", "blockers", "clone", "weak-references", "link-replace", "get-with", "query-room"] };
 export const rooms: string[] = ["projects", "projects/archive", "projects/attached", "projects/roles", "projects/folders"];
 
@@ -476,6 +476,9 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   check of these operations.
  * - upgradeAccess (lifecycle upgrade): the module's roles, then NeedsRepair on every project that
  *   is not closed, in sections; repairQueue does the rest after the upgrade.
+ * - settleAccount (after an update of base:Account that switches it on again): a deactivated
+ *   account gets no new seat (from kernel 0.13.0-beta.6 on the kernel refuses one); switched on
+ *   again, every project in which a party names it goes into the repair queue for its seats.
  */
 export const operations: OperationDef[] = [
   { name: "createProject", impersonates: ["system"] },
@@ -518,6 +521,7 @@ export const operations: OperationDef[] = [
   { name: "checkFolders", hookOnly: true },
   { name: "setupRoles", impersonates: ["system"], hookOnly: true },
   { name: "upgradeAccess", impersonates: ["system"], hookOnly: true },
+  { name: "settleAccount", impersonates: ["system"], hookOnly: true },
 ];
 /** The repair queue: one project carrying NeedsRepair per run, as the module's account `system`. */
 export const schedules: ScheduleDef[] = [ { op: "repairQueue", rrule: "FREQ=MINUTELY" } ];
@@ -680,6 +684,9 @@ export const hooks: HookDef[] = [
   { type: "projects:Area", on: "freeze", phase: "before", op: "guardFreeze" },
   { type: "projects:AreaAccess", on: "freeze", phase: "before", op: "guardFreeze" },
   { type: "projects:RoleKind", on: "freeze", phase: "before", op: "guardFreeze" },
+  // an account switched on again: it got no new seat while deactivated, so its projects go into
+  // the repair queue for their seats (other updates of accounts pass at once)
+  { type: "base:Account", on: "update", phase: "after", op: "settleAccount" },
   { on: "activate", op: "setupRoles" },
   { on: "upgrade", op: "upgradeAccess" },
 ];

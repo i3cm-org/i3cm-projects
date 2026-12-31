@@ -109,6 +109,34 @@ fn unseat_op(room: &str, seat: &str, holder: &str) -> Value {
     json!({ "op": "unseat", "room": room, "seat": seat, "holder": holder })
 }
 
+/// Drops from the seat changes `ops` every seat of a deactivated account (`inactive`): from kernel
+/// 0.13.0-beta.6 on `seat` refuses one that does not hold the seat yet, and that refusal would
+/// take back the whole order or run of the queue, everyone else's seats included. A seat it holds
+/// stays where nothing takes it away; an unseat that takes access away (a role ended, a move down)
+/// goes as for anyone. A move up at an area room (`areas`, `moves_up`) is dropped whole: it keeps
+/// its seat there rather than lose it for one it cannot take. Answers how many changes it dropped.
+pub(crate) fn skip_inactive(
+    ops: &mut Vec<Value>,
+    inactive: &BTreeSet<String>,
+    areas: &BTreeSet<&str>,
+) -> usize {
+    if inactive.is_empty() {
+        return 0;
+    }
+    let moves = moves_up(ops, areas);
+    let before = ops.len();
+    ops.retain(|o| {
+        let Some(h) = o["holder"].as_str() else {
+            return true;
+        };
+        if !inactive.contains(h) {
+            return true;
+        }
+        o["op"] != "seat" && !moves.contains_key(&move_key(o))
+    });
+    before - ops.len()
+}
+
 /// The operations that bring `seat` at `room` from `current` to `want`; with `only`, for that
 /// holder alone.
 fn diff(
@@ -151,6 +179,8 @@ struct Wanted {
     editors: BTreeSet<String>,
     /// Per area with a room: `(room, manager, informed, editors, removing)`.
     areas: Vec<AreaSeats>,
+    /// The deactivated accounts among them (`skip_inactive`).
+    inactive: BTreeSet<String>,
 }
 
 /// The parties of the project, split as `parties::split_parties`; with `only`, those naming that
@@ -203,6 +233,7 @@ fn wanted(sys: &dyn Host, project: &str, only: Option<&str>) -> Result<Wanted, S
             out.areas.push(a);
         }
     }
+    out.inactive = people.inactive.clone();
     Ok(out)
 }
 
@@ -215,6 +246,9 @@ struct People {
     named: Vec<areas::AreaParty>,
     roles: BTreeMap<String, Option<Role>>,
     carriers: BTreeMap<String, bool>,
+    /// the deactivated accounts among the holders read (`carrier`): they keep the seats they
+    /// hold, but get no new one (`skip_inactive`)
+    inactive: BTreeSet<String>,
     manager: BTreeSet<String>,
     members: BTreeSet<String>,
     editors: BTreeSet<String>,
@@ -228,6 +262,7 @@ impl People {
             named,
             roles: BTreeMap::new(),
             carriers: BTreeMap::new(),
+            inactive: BTreeSet::new(),
             manager: BTreeSet::new(),
             members: BTreeSet::new(),
             editors: BTreeSet::new(),
@@ -268,7 +303,12 @@ impl People {
         if let Some(x) = self.carriers.get(w) {
             return Ok(*x);
         }
-        let x = super::carrier(sys, w)?;
+        // one read tells both: whether it is an account or group, and whether it is deactivated
+        let view = bare(sys, w)?;
+        let x = view.as_ref().is_some_and(parties::is_carrier);
+        if x && view.as_ref().is_some_and(deactivated) {
+            self.inactive.insert(w.to_string());
+        }
         self.carriers.insert(w.to_string(), x);
         Ok(x)
     }
@@ -280,6 +320,7 @@ impl People {
             members: self.members.clone(),
             editors: self.editors.clone(),
             areas: vec![],
+            inactive: self.inactive.clone(),
         }
     }
 
@@ -1002,18 +1043,23 @@ fn settle_rooms(
             scan.rooms.insert(a.0.clone(), i);
             w.areas.push(a);
         }
+        w.inactive.extend(people.inactive);
     } else if let (Some(mut people), Some(who)) = (held_people, only) {
         held_read = held_areas(sys, project, who, &mut people, &mut ops, &mut w)?;
+        w.inactive.extend(people.inactive);
     } else {
         for a in &w.areas {
             let cur = seats_at(sys, &a.0)?;
             area_diff(&mut ops, a, &cur, only);
         }
     }
+    let rooms: BTreeSet<&str> = w.areas.iter().map(|a| a.0.as_str()).collect();
+    // a deactivated account gets no new seat: the others' seats go on without it, and it gets
+    // its seats when it is switched on again (`settle_account`)
+    skip_inactive(&mut ops, &w.inactive, &rooms);
     let unseats = |ops: &[Value]| ops.iter().filter(|o| o["op"] == "unseat").count();
     let unseated = unseats(&ops);
     let seated = ops.len() - unseated;
-    let rooms: BTreeSet<&str> = w.areas.iter().map(|a| a.0.as_str()).collect();
     // the project's area rooms, for the time of each unseat (`unseat_ms`): a change that read
     // through `held_areas` read only a few of them
     let area_count = held_read.areas.unwrap_or(rooms.len());
@@ -1937,8 +1983,9 @@ pub(crate) fn reseat_area(
     }
     // taking access away first: the unseats of holders whose seat the area no longer justifies go
     // before the seats given back, so that a part left to the queue only delays access; a move
-    // up goes whole or with the queue (`moves_up`)
+    // up goes whole or with the queue (`moves_up`). A deactivated account gets no seat back
     let here = BTreeSet::from([room.as_str()]);
+    skip_inactive(&mut all, &w.inactive, &here);
     write_order(&mut all, &here);
     let moves = moves_up(&all, &here);
     let areas = archived(&p).then_some(w.areas.len());
@@ -2137,6 +2184,18 @@ pub(crate) fn settle_step(sys: &dyn Host, step: &str) -> Result<(), String> {
             }
         }
     }
+    // a lead whose account is deactivated keeps the seats it holds and gets no new one
+    let mut inactive = BTreeSet::new();
+    for l in &leads {
+        if ops
+            .iter()
+            .any(|o| o["op"] == "seat" && o["holder"] == l.as_str())
+            && bare(sys, l)?.is_some_and(|v| deactivated(&v))
+        {
+            inactive.insert(l.clone());
+        }
+    }
+    skip_inactive(&mut ops, &inactive, &BTreeSet::new());
     if !ops.is_empty() {
         sys.order(&Value::Array(ops))?;
     }
@@ -2678,4 +2737,76 @@ pub(crate) fn settle_archive(
 fn end_group(sys: &dyn Host, g: &str) -> Result<(), String> {
     sys.order(&json!([{ "op": "delete", "id": g }]))?;
     Ok(())
+}
+
+/// Parties of a reactivated account `settle_account` reads at most (one read each): 200.
+pub(crate) const REACTIVATED_PARTIES: u32 = 200;
+/// Projects `settle_account` puts into the repair queue at most (a hold, a read and a write
+/// each): 50. A person in more projects gets the seats of the rest through the next change of
+/// each, or `repairAccess`.
+pub(crate) const REACTIVATED_PROJECTS: usize = 50;
+
+/// Hook `settleAccount` (after an update of `base:Account` that sets `deactivated` to false): a
+/// deactivated account got no new seat (`skip_inactive`), so switched on again it may lack some.
+/// As the module's account, the hook puts every project in which a party names the account into
+/// the repair queue for its seats (`repair::queue_op`), whose next runs seat it wherever its
+/// parties say, as they do after any change left seats over. Passes over a project the module's
+/// account may not write `NeedsRepair` of (its room hangs outside `projects` or is protected
+/// against writing), a closed project, and any update that does not switch the account on; up to
+/// `REACTIVATED_PARTIES` parties and `REACTIVATED_PROJECTS` projects. Kernels before
+/// 0.13.0-beta.6 seat deactivated accounts, but the module does not seat them on those either, so
+/// the hook does the same there.
+pub fn settle_account(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = hook_id(params)?;
+    let switched_on = params["op"]["types"].as_object().is_some_and(|types| {
+        types.values().any(|v| {
+            v.as_object()
+                .and_then(|a| a.get("deactivated"))
+                .is_some_and(|d| *d == false || d.is_null())
+        })
+    });
+    if !switched_on {
+        return Ok(json!({}));
+    }
+    let sys = host.system()?;
+    let sys = sys.as_ref();
+    if !bare(sys, id)?.is_some_and(|v| parties::is_carrier(&v) && !deactivated(&v)) {
+        return Ok(json!({}));
+    }
+    let mut projects: Vec<String> = vec![];
+    for party in sys.ends(id, "partyIn", 0, REACTIVATED_PARTIES)? {
+        let Some(v) = live_with(sys, &party, &["partyProject"])? else {
+            continue;
+        };
+        for p in refs_of(&v, "partyProject") {
+            if !projects.contains(&p) {
+                projects.push(p);
+            }
+        }
+        if projects.len() >= REACTIVATED_PROJECTS {
+            break;
+        }
+    }
+    let mut queued = vec![];
+    for project in projects.into_iter().take(REACTIVATED_PROJECTS) {
+        if !sys.may(&project, &format!("write@{NEEDS_REPAIR}"))?
+            || !sys.may(&project, &format!("delete@{NEEDS_REPAIR}"))?
+        {
+            continue;
+        }
+        super::repair::lock_project(sys, &project)?;
+        let Some(p) = project_view(sys, &project)? else {
+            continue;
+        };
+        if state::closed(&p) {
+            continue;
+        }
+        let left = super::repair::Left {
+            seats: true,
+            unseats: false,
+        };
+        sys.order(&json!([super::repair::queue_op(&p, &project, left)]))?;
+        queued.push(project);
+    }
+    Ok(json!({ "queued": queued }))
 }

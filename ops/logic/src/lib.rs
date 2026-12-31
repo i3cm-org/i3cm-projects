@@ -190,6 +190,7 @@ pub trait Host {
 fn status_of(id: &str) -> u16 {
     match id {
         "projects.not_permitted" => 404,
+        "room.protected" => 403,
         "projects.not_deletable"
         | "projects.state_conflict"
         | "projects.cancel_final"
@@ -371,6 +372,7 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "repairQueue" => repair_queue(host, params),
         "retryRepair" => retry_repair(host, params),
         "settleFinding" => repair::settle_finding(host, params),
+        "settleAccount" => seats::settle_account(host, params),
         "settleAccess" => settle_access(host, params),
         "guardDelete" => guard_delete(host, params),
         "settleAttachments" => settle_attachments(host, params),
@@ -1969,6 +1971,22 @@ pub(crate) fn project_view(sys: &dyn Host, project: &str) -> Result<Option<Value
 /// without references (`bare`).
 pub(crate) fn carrier(host: &dyn Host, id: &str) -> Result<bool, String> {
     Ok(bare(host, id)?.is_some_and(|v| parties::is_carrier(&v)))
+}
+
+/// Whether the viewed account is deactivated (`deactivated: true`, which the kernel keeps in the
+/// part `base:Account` whichever account type it was written through). From kernel 0.13.0-beta.6
+/// on `seat` refuses such an account (`seat.holder_invalid`, `reason: deactivated`) unless it holds
+/// the seat already; the module seats it nowhere new on any kernel, so that one deactivated person
+/// never stops the seats of everyone else in an order or a run of the repair queue.
+pub(crate) fn deactivated(view: &Value) -> bool {
+    view["parts"].as_array().is_some_and(|a| {
+        a.iter().any(|p| {
+            p["type"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("base:") && t.ends_with("Account"))
+                && p["attributes"]["deactivated"] == true
+        })
+    })
 }
 
 /// Whether the handle reads `id` at all, from its view without references (`bare`).
