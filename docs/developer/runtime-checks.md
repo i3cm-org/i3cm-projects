@@ -1751,6 +1751,20 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   5. Only an area room protected (the project room not) → the work run is taken back
      (`room.protected` in the kernel's record of the run), the run after counts the failure;
      at 5 the finding (point `repair`); after `unprotect` `retryRepair` finishes the project.
+- C191. Switching an account on again, 0.8.0 (kernel 0.13.0-beta.6): p a member of 55 closed
+  projects and 5 running ones (made last), and the lead of a step in a sixth running project
+  without a party there; p deactivated, its seat `informed` at that step's read room taken off by
+  hand.
+  1. p switched on → `queued` names the 5 running projects and the sixth (none of the closed),
+     `more: false`; the sixth carries `NeedsRepair` with a position past the core (`core>a:`).
+     Within a few runs p sits on the step's read room (`informed`) and on the project room's
+     `participants` again; `NeedsRepair` gone everywhere.
+  2. p a member of 52 running projects → `queued` names 50, in the order of their IDs,
+     `more: true`; `repairAccess` for the other two seats p there.
+  3. `handOverProject` to a deactivated account → 400 `seat.holder_invalid`
+     (`params.reason` `deactivated`); a direct relink of `who` of the manager party with
+     `replace: true` to it → the same, nothing written. A manager deactivated after the hand-over:
+     a further `handOverProject` to someone else → accepted.
 
 ### Package and user interface
 
