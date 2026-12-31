@@ -1,6 +1,6 @@
 # 0025 — Kernel folders file a project's items; areas carry the access
 
-- Status: proposed, partly built (folders and areas; room kinds and seats to come)
+- Status: accepted, partly built (folders and areas; room kinds and seats in [0026](0026-seats-of-room-kinds-replace-the-modules-groups.md))
 - Date: 2026-12-28
 - Updates [0019](0019-folders-have-rooms-beside-the-project-room.md)
 

@@ -1,6 +1,6 @@
 # 0026 — Seats of room kinds replace the module's groups
 
-- Status: proposed, partly built (new data only; no conversion of existing projects)
+- Status: accepted, partly built (new data only; no conversion of existing projects)
 - Date: 2026-12-29
 - Updates [0008](0008-rights-through-room-assignments.md),
   [0012](0012-group-names-carry-the-project-or-step-id.md),

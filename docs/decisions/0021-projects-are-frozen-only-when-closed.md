@@ -74,8 +74,7 @@ writer who may freeze it.
   project from being closed.
 - Copying a project (cloning) is not built yet; until then a closed project is read, not continued.
 - Agents do not close projects.
-- The unit tests run against a stand-in of the kernel; this decision counts as confirmed once the
-  [runtime checks](../developer/runtime-checks.md) C105 to C108 have passed on a kernel.
+- The [runtime checks](../developer/runtime-checks.md) C105 to C108 cover it on a kernel.
 
 **Update of 2026-12-24 (0.6.0).** [0023](0023-profile-rights-instead-of-human-only-operations.md)
 replaces `humanOnly` (point 2) and the profile rule of point 3: `projects:manager` and
