@@ -419,7 +419,12 @@ not held this way. While someone holds a lock on the project (an explicit transa
 transaction still open that wrote it), a change of a step's lead or of who fills a party may be
 refused with `lock.held` (409); make it again once the transaction has ended. Until then that person
 can still reach the remaining areas; where that cannot wait, deactivate the account in the
-kernel. Meanwhile a change of an area of the project may still be refused for its size where it
+kernel. A deactivated account stops nothing in its projects (from 0.8.0-alpha.5 on): it keeps the
+seats it holds until a change takes them away, gets no new seat (from kernel 0.13.0-beta.6 on the
+kernel would refuse one, and with it the whole change), and everyone else is seated as usual.
+Switched on again (`"deactivated": false`), every project in which it fills a party goes into the
+repair queue, which gives it its seats within a few minutes; in more than 50 projects, run
+`repairAccess` for the others. Meanwhile a change of an area of the project may still be refused for its size where it
 also changes someone who keeps some access in the project; wait until the queue is through. An order that creates
 an area together with an entry counts as two such changes, each checked on its own, but the
 kernel's limit of 10 seconds holds for the whole order: an area and a write entry took 5.1
@@ -543,6 +548,15 @@ add them again with `addStep` if they are needed. Archive the project again if i
   `NeedsRepair`, which keeps that time short; the module's schedule `repairQueue` then converts
   and repairs one project a minute while the tenant works. Until its turn a project cannot be
   closed.
+- Protecting a project's room against writing (`POST /v1/rooms/{id}/protect`, kernel 0.13.0-beta.6
+  on) holds back the repair queue for that project: the kernel refuses every write there, the
+  module's as well, so the project gets no failure count and no finding while it is protected.
+  Each run passes it over and names it in its answer (`protected`, with `room.protected` and the
+  room), which the kernel keeps with the runs of the schedule `projects` `repairQueue`; other
+  projects are not held up, and `retryRepair` answers `room.protected`. People whose seats the
+  queue still had to give wait meanwhile, also in area rooms that are not protected. Before you
+  protect a project room, check that the project carries no `NeedsRepair`; after lifting the
+  protection (`unprotect`) the queue takes the project up again within a few minutes.
 - A project the schedule cannot repair after five attempts keeps `NeedsRepair` and gets a
   finding: a task part of the project with the role `projects:admin` (give that role in `tasks` to
   the same people who hold the profile `projects:admin`), whose description names the point.

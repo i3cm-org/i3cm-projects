@@ -48,6 +48,7 @@ writes outside an explicit transaction.
 | `projects:Area` about to be created, updated, linked or unlinked at `areaProject` or deleted; `projects:AreaAccess` about to be linked at `accessArea` or `accessRole`, or deleted | before | `guardArea` | built (`accessRole`: 0.8.0-alpha.3) |
 | any of the module's main types (`projects:Project`, `Step`, `Dependency`, `Party`, `RoleKind`, `ProjectFolder`, `Folder`, `Area`, `AreaAccess`) about to be created, or a type about to be attached to an object that carries one or gets one; `tasks:Task` about to be linked at `parent`; `base:Folder` about to be linked at `of` | before | `guardTypes` ([parts and wholes](#parts-and-wholes)) | built (0.8.0-alpha.3) |
 | `projects:Folder` unlinked (`unlink`: a move unlinks its old parent) | transaction | `checkFolders` (a folder ends the order below a parent) | built (0.8.0-alpha.3) |
+| `base:Account` updated (an account switched on again, `deactivated: false`; other updates pass at once) | after | `settleAccount` (puts every project in which a party names the account into the repair queue for its seats) | built (0.8.0-alpha.5) |
 | the module is activated in a tenant | lifecycle | `setupRoles` | built |
 | the module is upgraded | lifecycle | `upgradeAccess` (puts the module's roles into the catalog first, then queues every project that is not closed with `NeedsRepair`) | built |
 | every minute | schedule | `repairQueue` (converts and reconciles one queued project per run) | built |
@@ -693,6 +694,38 @@ access, cardinality and minimum and are not deleted, except by the module's acco
 by key, once; a role that exists stays as it is. The module also creates them when it needs one
 that is missing.
 
+### Deactivated accounts
+
+A deactivated account (`deactivated: true`, which the kernel keeps in `base:Account` whichever
+account type it was written through) gets no new seat (0.8.0-alpha.5). From kernel 0.13.0-beta.6
+on `seat` refuses such an account unless it holds the seat already (`seat.holder_invalid`,
+`reason: deactivated`), and a refused seat takes back the whole order: one deactivated member
+would stop a new area, a role's move from read to write in an area, a further party of that person
+and every work run of the repair queue for the project, everyone else's seats included. So every
+settle of seats (the hooks, `reseat_area` for `removeArea` with `cancel`, the seats that follow a
+step's lead, the repair and the queue) reads, with each holder it reads anyway, whether the account
+is deactivated, and leaves out the seats it would give it; all others are written as before, and
+nothing is refused. Kernels before 0.13.0-beta.6 seat a deactivated account; the module does not
+seat it there either.
+
+- A seat it holds stays where nothing takes it away: deactivating changes no seat (the kernel ends
+  none either). An unseat goes as for anyone: a party removed, a role ended or moved down from
+  write to read in an area. A move up (from `informed` to `editors`, either to `manager`) is left
+  out whole, so the account keeps its old seat rather than lose it for one it cannot take.
+- The repair and the queue count such a seat as settled: a project is not held in the queue, and
+  counts no failure, for a deactivated account.
+- Switched on again (an update of `base:Account` with `deactivated: false`), the hook
+  `settleAccount` puts, as the module's account, every project in which a party names the account
+  into the repair queue for its seats (`NeedsRepair`, as a change that left seats over), and the
+  queue's next runs seat it wherever its parties say. It reads at most 200 of the account's
+  parties and queues at most 50 projects; it passes over a closed project and one whose
+  `NeedsRepair` the module's account may not write (out of reach, or a protected room). Other
+  updates of accounts pass at once, before any read. A run of the queue holding one of those
+  projects makes the update wait for it (about 3 s at most, as any change of the project).
+- `setStepLead` naming a deactivated account as the new lead is refused by the kernel from
+  0.13.0-beta.6 on (`seat.holder_invalid`): the lead is named on purpose, so the refusal stands.
+  A lead that was deactivated after it was set keeps its seat and gets no further one.
+
 ### Areas
 
 Areas (`projects:Area`, [types.md](types.md#areas)) have rooms of their own below
@@ -1025,7 +1058,8 @@ moves the queue's `position` to where the queue goes on after its core (`core>s:
 `s:…`, a bare `core` becomes `a:`), never to the call's own cursor; a project queued for its seats
 alone (`core>.`) needs nothing more, and `NeedsRepair` goes. Until the last part the person still reads and writes in the area
 rooms left; where that cannot wait, deactivate the account in the kernel (it then reaches
-nothing). A change of many people at once (an entry, a role's access) is still refused as above.
+nothing, and it keeps its seats until the change that takes them is through; see
+[deactivated accounts](#deactivated-accounts)). A change of many people at once (an entry, a role's access) is still refused as above.
 While the queue has a project's seats open, a change of an area or an entry and a full settle
 leave the unseats of holders whom no party of the project seats anywhere any more to the queue,
 so that they count their own seats only; a person who keeps some access (a role changed) is not
@@ -1409,7 +1443,21 @@ then the queue stops for every project. Only `lock.held`, `lock.expired`, `versi
 again: a run takes the first project of the queue whose `NeedsRepair` the module's account may
 write and delete (`may`), and passes over the others (at most 50 looked at per run), listing them
 in `outOfReach` with `projects.out_of_reach`. Nothing can be counted at such a project, since
-counting writes to it as well; it waits until its room hangs below `projects` again. A run refused
+counting writes to it as well; it waits until its room hangs below `projects` again. A project
+whose room lies below `projects` but which the module's account may not write all the same lies
+in a room protected against writing (`protect`, kernel feature `room-protect`), the project room
+itself or a room above it: the run passes it over the same way and lists it in `protected`
+(`{project, room, errorId: "room.protected"}`, `room` the project's room) with `protectedCount`,
+not in `outOfReach`. The kernel refuses every write in a protected room, the module's account and
+its code included, so neither `NeedsRepair` (failures, `lastError`) nor the finding can be written
+there: the run's answer, which the kernel keeps with the schedule's runs, is where the protection
+shows, and `retryRepair` refuses with `room.protected` (403, `params.room`). The module asks no
+`room-protection` of the kernel (it needs a later kernel than the module's `minKernel`): it reads
+the project and its rooms, so a block an administrator gave the module's account on the project
+would be listed the same way. Once the protection is lifted, the next run takes the project up
+where it stood. Seats in an area room that is protected on its own (the project room not) are
+refused within a work run: the run is taken back and counted as any failed attempt, and the
+finding follows at the limit as below. A run refused
 for another reason (a hook of another module, a lock) is followed by one that counts it (step 3),
 so the failed runs never come three in a row.
 
@@ -1480,7 +1528,8 @@ so the failed runs never come three in a row.
    the queue until an administrator of projects runs `retryRepair` or a complete `repairAccess`.
 
 The answer is `{project, phase}` (with `position`, `failures`, `lastError` where they apply), or
-`{project: null, outOfReach}` when nothing it reaches waits. A call by an account that may not create rooms in
+`{project: null, outOfReach}` when nothing it reaches waits (with `protected` and
+`protectedCount` when it passed over projects in protected rooms). A call by an account that may not create rooms in
 `projects`, as the module's account may, is refused with `projects.not_permitted` before
 anything is written: a request of a person runs nothing here. (A tenant administrator holds that
 right through `base:admin`; such a call acts in that administrator's identity, and every write is

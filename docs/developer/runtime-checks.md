@@ -1709,6 +1709,42 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
      kernel holds the module there (`module.upgrade_pending`), nobody gains or loses rights;
      the earlier package installed again releases it. The same package installed again on a
      tenant with projects → no refusal. A tenant without projects upgrades.
+- C189. Deactivated accounts (0.8.0-alpha.5; kernel 0.13.0-beta.6, and 0.13.0-beta.5 for the
+  comparison): a project with 40 areas and members m1, m2 and p, a second project with the same
+  people as comparison; p deactivated (`update` with `"deactivated": true`; the kernel keeps it in
+  `base:Account`).
+  1. p's seats right after → unchanged (project rooms and 40 of 40 area rooms).
+  2. A new area in p's project → accepted: everyone seated there but p, no `NeedsRepair` left for
+     p; a second party for p (contributor) → accepted, no seat for it; another member added →
+     accepted.
+  3. Up: an area of 60 people (p among them) with an entry member `read`, then `write` → accepted;
+     the 59 move to `editors` (at once and with the queue), p stays on `informed`; no run of the
+     queue fails (`failures` stays empty, the schedule's runs end without error).
+  4. Down, seats only through the queue: an area of 60 people with an entry `write`, then `read` →
+     the unseats at once, then the queue seats the 59 on `informed` within a few runs, p on no seat,
+     `NeedsRepair` gone; no failed run, no finding.
+  5. p switched on again (`"deactivated": false`) → p's projects carry `NeedsRepair` right after
+     (the hook `settleAccount`), and within a few runs p sits wherever its parties say (in 3: on
+     `informed`; in 4: on `informed`); `NeedsRepair` gone.
+  6. On 0.13.0-beta.5 → the same answers: p gets no new seat, nothing is refused.
+  7. `setStepLead` naming p while deactivated → refused by the kernel on 0.13.0-beta.6
+     (`seat.holder_invalid`, `reason: deactivated`); nothing written.
+- C190. A protected project room (0.8.0-alpha.5; kernel 0.13.0-beta.6): a project with an area of
+  60 people and an entry `read`, its entry changed to `write` and the project room protected
+  right after (`POST /v1/rooms/{id}/protect`), so that the queue has moves left; a second project
+  with work for the queue as comparison.
+  1. Runs of the queue meanwhile → the comparison is finished as usual; every run that finds no
+     other work answers `project: null` with the project in `protected` (`errorId`
+     `room.protected`, `room` the project room) and `protectedCount` 1, `outOfReach` empty; no run
+     fails, `failures` and `lastError` of `NeedsRepair` stay as they were (nothing can be written
+     there), no finding.
+  2. `retryRepair` for the project → 403 `room.protected` (`params.room` the project room).
+  3. A project hung outside `projects` at the same time → still in `outOfReach`
+     (`projects.out_of_reach`), not in `protected`.
+  4. `unprotect` → within three to four runs the moves are written, `NeedsRepair` gone.
+  5. Only an area room protected (the project room not) → the work run is taken back
+     (`room.protected` in the kernel's record of the run), the run after counts the failure;
+     at 5 the finding (point `repair`); after `unprotect` `retryRepair` finishes the project.
 
 ### Package and user interface
 

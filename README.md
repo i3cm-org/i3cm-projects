@@ -74,7 +74,7 @@ German and English (`de`, `en`).
 
 ### Changes in 0.8.0 (in development)
 
-Version 0.8.0-alpha.4 on a development branch, not released. It follows the kernel's
+Version 0.8.0-alpha.5 on a development branch, not released. It follows the kernel's
 new model of structures, rooms, folders and seats and is built against the kernel's tag
 v0.13.0-beta.5, which brings folders (`base:Folder`, kernel feature `folders`), room kinds and seats
 (`room-kinds`, `seats`), `link` with `replace` (`link-replace`), reads with a choice of
@@ -260,6 +260,24 @@ project data, or wait for the release that converts existing projects.
   pre-release included, while the tenant has a project (`projects.upgrade_unsupported`; see the
   warning above): the seats `readers` and `writers` of earlier pre-release builds are no longer
   declared, and their holders would keep their rights unseen.
+- 0.8.0-alpha.5: **a deactivated account holds up nobody.** From kernel 0.13.0-beta.6 on `seat`
+  refuses a deactivated account that does not hold the seat yet, and that refusal took back the
+  whole change: one deactivated member stopped a new area, a role's move from read to write in an
+  area and every run of the repair queue for the project, so everyone else waited for their seats.
+  The module now gives a deactivated account no new seat, on every kernel, and writes all others;
+  a seat it holds stays until a change takes it away (removing its party, a move down), and a move
+  up leaves it on its old seat. Switched on again (`"deactivated": false`), every project in which
+  it fills a party goes into the repair queue for its seats (new hook `settleAccount` on
+  `base:Account`, at most 50 projects). `setStepLead` naming a deactivated account is still
+  refused by the kernel.
+- 0.8.0-alpha.5: **a protected project room shows in the repair queue.** A project whose room (or a
+  room above it) is protected against writing (kernel 0.13.0-beta.6, `protect`) was passed over
+  as out of reach, without a count or a finding. The kernel refuses every write there, the
+  module's `NeedsRepair` and finding included, so the run still passes it over, but names it
+  apart: `protected` (`{project, room, errorId: "room.protected"}`) and `protectedCount` in the
+  answer of a run that finds no other work, and `retryRepair` and `settleFinding` refuse with
+  `room.protected` (403) instead of `projects.out_of_reach`. After `unprotect` the next runs take
+  the project up again. Runtime checks C189 and C190 cover both.
 - Not yet: an upload operation for folders (the kernel carries the declaration but has no upload
   route yet); a conversion of projects of earlier builds to seats.
 

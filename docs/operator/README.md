@@ -126,7 +126,11 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
   schedule's runs, not in `lastError`. The same `lastError` ("did not finish") appears when no run
   came in the minute after the mark at all, for example while the scheduler was down: the attempt
   is counted all the same, and the next one goes on. A project or step left out (`projects.out_of_reach`, a step
-  that breaks a schedule rule) counts as a failure with its error in `lastError`. After 5 failures
+  that breaks a schedule rule) counts as a failure with its error in `lastError`. A project whose
+  room is protected against writing (kernel 0.13.0-beta.6 on) is passed over without a count, since
+  nothing can be written there: the run's answer lists it in `protected` (`room.protected`, the
+  room), and it waits until the protection is lifted. A deactivated account holds up no run: it
+  gets no new seat until it is switched on again. After 5 failures
   in a row the queue leaves the project: it keeps `NeedsRepair` (`findingState` `pending`), and
   the next two runs write its finding (a `tasks:Task` part of the project with the role
   `projects:admin`, see below) with the point `repair` (`findingState` `raised`). If that cannot be
