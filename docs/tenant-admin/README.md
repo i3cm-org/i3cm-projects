@@ -557,6 +557,10 @@ add them again with `addStep` if they are needed. Archive the project again if i
   queue still had to give wait meanwhile, also in area rooms that are not protected. Before you
   protect a project room, check that the project carries no `NeedsRepair`; after lifting the
   protection (`unprotect`) the queue takes the project up again within a few minutes.
+  Changes that happen while the room is protected do not reach the queue for it: an account
+  switched on again, for example, is not queued for a protected project, and nothing marks that
+  afterwards. After lifting the protection, run `repairAccess` for the project until `done: true`
+  (or let the next change to its parties or areas settle it).
 - A project the schedule cannot repair after five attempts keeps `NeedsRepair` and gets a
   finding: a task part of the project with the role `projects:admin` (give that role in `tasks` to
   the same people who hold the profile `projects:admin`), whose description names the point.
