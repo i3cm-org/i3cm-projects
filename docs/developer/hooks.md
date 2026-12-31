@@ -48,7 +48,7 @@ writes outside an explicit transaction.
 | `projects:Area` about to be created, updated, linked or unlinked at `areaProject` or deleted; `projects:AreaAccess` about to be linked at `accessArea` or `accessRole`, or deleted | before | `guardArea` | built (`accessRole`: 0.8.0-alpha.3) |
 | any of the module's main types (`projects:Project`, `Step`, `Dependency`, `Party`, `RoleKind`, `ProjectFolder`, `Folder`, `Area`, `AreaAccess`) about to be created, or a type about to be attached to an object that carries one or gets one; `tasks:Task` about to be linked at `parent`; `base:Folder` about to be linked at `of` | before | `guardTypes` ([parts and wholes](#parts-and-wholes)) | built (0.8.0-alpha.3) |
 | `projects:Folder` unlinked (`unlink`: a move unlinks its old parent) | transaction | `checkFolders` (a folder ends the order below a parent) | built (0.8.0-alpha.3) |
-| `base:Account` updated (an account switched on again, `deactivated: false`; other updates pass at once) | after | `settleAccount` (puts every project in which a party names the account into the repair queue for its seats) | built (0.8.0-alpha.5) |
+| `base:Account` updated (an account switched on again, `deactivated: false`; other updates pass at once) | after | `settleAccount` (puts every project in which a party names the account into the repair queue for its seats) | built (0.8.0-alpha.5; queues projects not queued yet from 0.8.0-alpha.6) |
 | the module is activated in a tenant | lifecycle | `setupRoles` | built |
 | the module is upgraded | lifecycle | `upgradeAccess` (puts the module's roles into the catalog first, then queues every project that is not closed with `NeedsRepair`) | built |
 | every minute | schedule | `repairQueue` (converts and reconciles one queued project per run) | built |
@@ -718,9 +718,18 @@ seat it there either.
   `settleAccount` puts, as the module's account, every project in which a party names the account
   into the repair queue for its seats (`NeedsRepair`, as a change that left seats over), and the
   queue's next runs seat it wherever its parties say. It reads at most 200 of the account's
-  parties and queues at most 50 projects; it passes over a closed project and one whose
-  `NeedsRepair` the module's account may not write (out of reach, or a protected room). Other
-  updates of accounts pass at once, before any read. A run of the queue holding one of those
+  parties and queues at most 50 projects; it passes over a closed project and one the module's
+  account may not write at all: its room is protected against writing, or hangs outside
+  `projects` (it then gets its seats with `repairAccess` once that is mended). The right it asks
+  for is the one its write needs: the kernel's `may(id, "write@T")` and `may(id, "delete@T")`
+  answer `false` for a type the object does not carry, so for a project not queued yet the hook
+  asks whether `NeedsRepair` may be attached (`create@projects:NeedsRepair`), and only for one
+  queued already whether it may be written and taken off. 0.8.0-alpha.5 asked `write` for every
+  project and so passed over every project not queued yet: switched on, the account got none of
+  its missing seats. A project the module's account writes but may not queue (a profile changed
+  by hand) refuses the update with `projects.queue_refused` (409, `params.project`, `params.art`)
+  rather than leave the account without its seats unnoticed. Other updates of accounts pass at
+  once, before any read. A run of the queue holding one of those
   projects makes the update wait for it (about 3 s at most, as any change of the project).
 - `setStepLead` naming a deactivated account as the new lead is refused by the kernel from
   0.13.0-beta.6 on (`seat.holder_invalid`): the lead is named on purpose, so the refusal stands.
@@ -1451,7 +1460,8 @@ itself or a room above it: the run passes it over the same way and lists it in `
 not in `outOfReach`. The kernel refuses every write in a protected room, the module's account and
 its code included, so neither `NeedsRepair` (failures, `lastError`) nor the finding can be written
 there: the run's answer, which the kernel keeps with the schedule's runs, is where the protection
-shows, and `retryRepair` refuses with `room.protected` (403, `params.room`). The module asks no
+shows, and `retryRepair` refuses with `room.protected` (400, `params.room`: the kernel lets a
+module answer 400, 404, 409 or 422 only, and 403 becomes 400). The module asks no
 `room-protection` of the kernel (it needs a later kernel than the module's `minKernel`): it reads
 the project and its rooms, so a block an administrator gave the module's account on the project
 would be listed the same way. Once the protection is lifted, the next run takes the project up

@@ -74,7 +74,7 @@ German and English (`de`, `en`).
 
 ### Changes in 0.8.0 (in development)
 
-Version 0.8.0-alpha.5 on a development branch, not released. It follows the kernel's
+Version 0.8.0-alpha.6 on a development branch, not released. It follows the kernel's
 new model of structures, rooms, folders and seats and is built against the kernel's tag
 v0.13.0-beta.5, which brings folders (`base:Folder`, kernel feature `folders`), room kinds and seats
 (`room-kinds`, `seats`), `link` with `replace` (`link-replace`), reads with a choice of
@@ -276,8 +276,21 @@ project data, or wait for the release that converts existing projects.
   module's `NeedsRepair` and finding included, so the run still passes it over, but names it
   apart: `protected` (`{project, room, errorId: "room.protected"}`) and `protectedCount` in the
   answer of a run that finds no other work, and `retryRepair` and `settleFinding` refuse with
-  `room.protected` (403) instead of `projects.out_of_reach`. After `unprotect` the next runs take
+  `room.protected` instead of `projects.out_of_reach` (400 from 0.8.0-alpha.6; see there). After `unprotect` the next runs take
   the project up again. Runtime checks C189 and C190 cover both.
+- 0.8.0-alpha.6: **switching an account on again gives it its seats.** In 0.8.0-alpha.5 the hook
+  `settleAccount` ran but queued no project: it asked the kernel whether the module may write
+  `NeedsRepair` of each project, and the kernel answers `write` with a type only for a type the
+  object carries, so every project not queued yet was passed over without a trace. The hook now
+  asks for the attach (`create`) where the project carries no `NeedsRepair`, and for write and
+  detach where it does. A project the module's account writes but may not queue refuses the
+  update with `projects.queue_refused` (409) instead of passing silently; a project in a
+  protected room or one hung outside `projects` is still passed over, as before.
+- 0.8.0-alpha.6: `room.protected` from `retryRepair` and `settleFinding` answers 400, as the
+  kernel lets a module answer (400, 404, 409 or 422; 403 becomes 400); the documentation said 403.
+  `retryRepair` refuses only a project that carries `NeedsRepair` and `settleFinding` only one
+  with a finding: with nothing to write, they answer `queued: false` and `removed: false`, also in
+  a protected room.
 - Not yet: an upload operation for folders (the kernel carries the declaration but has no upload
   route yet); a conversion of projects of earlier builds to seats.
 

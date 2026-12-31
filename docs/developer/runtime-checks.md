@@ -1723,9 +1723,13 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   4. Down, seats only through the queue: an area of 60 people with an entry `write`, then `read` →
      the unseats at once, then the queue seats the 59 on `informed` within a few runs, p on no seat,
      `NeedsRepair` gone; no failed run, no finding.
-  5. p switched on again (`"deactivated": false`) → p's projects carry `NeedsRepair` right after
-     (the hook `settleAccount`), and within a few runs p sits wherever its parties say (in 3: on
-     `informed`; in 4: on `informed`); `NeedsRepair` gone.
+  5. p switched on again (`"deactivated": false`, through `base:PersonAccount` and once more
+     through `base:Account`) → every project of p carries `NeedsRepair` right after (the hook
+     `settleAccount`; also the projects that carried none before), and within a few runs p sits
+     wherever its parties say, on the same seats as a member with the same parties (in 3: on
+     `editors`; in 4: on `informed`; the new area of 2 and the contributor's seats there too);
+     `NeedsRepair` gone. The hook's call shows in the server log only when it takes about 1 s or
+     more, or with `i3cm_wasm=debug`.
   6. On 0.13.0-beta.5 → the same answers: p gets no new seat, nothing is refused.
   7. `setStepLead` naming p while deactivated → refused by the kernel on 0.13.0-beta.6
      (`seat.holder_invalid`, `reason: deactivated`); nothing written.
@@ -1738,7 +1742,9 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
      `room.protected`, `room` the project room) and `protectedCount` 1, `outOfReach` empty; no run
      fails, `failures` and `lastError` of `NeedsRepair` stay as they were (nothing can be written
      there), no finding.
-  2. `retryRepair` for the project → 403 `room.protected` (`params.room` the project room).
+  2. `retryRepair` for the project → 400 `room.protected` (`params.room` the project room; the
+     kernel lets a module answer 400, 404, 409 or 422 only). `settleFinding` for it while it has
+     no finding → 200, `removed: false`, nothing written.
   3. A project hung outside `projects` at the same time → still in `outOfReach`
      (`projects.out_of_reach`), not in `protected`.
   4. `unprotect` → within three to four runs the moves are written, `NeedsRepair` gone.
