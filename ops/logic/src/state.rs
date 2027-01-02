@@ -708,6 +708,11 @@ fn reopen(host: &dyn Host, params: &Value, id: &str, resume: bool) -> Result<Val
     let mut ops = vec![];
     ops.extend(unprotect_ops(&completion_rooms(clerk.as_ref(), id)?));
     if carries(&p, ARCHIVED) {
+        // the kernel brings the values back when `Archived` is attached again: an archiving for
+        // good begun before must not count for a later completion
+        if freezing(&p) {
+            ops.push(json!({ "op": "update", "id": id, "types": { ARCHIVED: { FREEZING_SINCE: null } } }));
+        }
         ops.extend(detach_ops(ARCHIVED, id));
     }
     if resume && carries(&p, ON_HOLD) {
@@ -993,7 +998,7 @@ pub fn guard_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
         refuse_closed(id, &p)?;
     }
     // the module's carriers: `system`, and `clerk` in the operations that checked the caller
-    // first (taking a state type off an archived project); the clerk holds no right on NeedsRepair
+    // first (taking a state type off a completed project, or `NeedsRepair` while archiving for good)
     if writer != sys.me() && writer != host.clerk()?.me() {
         let art = format!("{}@{t}", if on == "create" { "create" } else { "delete" });
         // NeedsRepair: an administrator of projects; besides, whoever keeps the catalog of roles

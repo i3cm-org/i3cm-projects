@@ -1,6 +1,10 @@
 # Operating the module
 
-> **Status:** 0.7.1 for kernel 0.13.0-beta.3 (features
+> **Status:** 0.9.0 for kernel 0.13.0-beta.7 or later: completed projects are protected by the
+> kernel's room protection, archiving freezes them (see the
+> [tenant administration guide](../tenant-admin/README.md#completed-and-archived-projects)); 0.8.0
+> for kernel 0.13.0-beta.5 brought folders, access areas and seats. The rest of this box describes
+> 0.7.1 for kernel 0.13.0-beta.3 (features
 > `blockers`, `clone` and `weak-references`), after 0.6.1 (kernel 0.13.0, 0.13.0-alpha.1 or later,
 > which brings transaction hooks), 0.6.0 (folders) and 0.5.0. 0.7.0 adds live references that
 > protect their target, weak records of who changed a project's state, and copies of projects

@@ -264,7 +264,7 @@ meanwhile by asking `blockers` again right after the deletes. `repairAccess` tak
 | `cloneProject` | `project`; optional `name` (missing: the project's name), `expectVersions` (the project) | the project's manager or `projects:admin` at it (also on an archived or closed project) | copies the project as a new, active project in `projects`, see [below](#cloneproject) | `project` (the copy), `from`, `room` |
 | `createProject` | `name`; optional `projectManager` (an ID; missing: the caller), `projectMembers` (an ID or a list of at most 10), `leadMayHandOver` (a boolean) | the right to create a project in `projects`; the caller or one of its groups as manager, or `projects:admin` | creates the project in `projects`; in the same order the hook `settleAccess` creates its rooms and seats its parties, moves the project into its project room and makes the caller its manager; a different manager and the members become parties (roles `projects:manager`, `projects:member`) in the project room | `project`, `room` (always given: read as the module's account) |
 | `addStep` | `project`, `name`, `start`, `finish`; optional `status` (default `planned`), `milestone`, `stepLead` (an account or group) | write on the project; for `stepLead` the right to assign roles ([hooks.md](hooks.md#who-may-assign-roles)) | creates the step in the project room and links it to the project; in the same order `settleAccess` creates its step room and read room; then the module's account seats `stepLead` in `lead` | `step`, `room` |
-| `setStepLead` | `step`, `lead` (an account or group; `null` or missing: nobody) | the right to assign roles at the step's project ([hooks.md](hooks.md#who-may-assign-roles)); at an archived project also write on the step | refused at a closed project (`projects.frozen`); the module's account seats `lead` in the step room's seat `lead` and unseats the others, and brings `participants` of the project room and `informed` of the step's read room in step, see [below](#setsteplead) | `step`, `lead` |
+| `setStepLead` | `step`, `lead` (an account or group; `null` or missing: nobody) | the right to assign roles at the step's project ([hooks.md](hooks.md#who-may-assign-roles)); | refused at a completed project (`projects.completed`) and at an archived one (`projects.frozen`); the module's account seats `lead` in the step room's seat `lead` and unseats the others, and brings `participants` of the project room and `informed` of the step's read room in step, see [below](#setsteplead) | `step`, `lead` |
 | `addDependency` | `predecessor`, `successor`; optional `kind` (default `finish_start`), `lag` (default 0) | write on the successor's project | checks same project, duplicates, cycles and dates, then creates the dependency in the project room | `dependency` |
 | `moveStep` | `step`, `project` (the project it moves to) | write on both projects; neither completed (`projects.completed`, 409) nor archived (`projects.frozen`) | moves the step with its step room and read room to the other project, see [below](#movestep) | `step`, `project`, `room` |
 | `removeStep` | `id`; optional `cursor` | `delete` on the step and write on the project (the manager, `projects:admin`) | refuses on a completed project (`projects.completed`, 409, for everyone: the protection stops it), on an archived one (`projects.frozen`), on a cancelled one (`projects.state_conflict`: a cancelled project keeps its plan, as `guardPlan` keeps steps and dependencies from being linked there; the data of a step, its dates and status, stay open to whoever writes it) and while live references from outside point at the step (`projects.referenced`); otherwise, in sections, keeps what lies only in the step's rooms, deletes its dependencies, then the step and both its rooms (which ends the seat `lead`), see [below](#removestep) | `done`, `cursor`, `deletedRoom`, `moved`, `removedDependencies`; in the last call `unassignedTasks` |
@@ -356,7 +356,7 @@ The checks, as the caller: it reads the folder and the new parent; the folder is
 project folder or a folder of a project (`projects.wrong_type`; `projects.folder_moves` for one
 in no project); the caller manages the folder's project and the new parent's project, as
 `guardFolder` asks for a move (`projects.not_permitted`, `params.art: "move"`); neither project is
-archived (`projects.not_permitted`, `params.art: "write"`) or closed (`projects.frozen`, before the kernel would refuse
+completed (`projects.completed`, 409) or archived (`projects.frozen`, before the kernel would refuse
 the frozen folders with `object.frozen`); the folder does not come below itself or one of its
 sub-folders (`projects.folder_cycle`, 409) and brings at most 200 sub-folders at all levels along
 (`projects.too_many_folders`, 409, `params.max` 200, as `guardFolder` bounds a move; 200 took
@@ -368,8 +368,8 @@ neither it nor a folder below it names a default area of the old project
 sub-folder the module's account does not read, or one deleted in the same order, counts against
 the 200 as well (as within the project), without anything below it being looked at. A folder that
 hangs below `parent` already answers `moved: false` and writes nothing; the state of both projects
-is checked before that, so in a closed project the call answers `projects.frozen` (in an archived
-one `projects.not_permitted`) even where nothing would change.
+is checked before that, so in an archived project the call answers `projects.frozen` (in a completed
+one `projects.completed`) even where nothing would change.
 `expectVersions` may name the folder and the new parent. A folder in no project (made of its own
 in a room, never hung in) is not hung in by the operation: create folders where they belong.
 
@@ -827,7 +827,9 @@ marks the attempt, and in the next minute's run takes `NeedsRepair` off, freezes
 again and clears `freezingSince` (phase `archiveTakenBack`), so the protection is never left lifted
 for long. A refused attempt shows in the server log as a failed schedule run, and the take-back
 comes with the run after it, so the rooms can stay unprotected for about two and a half minutes;
-a second call in that state answers `projects.not_freezable`. `closeProject` on a project being archived takes the archiving back as well. Between the
+a second call in that state answers `projects.not_freezable`. The queue takes the archiving back as well where the run of
+the minute after the mark did not come (a restart) or another repair took over the queue entry; the
+project stays completed and protected, and `archiveProject` starts again. `closeProject` on a project being archived takes the archiving back as well. Between the
 two calls the rooms are not protected. Documents and tasks are not frozen: the protection keeps
 them read only. There is no bound on the project's size. Then:
 

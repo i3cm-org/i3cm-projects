@@ -2293,8 +2293,15 @@ fn convert_completion(rec: &mut Rec, id: &str, v: &Value) -> Result<bool, String
         return Ok(false);
     }
     if state::completion(v) == state::Completion::Freezing {
-        // being archived for good: the queue's run of reason `archiving` finishes it
-        return Ok(false);
+        if attr_str(v, NEEDS_REPAIR, "repairReason") == Some(state::REASON_ARCHIVE) {
+            // being archived for good: the queue's run of reason `archiving` finishes it
+            return Ok(false);
+        }
+        // the archiving lost its queue entry (another repair took the reason over): take it back,
+        // so that the project does not stay unprotected; it stays completed
+        rec.write(Value::Array(state::end_freezing(v, id)))?;
+        rec.completing = true;
+        return Ok(true);
     }
     if state::completion(v) != state::Completion::Lifted {
         // never protected by the module: completed at the end of the run, not reopened

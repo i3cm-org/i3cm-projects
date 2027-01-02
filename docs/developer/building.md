@@ -11,10 +11,11 @@ and `ui/`.
   Cargo fetches.
 - Node 22.18 or later for the kernel's tools and the UI tests.
 - Checkouts of the base and of the required modules `tasks` and `dms`.
-- To run the module: kernel 0.13.0-beta.5 or later with the features `folders`, `room-kinds`,
-  `seats`, `blockers`, `clone`, `weak-references`, `link-replace`, `get-with` and `query-room`
+- To run the module: kernel 0.13.0-beta.7 or later with the features `folders`, `room-kinds`,
+  `seats`, `blockers`, `clone`, `weak-references`, `link-replace`, `get-with`, `query-room`,
+  `room-protect`, `host-room-protection`, `object-protected-by`, `hook-report` and `room-kind-later`
   (`minKernel` and `kernelFeatures` in the manifest; CI checks out the kernel at its tag
-  v0.13.0-beta.5, `KERNEL_REF` in `.github/workflows/ci.yml`, for its tools typecat and `pack.mjs`) ([operator/README.md](../operator/README.md#requirements)).
+  v0.13.0-beta.7, `KERNEL_REF` in `.github/workflows/ci.yml`, for its tools typecat and `pack.mjs`) ([operator/README.md](../operator/README.md#requirements)).
   Earlier kernels kept the local names of an order (`ref` of `create`) for the whole order instead
   of one `order` call, which the module still works around (see
   [Local names](#local-names-in-orders)), and did not let a unique name (such as a group name) be
@@ -27,9 +28,9 @@ and `ui/`.
 | `projects-logic` | `ops/logic/` | operations and hooks in plain Rust behind a small host trait; all unit tests live here |
 | `projects-ops` | `ops/component/` | the WebAssembly component (`cdylib`) that implements the trait with the kernel's WIT world; builds only for `wasm32-wasip2` |
 
-`ops/wit/` holds a copy of the kernel's WIT world `i3cm:module` 0.13.0 (kernel v0.13.0-beta.5,
-with `blockers`, `get-with`, `seat-holders`, `seats-of` and `may-caller`). CI checks against the
-kernel v0.13.0-beta.5.
+`ops/wit/` holds a copy of the kernel's WIT world `i3cm:module` 0.13.0 (kernel v0.13.0-beta.7,
+with `blockers`, `get-with`, `seat-holders`, `seats-of`, `may-caller` and `room-protection`). CI checks
+against the kernel v0.13.0-beta.7.
 
 ## Local names in orders
 

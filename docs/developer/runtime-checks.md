@@ -13,6 +13,16 @@ room named, or skip it where it is about decoys and duplicates. The unit tests i
 cascades cost, how its placements, locks and lifecycle sections behave, and whether the rights
 come out as planned.
 
+From 0.9.0 a completed project is protected by the kernel's room protection instead of the group
+`archived` and its block, the operations are named for what they do (`closeProject` completes,
+`archiveProject` archives for good, in two calls), and the error ids `projects.archived` and
+`projects.closed` became `projects.completed` and `projects.frozen`
+([decision 0027](../decisions/0027-completed-projects-are-protected-rooms.md)). The checks above
+[Completed and archived projects](#completed-and-archived-projects-090) that complete, archive or
+reopen a project (C105 to C108, C153, C154 and the like, among them the group `archived`,
+`projects.too_large` for `closeProject` and answers in one call of `archiveProject`) describe builds
+up to 0.8.0; on 0.9.0, the section below replaces them.
+
 ## Setup
 
 - A kernel build of the 0.13 line (transaction hooks) with its embedded PostgreSQL.
@@ -1787,6 +1797,45 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `i3cm/module.ts` carries `when`.
 - C58. Pages per level, zoom as a personal setting, type icons and colours from the kernel's
   colour roles → not in 0.5.0 (planned, see [ui.md](ui.md#planned-changes)); skip.
+
+## Completed and archived projects (0.9.0)
+
+Kernel 0.13.0-beta.7 or later, fresh and upgraded from 0.8.0. P is a project with two areas, a
+document and a task in the project room and in an area room.
+
+- C192. Completing. `owner` calls `closeProject` on P → the project room and both area rooms
+  `protected: true`, each `protectedBy` itself; the rooms below them `protectedBy` the project
+  room; the read room under `projects/attached` not protected; `Archived` carries `archivedAt` and
+  `protectedAt`. Module operations that change P answer `projects.completed` (409); direct writes of
+  documents, tasks and P itself `room.protected` (403) for everyone, also `tadmin`; reading goes on
+  as before.
+- C193. Reopening. `reopenProject`, and `resumeProject` on a project on hold and completed, lift the
+  protection of every room at once, take `Archived` (and `OnHold`) off and queue `NeedsRepair`
+  "after reopening"; writes are accepted again.
+- C194. Parties under the protection. `removeParty` and `handOverProject` on a completed P by its
+  manager or `padmin` → 200 each, the rooms protected again afterwards; a member → 404
+  `projects.not_permitted`; inside a transaction → `tx.unsupported`.
+- C195. An administrator lifts the protection. `tadmin` unprotects P's project room →
+  `projectState` `protectionLifted: true`; the queue takes `Archived` off and lifts the area rooms
+  within two runs. Lifting one area room alone → protected again by the next run. A protection set
+  by someone else on an open project stays in every run (`protected` in the answer).
+- C196. Archiving in two calls. The first `archiveProject` → `closed: false, pending: true`, rooms
+  not protected, `freezingSince` set, `NeedsRepair` "archiving", `projectState` `archiving: true`;
+  the second → `closed: true`, P and its parts frozen, rooms protected, `NeedsRepair` gone. Without a
+  second call the queue finishes within about two minutes. Then `reopenProject`, `resumeProject`,
+  `fileItem` and `removeStep` → `projects.frozen` (409).
+- C197. Taking archiving back. In the window, `tadmin` protects the project room, or an open task
+  is attached to a step → the second call answers `projects.not_freezable` (409); the queue's next
+  run fails (a failed schedule run in the server log) and the run after it takes the archiving back:
+  P completed and protected, not frozen, `freezingSince` cleared. `closeProject` in the window takes
+  it back at once.
+- C198. Upgrade from 0.8.0. Projects archived under 0.8.0 are converted by the queue: the group
+  `archived` ends, the rooms are protected, the project room stays below `projects/archive`; the
+  upgrade hook's report counts them (`queued`). A project closed under 0.8.0 stays frozen and
+  answers `projects.frozen` to `reopenProject`.
+- C199. Tasks stay in reach. On objects of P with an open task, `tasks:Open` is set by
+  `tasks:system`; after completing and archiving, the tasks schedules list overdue tasks there as
+  not writable, never as not readable, and the queue's runs report nothing out of reach.
 
 ## Kernel answers already known
 

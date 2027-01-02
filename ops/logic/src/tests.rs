@@ -22364,3 +22364,32 @@ fn archiving_for_good_is_taken_back_and_the_protection_set_again() {
     assert!(!f.obj(&p).has(NEEDS_REPAIR));
     assert!(!f.obj(&p).frozen);
 }
+
+/// An archiving for good whose queue entry another repair took over (its reason changed) is taken
+/// back by the queue's run, rather than leaving the project unprotected; a reopening in the window
+/// leaves no mark of it for a later completion.
+#[test]
+fn archiving_for_good_that_lost_its_queue_entry_is_taken_back() {
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&json!([{ "op": "update", "id": p,
+            "types": { NEEDS_REPAIR: { "repairReason": "seats" } } }]))
+        .unwrap();
+    drain(&f);
+    assert!(!f.obj(&p).frozen);
+    assert!(blocked(&f, &p), "the project stays completed and protected");
+    assert!(f.attr(&p, ARCHIVED, super::state::FREEZING_SINCE).is_null());
+    // reopened in the window: no mark stays for a later completion
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "reopenProject", json!({ "project": p })).unwrap();
+    assert!(!f.obj(&p).has(ARCHIVED));
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    assert!(f.attr(&p, ARCHIVED, super::state::FREEZING_SINCE).is_null());
+    assert!(!f.obj(&p).frozen);
+}

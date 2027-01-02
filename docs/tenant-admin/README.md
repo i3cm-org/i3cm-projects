@@ -33,7 +33,7 @@ profiles, rooms, groups and assignments work in general is in the kernel's
 [tenant administration guide](https://github.com/i3cm-org/i3cm-base/blob/main/docs/tenant-admin/README.md)
 and [profiles-and-rights.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/tenant-admin/profiles-and-rights.md).
 
-This page describes version 0.7.1 of the module, for kernel 0.13.0-beta.3 or later. Its status
+This page describes version 0.9.0 of the module, for kernel 0.13.0-beta.7 or later. Its status
 and known limitation are in the box at the top of this page.
 
 ## Activating

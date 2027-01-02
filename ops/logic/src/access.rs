@@ -286,7 +286,16 @@ fn protect_completed(sys: &dyn Host, id: &str) -> Result<(), String> {
     if !archived(&p) || state::closed(&p) {
         return Ok(());
     }
-    let ops = state::completing_ops(sys, id, &p)?;
+    let mut ops = state::completing_ops(sys, id, &p)?;
+    // attached directly, `Archived` may bring back the mark of an archiving for good begun before
+    // it went off: this completion has not begun one
+    if state::freezing(&p) {
+        let since = state::FREEZING_SINCE;
+        ops.insert(
+            0,
+            json!({ "op": "update", "id": id, "types": { ARCHIVED: { since: null } } }),
+        );
+    }
     if !ops.is_empty() {
         sys.order(&Value::Array(ops))?;
     }
