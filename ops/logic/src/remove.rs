@@ -107,6 +107,11 @@ impl Host for Counted<'_> {
         self.tick();
         self.inner.blockers(ids)
     }
+    fn room_protection(&self, room: &str) -> Result<Value, String> {
+        self.tick();
+        self.inner.room_protection(room)
+    }
+
     fn seat_holders(&self, room: &str) -> Result<Value, String> {
         self.tick();
         self.inner.seat_holders(room)
@@ -766,7 +771,7 @@ fn without_gone(sys: &dyn Host, params: &Value) -> Result<Value, String> {
 /// caller needs `delete` on the step and write on the project (projects:manager, projects:admin;
 /// `projects.not_permitted` without them, also for everyone taking part in an archived project,
 /// whose block names `delete` and `write`).
-/// Every call refuses with `projects.closed` while the project
+/// Every call refuses with `projects.frozen` while the project
 /// (or the step with it) is closed, before anything is written. Works as the carrier, in sections
 /// within the budget; while `done` is `false`, call again with `cursor`. The phases: (1) the check
 /// (first call; a `check:…` cursor of an earlier build starts it again): refuses with

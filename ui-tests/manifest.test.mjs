@@ -71,10 +71,11 @@ test("repairAccess asks for create on RoleKind in projects/roles, which of the p
   }
 });
 
-test("nobody is granted taking Cancelled off; only administrators and the module account attach NeedsRepair", () => {
+test("nobody is granted taking Cancelled off; only administrators and the module's accounts attach NeedsRepair", () => {
   for (const p of profiles) for (const r of grants(p)) {
     if (r.art.includes("delete") || r.art.includes("*")) assert.ok(!r.types.includes("projects:Cancelled"), `${p.name} may take Cancelled off`);
-    if (!["admin", "system"].includes(p.name) && (r.art.includes("create") || r.art.includes("delete"))) {
+    // the clerk queues the freeze of archiveProject (reason `archiving`) and takes it off again
+    if (!["admin", "system", "clerk"].includes(p.name) && (r.art.includes("create") || r.art.includes("delete"))) {
       assert.ok(!r.types.includes("projects:NeedsRepair"), `${p.name} may change NeedsRepair`);
     }
   }
@@ -100,7 +101,7 @@ test("settleAccess links who attached a state type", () => {
 test("exactly the operations that act through the clerk declare it", () => {
   // the kernel refuses a carrier the running operation does not declare (module.impersonate_denied)
   const viaClerk = operations.filter((o) => !o.hookOnly && (o.impersonates ?? []).includes("clerk")).map((o) => o.name).sort();
-  assert.deepEqual(viaClerk, ["cancelProject", "closeProject", "fileItem", "handOverProject", "moveStep", "reopenProject", "resumeProject"]);
+  assert.deepEqual(viaClerk, ["archiveProject", "cancelProject", "closeProject", "fileItem", "handOverProject", "moveStep", "removeParty", "reopenProject", "resumeProject"]);
 });
 
 test("no user profile places or removes; the clerk places only documents, tasks and steps", () => {
@@ -166,12 +167,24 @@ test("the granting account acts in hooks and in ten operations; no operation ask
   for (const r of byName.clerk.rights) {
     assert.equal(r.sign, "+", "clerk: plus rights only");
     assert.ok(!r.art.includes("grant") && !r.art.includes("*"), "clerk grants");
+    // parties: the change of parties on a completed project (handOverProject, removeParty), which
+    // the clerk writes in the order that lifts the protection
+    const parties = r.types.length === 1 && r.types[0] === "projects:Party";
+    if (parties) {
+      assert.deepEqual([...r.art].sort(), ["create", "delete", "write"], "clerk changes parties");
+      continue;
+    }
+    // NeedsRepair: the freeze of archiveProject, queued by its first call, taken off by its second
+    if (r.types.length === 1 && r.types[0] === "projects:NeedsRepair") {
+      assert.deepEqual([...r.art].sort(), ["create", "delete"], "clerk queues the freeze");
+      continue;
+    }
     assert.ok(!r.art.includes("create"), "clerk creates");
     if (r.art.includes("write")) assert.deepEqual(r.types, ["projects:Project", "projects:OnHold", "projects:Archived"], "clerk writes only projects, and holds and archives for their `by` link");
     if (r.art.includes("freeze")) assert.deepEqual(r.types, ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], "clerk freezes only projects");
     if (r.art.includes("delete")) assert.deepEqual(r.types, ["projects:OnHold", "projects:Archived"], "clerk takes off only holds and archives");
   }
-  // the manager and administrators hold `freeze` on projects, for the check of closeProject, and
+  // the manager and administrators hold `freeze` on projects, for the check of archiveProject, and
   // `system` with them, since it assigns the manager's profile; nobody else, and nobody on
   // anything but the project and its state types (NeedsRepair is never frozen)
   const freezable = ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived"];
@@ -212,9 +225,9 @@ test("parties: settleAccess follows every end of a party, checkParties runs once
   assert.ok(hooks.some((h) => h.op === "checkParties" && h.type === "projects:Party" && h.phase === "transaction"), "checkParties on parties");
   for (const on of ["link", "unlink"]) assert.ok(hooks.some((h) => h.op === "guardParty" && h.on === on && h.end === "partyProject" && h.phase === "before"), `guardParty ${on}`);
   assert.ok(hooks.some((h) => h.on === "activate" && h.op === "setupRoles"));
-  // only the manager, administrators and the module account create or delete parties
+  // only the manager, administrators and the module's accounts create or delete parties
   for (const p of profiles) for (const r of grants(p)) {
-    if (!["manager", "admin", "system"].includes(p.name) && (r.art.includes("create") || r.art.includes("delete"))) {
+    if (!["manager", "admin", "system", "clerk"].includes(p.name) && (r.art.includes("create") || r.art.includes("delete"))) {
       assert.ok(!r.types.includes("projects:Party"), `${p.name} may change parties`);
     }
   }
@@ -284,13 +297,13 @@ test("folders: the project folder is the module's folder type, made with the pro
   }
 });
 
-test("guardFreeze sees every freeze of the project, its parts and the roles; only closeProject freezes, through the clerk", () => {
+test("guardFreeze sees every freeze of the project, its parts and the roles; only archiveProject freezes, through the clerk, and the repair queue finishing it", () => {
   for (const t of ["Project", "Step", "Dependency", "Party", "ProjectFolder", "Folder", "Area", "AreaAccess", "RoleKind"]) {
     assert.ok(hooks.some((h) => h.op === "guardFreeze" && h.type === `projects:${t}` && h.on === "freeze" && h.phase === "before"), `guardFreeze on ${t}`);
   }
-  const close = operations.find((o) => o.name === "closeProject");
+  const close = operations.find((o) => o.name === "archiveProject");
   assert.deepEqual(close.impersonates, ["clerk"]);
-  assert.deepEqual(operations.find((o) => o.name === "guardFreeze").impersonates, ["clerk"]);
+  assert.deepEqual(operations.find((o) => o.name === "guardFreeze").impersonates, ["clerk", "system"]);
 });
 
 test("the repair queue is the one schedule: every minute, an operation that neither impersonates nor is hook-only or for people only", () => {

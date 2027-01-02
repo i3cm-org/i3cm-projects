@@ -11,8 +11,8 @@ references and decorators work in general is in the kernel's
 
 Nothing freezes a project, its parties, steps, dependencies or areas while the project lives: a
 plan is a living record, and a finished project is archived (`Archived` attached). An archived
-project can then be closed for good with `closeProject`: the module's account `clerk` freezes it,
-and the kernel freezes its parts with it ([operations.md](operations.md#closeproject)). The hook
+project can then be closed for good with `archiveProject`: the module's account `clerk` freezes it,
+and the kernel freezes its parts with it ([operations.md](operations.md#archiveproject)). The hook
 `guardFreeze` refuses every other freeze of the module's types; roles of the catalog are never
 frozen. Up to 0.5.x project, step and dependency carried `@noFreeze`; from 0.6.0 only
 `NeedsRepair` does, as work still to do: a project is not closed while it hangs there.
@@ -20,7 +20,7 @@ frozen. Up to 0.5.x project, step and dependency carried `@noFreeze`; from 0.6.0
 From kernel 0.13.0-beta.1 on, a closed project no longer keeps from deletion what it or a part
 points to: references held by frozen objects do not count. Only a role a party has stays, through
 `guardRole` (`projects.role_in_use`); on earlier kernels the kernel kept every target at a data
-end of a closed project (`object.frozen`) ([operations.md](operations.md#closeproject)). A live
+end of a closed project (`object.frozen`) ([operations.md](operations.md#archiveproject)). A live
 project does keep its targets: a delete keeps the object's links, and a reference from a live
 object protects its target (`object.referenced`), so an account or group that a live party names
 at `who`, or that leads a step, is not deleted while the project names it. The records of who
@@ -79,8 +79,10 @@ The four room references are `0..1`. The hook `settleAccess` sets them, as the m
 in the order that creates the project or first links the step to its project, whether that order
 comes from `createProject`, `addStep` or a plain create through the API. Every room the module makes
 has a kind of the module with seats ([Room kinds and seats](#room-kinds-and-seats)); the module
-keeps no groups for access, except the group `archived` of an archived project
-([decision 0026](../decisions/0026-seats-of-room-kinds-replace-the-modules-groups.md)). The
+keeps no groups for access
+([decision 0026](../decisions/0026-seats-of-room-kinds-replace-the-modules-groups.md)); from 0.9.0
+also no group `archived`: a completed project is protected by the kernel
+([decision 0027](../decisions/0027-completed-projects-are-protected-rooms.md)). The
 reference `stepRooms` of version 0.4.0 is gone; the room tree alone links a project to the rooms
 of its steps.
 
@@ -148,11 +150,15 @@ time and may leave the account out (the project's versions name it in any case).
   caller does not link it (a second link is refused at the end of the order). Attaches by the
   module's accounts name nobody.
 
+`projects:Archived` marks a **completed** project ("Complete", `closeProject`), not an archived
+one: the name comes from earlier versions, and projects frozen under 0.8.0 carry the type, so it
+stays. A project archived for good ("Archive", `archiveProject`) carries `Archived` and is frozen.
+
 | Type | Attributes and references | Attached by | Taken off by |
 |---|---|---|---|
 | `projects:OnHold` | `heldSince` (date-time, required), `heldBy` (carrier, end `heldProjects`, optional; the module links the account that attached it, none for an invited agent's account, which the module does not read), `holdReason` (Markdown, optional) | `holdProject`, or directly; only on a project that is neither cancelled nor archived | `resumeProject` (directly only with `heldBy` unlinked in the same order, which needs `write` on the type: only the module's accounts) |
 | `projects:Cancelled` | `cancelledAt`, `cancelledBy` (end `cancelledProjects`; empty for an invited agent's account, as at `heldBy`), `cancelReason` | `cancelProject` (which ends a hold), or directly; not on an archived project, directly not on one on hold | nobody: work goes on in a copy |
-| `projects:Archived` | `archivedAt`, `archivedBy` (end `archivedProjects`; empty for an invited agent's account, as at `heldBy`), `archiveReason` | `archiveProject`, or directly | `reopenProject` (the block stops the manager's own `delete`; `archivedBy` goes in the same order, as at `OnHold`) |
+| `projects:Archived` | `archivedAt`, `archivedBy` (end `archivedProjects`; empty for an invited agent's account, as at `heldBy`), `archiveReason`, `protectedAt` (date-time, optional, from 0.9.0: set by the module in the order that first protects the project's rooms; an archived project without it gets the protection from the repair queue, one with it whose project room is no longer protected counts as reopened), `freezingSince` (date-time, optional, from 0.9.0-alpha.2: set by the first call of `archiveProject`, which lifts the protection for the freeze; cleared when the freeze is done or taken back) | `closeProject`. Attaching it directly is refused for the project's manager (`rights.denied`, 404, by the kernel), so people complete a project through `closeProject`; the module's accounts attach it when converting an earlier build | `reopenProject` (the protection stops the manager's own `delete`; `archivedBy` goes in the same order, as at `OnHold`) |
 | `projects:NeedsRepair` | `repairReason` (string, required), `failures` (integer), `lastError` (string), and the queue's own bookkeeping (`attemptAt`, `position`, `findingState`, `turns`, `yieldedAt`; `seatsFrom`, `unseatsFrom`, `unseatsLeft`: where its reading of seats and its sweep for unseats go on; `unseatsLeft` 1000 right after a change means a full round, not 1000 areas, and the round's first run sets it to the areas still to read); `@noFreeze` | an administrator of projects or the module's account | the same |
 
 `state()` is the progress of the steps, overlaid by the state types in this rank: on hold, then

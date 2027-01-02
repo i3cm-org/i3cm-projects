@@ -6,9 +6,9 @@
 //! a time to the state the hooks would have built: its project room and read room in their place
 //! (each made with its kind where missing), the project lying of its own in its project room only,
 //! the seats of its rooms and area rooms exactly as its parties give them (`seats`, in parts bounded
-//! by the time of the call, the position staying at the core until none is left), the group
-//! `archived` while it is archived, and every item at `attachments` with a placement of the
-//! module's own in the read room; then each step the same way (step room, read room, the seats
+//! by the time of the call, the position staying at the core until none is left), and every item
+//! at `attachments` with a placement of the module's own in the read room; then each step the same
+//! way (step room, read room, the seats
 //! that follow its lead, the step and its dependencies lying of their own in the project room
 //! only).
 //!
@@ -25,6 +25,16 @@
 //! when writing; counting mode counts rooms and placements. A call stops before a unit would go past the budget, which
 //! counts writes, reads and every unit looked at, and answers where to go on; every state between
 //! two calls is a valid one. Counting mode (`count: true`) runs the same code and writes nothing.
+//!
+//! A completed project is protected against writing (`state`): the kernel refuses every write
+//! there, the module's as well. Where the module set that protection itself (the project carries
+//! `Archived` and its project room itself is protected, `state::own_protection`), a run lifts it
+//! first and sets it again at its end, in the same order, so nobody else writes in between and a
+//! run taken back leaves the protection as it was. A protection someone else set is passed over
+//! and named (`room.protected`). The conversion converts an archived project of 0.8 (the group
+//! `archived` with its block) the same way: the group ends and the protection is set, the room
+//! stays where it hangs (below `projects/archive`). A project whose protection an administrator
+//! lifted counts as reopened: the conversion takes `Archived` off.
 
 use super::*;
 use access::{GENERAL, PROFILE_ADMIN};
@@ -94,6 +104,7 @@ struct Counts {
     created: usize,
     ended: usize,
     moved: usize,
+    kinds: usize,
     stranded: usize,
     orphan_rooms: usize,
     legacy_filed: usize,
@@ -102,10 +113,11 @@ struct Counts {
     failed: usize,
 }
 
-const COUNT_KEYS: [&str; 9] = [
+const COUNT_KEYS: [&str; 10] = [
     "created",
     "ended",
     "moved",
+    "kindsGiven",
     "strandedItems",
     "orphanRooms",
     "legacyFiled",
@@ -115,11 +127,12 @@ const COUNT_KEYS: [&str; 9] = [
 ];
 
 impl Counts {
-    fn fields(&mut self) -> [&mut usize; 9] {
+    fn fields(&mut self) -> [&mut usize; 10] {
         [
             &mut self.created,
             &mut self.ended,
             &mut self.moved,
+            &mut self.kinds,
             &mut self.stranded,
             &mut self.orphan_rooms,
             &mut self.legacy_filed,
@@ -143,6 +156,7 @@ impl Counts {
             created: self.created,
             ended: self.ended,
             moved: self.moved,
+            kinds: self.kinds,
             failed: self.failed,
             ..before
         }
@@ -199,6 +213,10 @@ struct Rec<'a> {
     /// The repair ends with the project's core (a project queued for its seats alone,
     /// `seats_only`): nothing after it is looked at.
     core_only: bool,
+    /// The project stays completed, protected again at the end of the run: the run lifted the
+    /// module's own protection at its start, or the conversion completed a project archived by an
+    /// earlier version. The conversion then never takes `Archived` off as lifted.
+    completing: bool,
 }
 
 impl<'a> Rec<'a> {
@@ -236,6 +254,7 @@ impl<'a> Rec<'a> {
             failures: 0,
             seats_open: false,
             core_only: false,
+            completing: false,
         }
     }
 
@@ -523,8 +542,8 @@ pub(crate) fn is_error(e: &str, id: &str) -> bool {
 }
 
 /// The room at `end` of `holder` directly below `parent`: hung there if it hangs elsewhere, created
-/// with its kind `kind` if there is none. A room of an earlier build without a kind keeps none: only
-/// the module's lifecycle hooks give a room its kind.
+/// with its kind `kind` if there is none. A room of an earlier build without a kind gets `kind`
+/// (kernel feature `room-kind-later`), where the module's account created it (`gives_kind`).
 fn sync_room(
     rec: &mut Rec,
     holder: &str,
@@ -538,6 +557,12 @@ fn sync_room(
         if !dry_id(parent) && rec.parent_of(&r)?.as_deref() != Some(parent) {
             rec.write(json!([{ "op": "move", "id": r, "room": parent }]))?;
             rec.n.moved += 1;
+        }
+        if gives_kind(rec, &r)? {
+            rec.write(
+                json!([{ "op": "update", "id": r, "types": { "base:Room": { "kind": kind } } }]),
+            )?;
+            rec.n.kinds += 1;
         }
         return Ok(r);
     }
@@ -573,9 +598,23 @@ fn sync_room(
 fn room_writes(rec: &mut Rec, view: &Value, end: &str, parent: &str) -> Result<usize, String> {
     Ok(match one_ref(view, end) {
         None => 3,
-        Some(_) if dry_id(parent) => 0,
-        Some(r) => usize::from(rec.parent_of(&r)?.as_deref() != Some(parent)),
+        Some(r) if dry_id(parent) => usize::from(gives_kind(rec, &r)?),
+        Some(r) => {
+            usize::from(rec.parent_of(&r)?.as_deref() != Some(parent))
+                + usize::from(gives_kind(rec, &r)?)
+        }
     })
+}
+
+/// Whether the repair gives `room` its kind: it has none (a room of a build before the room
+/// kinds), and the module's account made it, the one account the kernel lets give a kind outside
+/// a lifecycle hook (feature `room-kind-later`; anyone else is refused with `room.kind_fixed`).
+fn gives_kind(rec: &mut Rec, room: &str) -> Result<bool, String> {
+    let Some(v) = rec.view(room)? else {
+        return Ok(false);
+    };
+    Ok(attr_str(&v, "base:Room", "kind").is_none_or(str::is_empty)
+        && v["created_by"].as_str() == Some(rec.sys.me().as_str()))
 }
 
 /// The object lies of its own in `room`, and nowhere else of its own.
@@ -639,21 +678,25 @@ struct Ctx {
 }
 
 /// The project's core unit: rooms, its own placement, and (when writing) the seats of its rooms
-/// and area rooms and the group `archived` (`seats::settle_project`). The seats the steps' leads
-/// give follow in the step units. Nothing that gives access at a closed project.
+/// and area rooms (`seats::settle_project`). The seats the steps' leads give follow in the step
+/// units. Nothing that gives access at a closed project. The project room hangs below `projects`;
+/// that of a project archived by an earlier version stays below `projects/archive` while the
+/// project is archived.
 fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
     let Some(p) = rec.view(id)? else {
         return Ok(None);
     };
     rec.closed = state::closed(&p);
-    let parent = need_module_room(
-        rec.sys,
-        if archived(&p) {
-            ROOM_ARCHIVE
-        } else {
-            ROOM_PROJECTS
-        },
-    )?;
+    let archive = need_module_room(rec.sys, ROOM_ARCHIVE)?;
+    let in_archive = match one_ref(&p, "room") {
+        Some(r) if archived(&p) => rec.parent_of(&r)?.as_deref() == Some(archive.as_str()),
+        _ => false,
+    };
+    let parent = if in_archive {
+        archive
+    } else {
+        need_module_room(rec.sys, ROOM_PROJECTS)?
+    };
     let attached = need_module_room(rec.sys, ROOM_ATTACHED)?;
     let own = own_rooms(&p);
     // what lies outside `projects` cannot be moved or removed: left out before anything is written
@@ -666,7 +709,9 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
         return Err(out_of_reach(id, None, id, &r));
     }
     // a room of an earlier build has no kind and so no seats: the kernel would refuse the first
-    // seat with a bare `seat.unknown`; left out before anything is written, and reported
+    // seat with a bare `seat.unknown`. The repair gives the kind where it may (`gives_kind`, in
+    // `sync_room`); a room with another kind, or one someone else made, is left out before
+    // anything is written, and reported
     for (end, kind) in [
         ("room", KIND_PROJECT),
         ("attachedRoom", KIND_ATTACHED),
@@ -675,12 +720,13 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
         if let Some(r) = one_ref(&p, end)
             && let Some(v) = rec.view(&r)?
             && attr_str(&v, "base:Room", "kind") != Some(kind)
+            && !gives_kind(rec, &r)?
         {
             return Err(error(
                 "projects.room_without_kind",
                 "a room of the project has no kind, or another one, so it has no seats; it comes from a build before the seats",
                 json!({ "project": id, "room": r, "end": end, "kind": kind }),
-                "projects from builds before 0.8.0-alpha.2 are not converted yet; recreate the project",
+                "the module's account did not make this room, so it cannot give it its kind; ask the tenant administrator to recreate the project",
             ));
         }
     }
@@ -725,11 +771,10 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
         &room,
         KIND_GENERAL,
     )?;
-    // the seats of the project's rooms and area rooms, and the group `archived`: only when
-    // writing; these writes are outside the budget (one per seat that changes) and bounded by the
-    // time of the call: what does not fit stays for the next call, which starts at the core again
-    // (`seats_open`). At an archived project `settle_project` settles the group itself; at any
-    // other a group left over is ended.
+    // the seats of the project's rooms and area rooms: only when writing; these writes are
+    // outside the budget (one per seat that changes) and bounded by the time of the call: what
+    // does not fit stays for the next call, which starts at the core again (`seats_open`). A group
+    // `archived` of an earlier version left at a project that is not archived ends
     if !rec.dry {
         let limit = seats::RepairLimit {
             started: rec.started,
@@ -737,7 +782,7 @@ fn sync_project(rec: &mut Rec, id: &str) -> Result<Option<Ctx>, String> {
         };
         rec.seats_open = seats::settle_project_repair(rec.sys, id, limit)? > 0;
         if !state::archived(&p) {
-            seats::settle_archive(rec.sys, id, None)?;
+            seats::end_archive_group(rec.sys, id)?;
         }
     }
     Ok(Some(Ctx { room, read }))
@@ -1422,10 +1467,11 @@ fn not_admin(id: Option<&str>) -> String {
 }
 
 /// The counts one answer of `repairAccess` names.
-const REPAIR_KEYS: [&str; 6] = [
+const REPAIR_KEYS: [&str; 7] = [
     "created",
     "ended",
     "moved",
+    "kindsGiven",
     "strandedItems",
     "orphanRooms",
     "failed",
@@ -1462,8 +1508,8 @@ fn check_cursor(sys: &dyn Host, project: &str, pos: &Pos) -> Result<bool, String
 /// `projects:RoleKind` in the module room `projects/roles` (`may`): of the profiles of people only
 /// projects:admin holds it, an agent a person invited only through a copy of that person's
 /// projects:admin. Keeping the tenant's roles is what the access of every project follows from;
-/// the right lies outside every project room, so the block of an archived project does not stop
-/// it, and it is asked the same way with or without a project. For one project it also passes a
+/// the right lies outside every project room, and it is asked the same way with or without a
+/// project. For one project it also passes a
 /// holder of projects:admin assigned, without a mask, at the project's room or a room above it (an
 /// administrator of that project only, whose fixed rooms may not reach `projects/roles`). Without
 /// either `projects.not_permitted`.
@@ -1517,6 +1563,8 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // `NeedsRepair` goes only under this hold. A project the module's account may not write (out
     // of reach) is not held; nothing of it is written either
     let mut held = None;
+    // a completed project the module protected itself: lifted for the call, set again at its end
+    let mut completing = !count && lift_own(sys.as_ref(), project)?;
     if !count && sys.may(project, &format!("write@{PROJECT}"))? {
         lock_project(sys.as_ref(), project)?;
         held = Some(std::time::Instant::now());
@@ -1546,7 +1594,9 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         Some(at) => Rec::held(sys.as_ref(), at),
         None => Rec::since(sys.as_ref(), count, started),
     };
+    rec.completing = completing;
     let next = reconcile_project(&mut rec, project, pos, None, true, relink)?;
+    completing = rec.completing;
     if queued && from_core && rec.failed.is_empty() {
         mark_core_done(sys.as_ref(), project, next.as_ref())?;
     }
@@ -1561,6 +1611,7 @@ pub fn repair_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             repaired(sys.as_ref(), project)?;
         }
     }
+    protect_again(sys.as_ref(), project, completing)?;
     let mut out = answer(&rec, &REPAIR_KEYS);
     out.insert("done".into(), json!(next.is_none()));
     let cursor = match next {
@@ -1726,9 +1777,14 @@ const UPGRADE_LOOKS: usize = 200;
 /// `NeedsRepair` already keeps it as it is (a project the queue gave up on stays given up). A
 /// closed project is left out before anything is written (it is frozen and takes no type); one
 /// still in the form of an earlier build is listed in `closedUnconverted` (at most 50): neither the
-/// conversion nor a finding can reach it. Answers `{"more": true, "state": {...}}` between
+/// conversion nor a finding can reach it. A completed project (archived and protected against
+/// writing, `state::protected_by`) is passed over as well and counted in `completed` (the first 50
+/// in `completedItems`): the kernel refuses every write under the protection, and reopening it
+/// puts it into the queue (`queue_reopened`). Answers `{"more": true, "state": {...}}` between
 /// sections and at the end `{projects, queued, alreadyQueued, closed, closedUnconverted,
-/// closedUnconvertedCount, failed, failedItems, roles}`; a project it cannot read is left out and
+/// closedUnconvertedCount, completed, completedItems, failed, failedItems, roles, report}`, the
+/// counts once more as the hook's `report` (kernel feature `hook-report`: the kernel logs it and
+/// puts it into the sync report); a project it cannot read is left out and
 /// listed in `failedItems`, and so is one the module's account may not attach `NeedsRepair` to
 /// (`projects.out_of_reach`: its room hangs outside `projects`), asked with `may` before anything
 /// is written; the module's roles are created only where `may` allows it (`roles`: created,
@@ -1764,6 +1820,11 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
     let count = |k: &str| state[k].as_u64().unwrap_or(0);
     let mut unconverted_count = count("closedUnconvertedCount");
     let mut requeued = count("requeued");
+    let mut completed = count("completed");
+    let mut completed_items: Vec<Value> = state["completedItems"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     let (mut projects, mut queued, mut already, mut closed) = (
         count("projects"),
         count("queued"),
@@ -1784,6 +1845,7 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
                 "after": after, "projects": projects, "queued": queued, "alreadyQueued": already,
                 "closed": closed, "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "requeued": requeued, "failed": failed,
                 "failedItems": failed_items,
+                "completed": completed, "completedItems": completed_items,
                 "roles": roles,
             } }));
         }
@@ -1821,6 +1883,12 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
                     if unconverted.len() < MAX_LISTED {
                         unconverted.push(json!(project));
                     }
+                }
+            } else if archived(&v) && state::protected_by(&v).is_some() {
+                // completed: nothing is written under the protection; reopening catches up
+                completed += 1;
+                if completed_items.len() < MAX_LISTED {
+                    completed_items.push(json!(project));
                 }
             } else if carries(&v, NEEDS_REPAIR) {
                 already += 1;
@@ -1872,17 +1940,22 @@ pub fn upgrade_access(host: &dyn Host, params: &Value) -> Result<Value, String> 
         }
         after = Some(project);
     }
-    Ok(json!({
+    let mut out = json!({
         "projects": projects, "queued": queued, "alreadyQueued": already, "closed": closed,
         "closedUnconverted": unconverted, "closedUnconvertedCount": unconverted_count, "requeued": requeued, "failed": failed, "failedItems": failed_items,
+        "completed": completed, "completedItems": completed_items,
         "roles": roles,
-    }))
+    });
+    out["report"] = out.clone();
+    Ok(out)
 }
 
 /// Whether `upgrade_access` may write `NeedsRepair` of the project (viewed as `view`): an open
-/// project without it, one the queue gave up on, or one queued for its seats alone.
+/// project without it, one the queue gave up on, or one queued for its seats alone; never a
+/// closed or completed one.
 fn upgrade_writes(view: &Value) -> bool {
     !state::closed(view)
+        && !(archived(view) && state::protected_by(view).is_some())
         && (!carries(view, NEEDS_REPAIR)
             || given_up(view)
             || attr(view, NEEDS_REPAIR, "findingState").is_some()
@@ -2104,8 +2177,18 @@ pub(crate) fn legacy_form(view: &Value) -> bool {
 /// 1. a removal begun: cleared, `Archived` attached, the point `removal` in the finding;
 /// 2. a deprecated `status` of `on_hold`, `cancelled` or `archived`: the state type attached (one
 ///    the project carries already stays, so an archived project that carries `OnHold` keeps both),
-///    then `status` cleared (other values are cleared only).
+///    then `status` cleared (other values are cleared only);
+/// 3. an archived project of 0.8, with the group `archived` and its block: the group ends with its
+///    memberships and assignments, and the run protects the project room at its end
+///    (`Rec::completing`); the room stays where it hangs;
+/// 4. an archived project nothing protects any more that the module protected once
+///    (`state::Completion::Lifted`: an administrator lifted the protection of its project room):
+///    the protection of its other rooms is lifted as well and `Archived` goes, and the project
+///    counts as reopened; one the module never protected (`state::Completion::Unconverted`, no
+///    mark at `Archived`) is completed instead, never reopened.
 ///
+/// Each of 1 to 3, and 4 for a project never protected, leaves the project to be completed at the
+/// end of the run (`Rec::completing`).
 /// The room "General" and moving the project room's own content there follow in the
 /// reconciliation. A closed project is left as it is: it cannot change. `false` when the budget
 /// stopped it.
@@ -2134,8 +2217,11 @@ fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
     let Some(v) = rec.view(id)? else {
         return Ok(false);
     };
-    if state::closed(&v) || !legacy_form(&v) {
+    if state::closed(&v) {
         return Ok(false);
+    }
+    if !legacy_form(&v) {
+        return convert_completion(rec, id, &v);
     }
     let now = rec.sys.now();
     if attr(&v, PROJECT, "removal").is_some() {
@@ -2144,6 +2230,7 @@ fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
         if !state::archived(&v) {
             ops.extend(state::attach_ops(ARCHIVED, id, &now, None));
         }
+        rec.completing = true;
         if foreign_task(&v) {
             // the point cannot go into a finding: it goes to NeedsRepair, where there is one
             if carries(&v, NEEDS_REPAIR) {
@@ -2165,6 +2252,9 @@ fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
             "archived" => Some(ARCHIVED),
             _ => None,
         };
+        if t == Some(ARCHIVED) || carries(&v, ARCHIVED) {
+            rec.completing = true;
+        }
         if let Some(t) = t
             && !carries(&v, t)
         {
@@ -2184,6 +2274,98 @@ fn convert_unit(rec: &mut Rec, id: &str) -> Result<bool, String> {
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Steps 3 and 4 of `convert`, for a project in no other form of an earlier build: an archived
+/// project that nothing protects. `true` when it wrote.
+fn convert_completion(rec: &mut Rec, id: &str, v: &Value) -> Result<bool, String> {
+    if !archived(v) || state::protected_by(v).is_some() {
+        return Ok(false);
+    }
+    rec.read()?;
+    if let Some(g) = access::find_group(rec.sys, id, seats::ARCHIVED_GROUP)? {
+        rec.completing = true;
+        rec.write(json!([{ "op": "delete", "id": g }]))?;
+        rec.n.ended += 1;
+        return Ok(true);
+    }
+    if rec.completing {
+        return Ok(false);
+    }
+    if state::completion(v) == state::Completion::Freezing {
+        if attr_str(v, NEEDS_REPAIR, "repairReason") == Some(state::REASON_ARCHIVE) {
+            // being archived for good: the queue's run of reason `archiving` finishes it
+            return Ok(false);
+        }
+        // the archiving lost its queue entry (another repair took the reason over): take it back,
+        // so that the project does not stay unprotected; it stays completed
+        rec.write(Value::Array(state::end_freezing(v, id)))?;
+        rec.completing = true;
+        return Ok(true);
+    }
+    if state::completion(v) != state::Completion::Lifted {
+        // never protected by the module: completed at the end of the run, not reopened
+        rec.completing = true;
+        return Ok(false);
+    }
+    // the protection of the project room was lifted by someone who may: the project counts as
+    // reopened, and the protection of its area rooms goes with it
+    let mut ops = state::unprotect_ops(&state::completion_rooms(rec.sys, id)?);
+    ops.extend(state::detach_ops(ARCHIVED, id));
+    rec.write(Value::Array(ops))?;
+    rec.n.ended += 1;
+    Ok(true)
+}
+
+/// Sets the protection of the completed project `id` again at the end of a run that lifted it or
+/// completed the project (`completing`): where the project still carries `Archived` (a reopening
+/// that committed meanwhile took it off), is not closed and is not protected already.
+pub(crate) fn protect_again(sys: &dyn Host, id: &str, completing: bool) -> Result<(), String> {
+    if !completing {
+        return Ok(());
+    }
+    let Some(p) = peek(sys, id, PROJECT)? else {
+        return Ok(());
+    };
+    if !archived(&p) || state::protected_by(&p).is_some() {
+        return Ok(());
+    }
+    let ops = state::completing_ops(sys, id, &p)?;
+    if !ops.is_empty() {
+        sys.order(&Value::Array(ops))?;
+    }
+    Ok(())
+}
+
+/// Lifts the module's own protection of the completed project `id` (`state::own_protection`) for
+/// the rest of the order, as `sys`; answers whether it did. The caller sets it again before its
+/// order ends (`protect_again`), or the order fails and the protection stays as it was.
+pub(crate) fn lift_own(sys: &dyn Host, id: &str) -> Result<bool, String> {
+    let Some(p) = peek(sys, id, PROJECT)? else {
+        return Ok(false);
+    };
+    match state::own_protection(sys, id, &p)? {
+        Some(_) => {
+            let rooms = state::completion_rooms(sys, id)?;
+            sys.order(&Value::Array(state::unprotect_ops(&rooms)))?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// Runs `f` between lifting the module's own protection of the completed project `id` and setting
+/// it again, all in the one order of the call, as `sys` (a carrier of the module); a project the
+/// module does not protect runs `f` as it is.
+pub(crate) fn within_own_protection<T>(
+    sys: &dyn Host,
+    id: &str,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let lifted = lift_own(sys, id)?;
+    let out = f()?;
+    protect_again(sys, id, lifted)?;
+    Ok(out)
 }
 
 // ---------- the repair queue ----------
@@ -2221,6 +2403,11 @@ pub(crate) const NEEDS_REPAIR_OPTIONAL: [&str; 5] = [
 /// (an upgrade from before 0.5.0).
 pub const REASON_UPGRADE: &str = "upgrade";
 pub const REASON_UPGRADE_RELINK: &str = "upgrade from before 0.5.0";
+
+/// `repairReason` of a project reopened out of its completion (`reopenProject`, or `Archived`
+/// taken off after its protection was lifted): what the upgrade and the hooks passed over while it
+/// was protected is caught up with.
+pub const REASON_REOPEN: &str = "after reopening";
 
 /// `repairReason` of a project whose seats a change left partly for the queue: a person removed
 /// from more area rooms than one order unseats (`seats::settle_project`), or an area whose removal
@@ -2374,6 +2561,45 @@ pub(crate) fn lock_project(sys: &dyn Host, id: &str) -> Result<(), String> {
     sys.order(&json!([{ "op": "hold", "id": id }])).map(|_| ())
 }
 
+/// Puts a reopened project into the repair queue for the whole repair (`REASON_REOPEN`), as the
+/// module's account in the order that took `Archived` off (hook `settleAccess`): a project queued
+/// already keeps its place, one queued for its seats alone goes on past them, and one the queue
+/// gave up on is queued again. Nothing at a closed project or one the module's account may not
+/// queue (its room hangs outside `projects`).
+pub(crate) fn queue_reopened(sys: &dyn Host, id: &str) -> Result<(), String> {
+    let Some(p) = peek(sys, id, PROJECT)? else {
+        return Ok(());
+    };
+    if state::closed(&p) {
+        return Ok(());
+    }
+    if carries(&p, NEEDS_REPAIR) {
+        let mut values = Map::new();
+        if seats_only(&p) {
+            values.insert("repairReason".into(), json!(REASON_REOPEN));
+            values.insert(
+                "position".into(),
+                json!(format!("{CORE_THEN}{}", Pos::Attach(None).encode())),
+            );
+        }
+        if given_up(&p) || needs(&p, "findingState").is_some_and(|v| !v.is_null()) {
+            for k in ["failures", "lastError", "attemptAt", "findingState"] {
+                values.insert(k.into(), Value::Null);
+            }
+        }
+        if !values.is_empty() && sys.may(id, &format!("write@{NEEDS_REPAIR}"))? {
+            sys.order(&json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: values } }]))?;
+        }
+        return Ok(());
+    }
+    if !sys.may(id, &format!("create@{NEEDS_REPAIR}"))? {
+        return Ok(());
+    }
+    sys.order(&json!([{ "op": "attach", "id": id, "type": NEEDS_REPAIR,
+        "values": fresh_needs_repair(REASON_REOPEN) }]))?;
+    Ok(())
+}
+
 /// Whether the repair of the project links what `concerns` names at `attachments`: only for a
 /// project the upgrade from before 0.5.0 queued.
 fn relinks(view: &Value) -> bool {
@@ -2521,28 +2747,44 @@ struct Look {
     more: bool,
 }
 
-/// Why the module's account may not write the project `id`: `None` where it lies out of reach (it
-/// does not read it, or its room hangs outside `projects`), else the project's room, which lies
-/// below `projects` and so is protected against writing, itself or through a room above it (a
-/// block of an administrator on the module's account would look the same; the module sets
-/// none). Read with the project and the rooms up to `projects`, without the kernel's
-/// `room-protection`, which needs a later kernel than the module's `minKernel`.
+/// Why the module's account may not write the project `id`: the protected room that keeps its
+/// project room from being written (the project room itself or a room above it, as the kernel's
+/// `room-protection` names it), where the project room lies below `projects`; `None` where it lies
+/// out of reach (the module's account does not read it, or its room hangs outside `projects`) or
+/// nothing protects it.
 pub(crate) fn protected_room(sys: &dyn Host, id: &str) -> Result<Option<String>, String> {
     let Some(room) = live_with(sys, id, &["room"])?.and_then(|v| one_ref(&v, "room")) else {
         return Ok(None);
     };
     let top = need_module_room(sys, ROOM_PROJECTS)?;
     let mut cur = room.clone();
+    let mut below = false;
     for _ in 0..64 {
         if cur == top {
-            return Ok(Some(room));
+            below = true;
+            break;
         }
         match live_with(sys, &cur, &["parent"])?.and_then(|v| one_ref(&v, "parent")) {
             Some(p) => cur = p,
-            None => return Ok(None),
+            None => break,
         }
     }
-    Ok(None)
+    if !below {
+        return Ok(None);
+    }
+    match sys.room_protection(&room) {
+        Ok(v) => Ok(v["protectedBy"].as_str().map(String::from)),
+        Err(e) if e.contains("\"room.unknown\"") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `id` is a completed project whose protection the module set itself.
+fn own_completed(sys: &dyn Host, id: &str) -> Result<bool, String> {
+    Ok(match peek(sys, id, PROJECT)? {
+        Some(p) => state::own_protection(sys, id, &p)?.is_some(),
+        None => false,
+    })
 }
 
 /// The entry of a project the run passed over for a protected room (`room.protected`).
@@ -2586,9 +2828,12 @@ fn reachable(
             if !accept(id)? {
                 continue;
             }
-            if sys.may(id, &format!("write@{NEEDS_REPAIR}"))?
-                && sys.may(id, &format!("delete@{NEEDS_REPAIR}"))?
-            {
+            // a completed project the module protected itself: the run lifts the protection and
+            // sets it again (`lift_own`)
+            let writes = (sys.may(id, &format!("write@{NEEDS_REPAIR}"))?
+                && sys.may(id, &format!("delete@{NEEDS_REPAIR}"))?)
+                || own_completed(sys, id)?;
+            if writes {
                 out.push(id.to_string());
                 if out.len() >= max {
                     return Ok(out);
@@ -2711,8 +2956,75 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
             out["protected"] = json!(look.protected);
             out["protectedCount"] = json!(look.protected_count);
         }
+        // nothing waits: an archived project whose protection was lifted, or one an earlier
+        // version archived and nobody queued, goes into the queue; a completed one with an area
+        // room lifted alone is protected again
+        if !look.more
+            && let Some((p, phase)) = queue_unprotected(sys)?
+        {
+            out["project"] = json!(p);
+            out["phase"] = json!(phase);
+        }
         return Ok(out);
     };
+    // a completed project the module protected itself: the protection is lifted for this run and
+    // set again at its end (`protect_again`), in the same order; a run taken back leaves it as it
+    // was
+    let mut completing = lift_own(sys, &id)?;
+    let out = queue_run(sys, &id, new_row, &mut completing)?;
+    protect_again(sys, &id, completing)?;
+    Ok(out)
+}
+
+/// The queue's run for a project being archived for good (`state::Completion::Freezing`, reason
+/// `archiving`): marked first, as every attempt; in the minute after the mark it takes
+/// `NeedsRepair` off, freezes the project with its parts and sets the protection again, in one
+/// order (the run began with the protection lifted, so the kernel freezes the parts at its end).
+/// An attempt whose run was taken back (the kernel refused the freeze) takes the archiving back:
+/// the protection is set again and the project stays completed (phase `archiveTakenBack`), so it
+/// never stays open; `archiveProject` says why when it is called again.
+fn archive_run(
+    sys: &dyn Host,
+    view: &Value,
+    id: &str,
+    mark: Option<&str>,
+    now: &str,
+) -> Result<Value, String> {
+    let Some(mark) = mark else {
+        sys.order(
+            &json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: { "attemptAt": now } } }]),
+        )?;
+        return Ok(json!({ "project": id, "phase": "marked" }));
+    };
+    let rooms = state::completion_rooms(sys, id)?;
+    match attempt(mark, now) {
+        Attempt::Wait => Ok(json!({ "project": id, "phase": "waiting" })),
+        Attempt::Work => {
+            let mut ops = state::end_freezing(view, id);
+            ops.push(json!({ "op": "freeze", "id": id }));
+            ops.extend(state::protect_ops(&rooms));
+            sys.order(&Value::Array(ops))?;
+            Ok(json!({ "project": id, "phase": "archived" }))
+        }
+        Attempt::Stale => {
+            let mut ops = state::end_freezing(view, id);
+            ops.extend(state::completing_ops(sys, id, view)?);
+            sys.order(&Value::Array(ops))?;
+            Ok(json!({ "project": id, "phase": "archiveTakenBack",
+                "lastError": format!("the freeze marked at {mark} did not go through; the project stays completed") }))
+        }
+    }
+}
+
+/// The run of the queue for the project `id` it chose (`repair_queue`); `completing` says whether
+/// the project is protected again at the end of the run, and the conversion may set it.
+fn queue_run(
+    sys: &dyn Host,
+    id: &str,
+    new_row: bool,
+    completing: &mut bool,
+) -> Result<Value, String> {
+    let id = id.to_string();
     // held before its view is read (`lock_project`; a second hold in the same request is free):
     // a change that leaves seats for the queue waits for this run, or this run for it, and every
     // write of the run below follows the state the change committed. A project deleted while the
@@ -2735,6 +3047,12 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     }
     let now = sys.now();
     let mark = needs(&view, "attemptAt").and_then(|v| v.as_str().map(String::from));
+    if needs(&view, "repairReason").and_then(|v| v.as_str().map(String::from))
+        == Some(state::REASON_ARCHIVE.to_string())
+        && state::completion(&view) == state::Completion::Freezing
+    {
+        return archive_run(sys, &view, &id, mark.as_deref(), &now);
+    }
     let Some(mark) = mark else {
         sys.order(
             &json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: { "attemptAt": now } } }]),
@@ -2757,6 +3075,7 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     parties::ensure_roles(sys)?;
     let mut rec = Rec::held(sys, held);
     rec.core_only = core_only;
+    rec.completing = *completing;
     let failures = needs(&view, "failures")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
@@ -2767,6 +3086,7 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
         rec.limit = QUEUE_BUDGET * WRITE;
     }
     let out = reconcile_project(&mut rec, &id, pos, resume.clone(), true, relink);
+    *completing = rec.completing;
     let next = match out {
         Ok(next) => next,
         // a refused order: the kernel takes back the run; the next run counts it
@@ -2840,8 +3160,138 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     }
 }
 
+/// Archived projects one idle run of the queue looks at for one nothing protects (`archivedProjects`).
+pub const UNPROTECTED_LOOKS: u32 = 20;
+
+/// The ID the idle look starts after (`queue_unprotected`), from the minute of the day of `now`
+/// (an RFC 3339 time): one of `LOOK_STARTS` start points, the first three hex digits of an ID.
+pub(crate) fn look_start(now: &str) -> String {
+    let part =
+        |r: std::ops::Range<usize>| now.get(r).and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
+    let minute = (part(11..13) * 60 + part(14..16)) % 1440;
+    format!(
+        "{:03x}00000-0000-0000-0000-000000000000",
+        minute * LOOK_STARTS / 1440
+    )
+}
+
+/// Rooms of completed projects one idle run of the queue reads the protection of
+/// (`protect_lifted_areas`): past that many, the completed projects after are looked at in later
+/// runs.
+pub const AREA_ROOM_LOOKS: usize = 200;
+
+/// Start points of the idle look (`queue_unprotected`): the first three hex digits of an ID, one
+/// drawn from each minute of the day.
+const LOOK_STARTS: u32 = 4096;
+
+/// In a run that found nothing waiting: the first archived project that carries no `NeedsRepair`
+/// and whose protection is not as the module set it is seen to, one per run:
+/// - one whose protection an administrator lifted (reason `after reopening`: the conversion lifts
+///   the protection of its area rooms too and takes `Archived` off) or one an earlier version
+///   archived or the module never protected (reason `upgrade`: the conversion completes it) goes
+///   into the queue (phase `queued`); neither is closed;
+/// - a completed one the module protects (`state::own_protection`) with an area room whose
+///   protection was lifted alone is protected again at once (phase `protected`), closed or not:
+///   only lifting the protection of the project room counts as reopening.
+///
+/// The look starts after an ID drawn from the minute of the day (three hex digits, 4096 start
+/// points), so that runs one after the other look at different parts of a tenant with many
+/// archived projects, and goes round to the first IDs where it finds too few. Answers the project
+/// and the phase.
+fn queue_unprotected(sys: &dyn Host) -> Result<Option<(String, &'static str)>, String> {
+    let start = look_start(&sys.now());
+    let page = |after: Option<&str>, limit: u32| -> Result<Vec<String>, String> {
+        let mut q = json!({ "where": "@projects:archivedProjects", "limit": limit });
+        if let Some(a) = after {
+            q["after"] = json!(a);
+        }
+        let found = sys.query(PROJECT, &q)?;
+        Ok(found["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i["id"].as_str().map(String::from))
+            .collect())
+    };
+    let mut ids = page(Some(&start), UNPROTECTED_LOOKS)?;
+    let rest = UNPROTECTED_LOOKS.saturating_sub(ids.len() as u32);
+    if rest > 0 {
+        for id in page(None, rest)? {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    let mut rooms_left = AREA_ROOM_LOOKS;
+    for id in ids {
+        let Some(v) = peek(sys, &id, PROJECT)? else {
+            continue;
+        };
+        if carries(&v, NEEDS_REPAIR) {
+            continue;
+        }
+        if state::protected_by(&v).is_some() {
+            if protect_lifted_areas(sys, &id, &v, &mut rooms_left)? {
+                return Ok(Some((id, "protected")));
+            }
+            continue;
+        }
+        if state::closed(&v) {
+            continue;
+        }
+        let reason = match state::completion(&v) {
+            state::Completion::Lifted => REASON_REOPEN,
+            state::Completion::Unconverted => REASON_UPGRADE,
+            // being archived for good, and nobody queued it: the queue finishes it
+            state::Completion::Freezing => state::REASON_ARCHIVE,
+            _ => continue,
+        };
+        if !sys.may(&id, &format!("create@{NEEDS_REPAIR}"))? {
+            continue;
+        }
+        lock_project(sys, &id)?;
+        sys.order(&json!([{ "op": "attach", "id": id, "type": NEEDS_REPAIR,
+            "values": fresh_needs_repair(reason) }]))?;
+        return Ok(Some((id, "queued")));
+    }
+    Ok(None)
+}
+
+/// Protects again the area rooms of the completed project `id` whose protection was lifted alone,
+/// where the module protects the project (`state::own_protection`; a protection someone else set
+/// is left alone), reading at most `left` rooms more. `true` when it wrote.
+fn protect_lifted_areas(
+    sys: &dyn Host,
+    id: &str,
+    v: &Value,
+    left: &mut usize,
+) -> Result<bool, String> {
+    if *left == 0 || state::own_protection(sys, id, v)?.is_none() {
+        return Ok(false);
+    }
+    let mut lifted = vec![];
+    // the project room is protected itself (`own_protection`)
+    for r in state::completion_rooms(sys, id)?.into_iter().skip(1) {
+        if *left == 0 {
+            break;
+        }
+        *left -= 1;
+        if sys.room_protection(&r)?["protectedBy"].is_null() {
+            lifted.push(r);
+        }
+    }
+    if lifted.is_empty() {
+        return Ok(false);
+    }
+    sys.order(&Value::Array(state::protect_ops(&lifted)))?;
+    Ok(true)
+}
+
 /// Whether a project other than `id` waits in the queue with seats open (`repairSeats`) that the
-/// module's account writes.
+/// module's account writes. A completed project the module protects counts (`reachable`: its run
+/// lifts the protection); one that a protection someone else set keeps out of reach does not, so
+/// the project at hand does not give way to it, and it waits until that protection goes. The same
+/// holds for `any_waiting`.
 fn seats_waiting(sys: &dyn Host, id: &str) -> Result<bool, String> {
     let mut look = Look::default();
     Ok(first_reachable(sys, "repairSeats", &mut look, &|x| Ok(x != id))?.is_some())
@@ -2984,11 +3434,13 @@ pub fn retry_repair(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !carries(&view, NEEDS_REPAIR) {
         return Ok(json!({ "project": project, "queued": false }));
     }
-    refuse_unreached(sys.as_ref(), project, &format!("write@{NEEDS_REPAIR}"))?;
-    sys.order(
-        &json!([{ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
-        "attemptAt": null, "failures": null, "lastError": null, "findingState": null } } }]),
-    )?;
+    within_own_protection(sys.as_ref(), project, || {
+        refuse_unreached(sys.as_ref(), project, &format!("write@{NEEDS_REPAIR}"))?;
+        sys.order(
+            &json!([{ "op": "update", "id": project, "types": { NEEDS_REPAIR: {
+            "attemptAt": null, "failures": null, "lastError": null, "findingState": null } } }]),
+        )
+    })?;
     Ok(json!({ "project": project, "queued": true }))
 }
 
@@ -2997,8 +3449,9 @@ pub fn retry_repair(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// project's finding off as the module's account, with every point it names. The `tasks` module
 /// lets no one close a task with a role (`tasks.status_reserved`): the module that attached it
 /// ends it by detaching it, and this is how a person tells the module the points are settled. It
-/// works on an archived project too (the block of an archived project binds its people, not the
-/// module's account); a closed project is frozen and keeps its finding (`projects.closed`). A task
+/// works on a completed project too, between lifting the protection the module set and setting it
+/// again (`within_own_protection`); a closed project is frozen and keeps its finding
+/// (`projects.frozen`). A task
 /// part of someone else (another role) is left alone. The finding goes whatever its subject or
 /// description says now; a still open repair keeps `NeedsRepair`, and its `findingState` is
 /// cleared so the queue raises no finding again. Answers `{project, removed, points, needsRepair}`:
@@ -3017,7 +3470,7 @@ pub fn settle_finding(host: &dyn Host, params: &Value) -> Result<Value, String> 
     }
     if state::closed(&view) {
         return Err(error(
-            "projects.closed",
+            "projects.frozen",
             "a closed project is frozen and keeps its finding",
             json!({ "id": project }),
             "the versions keep the finding; nothing is left to settle",
@@ -3026,7 +3479,6 @@ pub fn settle_finding(host: &dyn Host, params: &Value) -> Result<Value, String> 
     // the points as the description names them; a changed or emptied text names fewer or none,
     // and the finding goes all the same
     let points: Vec<String> = finding_points(&view).into_iter().map(|(k, _)| k).collect();
-    refuse_unreached(sys.as_ref(), project, &format!("delete@{TASK}"))?;
     let mut ops = finding_detach_ops(&view, project);
     // a repair still open (the queue gave up): the finding state goes with the finding, so that
     // the queue raises none again; NeedsRepair stays for retryRepair or repairAccess
@@ -3037,7 +3489,10 @@ pub fn settle_finding(host: &dyn Host, params: &Value) -> Result<Value, String> 
             "findingState": null } } }),
         );
     }
-    sys.order(&Value::Array(ops))?;
+    within_own_protection(sys.as_ref(), project, || {
+        refuse_unreached(sys.as_ref(), project, &format!("delete@{TASK}"))?;
+        sys.order(&Value::Array(ops))
+    })?;
     Ok(
         json!({ "project": project, "removed": true, "points": points, "needsRepair": needs_repair }),
     )

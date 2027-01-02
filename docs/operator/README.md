@@ -1,6 +1,10 @@
 # Operating the module
 
-> **Status:** 0.7.1 for kernel 0.13.0-beta.3 (features
+> **Status:** 0.9.0 for kernel 0.13.0-beta.7 or later: completed projects are protected by the
+> kernel's room protection, archiving freezes them (see the
+> [tenant administration guide](../tenant-admin/README.md#completed-and-archived-projects)); 0.8.0
+> for kernel 0.13.0-beta.5 brought folders, access areas and seats. The rest of this box describes
+> 0.7.1 for kernel 0.13.0-beta.3 (features
 > `blockers`, `clone` and `weak-references`), after 0.6.1 (kernel 0.13.0, 0.13.0-alpha.1 or later,
 > which brings transaction hooks), 0.6.0 (folders) and 0.5.0. 0.7.0 adds live references that
 > protect their target, weak records of who changed a project's state, and copies of projects
@@ -153,7 +157,7 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
 - **Closed projects** are frozen and take no type: the upgrade leaves them out before it writes
   (`closed` counts them), and the kernel would leave out such a write anyway (`frozenSkipped`). A
   closed project still in the form of an earlier build is listed in `closedUnconverted`; neither
-  the conversion nor a finding reaches it. `closeProject` refuses such projects, so only data
+  the conversion nor a finding reaches it. `archiveProject` refuses such projects, so only data
   frozen by other means can show up there.
 - The hook answers `{projects, queued, alreadyQueued, requeued, closed, closedUnconverted,
   closedUnconvertedCount, failed, failedItems}`; `failedItems` lists projects it could not read.

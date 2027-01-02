@@ -21,8 +21,8 @@
 //!   first;
 //! - the parties named for an area in a role the same, in that area only.
 //!
-//! While the project is archived, the module's group `archived` holds the block at every area
-//! room as well (`seats`).
+//! While the project is completed, every area room is protected against writing as well
+//! (`state::completion_rooms`).
 
 use super::access::{ACCESS_SUPERTYPES, GROUP, new_room};
 use super::folders;
@@ -545,22 +545,30 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(project) = project_of_area(sys, id)? else {
         return Err(bad_params("id", "the area belongs to no project"));
     };
-    // the right of the caller's profiles; the block of an archived project names `delete`, so
-    // nobody taking part in one holds it there
-    if !host.may(id, "delete")? {
+    // the right of the caller's profiles first; on a completed project, where the protection
+    // answers `may` with `false` to everyone, the role read past it (`role_or_right`)
+    let p = sys.get(&project)?;
+    let completed = archived(&p);
+    let allowed = if completed {
+        access::role_or_right(sys, host, &project, &format!("delete@{AREA}"), false)?
+    } else {
+        host.may(id, "delete")?
+    };
+    if !allowed {
         return Err(error(
             "projects.not_permitted",
             "only who holds delete on the area, the project's manager or an administrator of projects, removes it",
             json!({ "id": id, "art": "delete" }),
-            "ask the project's manager or an administrator of projects; in an archived project, reopen it first",
+            "ask the project's manager or an administrator of projects",
         ));
     }
-    let p = sys.get(&project)?;
-    if archived(&p) {
+    // nothing is removed from a completed project: its rooms are protected, and the kernel would
+    // refuse every write there
+    if completed {
         return Err(error(
-            "projects.not_permitted",
-            "nothing is removed from an archived project",
-            json!({ "id": id, "art": "removeArea" }),
+            "projects.completed",
+            "nothing is removed from a completed project",
+            json!({ "id": id, "project": project }),
             "reopen the project first",
         ));
     }
