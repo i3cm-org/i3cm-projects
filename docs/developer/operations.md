@@ -614,7 +614,8 @@ cursor of the first build (such as `p`), are refused with `projects.bad_params`;
 without one. `done: false` with `cursor: null` means the budget stopped
 the project's own part before it ended: call again without `cursor`, and that part starts again.
 Each part finds what exists, so repeating it does no harm. `count: true` writes nothing and counts
-what a full run would create, end and move, in sections the same way; add up the answers. After a
+what a full run would create, end and move, in sections the same way; add up the answers. It
+counts no seats: the seats are settled only when writing, outside the budget. After a
 complete run, a second one answers `created: 0, ended: 0, moved: 0`.
 
 A step that breaks a schedule rule (it ends before it starts, or a dependency's dates do not hold)

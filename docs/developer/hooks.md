@@ -670,7 +670,10 @@ seat it there either.
   `participants`), also where the person has no party in the project. The kernel passes the hook
   the update, not the account as it was before: an update that writes `deactivated: false` (or
   `null`) to an account that was switched on already queues its projects as well, and the queue
-  then finds nothing to seat.
+  then finds nothing to seat. What the hook answers (`queued`, `more`) nobody reads: the kernel
+  keeps the `report` of lifecycle hooks only (`hook-report`), not that of an after hook; where it
+  stops at a limit, run `repairAccess`. A completed project it passes over, as the module may not
+  write it; reopening the project queues it.
 - The hook reads the account's parties page by page, at most 500, and the steps it leads, at most
   100, and queues at most 50 projects; closed projects and those passed over count toward none of
   these. It passes over a closed project and one the module's account may not write at all: its
