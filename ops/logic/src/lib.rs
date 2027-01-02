@@ -255,6 +255,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.out_of_reach"
         | "projects.queue_refused"
         | "projects.completed"
+        | "projects.not_freezable"
         | "version.changed" => 409,
         "projects.schedule_violated"
         | "projects.dependency_cycle"

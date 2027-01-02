@@ -2,9 +2,9 @@
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
-> **Status:** 0.9.0-alpha.2, in progress, for kernel 0.13.0-beta.7 or later: completed projects
+> **Status:** 0.9.0, released, for kernel 0.13.0-beta.7 or later: completed projects
 > are protected by the kernel's room protection (see [Changes in 0.9.0](#changes-in-090)); it is
-> unit-tested, its runtime checks are still to come. 0.8.0, released, for kernel 0.13.0-beta.5 or
+> unit-tested and checked at runtime. 0.8.0, released, for kernel 0.13.0-beta.5 or
 > later (`minKernel`; features
 > `folders`, `room-kinds`, `seats`, `blockers`, `clone`, `weak-references`, `link-replace`,
 > `get-with` and `query-room`). It is unit-tested and has passed its runtime checks on kernel
@@ -70,7 +70,7 @@ or a step and are shared for reading with the project's members and manager, and
 step also with its lead; mails and other frozen items
 can be attached as well.
 
-Version 0.9.0-alpha.2, in progress, for kernel 0.13.0-beta.7 or later (completed projects
+Version 0.9.0, released, for kernel 0.13.0-beta.7 or later (completed projects
 protected by the kernel's room protection); 0.8.0 for kernel 0.13.0-beta.5 or later (the kernel's
 folders, access areas and seats; new data only); the release before, 0.7.1 for kernel 0.13.0-beta.3 (cheaper hooks and
 `removeStep`), and 0.7.0 (live references protect their target, weak records, cloning) run on
@@ -81,7 +81,7 @@ German and English (`de`, `en`).
 
 ### Changes in 0.9.0
 
-Version 0.9.0-alpha.2, in progress, built against the kernel's tag v0.13.0-beta.7 (`minKernel`;
+Version 0.9.0, built against the kernel's tag v0.13.0-beta.7 (`minKernel`;
 new kernel features `room-protect`, `host-room-protection`, `object-protected-by`, `hook-report`
 and `room-kind-later`)
 ([decision 0027](docs/decisions/0027-completed-projects-are-protected-rooms.md)).

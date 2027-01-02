@@ -1,6 +1,6 @@
 # Setting up the module in a tenant
 
-> **Status:** 0.9.0-alpha.2 (in progress) for kernel 0.13.0-beta.7 or later: completed projects
+> **Status:** 0.9.0 (released) for kernel 0.13.0-beta.7 or later: completed projects
 > are protected against writing by the kernel's room protection instead of the module's block
 > (see [Completed and archived projects](#completed-and-archived-projects)). 0.8.0, released, runs
 > on kernel 0.13.0-beta.5 or later. Before them: 0.7.1 for kernel 0.13.0-beta.3 (features

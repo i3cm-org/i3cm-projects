@@ -44,7 +44,7 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * `hook-report` (upgradeAccess answers its counts as the report of the upgrade) and
  * `room-kind-later` (the repair gives a room of an early build its kind).
  */
-export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.9.0-alpha.2",
+export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.9.0",
   minKernel: "0.13.0-beta.7", kernelFeatures: ["folders", "room-kinds", "seats", "blockers", "clone", "weak-references", "link-replace", "get-with", "query-room", "room-protect", "host-room-protection", "object-protected-by", "hook-report", "room-kind-later"] };
 /*
  * `projects/archive` stays: versions before 0.9.0 hung the room of an archived project below it,

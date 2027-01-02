@@ -14492,6 +14492,7 @@ fn frozen_project_takes_no_needs_repair() {
     f.state.borrow_mut().protected.insert(room);
     let e = archive_for_good(&f, &p).unwrap_err();
     assert_eq!(error_id(&e), "projects.not_freezable");
+    assert_eq!(status(&e), 409, "as the error table says");
     assert!(!f.obj(&p).frozen);
     assert!(blocked(&f, &p), "the failed call keeps the protection");
     // once closed, nothing is attached: no NeedsRepair (the protection refuses it first; lifted,

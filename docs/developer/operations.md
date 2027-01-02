@@ -825,7 +825,9 @@ Call it again right after `pending: true`. Where nobody does, the repair queue f
 marks the attempt, and in the next minute's run takes `NeedsRepair` off, freezes and protects
 (phase `archived`); an attempt the kernel refused takes the archiving back, protects the rooms
 again and clears `freezingSince` (phase `archiveTakenBack`), so the protection is never left lifted
-for long. `closeProject` on a project being archived takes the archiving back as well. Between the
+for long. A refused attempt shows in the server log as a failed schedule run, and the take-back
+comes with the run after it, so the rooms can stay unprotected for about two and a half minutes;
+a second call in that state answers `projects.not_freezable`. `closeProject` on a project being archived takes the archiving back as well. Between the
 two calls the rooms are not protected. Documents and tasks are not frozen: the protection keeps
 them read only. There is no bound on the project's size. Then:
 
@@ -856,8 +858,9 @@ frozen with the project.
 While `NeedsRepair` hangs at the project, or the clerk's `may` answers `false` for `freeze` after
 lifting the protection (work still to do at a part, a type of another module the clerk holds no
 `freeze` on), the first call refuses with `projects.not_freezable` and the protection stays; finish
-the work, then archive. An archived (frozen) project stays as it is: the answer has
-`changed: false`.
+the work, then archive. An open task attached to a step is such work (its marker `tasks:Open` is
+not frozen): close the task first; the manager cannot take it off. An archived (frozen) project
+stays as it is: the answer has `changed: false`.
 
 From kernel 0.13.0-beta.1 on, references held by frozen objects no longer protect their targets:
 what a closed project or one of its parts points to (the accounts and groups at its parties'
@@ -985,7 +988,7 @@ Every error carries a `hint` in English with the next step.
 | `room.protected` | 403 | (0.9.0: 403, as the kernel answers it from 0.13.0-beta.7 on) a write the kernel refuses under a protection: a direct order on a completed project, or an operation on a room someone else protected (`retryRepair`, `settleFinding`); `params.room` the protected room | Also a change that would unseat too many people in one order (`params.seats` the seat changes, `params.unseats` those that unseat, `params.cost`, `params.max` 12 000: at most about 70 unseated; seats past the budget go to the repair queue; a role's access in an area changed from write to read unseats each of its people there, while one changed from read to write moves them up, which counts as no unseat here, and leaves the moves past the budget to the queue whole), `removeArea` on an area whose content or parties named for it are too many to remove even once its seats are off (`params.id`, `params.parties`, `params.seats`, `params.items`, `params.named`, `params.cost`, `params.max` 4 800: move its content out and unname those parties first; too many seats alone are taken off in parts, `done: false`), and `removeFolder` on a folder with more than 150 sub-folders (`params.id`, `params.max`) |
 | `projects.room_without_kind` | 409 | `repairAccess`: a room of the project (project room, read room, "General") has no kind or another one, so it has no seats (a room of a build before 0.8.0-alpha.2). It appears as `errorId` in `failedItems`, the project is left out before anything is written and the run goes on |
 | `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are completed, not deleted |
-| `projects.state_conflict` | 409 | a step linked to or from a cancelled project or a dependency changed in one (`guardPlan`; the plan of a project on hold stays open), `OnHold` for a cancelled or archived project, `Cancelled` for an archived one or (attached directly) one on hold, `archiveProject` for a project that is not completed (or whose protection was lifted); `params.state` names the state present, `params.wanted` the change |
+| `projects.state_conflict` | 409 | a step linked to or from a cancelled project or a dependency changed in one (`guardPlan`; the plan of a project on hold stays open), `OnHold` for a cancelled or archived project, `Cancelled` for an archived one or (attached directly) one on hold, `archiveProject` for a project that is not completed (or whose protection was lifted); `params.state` names the state present, `params.wanted` the change, in the names of the stored state (`archived` is a completed project, `closed` an archived one; `not archived` is not completed) |
 | `projects.frozen` | 409 | (`projects.closed` up to 0.9.0-alpha.1) `reopenProject`, `resumeProject`, `fileItem` or `removeStep` on an archived (frozen) project or a step of one, before anything is written: work goes on in a copy |
 | `projects.not_freezable` | 409 | (0.9.0-alpha.2) `archiveProject`: `NeedsRepair` hangs at the project, or once the protection is lifted the project or a part cannot be frozen (work still to do, a type of another module the module may not freeze); nothing is written, the protection stays. Finish the work, then archive |
 | `projects.open_finding` | 409 | `archiveProject` for a project that still carries its finding (the module's task part, role `projects:admin`); run `settleFinding` first |
