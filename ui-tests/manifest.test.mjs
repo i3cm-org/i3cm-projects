@@ -100,7 +100,7 @@ test("settleAccess links who attached a state type", () => {
 test("exactly the operations that act through the clerk declare it", () => {
   // the kernel refuses a carrier the running operation does not declare (module.impersonate_denied)
   const viaClerk = operations.filter((o) => !o.hookOnly && (o.impersonates ?? []).includes("clerk")).map((o) => o.name).sort();
-  assert.deepEqual(viaClerk, ["archiveProject", "cancelProject", "closeProject", "fileItem", "handOverProject", "moveStep", "projectState", "removeParty", "reopenProject", "resumeProject"]);
+  assert.deepEqual(viaClerk, ["archiveProject", "cancelProject", "closeProject", "fileItem", "handOverProject", "moveStep", "removeParty", "reopenProject", "resumeProject"]);
 });
 
 test("no user profile places or removes; the clerk places only documents, tasks and steps", () => {
@@ -166,6 +166,13 @@ test("the granting account acts in hooks and in ten operations; no operation ask
   for (const r of byName.clerk.rights) {
     assert.equal(r.sign, "+", "clerk: plus rights only");
     assert.ok(!r.art.includes("grant") && !r.art.includes("*"), "clerk grants");
+    // parties: the change of parties on a completed project (handOverProject, removeParty), which
+    // the clerk writes in the order that lifts the protection
+    const parties = r.types.length === 1 && r.types[0] === "projects:Party";
+    if (parties) {
+      assert.deepEqual([...r.art].sort(), ["create", "delete", "write"], "clerk changes parties");
+      continue;
+    }
     assert.ok(!r.art.includes("create"), "clerk creates");
     if (r.art.includes("write")) assert.deepEqual(r.types, ["projects:Project", "projects:OnHold", "projects:Archived"], "clerk writes only projects, and holds and archives for their `by` link");
     if (r.art.includes("freeze")) assert.deepEqual(r.types, ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], "clerk freezes only projects");
@@ -212,9 +219,9 @@ test("parties: settleAccess follows every end of a party, checkParties runs once
   assert.ok(hooks.some((h) => h.op === "checkParties" && h.type === "projects:Party" && h.phase === "transaction"), "checkParties on parties");
   for (const on of ["link", "unlink"]) assert.ok(hooks.some((h) => h.op === "guardParty" && h.on === on && h.end === "partyProject" && h.phase === "before"), `guardParty ${on}`);
   assert.ok(hooks.some((h) => h.on === "activate" && h.op === "setupRoles"));
-  // only the manager, administrators and the module account create or delete parties
+  // only the manager, administrators and the module's accounts create or delete parties
   for (const p of profiles) for (const r of grants(p)) {
-    if (!["manager", "admin", "system"].includes(p.name) && (r.art.includes("create") || r.art.includes("delete"))) {
+    if (!["manager", "admin", "system", "clerk"].includes(p.name) && (r.art.includes("create") || r.art.includes("delete"))) {
       assert.ok(!r.types.includes("projects:Party"), `${p.name} may change parties`);
     }
   }

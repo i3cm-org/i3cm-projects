@@ -319,14 +319,22 @@ and tasks in a project are deleted on their own, once the project is reopened.
 
 Seats still change on a completed project where they must: `handOverProject` names another
 manager and `removeParty` takes a party out of the project (for the project's manager or
-`projects:admin`); the module lifts the protection around that change and sets it again in the
-same call. Adding people is not possible: reopen the project first.
+`projects:admin`); the module writes that change itself in one order that lifts the protection
+first and sets it again last. Adding people is not possible: reopen the project first. These
+operations, like `archiveProject`, `reopenProject`, `resumeProject`, `closeProject` and the repair
+operations, do not run inside a client transaction, and neither does attaching `Archived` directly
+in one: the kernel does not protect or lift a protection there (`tx.unsupported`).
 
-If you lift the protection of a completed project yourself (`unprotect`, as the tenant
+If you lift the protection of a completed project's room yourself (`unprotect`, as the tenant
 administrator), the project counts as reopened: `projectState` says `protectionLifted: true`, the
-repair queue takes `Archived` off within a few minutes and repairs the project, and
-`archiveProject` completes it again. A protection you set on a room above the project's rooms is
-yours: the module lifts only the protection it set itself, and passes such a project over.
+repair queue takes `Archived` off within a few minutes, lifts the protection of its area rooms as
+well and repairs the project, and `archiveProject` completes it again. Only the project room
+counts: the protection of an area room you lift alone is set again by the repair queue. Reopening,
+by `reopenProject` or this way, lifts the protection of every area room of the project, also one
+you protected on purpose. A protection you set on a room above the project's rooms is yours: the
+module lifts only the protection it set itself, and passes such a project over. The module marks
+the protection it set at `Archived` (`protectedAt`); an archived project without that mark was
+never protected by the module and is protected by the repair queue, never reopened.
 
 A completed project is **archived** for good with `closeProject` (shown as "Archive"): the module
 lifts the protection, freezes the project with its parts and protects it again, in one order.
@@ -337,7 +345,7 @@ Projects archived before 0.9.0 (with the group `archived` and its block, their r
 `projects/archive`) are converted by the repair queue after the upgrade: the group ends with its
 memberships and assignments, and the rooms are protected instead; the room stays below
 `projects/archive`. A project whose archive block an administrator ended by hand (no group, no
-protection) counts as reopened and loses `Archived`. A project closed before 0.9.0 stays as it
+protection) is protected as well: the module never protected it, so it does not count as reopened. A project closed before 0.9.0 stays as it
 is, frozen, with its group.
 
 A change of a project's areas and `repairAccess` write the seats of

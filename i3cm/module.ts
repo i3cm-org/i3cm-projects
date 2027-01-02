@@ -199,7 +199,8 @@ export const profiles: ProfileDef[] = [
    * taking Archived (and OnHold) off (reopenProject, resumeProject), taking OnHold or
    * Archived off for the state operations with the link at its `by` end, which needs `write` on
    * the type (resumeProject, reopenProject, cancelProject), lifting and setting the protection
-   * around a change of seats on a completed project (handOverProject, removeParty) and around
+   * around a change of seats on a completed project and writing that change of parties itself,
+   * in the same order, after checking the caller (handOverProject, removeParty), and around
    * freezing a completed project (closeProject, after checking that the caller holds `freeze` on
    * it; the hook guardFreeze lets only the clerk freeze a project, so there is one way for
    * everyone), and protecting again a completed project whose protection was lifted
@@ -211,6 +212,7 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["place"], types: ["dms:Document", "dms:Rendition", "tasks:Task", "tasks:Deadline", "projects:Step"], room: "projects" },
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived"], room: "projects" },
     { sign: "+", art: ["write"], types: ["projects:Project", "projects:OnHold", "projects:Archived"], room: "projects" },
+    { sign: "+", art: ["create", "write", "delete"], types: ["projects:Party"], room: "projects" },
     { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
 ];
@@ -373,8 +375,9 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   refuses every other change to it. Work goes on in a copy.
  * - handOverProject: the project's manager or an administrator of projects names the next manager
  *   in its own order; the hook settleAccess checks it and ends the earlier `who`. On a completed
- *   project the clerk checks the caller, lifts the protection around the caller's order and sets
- *   it again.
+ *   project the clerk checks the caller and writes the change itself, in one order that lifts the
+ *   protection first and sets it again last (the kernel lifts a protection only for the account
+ *   that lifted it within a call).
  * - removeParty: takes a party out of its project in the caller's order (its `who` unlinked, the
  *   party deleted); on a completed project around it as handOverProject.
  * - removeFolder (`delete` on the folder): deletes a folder of a project with its sub-folders
@@ -399,8 +402,8 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   projects:manager, projects:member and projects:contributor into the catalog, by key, once.
  * - projectState (data source): progress() and state() of a project, computed from its steps and
  *   its state types; nothing stores them. A project with Archived whose protection was lifted
- *   counts as reopened (`protectionLifted`); the clerk reads whether an earlier version archived
- *   it (its group `archived`).
+ *   and that the module protected once (`protectedAt` at Archived) counts as reopened
+ *   (`protectionLifted`); it reads in the caller's identity only.
  * - repairAccess (projects:admin, proven by `create` on RoleKind in `projects/roles`, or for one
  *   project by projects:admin assigned at its room or above): full reconciliation of a project's rooms, seats
  *   and placements in sections, or counts what it would change; without a
@@ -537,7 +540,7 @@ export const operations: OperationDef[] = [
   { name: "removeFolder" },
   { name: "moveFolder", impersonates: ["system"] },
   { name: "removeArea", impersonates: ["system"] },
-  { name: "projectState", dataSource: true, impersonates: ["clerk"] },
+  { name: "projectState", dataSource: true },
   { name: "repairAccess", impersonates: ["system"] },
   { name: "retryRepair", impersonates: ["system"] },
   { name: "settleFinding", impersonates: ["system"] },
@@ -551,7 +554,7 @@ export const operations: OperationDef[] = [
   { name: "guardDelete", impersonates: ["system"], hookOnly: true },
   { name: "checkParties", hookOnly: true },
   { name: "guardRole", impersonates: ["system"], hookOnly: true },
-  { name: "guardParty", impersonates: ["system"], hookOnly: true },
+  { name: "guardParty", impersonates: ["system", "clerk"], hookOnly: true },
   { name: "guardFolder", impersonates: ["system"], hookOnly: true },
   { name: "guardArea", impersonates: ["system"], hookOnly: true },
   { name: "guardEnds", impersonates: ["system"], hookOnly: true },

@@ -2181,10 +2181,14 @@ pub(crate) fn legacy_form(view: &Value) -> bool {
 /// 3. an archived project of 0.8, with the group `archived` and its block: the group ends with its
 ///    memberships and assignments, and the run protects the project room at its end
 ///    (`Rec::completing`); the room stays where it hangs;
-/// 4. an archived project nothing protects any more (`state::Completion::Lifted`: an
-///    administrator lifted the protection): `Archived` goes, and the project counts as reopened.
+/// 4. an archived project nothing protects any more that the module protected once
+///    (`state::Completion::Lifted`: an administrator lifted the protection of its project room):
+///    the protection of its other rooms is lifted as well and `Archived` goes, and the project
+///    counts as reopened; one the module never protected (`state::Completion::Unconverted`, no
+///    mark at `Archived`) is completed instead, never reopened.
 ///
-/// Each of 1 to 3 leaves the project to be completed at the end of the run (`Rec::completing`).
+/// Each of 1 to 3, and 4 for a project never protected, leaves the project to be completed at the
+/// end of the run (`Rec::completing`).
 /// The room "General" and moving the project room's own content there follow in the
 /// reconciliation. A closed project is left as it is: it cannot change. `false` when the budget
 /// stopped it.
@@ -2288,8 +2292,16 @@ fn convert_completion(rec: &mut Rec, id: &str, v: &Value) -> Result<bool, String
     if rec.completing {
         return Ok(false);
     }
-    // the protection was lifted by someone who may: the project counts as reopened
-    rec.write(Value::Array(state::detach_ops(ARCHIVED, id)))?;
+    if state::completion(v) != state::Completion::Lifted {
+        // never protected by the module: completed at the end of the run, not reopened
+        rec.completing = true;
+        return Ok(false);
+    }
+    // the protection of the project room was lifted by someone who may: the project counts as
+    // reopened, and the protection of its area rooms goes with it
+    let mut ops = state::unprotect_ops(&state::completion_rooms(rec.sys, id)?);
+    ops.extend(state::detach_ops(ARCHIVED, id));
+    rec.write(Value::Array(ops))?;
     rec.n.ended += 1;
     Ok(true)
 }
@@ -2307,9 +2319,9 @@ pub(crate) fn protect_again(sys: &dyn Host, id: &str, completing: bool) -> Resul
     if !archived(&p) || state::protected_by(&p).is_some() {
         return Ok(());
     }
-    let rooms = state::completion_rooms(sys, id)?;
-    if !rooms.is_empty() {
-        sys.order(&Value::Array(state::protect_ops(&rooms)))?;
+    let ops = state::completing_ops(sys, id, &p)?;
+    if !ops.is_empty() {
+        sys.order(&Value::Array(ops))?;
     }
     Ok(())
 }
@@ -2934,12 +2946,13 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
             out["protectedCount"] = json!(look.protected_count);
         }
         // nothing waits: an archived project whose protection was lifted, or one an earlier
-        // version archived and nobody queued, goes into the queue
+        // version archived and nobody queued, goes into the queue; a completed one with an area
+        // room lifted alone is protected again
         if !look.more
-            && let Some(p) = queue_unprotected(sys)?
+            && let Some((p, phase)) = queue_unprotected(sys)?
         {
             out["project"] = json!(p);
-            out["phase"] = json!("queued");
+            out["phase"] = json!(phase);
         }
         return Ok(out);
     };
@@ -3093,20 +3106,43 @@ fn queue_run(
 /// Archived projects one idle run of the queue looks at for one nothing protects (`archivedProjects`).
 pub const UNPROTECTED_LOOKS: u32 = 20;
 
-/// In a run that found nothing waiting: the first archived project that nothing protects, is not
-/// closed and carries no `NeedsRepair` goes into the queue, one per run: one whose protection an
-/// administrator lifted (reason `after reopening`: the conversion takes `Archived` off) or one an
-/// earlier version archived (reason `upgrade`: the conversion completes it). The look starts after
-/// an ID drawn from the minute, so that runs one after the other look at different parts of a
-/// tenant with many archived projects, and goes round to the first IDs where it finds too few.
-/// Answers the project queued.
-fn queue_unprotected(sys: &dyn Host) -> Result<Option<String>, String> {
-    let minute = sys
-        .now()
-        .get(14..16)
-        .and_then(|m| m.parse::<u32>().ok())
-        .unwrap_or(0);
-    let start = format!("{:x}0000000-0000-0000-0000-000000000000", minute % 16);
+/// The ID the idle look starts after (`queue_unprotected`), from the minute of the day of `now`
+/// (an RFC 3339 time): one of `LOOK_STARTS` start points, the first three hex digits of an ID.
+pub(crate) fn look_start(now: &str) -> String {
+    let part =
+        |r: std::ops::Range<usize>| now.get(r).and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
+    let minute = (part(11..13) * 60 + part(14..16)) % 1440;
+    format!(
+        "{:03x}00000-0000-0000-0000-000000000000",
+        minute * LOOK_STARTS / 1440
+    )
+}
+
+/// Rooms of completed projects one idle run of the queue reads the protection of
+/// (`protect_lifted_areas`): past that many, the completed projects after are looked at in later
+/// runs.
+pub const AREA_ROOM_LOOKS: usize = 200;
+
+/// Start points of the idle look (`queue_unprotected`): the first three hex digits of an ID, one
+/// drawn from each minute of the day.
+const LOOK_STARTS: u32 = 4096;
+
+/// In a run that found nothing waiting: the first archived project that carries no `NeedsRepair`
+/// and whose protection is not as the module set it is seen to, one per run:
+/// - one whose protection an administrator lifted (reason `after reopening`: the conversion lifts
+///   the protection of its area rooms too and takes `Archived` off) or one an earlier version
+///   archived or the module never protected (reason `upgrade`: the conversion completes it) goes
+///   into the queue (phase `queued`); neither is closed;
+/// - a completed one the module protects (`state::own_protection`) with an area room whose
+///   protection was lifted alone is protected again at once (phase `protected`), closed or not:
+///   only lifting the protection of the project room counts as reopening.
+///
+/// The look starts after an ID drawn from the minute of the day (three hex digits, 4096 start
+/// points), so that runs one after the other look at different parts of a tenant with many
+/// archived projects, and goes round to the first IDs where it finds too few. Answers the project
+/// and the phase.
+fn queue_unprotected(sys: &dyn Host) -> Result<Option<(String, &'static str)>, String> {
+    let start = look_start(&sys.now());
     let page = |after: Option<&str>, limit: u32| -> Result<Vec<String>, String> {
         let mut q = json!({ "where": "@projects:archivedProjects", "limit": limit });
         if let Some(a) = after {
@@ -3129,14 +3165,24 @@ fn queue_unprotected(sys: &dyn Host) -> Result<Option<String>, String> {
             }
         }
     }
+    let mut rooms_left = AREA_ROOM_LOOKS;
     for id in ids {
         let Some(v) = peek(sys, &id, PROJECT)? else {
             continue;
         };
-        if state::closed(&v) || carries(&v, NEEDS_REPAIR) || state::protected_by(&v).is_some() {
+        if carries(&v, NEEDS_REPAIR) {
             continue;
         }
-        let reason = match state::completion(sys, &id, &v)? {
+        if state::protected_by(&v).is_some() {
+            if protect_lifted_areas(sys, &id, &v, &mut rooms_left)? {
+                return Ok(Some((id, "protected")));
+            }
+            continue;
+        }
+        if state::closed(&v) {
+            continue;
+        }
+        let reason = match state::completion(&v) {
             state::Completion::Lifted => REASON_REOPEN,
             state::Completion::Unconverted => REASON_UPGRADE,
             _ => continue,
@@ -3147,13 +3193,46 @@ fn queue_unprotected(sys: &dyn Host) -> Result<Option<String>, String> {
         lock_project(sys, &id)?;
         sys.order(&json!([{ "op": "attach", "id": id, "type": NEEDS_REPAIR,
             "values": fresh_needs_repair(reason) }]))?;
-        return Ok(Some(id));
+        return Ok(Some((id, "queued")));
     }
     Ok(None)
 }
 
+/// Protects again the area rooms of the completed project `id` whose protection was lifted alone,
+/// where the module protects the project (`state::own_protection`; a protection someone else set
+/// is left alone), reading at most `left` rooms more. `true` when it wrote.
+fn protect_lifted_areas(
+    sys: &dyn Host,
+    id: &str,
+    v: &Value,
+    left: &mut usize,
+) -> Result<bool, String> {
+    if *left == 0 || state::own_protection(sys, id, v)?.is_none() {
+        return Ok(false);
+    }
+    let mut lifted = vec![];
+    // the project room is protected itself (`own_protection`)
+    for r in state::completion_rooms(sys, id)?.into_iter().skip(1) {
+        if *left == 0 {
+            break;
+        }
+        *left -= 1;
+        if sys.room_protection(&r)?["protectedBy"].is_null() {
+            lifted.push(r);
+        }
+    }
+    if lifted.is_empty() {
+        return Ok(false);
+    }
+    sys.order(&Value::Array(state::protect_ops(&lifted)))?;
+    Ok(true)
+}
+
 /// Whether a project other than `id` waits in the queue with seats open (`repairSeats`) that the
-/// module's account writes.
+/// module's account writes. A completed project the module protects counts (`reachable`: its run
+/// lifts the protection); one that a protection someone else set keeps out of reach does not, so
+/// the project at hand does not give way to it, and it waits until that protection goes. The same
+/// holds for `any_waiting`.
 fn seats_waiting(sys: &dyn Host, id: &str) -> Result<bool, String> {
     let mut look = Look::default();
     Ok(first_reachable(sys, "repairSeats", &mut look, &|x| Ok(x != id))?.is_some())

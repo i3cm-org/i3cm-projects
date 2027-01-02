@@ -38,12 +38,19 @@ order acts on the new state at once.
    project with its parts and protects it again, in one order; documents and tasks are not frozen.
 4. Where the module has to write under its own protection (the repair queue, `repairAccess`,
    `retryRepair`, `settleFinding`, `handOverProject`, the new `removeParty`), it lifts the
-   protection and sets it again in the same transaction, as one of its accounts. Its own
-   protection is that of a project carrying `Archived` whose project room itself is protected with
-   nothing protected above it. Any other protection is left alone and named.
-5. A completed project whose protection someone lifted counts as reopened: `projectState` says
+   protection and sets it again in the same transaction, as one of its accounts. The kernel lifts a
+   protection only for the handle that lifted it, so the change goes in the very order that lifts
+   and sets it: `handOverProject` and `removeParty` write the caller's change as the clerk after
+   checking the caller. Its own protection is that of a project carrying `Archived` whose project
+   room itself is protected with nothing protected above it. Any other protection is left alone
+   and named.
+5. The order that first protects a project's rooms marks it at `Archived` (`protectedAt`). A
+   marked project whose project room someone lifted counts as reopened: `projectState` says
    `protectionLifted`, the repair queue takes `Archived` off, `archiveProject` protects it again,
-   `closeProject` refuses it.
+   `closeProject` refuses it. Only the project room counts: an area room lifted alone is protected
+   again. An archived project without the mark was never protected by the module and is
+   protected, never reopened. Whenever `Archived` goes, the protection of every room of the
+   completion goes with it.
 6. Every other operation refuses a change to a completed project with `projects.archived` (409)
    before the kernel would; `room.protected` passes through as 403.
 7. The repair queue converts a project archived by 0.8: the group ends with its memberships and

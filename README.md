@@ -97,14 +97,17 @@ is shown as "Complete" ("Abschließen"), `closeProject` as "Archive" ("Archivier
   which also ends a hold) and puts the project into the repair queue (reason "after reopening").
 - **Archiving for good** (`closeProject`) lifts the protection, freezes the project with its parts
   and protects it again, in one order; documents and tasks are not frozen.
-- **Seat changes on a completed project**: `handOverProject` and the new operation `removeParty`
-  lift and set the protection around the caller's order, for the project's manager or an
-  administrator of projects. Every other operation refuses a completed project with
+- **Seat changes on a completed project**: `handOverProject` and the new operation `removeParty`,
+  for the project's manager or an administrator of projects, write the change as the module's
+  account in one order that lifts the protection first and sets it again last (the kernel lifts a
+  protection only for the account that lifted it). Every other operation refuses a completed project with
   `projects.archived` (409) before the kernel; `room.protected` answers 403 again, as the kernel
   does from 0.13.0-beta.7 on.
 - **A protection lifted by hand counts as reopening**: `projectState` answers
   `protectionLifted: true`, the repair queue takes `Archived` off, `archiveProject` protects the
-  project again and `closeProject` refuses it. A protection someone else set is passed over and
+  project again and `closeProject` refuses it. Only the project room counts; an area room lifted
+  alone is protected again. `Archived` carries `protectedAt`, set when the module protects: an
+  archived project without it is protected, never reopened. A protection someone else set is passed over and
   named, as in 0.8.0.
 - **The upgrade** (`upgradeAccess`) passes over completed projects, counts them (`completed`,
   `completedItems`) and answers its counts as the hook's `report`. The repair queue converts

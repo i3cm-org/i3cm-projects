@@ -545,24 +545,31 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(project) = project_of_area(sys, id)? else {
         return Err(bad_params("id", "the area belongs to no project"));
     };
-    // nothing is removed from a completed project: its rooms are protected, and the kernel would
-    // refuse every write there (`may` answers `false` to everyone)
+    // the right of the caller's profiles first; on a completed project, where the protection
+    // answers `may` with `false` to everyone, the role read past it (`role_or_right`)
     let p = sys.get(&project)?;
-    if archived(&p) {
-        return Err(error(
-            "projects.archived",
-            "nothing is removed from a completed project",
-            json!({ "id": id, "project": project }),
-            "reopen the project first",
-        ));
-    }
-    // the right of the caller's profiles
-    if !host.may(id, "delete")? {
+    let completed = archived(&p);
+    let allowed = if completed {
+        access::role_or_right(sys, host, &project, &format!("delete@{AREA}"), false)?
+    } else {
+        host.may(id, "delete")?
+    };
+    if !allowed {
         return Err(error(
             "projects.not_permitted",
             "only who holds delete on the area, the project's manager or an administrator of projects, removes it",
             json!({ "id": id, "art": "delete" }),
             "ask the project's manager or an administrator of projects",
+        ));
+    }
+    // nothing is removed from a completed project: its rooms are protected, and the kernel would
+    // refuse every write there
+    if completed {
+        return Err(error(
+            "projects.archived",
+            "nothing is removed from a completed project",
+            json!({ "id": id, "project": project }),
+            "reopen the project first",
         ));
     }
     if cancel {

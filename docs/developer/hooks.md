@@ -488,14 +488,27 @@ no estimate any more.
 The module writes under its own protection only in one transaction that lifts it first and sets
 it again at the end, as one of its accounts (which hold `protect` on the module's rooms): the
 repair queue and `repairAccess` for their run, `retryRepair` and `settleFinding`,
-`handOverProject` and `removeParty` around the caller's order, `closeProject` around the freeze.
+`handOverProject` and `removeParty` around the change of parties, which the clerk writes itself
+in that order (the kernel lifts a protection only for the handle that lifted it: a later order of
+the caller would still meet it; the hooks take the clerk's change of parties as checked),
+`closeProject` around the freeze.
 "The module's own protection" is a project that carries `Archived` and whose project room is
 itself protected, with no protected room above it (`room-protection`, feature
 `host-room-protection`). A protection someone else set (on a room above, or on the room of a
 project that is not completed) is left alone: the queue passes such a project over and names it
-(`protected`). A completed project whose protection someone lifted counts as reopened
-(`projectState`: `protectionLifted: true`); the queue takes `Archived` off, and `archiveProject`
-protects it again. A closed project keeps its protection; one closed before 0.9.0 keeps its group.
+(`protected`). The order that first protects a project's rooms sets `protectedAt` at `Archived`.
+A completed project with that mark whose project room someone lifted counts as reopened
+(`projectState`: `protectionLifted: true`); the queue lifts the protection of its area rooms too
+and takes `Archived` off, and `archiveProject` protects it again. Only the project room counts:
+an area room lifted alone is protected again (by the next run of the queue for the project, or by
+an idle run). An archived project without the mark and without protection was never protected by
+the module: the queue completes it, it is never reopened. Whenever `Archived` goes (`reopenProject`,
+`resumeProject`, the queue, a direct detach, `settleAccess`), the protection of every room of the
+completion is lifted, also that of an area room an administrator protected on purpose; a
+protection from a room above stays. The operations that protect or lift a protection
+(`archiveProject`, `reopenProject`, `resumeProject`, `closeProject`, `handOverProject` and
+`removeParty` on a completed project, the repair operations) and a direct attach of `Archived`
+fail inside a client transaction (`tx.unsupported`). A closed project keeps its protection; one closed before 0.9.0 keeps its group.
 
 The protection does not reach past the project's rooms: a seat profile assigned directly at
 `projects`, `projects/archive` or the tenant's root room still reads there with its rights, and
@@ -619,7 +632,8 @@ and the module's account then unlinks the earlier `who`). An
 administrator may also change the manager by any plain
 order (unlink `who` of the old party, delete it, add a new one, or relink `who`). The state between,
 without a manager, does not count. On a completed project the protection stops every plain
-order; `handOverProject` lifts and sets it around the caller's order (0.9.0).
+order; `handOverProject` writes the change as the clerk, in one order that lifts the protection
+first and sets it again last (0.9.0).
 
 Wherever the module deletes a step, dependency, area or party, in an operation or in a hook
 (the default party of the manager, replaced), it takes a task attached to it off first, in the
@@ -1531,12 +1545,16 @@ continued; (2) the deprecated `status`: the state type of `on_hold`, `cancelled`
 attached (`OnHold` taken off for `Cancelled`; `OnHold` not attached beside `Cancelled` or
 `Archived`; a type the project carries already stays), then `status` cleared; (3) an archived
 project of 0.8 (the group `archived` with its block): the group ends with its memberships and
-assignments; (4) an archived project nothing protects and no group blocks (an administrator
-lifted the protection or ended the block): `Archived` goes, the project counts as reopened. After
-(1) to (3) the run protects the project's rooms at its end; a room below `projects/archive` stays
-there. A run of the queue that finds no project waiting looks at up to 20 archived projects (filter
-`archivedProjects`, from an ID drawn from the minute) for one that nothing protects and carries no
-`NeedsRepair`, and queues it. The hooks of the
+assignments; (4) an archived project nothing protects and no group blocks: with the mark
+`protectedAt` (an administrator lifted the protection) the protection of its area rooms is lifted
+too and `Archived` goes, the project counts as reopened; without it (the module never protected
+it, an administrator ended the block of 0.8 by hand, say) it is completed. After (1) to (3), and
+(4) without the mark, the run protects the project's rooms at its end and marks it; a room below
+`projects/archive` stays there. A run of the queue that finds no project waiting looks at up to 20
+archived projects (filter `archivedProjects`, from an ID drawn from the minute of the day: 4096
+start points) for one that carries no `NeedsRepair` and that nothing protects, and queues it
+(`phase: "queued"`), or for a completed one the module protects with an area room lifted alone,
+and protects that room again (`phase: "protected"`; at most 200 rooms read per run). The hooks of the
 new version treat both forms alike meanwhile. A closed project is not converted.
 Counting mode (`count: true`) leaves the conversion out.
 

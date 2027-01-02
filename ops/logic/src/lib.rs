@@ -174,9 +174,11 @@ pub trait Host {
     fn seats_of(&self, carrier: &str) -> Result<Value, String>;
     /// A room's protection against writing (`room-protection`, kernel feature
     /// `host-room-protection`): `{"id", "protected", "protectedAt", "protectedBy", "_may":
-    /// {"protect"}}`, `protected` whether the room itself is protected, `protectedBy` the nearest
-    /// protected room on its path (the room itself first; `null` when none). Read in the open
-    /// order: a `protect` or `unprotect` this call ran already counts. A room the handle's identity
+    /// {"protect"}}`, `protected` whether the room is protected, itself or through a room above it,
+    /// `protectedBy` the nearest protected room on its path (the room itself first; `null` when
+    /// none): the room protects itself where `protectedBy` names it. Read with the protection as
+    /// this handle sees it: the kernel keeps it per handle, so a `protect` or `unprotect` of this
+    /// handle counts at once, one of another handle only for handles made after it. A room the handle's identity
     /// neither reads nor may protect is `room.unknown` (the module's carriers hold `protect` on
     /// the module's rooms).
     fn room_protection(&self, room: &str) -> Result<Value, String>;

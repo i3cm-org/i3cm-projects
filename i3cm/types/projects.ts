@@ -158,9 +158,9 @@ export class Cancelled {
 }
 
 /**
- * An archived project: attached by archiveProject (or directly), taken off by reopenProject. While
- * it is attached, the project room hangs below `projects/archive` and nobody taking part writes,
- * creates or deletes in the project's rooms, the manager included.
+ * A completed project (the surface says "Completed"): attached by archiveProject (or directly),
+ * taken off by reopenProject. While it is attached, the project room and its area rooms are
+ * protected against writing, so nobody writes, creates or deletes in them, the manager included.
  */
 @ns("projects")
 @noClone
@@ -170,6 +170,13 @@ export class Archived {
   /** Who archived the project; set by the module's operations. `@weak`, as `heldBy`. */
   @weak archivedBy?: Ref<Carrier, "archivedProjects">;
   archiveReason?: Text<"MD">;
+  /**
+   * When the module protected the project's rooms; set in the same order. An archived project
+   * without it was never protected by the module (archived by an earlier version, or not yet
+   * protected) and gets the protection; one with it whose project room is no longer protected
+   * counts as reopened.
+   */
+  protectedAt?: DateTime;
 }
 
 /**

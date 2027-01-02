@@ -277,8 +277,8 @@ pub(crate) fn build_step(sys: &dyn Host, id: &str) -> Result<usize, String> {
 }
 
 /// Protects the rooms of the archived project `id` against writing (completing it,
-/// `state::completion_rooms`), unless it is closed already or has no room yet. Protecting a
-/// protected room changes nothing.
+/// `state::completing_ops`, which marks the protection at `Archived`), unless it is closed already
+/// or has no room yet. Protecting a protected room changes nothing.
 fn protect_completed(sys: &dyn Host, id: &str) -> Result<(), String> {
     let Some(p) = peek(sys, id, PROJECT)? else {
         return Ok(());
@@ -286,9 +286,21 @@ fn protect_completed(sys: &dyn Host, id: &str) -> Result<(), String> {
     if !archived(&p) || state::closed(&p) {
         return Ok(());
     }
+    let ops = state::completing_ops(sys, id, &p)?;
+    if !ops.is_empty() {
+        sys.order(&Value::Array(ops))?;
+    }
+    Ok(())
+}
+
+/// Lifts the protection of every room of the completion of project `id` (`state::completion_rooms`)
+/// as `sys`, once `Archived` went off by whatever way: a direct detach after an administrator
+/// lifted only the project room's protection would leave the area rooms protected. Lifting an
+/// unprotected room changes nothing; a protection from a room above stays.
+fn unprotect_completion(sys: &dyn Host, id: &str) -> Result<(), String> {
     let rooms = state::completion_rooms(sys, id)?;
     if !rooms.is_empty() {
-        sys.order(&Value::Array(state::protect_ops(&rooms)))?;
+        sys.order(&Value::Array(state::unprotect_ops(&rooms)))?;
     }
     Ok(())
 }
@@ -446,6 +458,7 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
             }
         }
         (Some(ARCHIVED), "delete", _, _) => {
+            unprotect_completion(sys, id)?;
             seats::end_archive_group(sys, id)?;
             room_out_of_archive(sys, id)?;
             end_removal(sys, id)?;
@@ -724,6 +737,12 @@ fn assign_roles(
                 return Ok(());
             }
         }
+    }
+    // the module's account `clerk` changes parties only in the operations that checked the
+    // caller first (handOverProject, removeParty on a completed project); asked last, so that
+    // only a refusal costs the impersonation, and only in the hooks that declare it
+    if host.clerk().is_ok_and(|c| c.me() == me) {
+        return Ok(());
     }
     Err(error(
         "projects.not_permitted",

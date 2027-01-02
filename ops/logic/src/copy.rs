@@ -7,8 +7,9 @@ use super::*;
 
 /// `cloneProject`: `project`, optional `name` (else the copy keeps the project's name) and
 /// `expectVersions` (the project). The project's manager or an administrator of projects
-/// (`projects.not_permitted` otherwise, also on a completed or closed project, where the protection
-/// or the freeze stops `may`) who may also create a project in `projects` (the profile `planner` or
+/// (`projects.not_permitted` otherwise; the role is read from the assignments, not from `may`, so
+/// a completed or closed project, where the protection or the freeze stops `may`, is copied as
+/// well: work goes on in the copy) who may also create a project in `projects` (the profile `planner` or
 /// `admin`; copying creates a project) copies it. The module's account `system` clones it in
 /// `projects`: the kernel creates every object of the clone there, which needs `create` on each of
 /// its types in `projects`, and the hooks move the parts into the copy's project room, which needs

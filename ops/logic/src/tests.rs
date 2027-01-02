@@ -626,6 +626,11 @@ struct Handle<'a> {
     /// creating a party of such a project; rights the caller loses within a call (unlinking itself)
     /// it does not model.
     made: std::cell::RefCell<BTreeSet<String>>,
+    /// The protected rooms as this handle sees them, as the kernel from 0.13.0-beta.7: read when
+    /// the handle is made (an impersonation, the caller of an operation) and changed only by its
+    /// own `protect` and `unprotect`; a protection another handle lifts meanwhile still binds it.
+    /// `None` until first read (handles the tests make by hand).
+    protected: RefCell<Option<BTreeSet<String>>>,
 }
 
 fn not_found(id: &str) -> String {
@@ -1483,6 +1488,7 @@ impl Fake {
             carrier: false,
             clerk: false,
             made: Default::default(),
+            protected: RefCell::new(Some(self.state.borrow().protected.clone())),
         }
     }
 
@@ -1597,18 +1603,19 @@ impl Fake {
 
     /// Whether the module's account reaches the object: it lies in a room of `projects` of its
     /// own. The profile of `system` holds its rights on NeedsRepair there only.
-    fn system_reaches(&self, id: &str) -> bool {
+    fn system_reaches_in(&self, set: &BTreeSet<String>, id: &str) -> bool {
         self.obj(id)
             .placements()
             .iter()
-            .any(|r| self.under_projects(r) && self.protecting(r).is_none())
+            .any(|r| self.under_projects(r) && self.protecting_in(set, r).is_none())
     }
 
-    /// The nearest protected room on the path of `room` (the room itself first), if any.
-    fn protecting(&self, room: &str) -> Option<String> {
+    /// The nearest room of `set` (the protected rooms as a handle sees them) on the path of
+    /// `room` (the room itself first), if any.
+    fn protecting_in(&self, set: &BTreeSet<String>, room: &str) -> Option<String> {
         let mut r = room.to_string();
         for _ in 0..32 {
-            if self.state.borrow().protected.contains(&r) {
+            if set.contains(&r) {
                 return Some(r);
             }
             if !self.exists(&r) {
@@ -1624,13 +1631,13 @@ impl Fake {
 
     /// The protected room that keeps every placement of `id` from writing, if every one lies in
     /// a protected area (`None` for an unknown object or one with a placement outside).
-    fn write_protected(&self, id: &str) -> Option<String> {
+    fn write_protected_in(&self, set: &BTreeSet<String>, id: &str) -> Option<String> {
         if !self.exists(id) {
             return None;
         }
         let mut first = None;
         for r in self.obj(id).placements() {
-            let p = self.protecting(&r)?;
+            let p = self.protecting_in(set, &r)?;
             first.get_or_insert(p);
         }
         first
@@ -2090,20 +2097,20 @@ impl Handle<'_> {
             k @ ("update" | "attach" | "detach" | "delete" | "freeze" | "move" | "place"
             | "remove" | "hold" | "unlink") => {
                 let id = resolve(op["id"].as_str().unwrap_or(""));
-                if let Some(r) = self.fake.write_protected(&id) {
+                if let Some(r) = self.write_protected(&id) {
                     return refused(r, if k == "delete" { "delete" } else { "write" });
                 }
             }
             "link" => {
                 let from = resolve(op["from"].as_str().unwrap_or(""));
-                if let Some(r) = self.fake.write_protected(&from) {
+                if let Some(r) = self.write_protected(&from) {
                     return refused(r, "write");
                 }
             }
             "create" => {
                 if let Some(room) = op["room"].as_str() {
                     let room = resolve(room);
-                    if let Some(r) = self.fake.protecting(&room) {
+                    if let Some(r) = self.protecting(&room) {
                         return refused(r, "create");
                     }
                 }
@@ -2115,7 +2122,8 @@ impl Handle<'_> {
 
     /// What the module's account `clerk` holds (its profile in `module.ts`): `place` on documents,
     /// renditions, tasks, deadlines and steps, taking `OnHold` and `Archived` off, `write` on
-    /// projects, and reading. Anything else is `rights.denied`.
+    /// projects, `create`, `write` and `delete` on parties, and reading. Anything else is
+    /// `rights.denied`.
     fn clerk_may(&self, op: &Value) -> Result<(), String> {
         const PLACES: [&str; 5] = [
             "dms:Document",
@@ -2141,16 +2149,25 @@ impl Handle<'_> {
             // `write` on the state types it takes off, for their `by` link
             "unlink" => {
                 self.fake.exists(id)
-                    && [("heldBy", ON_HOLD), ("archivedBy", ARCHIVED)]
+                    && ([("heldBy", ON_HOLD), ("archivedBy", ARCHIVED)]
                         .iter()
                         .any(|(e, t)| op["end"] == *e && self.fake.obj(id).has(t))
+                        || self.fake.obj(id).has(PARTY))
             }
             "freeze" => self.fake.exists(id) && clerk_freezes(&self.fake.obj(id)),
             // as module.ts: `protect` on the module's rooms
             "protect" | "unprotect" => true,
+            // `create`, `write` and `delete` on parties (handOverProject, removeParty)
+            "create" => op["types"]
+                .as_object()
+                .is_some_and(|m| m.keys().all(|k| k == PARTY)),
+            "link" => op["reference"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("projects:Party.")),
+            "delete" => self.fake.exists(id) && self.fake.obj(id).has(PARTY),
             "update" => op["types"]
                 .as_object()
-                .is_some_and(|m| m.keys().all(|k| k == PROJECT)),
+                .is_some_and(|m| m.keys().all(|k| k == PROJECT) || m.keys().all(|k| k == PARTY)),
             _ => false,
         };
         if allowed {
@@ -2322,7 +2339,7 @@ impl Handle<'_> {
                         json!({ "id": room, "art": "grant", "type": "base:GroupMembership" }),
                     ));
                 }
-                if let Some(p) = self.fake.protecting(&room) {
+                if let Some(p) = self.protecting(&room) {
                     return Err(kernel_error(
                         "room.protected",
                         json!({ "room": p, "art": "grant" }),
@@ -2488,7 +2505,7 @@ impl Handle<'_> {
                 if self.carrier
                     && op["types"].get(NEEDS_REPAIR).is_some()
                     && self.fake.exists(&id)
-                    && !self.fake.system_reaches(&id)
+                    && !self.system_reaches(&id)
                 {
                     return Err(kernel_error(
                         "rights.denied",
@@ -2557,7 +2574,7 @@ impl Handle<'_> {
                 let (id, t) = (s("id").unwrap(), s("type").unwrap());
                 let attach = op["op"] == "attach";
                 // as the kernel: the module's account holds NeedsRepair only in `projects`
-                if self.carrier && t == NEEDS_REPAIR && !self.fake.system_reaches(&id) {
+                if self.carrier && t == NEEDS_REPAIR && !self.system_reaches(&id) {
                     let art = if attach { "create" } else { "delete" };
                     return Err(kernel_error(
                         "rights.denied",
@@ -2773,16 +2790,23 @@ impl Handle<'_> {
                         json!({ "id": room, "art": "protect" }),
                     ));
                 }
+                // as the kernel: the handle that gave the order sees the change at once; other
+                // handles keep the protection as they read it, new ones read it as it is now
+                let mut mine = self.prot();
                 let mut st = self.fake.state.borrow_mut();
                 if op["op"] == "protect" {
+                    mine.insert(room.clone());
                     if st.protected.insert(room.clone()) {
                         let by = self.me();
                         st.protected_by.insert(room, by);
                     }
                 } else {
+                    mine.remove(&room);
                     st.protected.remove(&room);
                     st.protected_by.remove(&room);
                 }
+                drop(st);
+                *self.protected.borrow_mut() = Some(mine);
             }
             "hold" => {
                 let id = resolve(created, op["id"].as_str().unwrap());
@@ -2790,7 +2814,7 @@ impl Handle<'_> {
                     return Err(kernel_error("object.not_found", json!({ "id": id })));
                 }
                 let writes = if self.carrier {
-                    self.fake.system_reaches(&id)
+                    self.system_reaches(&id)
                 } else {
                     !self.fake.state.borrow().read_only.contains(&id)
                 };
@@ -3781,9 +3805,9 @@ impl Handle<'_> {
         view["protectedBy"] = json!(if gone.is_some() {
             None
         } else if self.fake.obj(id).is_room() {
-            self.fake.protecting(id)
+            self.protecting(id)
         } else {
-            self.fake.write_protected(id)
+            self.write_protected(id)
         });
         if gone.is_some() {
             view["deleted"] = json!(true);
@@ -3794,6 +3818,29 @@ impl Handle<'_> {
 }
 
 impl Handle<'_> {
+    /// The protected rooms as this handle sees them (`protected`).
+    fn prot(&self) -> BTreeSet<String> {
+        self.protected
+            .borrow_mut()
+            .get_or_insert_with(|| self.fake.state.borrow().protected.clone())
+            .clone()
+    }
+
+    /// The nearest protected room on the path of `room` as the handle sees it.
+    fn protecting(&self, room: &str) -> Option<String> {
+        self.fake.protecting_in(&self.prot(), room)
+    }
+
+    /// The protected room that keeps every placement of `id` from writing, as the handle sees it.
+    fn write_protected(&self, id: &str) -> Option<String> {
+        self.fake.write_protected_in(&self.prot(), id)
+    }
+
+    /// Whether the module's account reaches the object, under the protection as the handle sees it.
+    fn system_reaches(&self, id: &str) -> bool {
+        self.fake.system_reaches_in(&self.prot(), id)
+    }
+
     /// `may` without the protection of rooms.
     fn may_unprotected(&self, id: &str, art: &str) -> Result<bool, String> {
         let s = self.fake.state.borrow();
@@ -3826,10 +3873,10 @@ impl Handle<'_> {
                 };
                 return Ok(fits
                     && !self.fake.state.borrow().lacks_needs_repair
-                    && self.fake.system_reaches(id));
+                    && self.system_reaches(id));
             }
             if art == format!("write@{PROJECT}") {
-                return Ok(self.fake.system_reaches(id));
+                return Ok(self.system_reaches(id));
             }
             if art == format!("create@{ROLE_KIND}") && self.fake.state.borrow().roles_closed {
                 return Ok(false);
@@ -3867,11 +3914,11 @@ impl Host for Handle<'_> {
         if !self.fake.exists(room) || !self.fake.obj(room).is_room() {
             return Err(kernel_error("room.unknown", json!({ "room": room })));
         }
-        let st = self.fake.state.borrow();
-        let protected = st.protected.contains(room);
-        drop(st);
+        // `protected` through the room itself or a room above it, as the handle sees it
+        let by = self.protecting(room);
+        let protected = by.is_some();
         Ok(json!({ "id": room, "protected": protected,
-            "protectedBy": self.fake.protecting(room),
+            "protectedBy": by,
             "protectedAt": if protected { json!("2026-12-01T00:00:00Z") } else { Value::Null },
             "_may": { "protect": self.carrier && self.fake.under_module(room) } }))
     }
@@ -4469,7 +4516,7 @@ impl Host for Handle<'_> {
         let kind = art.split('@').next().unwrap_or(art);
         if kind != "read" {
             drop(s);
-            if self.fake.write_protected(id).is_some() {
+            if self.write_protected(id).is_some() {
                 return Ok(false);
             }
             return self.may_unprotected(id, art);
@@ -4535,6 +4582,7 @@ impl Host for Handle<'_> {
             carrier: true,
             clerk: false,
             made: Default::default(),
+            protected: RefCell::new(Some(self.fake.state.borrow().protected.clone())),
         }))
     }
 
@@ -4550,6 +4598,7 @@ impl Host for Handle<'_> {
             carrier: true,
             clerk: true,
             made: Default::default(),
+            protected: RefCell::new(Some(self.fake.state.borrow().protected.clone())),
         }))
     }
 
@@ -8195,6 +8244,7 @@ fn later(f: &Fake, secs: i64) {
         carrier: true,
         clerk: false,
         made: Default::default(),
+        protected: Default::default(),
     }
     .now();
     let t = chrono::DateTime::parse_from_rfc3339(&now).unwrap() + chrono::Duration::seconds(secs);
@@ -8226,6 +8276,7 @@ fn drain_until(
             carrier: true,
             clerk: false,
             made: Default::default(),
+            protected: Default::default(),
         };
         let refused = f.state.borrow().refused_orders;
         let calls = f.state.borrow().reads;
@@ -8317,6 +8368,7 @@ fn a_project_hung_out_between_mark_and_work_is_passed_over_and_the_schedule_neve
         carrier: true,
         clerk: false,
         made: Default::default(),
+        protected: Default::default(),
     };
     let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
     assert_eq!(out["project"], Value::Null);
@@ -8364,6 +8416,7 @@ fn more_than_a_page_of_projects_out_of_reach_does_not_starve_one_in_reach() {
         carrier: true,
         clerk: false,
         made: Default::default(),
+        protected: Default::default(),
     };
     let out = dispatch(&h, "repairQueue", &json!({})).unwrap();
     assert_eq!(out["project"], json!(p), "{out}");
@@ -8410,6 +8463,7 @@ fn next_minute(f: &Fake, second: i64) {
         carrier: true,
         clerk: false,
         made: Default::default(),
+        protected: Default::default(),
     }
     .now();
     let t = chrono::DateTime::parse_from_rfc3339(&now)
@@ -8459,6 +8513,7 @@ fn an_attempt_counts_by_minutes_so_a_failed_run_is_always_followed_by_one_that_e
         carrier: true,
         clerk: false,
         made: Default::default(),
+        protected: Default::default(),
     };
     assert_eq!(
         dispatch(&sys, "repairQueue", &json!({})).unwrap()["phase"],
@@ -14345,6 +14400,9 @@ fn frozen_project_takes_no_needs_repair() {
     assert_eq!(error_id(&e), "room.protected");
     let room = f.refs(&p, "room")[0].clone();
     f.state.borrow_mut().protected.remove(&room);
+    // a handle made after the lift (as the kernel, each handle keeps the protection it read)
+    let caller = f.caller();
+    let s = caller.system().unwrap();
     let e = s.order(&attach(NEEDS_REPAIR, &p)).unwrap_err();
     assert_eq!(error_id(&e), "projects.closed", "guardState says why");
     // nor taken off, even by the module's account
@@ -14515,8 +14573,9 @@ fn only_close_project_freezes_and_parts_never_alone() {
         .order(&json!([{ "op": "freeze", "id": p }]))
         .unwrap_err();
     assert_eq!(error_id(&e), "room.protected");
-    // lifted, guardFreeze speaks
+    // lifted, guardFreeze speaks (to a handle made after the lift)
     f.state.borrow_mut().protected.clear();
+    let caller = f.caller();
     let e = caller
         .order(&json!([{ "op": "freeze", "id": p }]))
         .unwrap_err();
@@ -14868,6 +14927,7 @@ fn a_run_two_minutes_after_the_mark_counts_it_and_the_next_one_works() {
         carrier: true,
         clerk: false,
         made: Default::default(),
+        protected: Default::default(),
     };
     assert_eq!(
         dispatch(&sys, "repairQueue", &json!({})).unwrap()["phase"],
@@ -14915,6 +14975,7 @@ fn a_marked_project_comes_first_so_its_mark_does_not_grow_old() {
         carrier: true,
         clerk: false,
         made: Default::default(),
+        protected: Default::default(),
     };
     dispatch(&sys, "repairQueue", &json!({})).unwrap();
     // a project with a lower ID joins the queue meanwhile
@@ -14975,6 +15036,7 @@ fn a_finding_that_cannot_be_written_leaves_the_count_and_says_so() {
         carrier: true,
         clerk: false,
         made: Default::default(),
+        protected: Default::default(),
     };
     let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
     assert_eq!(out["phase"], json!("finding_failed"));
@@ -15038,6 +15100,7 @@ fn after_a_failure_the_queue_works_in_smaller_pieces() {
         carrier: true,
         clerk: false,
         made: Default::default(),
+        protected: Default::default(),
     };
     dispatch(&sys, "repairQueue", &json!({})).unwrap();
     later(&f, 60);
@@ -19428,6 +19491,7 @@ fn carrier(f: &Fake) -> Handle<'_> {
         carrier: true,
         clerk: false,
         made: Default::default(),
+        protected: Default::default(),
     }
 }
 
@@ -19475,6 +19539,7 @@ fn a_change_that_leaves_seats_waits_for_a_run_of_the_queue() {
         carrier: true,
         clerk: false,
         made: Default::default(),
+        protected: Default::default(),
     };
     f.commit();
     let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
@@ -21491,6 +21556,7 @@ fn a_protected_project_room_is_named_in_the_queue_and_the_run_after_the_lift_goe
         carrier: true,
         clerk: false,
         made: Default::default(),
+        protected: Default::default(),
     };
     let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
     assert_eq!(out["project"], Value::Null);
@@ -21523,6 +21589,7 @@ fn a_project_hung_outside_is_still_listed_out_of_reach_not_protected() {
         carrier: true,
         clerk: false,
         made: Default::default(),
+        protected: Default::default(),
     };
     let out = dispatch(&sys, "repairQueue", &json!({})).unwrap();
     assert_eq!(out["outOfReach"][0]["errorId"], "projects.out_of_reach");
@@ -21853,4 +21920,217 @@ fn the_repair_gives_a_room_it_made_without_a_kind_that_kind() {
     assert_eq!(f.room_kind(&general).as_deref(), Some("projects:general"));
     let again = repair_as_admin(&f, &p);
     assert_eq!(again["kindsGiven"], json!(0));
+}
+
+/// As the kernel from 0.13.0-beta.7: a protection lifted by one handle binds every other handle
+/// that read it before (each order starts from its handle's protection); a handle made afterwards
+/// reads it as it is now.
+#[test]
+fn a_protection_lifted_is_lifted_only_for_the_handle_that_lifted_it() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    let room = f.refs(&p, "room")[0].clone();
+    let caller = f.caller();
+    let sys = caller.system().unwrap();
+    sys.order(&json!([{ "op": "unprotect", "room": room }]))
+        .unwrap();
+    assert!(sys.room_protection(&room).unwrap()["protectedBy"].is_null());
+    let write = json!([{ "op": "update", "id": p, "types": { PROJECT: { "status": null } } }]);
+    let e = caller.order(&write).unwrap_err();
+    assert_eq!(error_id(&e), "room.protected", "{e}");
+    assert_eq!(
+        caller.room_protection(&room).unwrap()["protectedBy"],
+        json!(room)
+    );
+    assert!(!caller.may(&p, &format!("write@{PROJECT}")).unwrap());
+    // a handle made after the lift reads it as it is now
+    let later = f.caller();
+    assert!(later.room_protection(&room).unwrap()["protectedBy"].is_null());
+    later.order(&write).unwrap();
+}
+
+/// A change of parties on a completed project goes in one order of the clerk that lifts the
+/// protection of the project room and of its area rooms first and sets it again last: an order of
+/// the caller after the clerk lifted it would still meet the protection.
+#[test]
+fn a_completed_projects_change_of_parties_goes_in_one_order_of_the_clerk() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = area(&f, &p, "Costs");
+    let area_room = f.refs(&costs, "room")[0].clone();
+    let room = f.refs(&p, "room")[0].clone();
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    assert!(f.state.borrow().protected.contains(&area_room));
+    let n = f.state.borrow().writes.len();
+    op(&f, "handOverProject", json!({ "project": p, "to": "lee" })).unwrap();
+    assert_eq!(f.seat_holders_of(&room, "manager"), vec!["lee"]);
+    assert_eq!(f.seat_holders_of(&area_room, "manager"), vec!["lee"]);
+    let writes = f.state.borrow().writes[n..].to_vec();
+    let (who, _, first) = &writes[0];
+    assert_eq!(*who, "clerk", "{writes:?}");
+    let ops = first.as_array().unwrap();
+    assert_eq!(ops[0]["op"], "unprotect");
+    assert_eq!(ops.last().unwrap()["op"], "protect");
+    assert!(
+        ops.iter()
+            .any(|o| o["op"] == "link" && o["reference"] == "projects:Party.who")
+    );
+    assert!(
+        !writes.iter().any(|(w, _, _)| *w == "caller"),
+        "the caller writes nothing"
+    );
+    let st = f.state.borrow();
+    assert!(st.protected.contains(&room) && st.protected.contains(&area_room));
+    drop(st);
+    // lee, now the manager, takes ann's party out: as the clerk as well
+    f.state.borrow_mut().caller_as = Some("lee".into());
+    let ann_party = party_of(&f, &p, "ann");
+    let n = f.state.borrow().writes.len();
+    op(&f, "removeParty", json!({ "party": ann_party })).unwrap();
+    assert!(!f.exists(&ann_party));
+    let writes = f.state.borrow().writes[n..].to_vec();
+    assert_eq!(writes[0].0, "clerk", "{writes:?}");
+    assert!(!writes.iter().any(|(w, _, _)| *w == "caller"));
+    assert!(blocked(&f, &p));
+}
+
+/// Lifts the protection of `room` as a tenant administrator would, by hand.
+fn admin_unprotects(f: &Fake, room: &str) {
+    f.state.borrow_mut().tenant_admin = true;
+    f.caller()
+        .order(&json!([{ "op": "unprotect", "room": room }]))
+        .unwrap();
+    f.state.borrow_mut().tenant_admin = false;
+}
+
+/// Whenever `Archived` goes, the protection of every room of the completion goes with it: also
+/// where an administrator lifted only the project room's protection (by reopenProject, by the
+/// queue, by a direct detach).
+#[test]
+fn taking_archived_off_lifts_the_protection_of_the_area_rooms_as_well() {
+    for way in ["reopen", "queue", "direct"] {
+        let f = Fake::new();
+        let (p, _) = built(&f);
+        let costs = area(&f, &p, "Costs");
+        let room = f.refs(&p, "room")[0].clone();
+        let area_room = f.refs(&costs, "room")[0].clone();
+        op(&f, "archiveProject", json!({ "project": p })).unwrap();
+        assert!(f.obj(&p).has(ARCHIVED));
+        assert!(
+            f.attr(&p, ARCHIVED, super::state::PROTECTED_AT).is_string(),
+            "marked"
+        );
+        admin_unprotects(&f, &room);
+        assert!(f.state.borrow().protected.contains(&area_room));
+        match way {
+            "reopen" => {
+                op(&f, "reopenProject", json!({ "project": p })).unwrap();
+            }
+            "queue" => {
+                drain(&f);
+            }
+            _ => {
+                f.caller()
+                    .order(&Value::Array(super::state::detach_ops(ARCHIVED, &p)))
+                    .unwrap();
+            }
+        }
+        assert!(!f.obj(&p).has(ARCHIVED), "{way}");
+        assert!(
+            !f.state.borrow().protected.contains(&area_room),
+            "{way}: the area room is open again"
+        );
+    }
+}
+
+/// Only lifting the project room's protection counts as reopening: an area room lifted alone is
+/// protected again, by an idle run of the queue, and the project stays completed.
+#[test]
+fn an_area_room_lifted_alone_is_protected_again() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = area(&f, &p, "Costs");
+    let area_room = f.refs(&costs, "room")[0].clone();
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    admin_unprotects(&f, &area_room);
+    let st = op(&f, "projectState", json!({ "project": p })).unwrap();
+    assert_eq!(st["state"], json!("archived"), "{st}");
+    assert!(st.get("protectionLifted").is_none());
+    let out = drain(&f);
+    assert!(
+        out.iter()
+            .any(|o| o["phase"] == "protected" && o["project"] == json!(p)),
+        "{out:?}"
+    );
+    assert!(f.state.borrow().protected.contains(&area_room));
+    assert!(blocked(&f, &p));
+    assert!(f.obj(&p).has(ARCHIVED));
+    // a repair run of the project sets it again as well (queued while the protection was lifted
+    // for a run, as the queue does)
+    admin_unprotects(&f, &area_room);
+    let room = f.refs(&p, "room")[0].clone();
+    f.state.borrow_mut().protected.remove(&room);
+    set_needs_repair(&f, &p, json!({}));
+    f.state.borrow_mut().protected.insert(room);
+    drain(&f);
+    assert!(f.state.borrow().protected.contains(&area_room));
+    assert!(f.obj(&p).has(ARCHIVED));
+}
+
+/// An archived project the module never protected (no `protectedAt`, no group of 0.8: archived
+/// while the protection was not set yet, or a 0.8 block ended by hand) is protected by the queue,
+/// never reopened; `projectState` counts it as archived.
+#[test]
+fn an_archived_project_never_protected_is_protected_not_reopened() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = area(&f, &p, "Costs");
+    let area_room = f.refs(&costs, "room")[0].clone();
+    // as the module's account, which does not protect in the hook
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&attach(ARCHIVED, &p))
+        .unwrap();
+    assert!(!blocked(&f, &p));
+    let st = op(&f, "projectState", json!({ "project": p })).unwrap();
+    assert_eq!(st["state"], json!("archived"), "{st}");
+    assert!(st.get("protectionLifted").is_none());
+    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_converted");
+    drain(&f);
+    assert!(f.obj(&p).has(ARCHIVED), "not reopened");
+    assert!(blocked(&f, &p) && f.state.borrow().protected.contains(&area_room));
+    assert!(
+        f.attr(&p, ARCHIVED, super::state::PROTECTED_AT).is_string(),
+        "marked"
+    );
+    // from now on a lift counts as reopening
+    let room = f.refs(&p, "room")[0].clone();
+    admin_unprotects(&f, &room);
+    let st = op(&f, "projectState", json!({ "project": p })).unwrap();
+    assert_eq!(st["protectionLifted"], json!(true), "{st}");
+}
+
+/// The idle look starts after one of 4096 IDs, drawn from the minute of the day.
+#[test]
+fn the_idle_look_starts_from_the_minute_of_the_day() {
+    use super::repair::look_start;
+    assert_eq!(
+        look_start("2027-01-02T00:00:00Z"),
+        "00000000-0000-0000-0000-000000000000"
+    );
+    assert_eq!(
+        look_start("2027-01-02T12:00:00Z"),
+        "80000000-0000-0000-0000-000000000000"
+    );
+    assert_eq!(
+        look_start("2027-01-02T23:59:00Z"),
+        "ffd00000-0000-0000-0000-000000000000"
+    );
+    let starts: BTreeSet<String> = (0..1440)
+        .map(|m| look_start(&format!("2027-01-02T{:02}:{:02}:00Z", m / 60, m % 60)))
+        .collect();
+    assert_eq!(starts.len(), 1440, "every minute of the day its own start");
 }

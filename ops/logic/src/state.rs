@@ -113,6 +113,35 @@ pub(crate) fn unprotect_ops(rooms: &[String]) -> Vec<Value> {
     rooms.iter().map(|r| unprotect_op(r)).collect()
 }
 
+/// The attribute of `Archived` the module sets in the order that first protects the project's
+/// rooms (`completing_ops`): with it, an archived project that nothing protects had its protection
+/// lifted (`Completion::Lifted`); without it, the project was never protected by the module (an
+/// earlier version archived it, or the protection has not been set yet) and still needs it.
+pub(crate) const PROTECTED_AT: &str = "protectedAt";
+
+/// Whether the module protected the archived project (`PROTECTED_AT`).
+pub(crate) fn marked(view: &Value) -> bool {
+    attr(view, ARCHIVED, PROTECTED_AT).is_some_and(|v| !v.is_null())
+}
+
+/// The order operations that protect the rooms of the archived project `id` (`completion_rooms`),
+/// led by setting `PROTECTED_AT` where the viewed project does not carry it yet (the same order,
+/// before the protection). Empty for a project without rooms.
+pub(crate) fn completing_ops(sys: &dyn Host, id: &str, view: &Value) -> Result<Vec<Value>, String> {
+    let rooms = completion_rooms(sys, id)?;
+    if rooms.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut ops = vec![];
+    if !marked(view) {
+        ops.push(
+            json!({ "op": "update", "id": id, "types": { ARCHIVED: { PROTECTED_AT: sys.now() } } }),
+        );
+    }
+    ops.extend(protect_ops(&rooms));
+    Ok(ops)
+}
+
 /// How an archived project stands to the protection of its project room.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Completion {
@@ -120,32 +149,34 @@ pub(crate) enum Completion {
     Open,
     /// Archived and protected against writing: completed.
     Completed,
-    /// Archived in the form of an earlier version, not protected yet: the group `archived` of
-    /// 0.8 with its block, a deprecated `status` or a removal begun. It counts as completed; the
-    /// repair queue converts it (`repair::convert`).
+    /// Archived, not protected and never protected by the module (no `PROTECTED_AT`): in the
+    /// form of an earlier version (the group `archived` of 0.8 with its block, a deprecated
+    /// `status`, a removal begun) or not protected yet. It counts as completed; the repair queue
+    /// converts it and sets the protection (`repair::convert`), it never reopens it.
     Unconverted,
-    /// Archived, but nothing protects it any more: someone who may protect the project room (a
-    /// tenant administrator) lifted the protection. It counts as reopened, and the repair queue
-    /// takes `Archived` off.
+    /// Archived and protected by the module once (`PROTECTED_AT`), but the project room is not
+    /// protected any more: someone who may protect it (a tenant administrator) lifted the
+    /// protection. It counts as reopened, and the repair queue takes `Archived` off. Only the
+    /// project room counts: an area room lifted alone is protected again.
     Lifted,
 }
 
-/// The completion of the viewed project (`view` read by any handle: `protectedBy` is the same for
-/// every caller); `sys` reads whether the group of 0.8 is still there (a carrier of the module).
-pub(crate) fn completion(sys: &dyn Host, id: &str, view: &Value) -> Result<Completion, String> {
+/// The completion of the viewed project (`view` read by the handle that asks: `protectedBy` is
+/// the protection as that handle sees it).
+pub(crate) fn completion(view: &Value) -> Completion {
     if !archived(view) {
-        return Ok(Completion::Open);
+        return Completion::Open;
     }
     if protected_by(view).is_some() {
-        return Ok(Completion::Completed);
+        return Completion::Completed;
     }
-    if attr_str(view, PROJECT, "status") == Some("archived")
-        || attr(view, PROJECT, "removal").is_some()
-        || access::find_group(sys, id, super::seats::ARCHIVED_GROUP)?.is_some()
+    if marked(view)
+        && attr_str(view, PROJECT, "status") != Some("archived")
+        && attr(view, PROJECT, "removal").is_none()
     {
-        return Ok(Completion::Unconverted);
+        return Completion::Lifted;
     }
-    Ok(Completion::Lifted)
+    Completion::Unconverted
 }
 
 /// The project room of a completed project when the module set its protection: the project is
@@ -165,7 +196,8 @@ pub(crate) fn own_protection(
     let Some(room) = one_end(sys, id, "room")? else {
         return Ok(None);
     };
-    if sys.room_protection(&room)?["protected"] != true {
+    // protected itself, not only through a room above it
+    if sys.room_protection(&room)?["protectedBy"] != json!(room) {
         return Ok(None);
     }
     if let Some(parent) = one_end(sys, &room, "parent")?
@@ -248,18 +280,14 @@ fn names(st: &BTreeSet<&'static str>) -> Vec<&'static str> {
 /// `needsRepair` whether `NeedsRepair` is attached. A project that carries `Archived` but whose
 /// protection someone lifted counts as reopened (`Completion::Lifted`): `archived` is left out and
 /// the answer carries `protectionLifted: true` until the repair queue takes the type off. Reads the
-/// project in the caller's identity, so whoever reads the project gets them; whether a group of
-/// an earlier version still blocks it the clerk reads.
+/// project in the caller's identity, so whoever reads the project gets them.
 pub fn project_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "project")
         .ok_or_else(|| bad_params("project", "give the ID of the project"))?;
     let p = get_kind(host, id, PROJECT, "project")?;
     let progress = progress(host, id)?;
     let mut st = states(&p);
-    let lifted = !closed(&p) && {
-        let clerk = host.clerk()?;
-        completion(clerk.as_ref(), id, &p)? == Completion::Lifted
-    };
+    let lifted = !closed(&p) && completion(&p) == Completion::Lifted;
     if lifted {
         st.remove(ARCHIVED);
     }
@@ -371,6 +399,11 @@ pub(crate) fn attach_ops(t: &str, id: &str, now: &str, why: Option<String>) -> V
         _ => ("archivedAt", "archiveReason"),
     };
     let mut values = json!({ at: now });
+    // the kernel brings back the values of a type attached before: an earlier completion's mark
+    // of the protection does not count for this one
+    if t == ARCHIVED {
+        values[PROTECTED_AT] = Value::Null;
+    }
     if let Some(w) = why {
         values[why_key] = json!(w);
     }
@@ -571,15 +604,14 @@ pub fn archive_project(host: &dyn Host, params: &Value) -> Result<Value, String>
     let (id, p) = begin(host, params)?;
     let mut st = states(&p);
     if st.contains(ARCHIVED) {
-        let clerk = host.clerk()?;
-        if closed(&p) || completion(clerk.as_ref(), &id, &p)? != Completion::Lifted {
+        if closed(&p) || completion(&p) != Completion::Lifted {
             expected(params, &[])?;
             return Ok(answer(&id, &st, false));
         }
         expected(params, &[])?;
         let clerk = clerk_for(host, &id, "completes", ARCHIVED)?;
-        let rooms = completion_rooms(clerk.as_ref(), &id)?;
-        clerk.order(&Value::Array(protect_ops(&rooms)))?;
+        let ops = completing_ops(clerk.as_ref(), &id, &p)?;
+        clerk.order(&Value::Array(ops))?;
         return Ok(answer(&id, &st, true));
     }
     apply(
@@ -624,9 +656,11 @@ pub fn reopen_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
 
 /// Reopens the archived project `id` as the clerk, after checking the caller (`clerk_for`):
 /// `[unprotect its rooms, Archived off, legacy values cleared]` in one order; with `resume`
-/// also `OnHold` off (`resumeProject` out of the completion). The protection is lifted only where
-/// the project is protected: lifting that of a project whose protection an administrator lifted
-/// already would change nothing anyway.
+/// also `OnHold` off (`resumeProject` out of the completion). The protection of every room of the
+/// completion (`completion_rooms`) is lifted whether or not the project room is still protected:
+/// an administrator may have lifted only that one, and the area rooms would stay protected. Lifting
+/// an unprotected room changes nothing, and a protection from a room above stays. An area room an
+/// administrator protected on purpose is lifted as well.
 fn reopen(host: &dyn Host, params: &Value, id: &str, resume: bool) -> Result<Value, String> {
     let what = if resume { "resumes" } else { "reopens" };
     let clerk = clerk_for(host, id, what, ARCHIVED)?;
@@ -634,9 +668,7 @@ fn reopen(host: &dyn Host, params: &Value, id: &str, resume: bool) -> Result<Val
     let p = peek_kind(clerk.as_ref(), id, PROJECT, "project")?;
     let mut st = states(&p);
     let mut ops = vec![];
-    if protected_by(&p).is_some() {
-        ops.extend(unprotect_ops(&completion_rooms(clerk.as_ref(), id)?));
-    }
+    ops.extend(unprotect_ops(&completion_rooms(clerk.as_ref(), id)?));
     if carries(&p, ARCHIVED) {
         ops.extend(detach_ops(ARCHIVED, id));
     }
@@ -712,7 +744,7 @@ pub fn close_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "look at the points of the finding, then run settleFinding for the project and close it",
         ));
     }
-    let done = completion(clerk.as_ref(), &id, &p)?;
+    let done = completion(&p);
     if legacy || done == Completion::Unconverted {
         return Err(error(
             "projects.not_converted",
