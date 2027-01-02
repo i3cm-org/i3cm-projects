@@ -1243,15 +1243,62 @@ pub(crate) fn guard_party_delete(sys: &dyn Host, id: &str) -> Result<(), String>
     Ok(())
 }
 
+/// `removeParty`: `party`, optional `expectVersions` (the party only). Takes a party out of its
+/// project in one order in the caller's identity, as the caller may directly: its `who` unlinked
+/// (which ends the seats it gives, hook `settleAccess`), then the party deleted. The hooks check it
+/// as any such write (who may change the roles, `settleAccess`; the rules of the roles,
+/// `checkParties`). On a completed project, whose protection keeps every seat as it is, the clerk
+/// checks that the caller manages the project or administers projects (the profiles with `delete`
+/// on parties), lifts the protection, the caller's order runs, and the clerk sets the protection
+/// again, all in one order. A closed project is frozen (`projects.closed`). Returns `{party,
+/// project}`.
+pub fn remove_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = param_str(params, "party")
+        .ok_or_else(|| bad_params("party", "give the ID of the party"))?;
+    let party = get_kind(host, id, PARTY, "party")?;
+    let project = one_ref(&party, "partyProject").ok_or_else(|| {
+        bad_params(
+            "party",
+            "the party belongs to no project you can read; delete it directly",
+        )
+    })?;
+    let view = peek_kind(host, &project, PROJECT, "party")?;
+    state::refuse_closed(&project, &view)?;
+    let expect = expected(params, &[id])?;
+    let clerk = host.clerk()?;
+    let sys = clerk.as_ref();
+    let completed = state::archived(&view) && state::protected_by(&view).is_some();
+    if completed && !access::role_or_right(sys, host, &project, &format!("delete@{PARTY}"), false)?
+    {
+        return Err(error(
+            "projects.not_permitted",
+            "only the project's manager or an administrator of projects takes a party out of a completed project",
+            json!({ "id": id, "art": "delete" }),
+            "ask the project's manager or an administrator of projects",
+        ));
+    }
+    let mut ops = vec![];
+    for w in all_ends(host, id, "who")? {
+        ops.push(json!({ "op": "unlink", "id": id, "end": "who", "target": w }));
+    }
+    ops.push(json!({ "op": "delete", "id": id }));
+    let lifted = completed && super::repair::lift_own(sys, &project)?;
+    host.order(&with_versions(Value::Array(ops), expect))?;
+    super::repair::protect_again(sys, &project, lifted)?;
+    Ok(json!({ "party": id, "project": project }))
+}
+
 /// `handOverProject`: `project`, `to` (an account or group the caller reads), optional
 /// `expectVersions` (the project only). The project's manager or an administrator of projects
 /// hands the project over, in one order and in its own identity, as it may directly: the manager
 /// party names `to` instead (a link of `who` with `replace: true`, which ends the earlier one in
 /// the same step, so the party and its history stay), or gets created where the project has none. The default mark of the party ends. The hooks
 /// check it as any such write (who may name the manager, `settleAccess`; exactly one manager,
-/// `checkParties`) and hand the seat `manager` on. The module's carrier `projects:clerk` only reads (the catalog of roles and
-/// the parties, which the caller may not read in full). On an archived project the block stops the
-/// manager: there an administrator of projects hands it over. Returns `{project, manager, party}`,
+/// `checkParties`) and hand the seat `manager` on. The module's carrier `projects:clerk` reads (the catalog of roles and
+/// the parties, which the caller may not read in full). On a completed project, whose protection
+/// keeps every seat as it is and answers `may` with `false` to everyone, the clerk checks that the
+/// caller manages the project or administers projects, lifts the protection, the caller's order
+/// runs, and the clerk sets the protection again, all in one order. Returns `{project, manager, party}`,
 /// with `pending: true` where the earlier manager's seats are more than one order unseats (a
 /// project of 68 areas or more): the rest of their area seats go in the next run of the repair
 /// queue (`seats::settle_project`).
@@ -1271,16 +1318,22 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
     if !reads(host, to)? {
         return Err(bad_params("to", "name an account or group you can read"));
     }
-    if !host.may(project, &format!("write@{PROJECT}"))? {
+    let clerk = host.clerk()?;
+    let sys = clerk.as_ref();
+    let completed = state::archived(&view) && state::protected_by(&view).is_some();
+    let allowed = if completed {
+        access::role_or_right(sys, host, project, &format!("write@{PROJECT}"), false)?
+    } else {
+        host.may(project, &format!("write@{PROJECT}"))?
+    };
+    if !allowed {
         return Err(error(
             "projects.not_permitted",
             "only the project's manager or an administrator of projects hands it over",
             json!({ "id": project, "art": "handOver" }),
-            "ask the project's manager or an administrator of projects; an archived project only an administrator of projects hands over",
+            "ask the project's manager or an administrator of projects",
         ));
     }
-    let clerk = host.clerk()?;
-    let sys = clerk.as_ref();
     if !carrier(sys, to)? {
         return Err(error(
             "projects.party_needs_account",
@@ -1339,7 +1392,10 @@ pub fn hand_over_project(host: &dyn Host, params: &Value) -> Result<Value, Strin
             x
         }
     };
+    // seats do not change under the protection: lifted for the caller's order, set again after it
+    let lifted = completed && super::repair::lift_own(sys, project)?;
     let out = host.order(&with_versions(Value::Array(ops), expect))?;
+    super::repair::protect_again(sys, project, lifted)?;
     let party = out[party.as_str()]
         .as_str()
         .map(String::from)

@@ -10,7 +10,8 @@ covers what the operations add.
 Each section says whether a feature is **built** in 0.5.0 (or from 0.6.0) or **not built yet**. Projects are not
 deleted: the hook `guardDelete` refuses deleting a project for everyone
 ([hooks.md](hooks.md#deletes-and-the-upgrade)); a project that is done or was created by mistake is
-archived.
+completed (`archiveProject`, shown as "Complete"), and a completed one can be archived for good
+(`closeProject`, shown as "Archive"). The operation names stay as they were.
 
 ## Rights
 
@@ -21,14 +22,16 @@ module's rules for every writer ([hooks.md](hooks.md)). The operations are **com
 in the caller's identity what the caller may write directly, bundled in one call, and the hooks
 check those writes exactly as they check a plain order. The module's two accounts:
 
-- `projects:system` holds `grant`. It writes only in hooks (rooms, seats, the group `archived`
-  with its memberships and assignments, placements in read rooms) and in operations, after
+- `projects:system` holds `grant`. It writes only in hooks (rooms, seats, placements in read
+  rooms, the protection of a completed project's rooms) and in operations, after
   they checked the caller's right (among them `addStep` and `setStepLead` for the seat `lead`,
   `removeStep`, `removeArea`, `repairAccess`, and `moveFolder` for the link of a folder's new
   parent, which needs `place` in its rooms).
 - `projects:clerk` holds no `grant`, creates nothing, places only documents, tasks and steps, takes
-  `OnHold` and `Archived` off and clears the deprecated `status`. Operations use it, after they
-  checked the caller, only where the kernel offers the caller no right yet (table below).
+  `OnHold` and `Archived` off, clears the deprecated `status`, and lifts and sets the protection
+  of a completed project (`protect` on the module's rooms, which a module's accounts hold without
+  a profile, kernel 0.13.0-beta.7). Operations use it, after they checked the caller, only where
+  the kernel offers the caller no right yet (table below).
 
 | Operation | Writes as | Checked by |
 |---|---|---|
@@ -38,17 +41,19 @@ check those writes exactly as they check a plain order. The module's two account
 | `addDependency` | the caller | `guardPlan` (write on the successor's project), `checkPlan` |
 | `moveStep` | the clerk places the step in the new project room; the caller relinks it (a link with `replace`) | the operation (write on both projects, none archived, no dependency), then `guardPlan` and `checkPlan` on the caller's relink |
 | `fileItem` | the caller links `concerns` (or `attachments`) and files the item into a folder (`items`); the clerk places the item | the operation (write on the target and on the item's document or task part); `settleAttachments` for a frozen item |
-| `holdProject`, `archiveProject` | the caller | `guardState` |
+| `holdProject` | the caller | `guardState` |
+| `archiveProject` | the caller attaches `Archived`; `projects:system` protects the rooms in the hook `settleAccess`; on a project whose protection was lifted the clerk protects it again | `guardState`; for the protection again the operation (the caller manages the project or holds `projects:admin` at it) |
 | `cancelProject` | the caller attaches `Cancelled`; on a project on hold the clerk first ends the hold (unlinks `heldBy`, takes `OnHold` off) | `guardState`; for the hold the operation first, as at `resumeProject` |
-| `resumeProject` | the clerk (unlinks `heldBy`, takes `OnHold` off) | the operation (`delete` on `OnHold` for the caller, or the caller manages the project or holds `projects:admin` at it, read past the block of an archived project) |
-| `reopenProject` | the clerk (unlinks `archivedBy`, takes `Archived` off) | the operation (`delete` on `Archived` for the caller, or the role read past the block) |
-| `closeProject` | the clerk freezes the project | the operation (`freeze` on the project, held by the manager and `projects:admin`, and by `base:admin` through `*`; archived; not in the form of an earlier build; no open finding); `guardFreeze` lets only the clerk freeze a project |
-| `handOverProject` | the caller | the operation (write on the project); `settleAccess` (who may name the manager), `checkParties` |
+| `resumeProject` | the clerk (unlinks `heldBy`, takes `OnHold` off; on a completed project it reopens it as `reopenProject` does, in the same order) | the operation (`delete` on `OnHold` for the caller, or the caller manages the project or holds `projects:admin` at it, read past the protection of a completed project) |
+| `reopenProject` | the clerk (lifts the protection, unlinks `archivedBy`, takes `Archived` off); `projects:system` queues the project for repair in the hook | the operation (`delete` on `Archived` for the caller, or the role read past the protection) |
+| `closeProject` | the clerk lifts the protection, freezes the project and protects it again, in one order | the operation (`freeze` on the project, held by the manager and `projects:admin`, and by `base:admin` through `*`, or the role read past the protection; completed; not in the form of an earlier build; no open finding); `guardFreeze` lets only the clerk freeze a project |
+| `handOverProject` | the caller; on a completed project the clerk lifts the protection before the caller's order and sets it again after it | the operation (write on the project, or on a completed one the role read past the protection); `settleAccess` (who may name the manager), `checkParties` |
+| `removeParty` | the caller (unlinks `who`, deletes the party); on a completed project around it as `handOverProject` | the operation (on a completed project the role: the manager or `projects:admin`); `settleAccess`, `guardParty`, `checkParties` |
 | `removeFolder` | the caller | the operation (`delete` on the folder); `guardFolder` |
 | `moveFolder` | `projects:system`: the link of the new parent with `replace` | the operation (who manages the folder's project and the new parent's project, neither archived nor closed; no cycle, at most 200 sub-folders; into another project as hanging a folder in); `guardFolder` lets the module's account through, `checkFolders` |
 | `removeStep`, `removeArea`, `repairAccess`, `retryRepair`, `settleFinding` | `projects:system` | the operation: `delete` on the step (and write on the project), `delete` on the area; for `repairAccess`, `retryRepair` and `settleFinding` `create` on `projects:RoleKind` in `projects/roles` (only `projects:admin`; for one project also `projects:admin` at its room or above) |
 | `repairQueue` (schedule) | `projects:system`, as the kernel runs schedules | `guardState` and the hooks of each write; a request runs it in the caller's identity and rights |
-| `projectState` | reads only (data source) | the kernel (read on the project) |
+| `projectState` | reads only (data source); the clerk reads whether an earlier version archived the project (its group `archived`) | the kernel (read on the project) |
 
 The clerk acts in three places, each for a reason the kernel sets:
 
@@ -58,9 +63,11 @@ The clerk acts in three places, each for a reason the kernel sets:
   would let a manager put a step of one project into another project's room. So `fileItem` stays
   the rule for filing, and `moveStep` places the step before the caller relinks it (linking a part
   to a whole it does not lie with yet needs `place` there).
-- **Closing** (`closeProject`). The manager and `projects:admin` hold `freeze` on the project and
-  its state types; the block of an archived project does not name `freeze`. The operation asks
-  `may(project, "freeze")` for the caller, then the clerk freezes the project: the hook
+- **Archiving** (`closeProject`). The manager and `projects:admin` hold `freeze` on the project and
+  its state types; under the protection of a completed project `may` answers `false` to everyone,
+  so the operation reads the caller's role past it, as for reopening. Then the clerk lifts the
+  protection, freezes the project and protects it again, in one order (the kernel refuses a
+  freeze under a protection): the hook
   `guardFreeze` refuses a freeze of a project by anyone else, the manager and administrators
   included, so there is one way to close for everyone.
 - **Taking a state type off** (`resumeProject`, `reopenProject`, the hold in `cancelProject`). The
@@ -70,17 +77,19 @@ The clerk acts in three places, each for a reason the kernel sets:
   Every order a module operation sends runs in the open order of the call, so the whole call is
   one transaction: when the caller's own `Cancelled` is refused after the clerk ended the hold,
   the hold comes back with it.
-- **Archived projects** (`reopenProject`, `resumeProject`). The block of an archived project stops
-  every participant, its manager included, from writing, creating and deleting, the state types
-  included, and `may` answers `false` for them. The right to take the type off is `delete` on
-  `Archived` and `OnHold`, held by the manager and `projects:admin`; the operations read it past
-  the block, from the assignments: the caller manages the project (a holder of its seat
-  `manager`, also through groups) or holds `projects:admin` at the project, without a mask. Then
-  they take the type off as the clerk. `guardState` lets the clerk pass for that reason.
-  A consequence: a block the tenant administrator assigns against one manager (a profile with
-  `-` rights at the project) stops that manager's plain orders, but not these clerk paths, which
-  read the role from the assignments and not the rights. To keep a manager out, take them out of
-  the project's seat `manager` (hand the project over) instead.
+- **Completed projects** (`reopenProject`, `resumeProject`, `handOverProject`, `removeParty`,
+  `archiveProject` after a lift). A completed project's rooms are protected against writing by the
+  kernel: every write there is refused for everyone, the module's accounts included, and `may`
+  answers `false`. The right to take the type off is `delete` on `Archived` and `OnHold`, held by
+  the manager and `projects:admin`; the operations read it past the protection, from the
+  assignments: the caller manages the project (a holder of its seat `manager`, also through
+  groups) or holds `projects:admin` at the project, without a mask. Then the clerk lifts the
+  protection and takes the type off, or lifts it around the caller's own order and sets it again,
+  all in the one transaction of the call. `guardState` lets the clerk pass for that reason.
+  A consequence: a `-` right the tenant administrator assigns against one manager at the project
+  stops that manager's plain orders, but not these clerk paths, which read the role from the
+  assignments and not the rights. To keep a manager out, take them out of the project's seat
+  `manager` (hand the project over) instead.
 - **Reading** (`handOverProject`, `moveStep`, `fileItem`, the state operations): the catalog of
   roles, the parties, the rooms and every type of an item, where the caller may not read them in
   full.
@@ -173,8 +182,8 @@ and ends no assignment, group, membership, seat or token and moves no room: the 
 order goes back. From kernel 0.13.0-beta.3 on this holds for deleting a group as well, also on the caller's
 handle and from `blockers`; the kernel 0.13.0-beta.1 answered that as `rights.denied` with the same
 `params.reason` `delegated`. That is known behaviour, not a check of the module: whatever rights were copied
-to it, such an agent does not archive or reopen a project (the block is an assignment, and the
-project room moves), nor take `Archived` off by a plain order, nor create a project, add, move or
+to it, such an agent does not complete or reopen a project (reopening queues the repair, which
+writes seats), nor take `Archived` off by a plain order, nor create a project, add, move or
 remove a step (its rooms with the seat `lead`), name a step's lead, create or remove an area (the
 project's manager sits in every area room), fill or empty a role with
 access, or hand a project over; `repairAccess` by it stops where it would seat, unseat, or write an
@@ -190,9 +199,9 @@ module code acting for a delegated account to create or end an assignment or mem
 (`grant.reserved`). As a rule, an invited agent fails at every order whose hook or operation
 creates or ends an assignment or a membership: creating a project, `addStep`, `moveStep`,
 `removeStep`, naming a step's lead, creating an area or an area entry, `removeArea`, naming or unnaming someone in a role with access, `handOverProject`,
-archiving and reopening (the block), whatever profile it holds. It can file items, hold, resume
-and cancel a project, add dependencies, change dates and, with a copy of `projects:admin`, close
-an archived project, within the rights copied to it. An agent account of another module gets nothing from a profile that places, removes
+reopening, whatever profile it holds. It can file items, hold, resume
+and cancel a project, add dependencies, change dates and, with a copy of `projects:admin`, archive
+a completed project, within the rights copied to it. An agent account of another module gets nothing from a profile that places, removes
 or grants, and no membership from this module (`grant.agent_reserved`). Decision 0020 replaces
 [decision 0013](../decisions/0013-granting-operations-only-on-a-persons-request.md).
 
@@ -258,13 +267,14 @@ meanwhile by asking `blockers` again right after the deletes. `repairAccess` tak
 | `moveStep` | `step`, `project` (the project it moves to) | write on both projects; neither archived | moves the step with its step room and read room to the other project, see [below](#movestep) | `step`, `project`, `room` |
 | `removeStep` | `id`; optional `cursor` | `delete` on the step and write on the project (the manager, `projects:admin`; the block of an archived project stops it for everyone taking part) | refuses on a closed project, on a cancelled one (`projects.state_conflict`: a cancelled project keeps its plan, as `guardPlan` keeps steps and dependencies from being linked there; the data of a step, its dates and status, stay open to whoever writes it) and while live references from outside point at the step (`projects.referenced`); otherwise, in sections, keeps what lies only in the step's rooms, deletes its dependencies, then the step and both its rooms (which ends the seat `lead`), see [below](#removestep) | `done`, `cursor`, `deletedRoom`, `moved`, `removedDependencies`; in the last call `unassignedTasks` |
 | `fileItem` | `item` (a document or task), `target` (a project or step); optional `folder` (the project folder or a folder of the target's project), `area` (an area of that project) | write on the target; write on the item, or for a frozen item read; with `folder` write on the folder; with `area` the project's manager or `write` on projects of an administrator | attaches the item, files it into the folder, and places it in the area's room, the folder's default area, or else the project's room "General" or the step room, see [below](#fileitem) | `linked`, `placed`, `filed` (with `folder`), and `room` or `reason` |
-| `holdProject` | `project`; optional `reason` | the project's seat `manager` (also through groups) or `projects:admin` (`guardState`) | attaches `OnHold` as the caller; refused for a cancelled or archived project, see [below](#project-state) | `project`, `states`, `changed` |
-| `resumeProject` | `project` | as `holdProject`, also while the project is archived (then checked by the operation) | takes `OnHold` off | `project`, `states`, `changed` |
-| `cancelProject` | `project`; optional `reason` | as `holdProject` | attaches `Cancelled` and ends a hold; refused for an archived project | `project`, `states`, `changed` |
-| `archiveProject` | `project`; optional `reason` | as `holdProject` | attaches `Archived`; `settleAccess` sets the block and hangs the project room below `projects/archive` | `project`, `states`, `changed` |
-| `reopenProject` | `project` | as `holdProject` (`delete` on `Archived`), checked by the operation | takes an archived project out of the archive, see [below](#reopenproject) | `project`, `states`, `changed`, `reopened` |
-| `closeProject` | `project`; optional `expectVersions` (the project) | `freeze` on the project (the manager, `projects:admin`), checked by the operation; the project archived | freezes the project for good with its parts, see [below](#closeproject) | `project`, `states`, `changed`, `closed` |
-| `handOverProject` | `project`, `to` (an account or group the caller reads); optional `expectVersions` (the project) | write on the project; `settleAccess` checks who may name the manager (whoever the manager party names, also through groups, or `projects:admin`). An archived project only an administrator of projects hands over: the block stops its manager | the manager party names `to` instead (in the caller's own order: `to` linked at `who` with `replace: true`, which ends the earlier `who` in the same step; created where the project has none); the party's default mark ends. Refused with `projects.party_needs_account` for anything but an account or group, and with `seat.holder_invalid` (400, `params.reason` `deactivated`) for a deactivated account other than the current manager, which would get no seat (the hook `checkParties` refuses a direct relink of `who` the same way). The earlier manager's seats go with it, never refused for their number: in a project of 68 areas or more (3 + one per area, at most 70 unseats in one change), and in fewer where the call runs short of time (its seats end within 3.5 s of the hook's start, some 30 area unseats at 40 areas, 15 to 20 at 110), the rest of the earlier manager's area seats go with the repair queue, which takes such a project first, unseats before seats, one run a minute of up to about 28 unseats or 60 to 70 seats; on a host of two cores already at 50 areas (`pending: true`). The next manager gets the project's rooms at once; once the earlier manager's settle left seats to the queue, the next manager's area seats all go with the queue as well, whose next runs seat them | `project`, `manager`, `party`; `pending: true` where the project's seats are open in the repair queue after the order |
+| `holdProject` | `project`; optional `reason` | the project's seat `manager` (also through groups) or `projects:admin` (`guardState`) | attaches `OnHold` as the caller; refused for a cancelled or completed project, see [below](#project-state) | `project`, `states`, `changed` |
+| `resumeProject` | `project` | as `holdProject`, also while the project is completed (then checked by the operation) | takes `OnHold` off; on a completed project it reopens it as well (the protection lifted, `Archived` off, the project queued for repair) | `project`, `states`, `changed`; `reopened` on a completed project |
+| `cancelProject` | `project`; optional `reason` | as `holdProject` | attaches `Cancelled` and ends a hold; refused for a completed project | `project`, `states`, `changed` |
+| `archiveProject` ("Complete") | `project`; optional `reason` | as `holdProject` | attaches `Archived`; `settleAccess` protects the project room and the area rooms against writing in the same order; a project whose protection was lifted is protected again | `project`, `states`, `changed` |
+| `reopenProject` | `project` | as `holdProject` (`delete` on `Archived`), checked by the operation | lifts the protection and takes `Archived` off, see [below](#reopenproject) | `project`, `states`, `changed`, `reopened` |
+| `closeProject` ("Archive") | `project`; optional `expectVersions` (the project) | `freeze` on the project (the manager, `projects:admin`), checked by the operation; the project completed | freezes the project for good with its parts, between lifting and setting the protection, see [below](#closeproject) | `project`, `states`, `changed`, `closed` |
+| `handOverProject` | `project`, `to` (an account or group the caller reads); optional `expectVersions` (the project) | write on the project; `settleAccess` checks who may name the manager (whoever the manager party names, also through groups, or `projects:admin`). On a completed project the role is read past the protection, and the clerk lifts and sets it around the caller's order | the manager party names `to` instead (in the caller's own order: `to` linked at `who` with `replace: true`, which ends the earlier `who` in the same step; created where the project has none); the party's default mark ends. Refused with `projects.party_needs_account` for anything but an account or group, and with `seat.holder_invalid` (400, `params.reason` `deactivated`) for a deactivated account other than the current manager, which would get no seat (the hook `checkParties` refuses a direct relink of `who` the same way). The earlier manager's seats go with it, never refused for their number: in a project of 68 areas or more (3 + one per area, at most 70 unseats in one change), and in fewer where the call runs short of time (its seats end within 3.5 s of the hook's start, some 30 area unseats at 40 areas, 15 to 20 at 110), the rest of the earlier manager's area seats go with the repair queue, which takes such a project first, unseats before seats, one run a minute of up to about 28 unseats or 60 to 70 seats; on a host of two cores already at 50 areas (`pending: true`). The next manager gets the project's rooms at once; once the earlier manager's settle left seats to the queue, the next manager's area seats all go with the queue as well, whose next runs seat them | `project`, `manager`, `party`; `pending: true` where the project's seats are open in the repair queue after the order |
+| `removeParty` | `party`; optional `expectVersions` (the party) | the rights of a plain order (`delete` on the party and the right to assign roles for a party that names someone in a role with access, `settleAccess`); on a completed project the project's manager or `projects:admin`, read past the protection | unlinks the party's `who` and deletes it in one order as the caller; on a completed project between lifting and setting the protection; refused on a closed project (`projects.closed`) | `party`, `project` |
 | `removeArea` | `id`; optional `moveContent` (boolean), `cancel` (boolean), `expectVersions` (the area) | `delete` on the area (the manager, `projects:admin`); where the area is someone's only access (a filled party named for it, or a filled party of a role without access in the project that an entry opens the area to) also the right to assign roles at the project (the seat `manager` or `projects:admin`; `projects.not_permitted` with `params.art: "assignRoles"`): removing the area takes those people out; not while the project is archived | refuses an area with content in its room (folders that name it as their default area are no content: their link ends with the area; a folder that lies there of its own is content) (`projects.area_not_empty`); with `moveContent` what lies only in the area moves to the project's room "General" in the same order, where more roles may see it, and what lies elsewhere too only leaves the area. **Mind entries with access `none`:** a role that such an entry closed the area to reads "General" through its access in the project, so it sees everything `moveContent` moves there, content the area kept from it until then; move such content elsewhere first (or file it into another area), then remove the area. Then, in one order, the area's parties are emptied and deleted, the area (with its entries) and its room deleted, which ends the room's seats; refused with `projects.referenced` (the order goes back) while a live reference from outside that protects its target points at what it deletes, as the kernel's `blockers` names it right after the deletes (from `tasks` 0.8.0-alpha.8 and `dms` 0.7.0-alpha.22 on an item's `concerns` and a task's assignees are weak and do not count; with `dms` 0.5.4, as the kernel's image bundles it, a document's `concerns` still does); tasks assigned to a seat's group of the area lose that assignee and are counted. A group other than a seat's lying in the area's room is refused, also with `moveContent` (the kernel keeps a group in its room). The delete must fit into one call, estimated at 4 800 statements, about 4.5 s at most also on a host of two cores (the last call of a removal in parts measured 3.9 to 4.5 s there, its parts 2.7 to 4.15 s; 950, 2 per party of the project, 32 per seat of the area room, 90 per item moved or leaving and per folder losing the area, 400 per party named for the area; [hooks.md](hooks.md#areas)): an area for up to 113 parties fits, with or without a write entry (each person holds one seat of the room; in earlier 0.8.0 pre-release builds an entry for write gave each a second, and 58 fitted), in a project of 11 parties one with 38 items to move or 8 parties named for it. **A larger area goes in parts:** where only its seats are too many, the call marks the area `removing` and unseats as many holders of its room as must go first, at most 60 per call and as many as end within 3.5 s of the call's start (editors first; at least one; some 30 to 40, depending on the host and its load), answers `done: false`, and from then on the hooks seat nobody new there and nothing links into the area (`projects.area_removing`); call again until `done: true` (131 people: 20 seats to take off, two calls; 200 people: 94, three or four calls). `expectVersions` belongs to the call that marks the area: the mark changes its version, so leave it out on the calls after (or give the new version). A part asks the same rights as the removal in one call: `delete` on the area, and the right to assign roles only where the area is someone's only access (as above); so a small area removed in one call and a large one removed in parts need the same of the caller (in earlier 0.8.0 pre-release builds every part needed the right to assign roles, while one call did not). Before the first part writes anything, what would stop the last call is refused: a task on the area that other tasks link to (`projects.task_linked`), and a live reference that protects the area (`projects.referenced`; the kernel deletes the area with its entries on trial, about what deleting them takes, well below one part; the room is not tried, as its trial would end every seat of the room, as costly as the removal the parts avoid, so a reference at the room or its groups still stops the last call). The parties of the project named for the area are passed over there (the last call deletes them); a party of another project at the area stops the part. Each part writes the mark again and expects the area's version as it read it before the seats (with the caller's `expectVersions`, where given). A part the kernel refuses because a holder left the room meanwhile, or because the area changed since the call read it (a `cancel` meanwhile), answers `projects.seats_changed`: nothing was written, call again. **The way back:** `cancel: true` (the same rights as the parts) clears the mark and gives the seats back, as many as one order seats (132) and as end within 3.5 s of the call's start; the rest go with the repair queue, which the same order puts the project into (`NeedsRepair`, reason "seats left for the queue"; a project in the queue already goes back to its core for the seats and then on where it stood; the call holds the project before it reads it, so it waits for a run of the queue meanwhile, or after 5 s is refused with `order.retry`, call again), in parts, one a minute, or at once with another call with `cancel: true`. Until they are back, a change of the area's entries leaves the seats past one change's budget to the queue as well, and is refused with `projects.too_large` only where it unseats more than about 70 people. Where content or parties named for the area are too many even without seats, it is refused with `projects.too_large` before anything is written: move the content out and unname them first | `area`, `project`, `done`; with `done: true` also `moved`, `unassignedTasks`, `unassignedTasksCapped` when capped; with `done: false` `unseated` (this call) and `seats` (what the room still seats); with `cancel` instead `area`, `project`, `cancelled` (whether the mark was taken back), `seated` (seats changed now), `pending` (left for the repair queue) |
 | `removeFolder` | `id` (a `projects:Folder`) | `delete` on the folder (the manager, `projects:admin`) | deletes the folder in the caller's identity; its sub-folders go with it as parts, the items it files stay where they lie. A project folder is not removed (`projects.wrong_type`; `guardFolder` refuses its delete); a folder with more than 150 sub-folders at all levels neither (`projects.too_large`, `params.max` 150: remove some of them first; a sub-folder deleted takes about 69 statements and 0.04 s, so fewer than a move takes along) | `folder`, `project` |
 | `moveFolder` | `folder` (a `projects:Folder`), `parent` (the project folder or a folder of a project); optional `expectVersions` (the folder, the new parent) | the caller manages the folder's project and the new parent's project (the seat `manager`, also through groups, or `projects:admin`); neither archived nor closed | moves the folder with its sub-folders below `parent`, within its project or into another one, see [below](#movefolder) | `folder`, `parent`, `project` (the new parent's), `moved` |
@@ -406,9 +416,7 @@ What still grows with the data, and may meet the kernel's time limit for one ord
 - the pieces that cannot be split: the last call of `removeStep` deletes the step rooms with the
   seat `lead`, and `repairAccess` brings all seats of a project in step at once, outside its
   budget, reading the project's parties;
-- the seat writes outside any budget: archiving a project or taking it out of the archive (the
-  group `archived`, one membership per holder of a seat of its rooms and one assignment per
-  project room and area room), a change of a project's areas or of the access of their entries
+- the seat writes outside any budget: a change of a project's areas or of the access of their entries
   (the seats of every area room), and `repairAccess` (every seat of the project's rooms). Their
   cost grows with the number of rooms (steps, areas) and of seat holders; the runtime checks
   measure it ([runtime-checks.md](runtime-checks.md)) and give the sizes known to stay within the
@@ -492,8 +500,8 @@ current lead where the project has `leadMayHandOver`, in one call (no order of l
 keep). In every case the caller must also write the step (`write@projects:Step`), as linking
 `stepLead` asked before 0.8.0-alpha.2: a member who only reads the plan names no lead. While no
 manager party of the project names anyone, where anyone may assign roles, the caller must write the
-project as well. Otherwise the call is refused with `projects.not_permitted`. At an archived project the block
-stops everyone who takes part, since it takes away the write on the step. A closed project refuses
+project as well. Otherwise the call is refused with `projects.not_permitted`. A completed project
+refuses it with `projects.archived`: its protection stops everyone. A closed project refuses
 with `projects.closed`. A caller who reads the step but not its project learns neither the
 project's ID nor whether it is closed: every such refusal is `projects.not_permitted` with
 `params.id` the step (0.8.0-alpha.3). A project or step another order holds a lock on refuses the change with the
@@ -513,10 +521,9 @@ step changes nothing, checks nothing and answers the current lead. Answers `{ste
 On a closed project (and so on a step of one, frozen with it) every call refuses with
 `projects.closed` before it reads further or writes anything, the first call and every call with
 `cursor` alike: placing and moving are open at frozen objects, so without that check the removal
-would move content out of the step's rooms and only its deletion would meet `object.frozen`. An
-archived project that is not closed is no exception: the block of the archive stops everyone taking
-part from writing it, so there only an administrator of projects who takes no part in it removes a
-step.
+would move content out of the step's rooms and only its deletion would meet `object.frozen`. A
+completed project that is not archived refuses it with `projects.archived` (409), for everyone:
+reopen it first.
 
 Refuses with `projects.referenced` (409) while live references from outside that protect their
 target point at the step: a clone at `clonedFrom`, references of other modules not marked `@weak`
@@ -565,8 +572,9 @@ progress, lead, …; [Versions](#versions)). A small step is removed in one call
 For administrators of projects: the operation asks the caller for `create` on `projects:RoleKind`
 in the module room `projects/roles`, the right to keep the tenant's roles, which of the profiles
 of people only `projects:admin` holds (without a mask; an invited agent through a copy of its
-person's assignment). It lies outside every project room, so the block of an archived project does
-not stop it, and it is asked the same way with a project and without one. With `project` the caller
+person's assignment). It lies outside every project room, and it is asked the same way with a
+project and without one. On a completed project the call lifts the protection the module set and
+sets it again at its end, in the same order. With `project` the caller
 must also read the project, and an administrator of that project alone (`projects:admin` without
 a mask at the project's room or a room above it) passes as well. An invited agent counts (`count: true`); a call that would create or
 end an assignment or a membership stops with the kernel's `grant.reserved`, and nothing of that
@@ -578,14 +586,17 @@ itself: a seat left by its holder, a room hung elsewhere, a room without its kin
 With `project`, it brings the project to the state the hooks would have built, creating what is
 missing and ending what is too much:
 
-- the project room directly below `projects` (below `projects/archive` while archived) and the read
+- the project room directly below `projects` (one an earlier version hung below
+  `projects/archive` stays there while the project stays completed) and the read
   room directly below `projects/attached`, created if missing, hung back if elsewhere; the project
   lying of its own in its project room only;
 - every room of the project and its steps, and every room it or its steps and dependencies lie in of
   their own, within the module room `projects` (see below);
 - the seats of the project room, "General", the read room and every area room, with exactly the
-  holders the parties name ([types.md](types.md#room-kinds-and-seats)), and the group `archived`
-  of an archived project with its members and assignments;
+  holders the parties name ([types.md](types.md#room-kinds-and-seats)); a group `archived` an
+  earlier version left ends (converting an archived project: the protection is set instead);
+- a room of the project without a kind that the module's account made (a build before
+  0.8.0-alpha.2) gets its kind (kernel feature `room-kind-later`, counted in `kindsGiven`);
 - (0.6.0) the project's room "General" below the project room, created if missing, and every
   area room of the project. These writes run outside the write budget of
   the call, and the counting mode (`count`) reports no difference at area rooms: it neither
@@ -667,19 +678,26 @@ A project's state is a set of types attached to it: `projects:OnHold`, `projects
 in the caller's identity, with the time from the clock; `reason` (text) goes into the type. The hook
 `guardState` checks the caller (a holder of the project's seat `manager`, also through groups, or
 a holder of `projects:admin` at the project) and the hook `settleAccess` links who attached it
-(`heldBy`, `cancelledBy`, `archivedBy`). On an archived project the block stops the manager's own
-writes: there `reopenProject` and `resumeProject` check the caller themselves and take the type off
-as the clerk ([Rights](#rights)). Each
+(`heldBy`, `cancelledBy`, `archivedBy`). On a completed project the protection stops every write:
+there `reopenProject` and `resumeProject` check the caller themselves, lift the protection and
+take the type off as the clerk ([Rights](#rights)). Each
 answers `states`, the state types that count afterwards (`on_hold`, `cancelled`, `archived`), and
 `changed`. A call that would change nothing (holding a project on hold, archiving an archived one)
 writes nothing and answers `changed: false`. `expectVersions` may name the project.
 
-- `holdProject` is refused with `projects.state_conflict` (409) for a cancelled or archived project.
-- `cancelProject` is refused for an archived project; it takes `OnHold` off in the same order,
+- `holdProject` is refused with `projects.state_conflict` (409) for a cancelled or completed project.
+- `cancelProject` is refused for a completed project; it takes `OnHold` off in the same order,
   before it attaches `Cancelled` (attached directly, `Cancelled` is refused on a project on hold).
   Nothing takes `Cancelled` off again.
-- `archiveProject` leaves on hold and cancelled as they are. In the same order `settleAccess`
-  assigns the block `archived` and hangs the project room below `projects/archive`.
+- `archiveProject` ("Complete") leaves on hold and cancelled as they are. In the same order
+  `settleAccess` protects the project room (with "General" and the step rooms below it) and the
+  room of each area against writing (kernel feature `room-protect`); the read room below
+  `projects/attached` stays open, and the project room stays below `projects`. Every other
+  operation refuses a change to a completed project with `projects.archived` (409, `params.room`
+  the protected room) before the kernel would (`room.protected`, 403). A completed project whose
+  protection an administrator lifted counts as reopened (`projectState` answers
+  `protectionLifted: true` and leaves `archived` out of `states`); `archiveProject` protects it
+  again as the clerk, and the repair queue takes `Archived` off where nobody does.
 
 A manager may attach and take off the state types directly as well, by the same orders; the hook
 `guardState` applies the same rules ([hooks.md](hooks.md#project-state)). A call with nothing to
@@ -697,12 +715,16 @@ A project of an earlier build may hold its state in the deprecated `status` (`on
 
 ## `reopenProject`
 
-Takes an archived project out of the archive: after checking that the caller manages the project
-or administers projects, as the clerk it takes `Archived` off, clears a deprecated `status` `archived` and clears `removal` ([Versions](#versions)). In the same
-order `settleAccess` ends the block `archived` and hangs the project room below `projects` again.
-On hold and cancelled stay. A project that is not archived stays as it is: the answer has
-`reopened: false`. A `status`, which earlier builds took, is refused with `projects.bad_params`:
-the progress follows from the steps.
+Reopens a completed project: after checking that the caller manages the project or administers
+projects, as the clerk it lifts the protection of its rooms, takes `Archived` off, clears a
+deprecated `status` `archived` and clears `removal` ([Versions](#versions)), in one order. In the
+same order `settleAccess` puts the project into the repair queue (`NeedsRepair`, reason "after
+reopening"; a project queued already keeps its place): what the hooks and the upgrade passed over
+while it was protected is caught up with. A project room an earlier version hung below
+`projects/archive` hangs below `projects` again. On hold and cancelled stay. A project that is not
+completed stays as it is: the answer has `reopened: false`. A `status`, which earlier builds took,
+is refused with `projects.bad_params`: the progress follows from the steps. `resumeProject` on a
+completed project does the same and takes `OnHold` off as well.
 
 ## `cloneProject`
 
@@ -777,9 +799,13 @@ agent a person invited (`grant.reserved`); the order goes back.
 
 ## `closeProject`
 
-Closes an archived project for good. After checking that the caller holds `freeze` on the project
-(the manager and `projects:admin` do; `projects.not_permitted` otherwise), the clerk freezes it; the kernel freezes its parts with it (parties, steps,
-dependencies, areas and their entries, the project folder and its folders) at the end of the order. Then:
+Archives a completed project for good (shown as "Archive"). After checking that the caller holds
+`freeze` on the project, or, as under the protection `may` answers `false`, manages the project or
+holds `projects:admin` at it (`projects.not_permitted` otherwise), the clerk lifts the protection
+of its rooms, freezes it and protects the rooms again, in one order; the kernel freezes its parts
+with it (parties, steps, dependencies, areas and their entries, the project folder and its
+folders). Documents and tasks are not frozen: the protection keeps them read only. There is no
+bound on the project's size. Then:
 
 - the project's links at its own data ends (parties' `who` and `role`, `attachments`, rooms, who
   attached a state type) show the state of that moment; the kernel lists them pinned to the
@@ -792,14 +818,16 @@ dependencies, areas and their entries, the project folder and its folders) at th
 - a link at an item's own `concerns` to the project or a step stays open all the same: that end is
   a datum of the item, not of the frozen project, and the kernel lets such links through. Made
   directly, past `fileItem`, it places nothing;
-- placements and rooms stay free: the project can be filed elsewhere, and its rooms and seats stay
-  as they are (access ends through what an administrator keeps there;
+- its rooms stay protected, so the project is not filed elsewhere either, and its seats stay as
+  they are (access ends through what an administrator keeps there, after lifting the protection;
   `repairAccess` creates no access there again, see [below](#repairaccess));
 - work goes on in a copy.
 
-Refused with `projects.state_conflict` for a project that is not archived, and with
+Refused with `projects.state_conflict` for a project that is not completed (also one whose
+protection was lifted, which counts as reopened: complete it again first), and with
 `projects.not_converted` for a project an earlier build left in its old form (a deprecated
-`status` or a removal begun): frozen, it would keep that form.
+`status`, a removal begun, or the group `archived` of a version before 0.9.0): frozen, it would
+keep that form.
 Refused with `projects.open_finding` while the project's finding (its task part with the role
 `projects:admin`) still hangs at the project; `settleFinding` takes it off first, so that no task is
 frozen with the project.
@@ -929,16 +957,16 @@ Every error carries a `hint` in English with the next step.
 | `projects.rooms_not_empty` | 409 | `removeStep`: something that is not part of the plan lies only in the rooms the removal deletes, or a room to delete holds a child room or more than one listing; `params.items` (at most 50), `params.total`, `params.complete`, and `params.room` when found just before deleting a room. With `complete: false`, `total` counts only what was found so far. For `removeStep`: call it again without `cursor`, which moves out what came into the step's rooms |
 | `projects.no_read_room` | 409 | an item is linked at `attachments` of a step or project that has no read room yet. A new step: link it to its project first (an earlier operation of the same order is enough). A project, or a step from before read rooms: an administrator runs `repairAccess` for the project |
 | `projects.out_of_reach` | 409 | a room or own placement of the project or step lies outside the module room `projects`. In `repairAccess` it appears as `errorId` in `failedItems`, and the run goes on; in the repair queue as `lastError` of a failed attempt; `removeStep` answers with it before its first write (`params.project`, `step`, `id`, `room`). The tenant administrator hangs the room back, then an administrator of projects runs `repairAccess` or removes again |
-| `room.protected` | 400 | `retryRepair` for a project with `NeedsRepair`, and `settleFinding` for a project with a finding (0.8.0-alpha.5): the project's room lies below `projects`, but the module's account may not write the project: the room or a room above it is protected against writing (`params.project`, `params.room` the project's room, `params.art`). Without `NeedsRepair` or a finding there is nothing to write, and the two answer as usual (`queued: false`, `removed: false`). The kernel answers the same id for any write in a protected area. It is the kernel's id, so the status is 400: the kernel lets a module answer 400, 404, 409 or 422 only. The repair queue passes such a project over and lists it in `protected` of its answer |
 | `projects.queue_refused` | 409 | hook `settleAccount` (0.8.0-alpha.6), on the update that switches an account on again: the module's account writes a project in which a party names the account, but may not put it into the repair queue (`params.project`, `params.art`: `create@projects:NeedsRepair` or `write@projects:NeedsRepair`); the update is refused. Expected only where the module's profile for its account was changed by hand: reinstall the module, then switch the account on again |
 | `version.changed` | 409 | in `removeStep`: the first call (or the call that archives) found an object of `expectVersions` changed (`expected`, `current` versions), or a call with `cursor` found the step or project changed since the previous call, also reopened (`expected`, `current` marks); `params.id`, `params.objects`; nothing written. Read the object again and start again without `cursor`. The kernel gives the same when the step or project changes between a call's checks and the order that writes it; after that refusal, call again with the same cursor |
 | `projects.referenced` | 409 | `removeStep`, `removeArea`: live references from outside that protect their target point at what the operation deletes (a clone's `clonedFrom`, references of other modules not marked `@weak`, such as a document's `concerns` with `dms` before 0.7.0-alpha.22); `params.ids` (the step or area only), `params.blockers` (at most 100, each `{object, type, field, target}`, as the kernel's `object.referenced` names them, by the caller's rights), `params.total`, `params.more_hidden`, `params.hidden_settings` and `params.total_capped` (when present). Release the references first; nothing is written |
 | `projects.task_linked` | 409 | `removeStep`, `removeArea`, replacing the default party: a task attached to what the module would delete has subtasks, occurrences of a series or a series whose current occurrence it is; `params.id` (the object carrying the task), `params.ends` (`subtasks`, `occurrences`, `currentOf`). Those links are data of other tasks: take them off in `tasks` first; nothing is written |
 | `projects.has_frozen_items` | 409 | up to 0.6.x, `removeStep`: frozen items were attached through `concerns`; from 0.7.0 no longer given (frozen references do not count) |
-| `projects.too_large` | 409 | setting the block of an archived project (the group `archived`) would take longer than one order may run (`params.holders`, `params.rooms`, `params.found` the assignments found at the rooms so far, `params.cost`, `params.max`). Remove steps or parties the project no longer needs, end direct assignments at the project's rooms, or split the project, then archive again. Also a change that would unseat too many people in one order (`params.seats` the seat changes, `params.unseats` those that unseat, `params.cost`, `params.max` 12 000: at most about 70 unseated; seats past the budget go to the repair queue; a role's access in an area changed from write to read unseats each of its people there, while one changed from read to write moves them up, which counts as no unseat here, and leaves the moves past the budget to the queue whole), `removeArea` on an area whose content or parties named for it are too many to remove even once its seats are off (`params.id`, `params.parties`, `params.seats`, `params.items`, `params.named`, `params.cost`, `params.max` 4 800: move its content out and unname those parties first; too many seats alone are taken off in parts, `done: false`), and `removeFolder` on a folder with more than 150 sub-folders (`params.id`, `params.max`) |
+| `projects.archived` | 409 | (0.9.0) an operation that would change a completed project or a step of it (`addStep`, `setStepLead`, `addDependency`, `moveStep`, `removeStep`, `removeArea`, `removeFolder`, `moveFolder`, `fileItem`, …): its rooms are protected against writing; `params.id`, `params.room` the protected room. Reopen the project first (`reopenProject`), or go on in a copy |
+| `room.protected` | 403 | (0.9.0: 403, as the kernel answers it from 0.13.0-beta.7 on) a write the kernel refuses under a protection: a direct order on a completed project, or an operation on a room someone else protected (`retryRepair`, `settleFinding`); `params.room` the protected room | Also a change that would unseat too many people in one order (`params.seats` the seat changes, `params.unseats` those that unseat, `params.cost`, `params.max` 12 000: at most about 70 unseated; seats past the budget go to the repair queue; a role's access in an area changed from write to read unseats each of its people there, while one changed from read to write moves them up, which counts as no unseat here, and leaves the moves past the budget to the queue whole), `removeArea` on an area whose content or parties named for it are too many to remove even once its seats are off (`params.id`, `params.parties`, `params.seats`, `params.items`, `params.named`, `params.cost`, `params.max` 4 800: move its content out and unname those parties first; too many seats alone are taken off in parts, `done: false`), and `removeFolder` on a folder with more than 150 sub-folders (`params.id`, `params.max`) |
 | `projects.room_without_kind` | 409 | `repairAccess`: a room of the project (project room, read room, "General") has no kind or another one, so it has no seats (a room of a build before 0.8.0-alpha.2). It appears as `errorId` in `failedItems`, the project is left out before anything is written and the run goes on |
-| `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are archived, not deleted |
-| `projects.state_conflict` | 409 | a step linked to or from a cancelled project or a dependency changed in one (`guardPlan`; the plan of a project on hold stays open), `OnHold` for a cancelled or archived project, `Cancelled` for an archived one or (attached directly) one on hold, `closeProject` for a project that is not archived; `params.state` names the state present, `params.wanted` the change |
+| `projects.not_deletable` | 409 | a delete of a project, by anyone: projects are completed, not deleted |
+| `projects.state_conflict` | 409 | a step linked to or from a cancelled project or a dependency changed in one (`guardPlan`; the plan of a project on hold stays open), `OnHold` for a cancelled or archived project, `Cancelled` for an archived one or (attached directly) one on hold, `closeProject` for a project that is not completed (or whose protection was lifted); `params.state` names the state present, `params.wanted` the change |
 | `projects.closed` | 409 | `reopenProject`, `resumeProject`, `fileItem` or `removeStep` on a closed (frozen) project or a step of one, before anything is written: work goes on in a copy |
 | `projects.open_finding` | 409 | `closeProject` for a project that still carries its finding (the module's task part, role `projects:admin`); run `settleFinding` first |
 | `projects.not_converted` | 409 | `closeProject` for a project an earlier build left in its old form (deprecated `status` or a removal begun) |
@@ -1037,21 +1065,9 @@ for gets `projects.not_permitted`, as a person does.
   estimates until measured on a kernel.
 - The manager rule and `reopenProject` look through at most 500 groups of the
   caller.
-- Archiving a project reads the assignments at each of its rooms with the kernel's query by room
-  (`query-room`), its step rooms from its steps, and the rooms lying directly in its project room
-  and its read room with the same query (rooms made there by hand, a step room whose step is gone,
-  each counted as a room looked at); what else lies in the rooms is not bounded. It refuses a project whose block would take longer than one
-  call may run (`projects.too_large` with `params.cost` and `params.max`: 500 for the archiving
-  order, 75 per member of the group `archived` and 150 per assignment of the block still to make,
-  25 per room looked at, 5 per assignment found there, measured on the kernel image of
-  0.13.0-beta.5, at most 12 000: 150 people in a project without steps or areas (about one fewer per step), 60 people with 49 steps, 30 with 66,
-  10 with 77; a refusal before any assignment is read names `params.cost` 12 050 for 151 people
-  without steps and 12 025 for 148 parties with one step; see [hooks.md](hooks.md)). The query by room gets slower with many objects in a
-  room (about 23 ms a call at 5 000), which adds time, not statements. A block that adds nobody is not refused, and
-  adding a member to the block of an archived project is refused where the whole group would no
-  longer fit (950 plus 30 per member and 150 per assignment). `reopenProject` deletes the group in
-  one operation; the kernel still checks each of its memberships, so its cost grows with the
-  group, about half that of archiving.
+- Completing a project protects its project room and each area room in the order of
+  `archiveProject` (one `protect` each); reopening and archiving lift and set the same rooms. No
+  bound on the project's size applies; the repair queue takes a reopened project up afterwards.
 - A seat is a role at a room, not a right (0.8.0): in an area room a person with access write sits
   on `editors` only, with access read on `informed` only, and the manager on `manager` only. A
   change of a role's access in an area from write to read therefore unseats each of its people

@@ -2,7 +2,10 @@
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
-> **Status:** 0.8.0, released, for kernel 0.13.0-beta.5 or later (`minKernel`; features
+> **Status:** 0.9.0-alpha.1, in progress, for kernel 0.13.0-beta.7 or later: completed projects
+> are protected by the kernel's room protection (see [Changes in 0.9.0](#changes-in-090)); it is
+> unit-tested, its runtime checks are still to come. 0.8.0, released, for kernel 0.13.0-beta.5 or
+> later (`minKernel`; features
 > `folders`, `room-kinds`, `seats`, `blockers`, `clone`, `weak-references`, `link-replace`,
 > `get-with` and `query-room`). It is unit-tested and has passed its runtime checks on kernel
 > 0.13.0-beta.5 and 0.13.0-beta.6 test tenants. 0.8.0 replaces the folders of 0.6.0 and 0.7.0 by
@@ -67,13 +70,48 @@ or a step and are shared for reading with the project's members and manager, and
 step also with its lead; mails and other frozen items
 can be attached as well.
 
-Version 0.8.0 for kernel 0.13.0-beta.5 or later (the kernel's folders, access areas and seats;
-new data only); the release before, 0.7.1 for kernel 0.13.0-beta.3 (cheaper hooks and
+Version 0.9.0-alpha.1, in progress, for kernel 0.13.0-beta.7 or later (completed projects
+protected by the kernel's room protection); 0.8.0 for kernel 0.13.0-beta.5 or later (the kernel's
+folders, access areas and seats; new data only); the release before, 0.7.1 for kernel 0.13.0-beta.3 (cheaper hooks and
 `removeStep`), and 0.7.0 (live references protect their target, weak records, cloning) run on
 kernel 0.13.0-beta.3; 0.6.1 before them runs on a kernel with transaction hooks: 0.13.0 (0.13.0-alpha.1 or later);
 [docs/](docs/README.md) says per feature what is built. The last release for the kernel 0.11 line, 0.4.0, runs
 on the kernel 0.11 line. The module requires the modules `base`, `tasks` and `dms`. Its texts come in
 German and English (`de`, `en`).
+
+### Changes in 0.9.0
+
+Version 0.9.0-alpha.1, in progress, built against the kernel's tag v0.13.0-beta.7 (`minKernel`;
+new kernel features `room-protect`, `host-room-protection`, `object-protected-by`, `hook-report`
+and `room-kind-later`). The operation names stay; only what people read changes: `archiveProject`
+is shown as "Complete" ("Abschließen"), `closeProject` as "Archive" ("Archivieren")
+([decision 0027](docs/decisions/0027-completed-projects-are-protected-rooms.md)).
+
+- **Completing protects the project's rooms.** `archiveProject` attaches `Archived` and, in the same
+  order, protects the project room and every area room against writing with the kernel's room
+  protection. Nobody writes there any more, administrators and the module's accounts included;
+  seats stay as they are. The read room stays open, the project room stays below `projects`. The
+  group `archived` with its block, the move below `projects/archive` and the size bound of
+  archiving (`projects.too_large`) are gone.
+- **Reopening lifts the protection** (`reopenProject`, and `resumeProject` on a completed project,
+  which also ends a hold) and puts the project into the repair queue (reason "after reopening").
+- **Archiving for good** (`closeProject`) lifts the protection, freezes the project with its parts
+  and protects it again, in one order; documents and tasks are not frozen.
+- **Seat changes on a completed project**: `handOverProject` and the new operation `removeParty`
+  lift and set the protection around the caller's order, for the project's manager or an
+  administrator of projects. Every other operation refuses a completed project with
+  `projects.archived` (409) before the kernel; `room.protected` answers 403 again, as the kernel
+  does from 0.13.0-beta.7 on.
+- **A protection lifted by hand counts as reopening**: `projectState` answers
+  `protectionLifted: true`, the repair queue takes `Archived` off, `archiveProject` protects the
+  project again and `closeProject` refuses it. A protection someone else set is passed over and
+  named, as in 0.8.0.
+- **The upgrade** (`upgradeAccess`) passes over completed projects, counts them (`completed`,
+  `completedItems`) and answers its counts as the hook's `report`. The repair queue converts
+  projects archived by 0.8.0 (the group ends, the rooms are protected, a room below
+  `projects/archive` stays there until the project is reopened), gives rooms the module made
+  without a kind their kind (`kindsGiven`), and, when idle, queues archived projects that nothing
+  protects.
 
 ### Changes in 0.8.0
 

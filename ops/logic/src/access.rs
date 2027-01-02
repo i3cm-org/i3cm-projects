@@ -6,9 +6,10 @@
 //! Everything here is written by the module's carrier. The hooks write only the difference their
 //! trigger asks for (the seats of one account, the rooms of one step) and leave alone what exists
 //! already, so that two orders running side by side take nothing from each other. The one group
-//! the module keeps itself, the group `archived` of an archived project (`seats`), is found by
-//! name: the kernel keeps group names unique in the tenant, so its name carries the ID of the
-//! project (`projects:<id>:archived`).
+//! the module kept itself, the group `archived` that carried the block of an archived project up
+//! to 0.8 (`seats`), is found by name: the kernel keeps group names unique in the tenant, so its
+//! name carries the ID of the project (`projects:<id>:archived`). Since 0.9 a completed project is
+//! protected against writing instead (`state`), and the group is only ended.
 
 use super::memo::Memo;
 use super::seats::{
@@ -29,13 +30,6 @@ pub(crate) const ACCESS_SUPERTYPES: [&str; 1] = ["base:Carrier"];
 /// The name of a project's room for content without an area.
 pub(crate) const GENERAL: &str = "General";
 
-pub(crate) const PROFILE_MEMBER: &str = "projects:member";
-pub(crate) const PROFILE_CONTRIBUTOR: &str = "projects:contributor";
-pub(crate) const PROFILE_MANAGER: &str = "projects:manager";
-pub(crate) const PROFILE_LEAD: &str = "projects:lead";
-pub(crate) const PROFILE_PLAN_READER: &str = "projects:planReader";
-pub(crate) const PROFILE_ATTACHED_READER: &str = "projects:attachedReader";
-pub(crate) const PROFILE_ARCHIVED: &str = "projects:archived";
 pub(crate) const PROFILE_ADMIN: &str = "projects:admin";
 
 /// Most groups a search through an account's memberships visits.
@@ -75,27 +69,6 @@ pub(crate) fn find_group(
     Ok(None)
 }
 
-/// The group `role` of `owner` in `room`: the one there is, or a new one.
-pub(crate) fn ensure_group(
-    sys: &dyn Host,
-    owner: &str,
-    role: &str,
-    room: &str,
-) -> Result<(String, bool), String> {
-    if let Some(g) = find_group(sys, owner, role)? {
-        return Ok((g, false));
-    }
-    let g = local("group", owner);
-    let out = sys.order(&json!([
-        { "op": "create", "ref": g, "room": room, "types": { GROUP: { "name": group_name(owner, role) } } },
-    ]))?;
-    let g = out[g.as_str()]
-        .as_str()
-        .ok_or("order returned no group")?
-        .to_string();
-    Ok((g, true))
-}
-
 /// The memberships of a group as `(membership, member)`.
 pub(crate) fn memberships(sys: &dyn Host, group: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = vec![];
@@ -105,16 +78,6 @@ pub(crate) fn memberships(sys: &dyn Host, group: &str) -> Result<Vec<(String, St
         }
     }
     Ok(out)
-}
-
-/// Operations that make `member` a member of `group`, the membership lying in `room`.
-pub(crate) fn membership_ops(group: &str, member: &str, room: &str) -> Vec<Value> {
-    let local = local("membership", group);
-    vec![
-        json!({ "op": "create", "ref": local, "room": room, "types": { MEMBERSHIP: {} } }),
-        json!({ "op": "link", "reference": "base:GroupMembership.group", "from": local, "to": group }),
-        json!({ "op": "link", "reference": "base:GroupMembership.member", "from": local, "to": member }),
-    ]
 }
 
 /// The IDs at `end_a` of `a` that are also at `end_b` of `b`, in the order of `a`'s end: the
@@ -149,31 +112,6 @@ fn memberships_of(
 /// Whether `account` is a member of `group` itself (not through another group).
 pub(crate) fn direct_member(sys: &dyn Host, account: &str, group: &str) -> Result<bool, String> {
     Ok(!memberships_of(sys, group, account, true)?.is_empty())
-}
-
-/// The assignments of `holder` as `(assignment, profile, room)`.
-pub(crate) fn assignments(
-    sys: &dyn Host,
-    holder: &str,
-) -> Result<Vec<(String, String, String)>, String> {
-    let mut out = vec![];
-    for a in all_ends(sys, holder, "assignments")? {
-        let Some(v) = get_live(sys, &a)? else {
-            continue;
-        };
-        if let (Some(p), Some(r)) = (attr_str(&v, ASSIGNMENT, "profile"), room_of(&v)) {
-            out.push((a, p.to_string(), r));
-        }
-    }
-    Ok(out)
-}
-
-pub(crate) fn assignment_ops(profile: &str, room: &str, holder: &str) -> Vec<Value> {
-    let local = local("assignment", holder);
-    vec![
-        json!({ "op": "create", "ref": local, "room": room, "types": { ASSIGNMENT: { "profile": profile } } }),
-        json!({ "op": "link", "reference": "base:Assignment.holder", "from": local, "to": holder }),
-    ]
 }
 
 /// A room of the kind `kind` below `parent` named `name`, linked from `holder` at `reference` (a
@@ -213,10 +151,9 @@ pub(crate) fn own_rooms(view: &Value) -> Vec<String> {
 
 /// Everything a project needs to be reached: its project room below `projects` (kind `project`),
 /// its room "General" below that (`general`) and its read room below `projects/attached`
-/// (`attached`), the seats of these rooms and of its area rooms filled from its parties, and the
-/// group `archived` while the project is archived (`seats::settle_project`). The project ends up
-/// lying in its project room only. What exists already stays as it is. Returns how many rooms it
-/// created.
+/// (`attached`), and the seats of these rooms and of its area rooms filled from its parties
+/// (`seats::settle_project`). The project ends up lying in its project room only. What exists
+/// already stays as it is. Returns how many rooms it created.
 pub(crate) fn build_project(sys: &dyn Host, id: &str) -> Result<usize, String> {
     let Some(p) = get_live(sys, id)? else {
         return Ok(0);
@@ -339,26 +276,34 @@ pub(crate) fn build_step(sys: &dyn Host, id: &str) -> Result<usize, String> {
     Ok(created)
 }
 
-/// The project room hangs directly below `projects/archive` while the project is archived and
-/// directly below `projects` otherwise; a project room that hangs elsewhere (moved there by hand)
-/// is left to `repairAccess`. Nothing for a project without its room yet.
-fn settle_archive_room(sys: &dyn Host, id: &str) -> Result<(), String> {
-    let Some(p) = project_view(sys, id)? else {
+/// Protects the rooms of the archived project `id` against writing (completing it,
+/// `state::completion_rooms`), unless it is closed already or has no room yet. Protecting a
+/// protected room changes nothing.
+fn protect_completed(sys: &dyn Host, id: &str) -> Result<(), String> {
+    let Some(p) = peek(sys, id, PROJECT)? else {
         return Ok(());
     };
-    let Some(room) = one_ref(&p, "room") else {
+    if !archived(&p) || state::closed(&p) {
+        return Ok(());
+    }
+    let rooms = state::completion_rooms(sys, id)?;
+    if !rooms.is_empty() {
+        sys.order(&Value::Array(state::protect_ops(&rooms)))?;
+    }
+    Ok(())
+}
+
+/// The project room of a project an earlier version archived hangs below `projects/archive`: once
+/// the project is reopened it hangs directly below `projects` again. A room hung elsewhere (by
+/// hand) is left to `repairAccess`.
+fn room_out_of_archive(sys: &dyn Host, id: &str) -> Result<(), String> {
+    let Some(room) = project_room(sys, id)? else {
         return Ok(());
     };
-    let projects = need_module_room(sys, ROOM_PROJECTS)?;
     let archive = need_module_room(sys, ROOM_ARCHIVE)?;
-    let parent = get_live(sys, &room)?.and_then(|r| one_ref(&r, "parent"));
-    let (from, to) = if archived(&p) {
-        (&projects, &archive)
-    } else {
-        (&archive, &projects)
-    };
-    if parent.as_ref() == Some(from) {
-        sys.order(&json!([{ "op": "move", "id": room, "room": to }]))?;
+    if one_end(sys, &room, "parent")?.as_deref() == Some(archive.as_str()) {
+        let projects = need_module_room(sys, ROOM_PROJECTS)?;
+        sys.order(&json!([{ "op": "move", "id": room, "room": projects }]))?;
     }
     Ok(())
 }
@@ -380,9 +325,15 @@ fn end_removal(sys: &dyn Host, id: &str) -> Result<(), String> {
 /// Hook `settleAccess` (phase `after`, as the carrier), by trigger:
 /// - a project created: it must be created directly in `projects`; then its rooms with their kinds
 ///   and seats (`build_project`);
-/// - a project updated, or `Archived` attached to or taken off it: the group `archived` and the
-///   place of the project room (below `projects/archive` or `projects`) follow whether it is
-///   archived, and a project out of the archive loses its `removal`;
+/// - `Archived` attached (completing the project): who attached it (`archivedBy`), then the project
+///   room is protected against writing, in the same order; the module's account, which attaches
+///   it when it converts a project of an earlier version, protects it itself at the end of its run;
+/// - `Archived` taken off (reopening the project, or an administrator after lifting the
+///   protection): a group `archived` an earlier version left ends, a project room it hung below
+///   `projects/archive` hangs below `projects` again, the project loses a `removal`,
+///   and it goes into the repair queue for what was left out while it was protected (not when the
+///   module's account took it off: the queue is at work on it then);
+/// - a project updated: a project out of the archive loses its `removal`;
 /// - a project created by a person who names no manager: its creator becomes the manager (a
 ///   default party);
 /// - a link or unlink at `partyProject`, `role` or `who` of a party: the seats follow the parties
@@ -486,22 +437,20 @@ pub fn settle_access(host: &dyn Host, params: &Value) -> Result<Value, String> {
         (Some(ON_HOLD | CANCELLED), "create", _, _) => {
             state::settle_by(host, sys, params["type"].as_str().unwrap_or(""), id)?;
         }
-        (Some(PROJECT), "update", _, _) | (Some(ARCHIVED), "create" | "delete", _, _) => {
-            if on == "create" {
-                state::settle_by(host, sys, ARCHIVED, id)?;
+        (Some(PROJECT), "update", _, _) => end_removal(sys, id)?,
+        (Some(ARCHIVED), "create", _, _) => {
+            state::settle_by(host, sys, ARCHIVED, id)?;
+            // the protection last: nothing of the project is written after it in this hook
+            if host.me() != sys.me() {
+                protect_completed(sys, id)?;
             }
-            settle_archive_room(sys, id)?;
+        }
+        (Some(ARCHIVED), "delete", _, _) => {
+            seats::end_archive_group(sys, id)?;
+            room_out_of_archive(sys, id)?;
             end_removal(sys, id)?;
-            // the group `archived` with the block at the project room and every area room. An
-            // update settles it only where it does not match whether the project is archived (a
-            // project of an earlier build is archived by its status): its members follow the
-            // seats in the hooks that change them
-            let settle = on != "update" || {
-                let is = peek(sys, id, PROJECT)?.is_some_and(|p| archived(&p));
-                is != find_group(sys, id, seats::ARCHIVED_GROUP)?.is_some()
-            };
-            if settle {
-                seats::settle_archive(sys, id, None)?;
+            if host.me() != sys.me() {
+                super::repair::queue_reopened(sys, id)?;
             }
         }
         (Some(areas::AREA), "link" | "unlink", "areaProject", _)
@@ -813,7 +762,7 @@ pub fn guard_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "projects.not_deletable",
             "projects are not deleted",
             json!({ "id": id }),
-            "archive the project instead (status archived); documents, mails and tasks in it are deleted on their own",
+            "complete the project instead (archiveProject); documents, mails and tasks in it are deleted on their own",
         )),
         Some(PARTY) => {
             let sys = host.system()?;
@@ -1044,8 +993,9 @@ pub(crate) fn manages(sys: &dyn Host, account: &str, project: &str) -> Result<bo
 ///
 /// This rests on one premise: an account the module's carriers cannot read is an invited agent's
 /// (the kernel keeps delegated accounts in the park room of `base`, which the module's profiles do
-/// not reach). Any other account the module cannot read is answered the same way, by `may`; for an
-/// archived project, whose block stops its manager's `may`, such an account then gets no clerk path.
+/// not reach). Any other account the module cannot read is answered the same way, by `may`; for a
+/// completed project, whose protection stops everyone's `may`, such an account then gets no clerk
+/// path.
 pub(crate) fn role_or_right(
     sys: &dyn Host,
     host: &dyn Host,
@@ -1071,8 +1021,8 @@ pub(crate) fn administers(sys: &dyn Host, account: &str, project: &str) -> Resul
 }
 
 /// Whether `account` holds the project room's seat `manager` (itself or through groups), or holds
-/// `projects:admin`. Unlike `may`, this holds in an archived project as well, where the block
-/// stops every participant from writing.
+/// `projects:admin`. Unlike `may`, this holds in a completed project as well, where the
+/// protection stops everyone from writing.
 pub(crate) fn manager_or_admin(
     sys: &dyn Host,
     account: &str,

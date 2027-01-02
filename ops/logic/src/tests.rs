@@ -419,6 +419,9 @@ struct State {
     /// them or below them, and every seat change there, is refused with `room.protected`, the
     /// module's account included; reading stays.
     protected: BTreeSet<String>,
+    /// Who set the protection of each room in `protected` by an order (`protectedBy` of the
+    /// kernel's `room-protection`); a room a test protects directly has none.
+    protected_by: BTreeMap<String, String>,
     /// Accounts in the park room of `base` (invited agents'): the module's carriers do not read
     /// them, and linking one at a lookup end needs read on it (the account itself needs none).
     park: BTreeSet<String>,
@@ -766,14 +769,14 @@ fn a_finding_with_an_editor_is_taken_off_with_its_links() {
     );
     f.link("tasks:Task.editor", &p, "ann");
     f.link("tasks:Task.assignees", &p, "lee");
-    // as the kernel: taking the type off with the links left is refused
+    // as the kernel: the completed project is protected, the module's account too is refused
     let caller = f.caller();
     let e = caller
         .system()
         .unwrap()
         .order(&json!([{ "op": "detach", "id": p, "type": TASK }]))
         .unwrap_err();
-    assert!(e.contains("reference.type_lost"), "{e}");
+    assert!(e.contains("room.protected"), "{e}");
     f.admin();
     dispatch(&f.caller(), "settleFinding", &json!({ "project": p })).unwrap();
     assert!(!f.obj(&p).has(TASK));
@@ -1399,7 +1402,7 @@ impl Fake {
         // as the kernel: the profile `projects:manager` assigned directly at the project room
         // gives its rights without the seat
         let direct = self.refs(project, "room").first().is_some_and(|r| {
-            self.holds_profile_at(&carriers, access::PROFILE_MANAGER, std::slice::from_ref(r))
+            self.holds_profile_at(&carriers, "projects:manager", std::slice::from_ref(r))
         });
         manages || direct || self.holds_profile_at(&carriers, access::PROFILE_ADMIN, &rooms)
     }
@@ -1424,7 +1427,7 @@ impl Fake {
             carriers.iter().filter(|c| self.exists(c)).any(|c| {
                 self.assignments(c)
                     .iter()
-                    .any(|(prof, r)| prof == access::PROFILE_ARCHIVED && rooms.contains(r))
+                    .any(|(prof, r)| prof == "projects:archived" && rooms.contains(r))
             })
         };
         match kind {
@@ -1631,6 +1634,34 @@ impl Fake {
             first.get_or_insert(p);
         }
         first
+    }
+
+    /// Whether `room` is a module room or lies below one (`projects` and the rooms of its tree):
+    /// where the module's carriers hold `protect`.
+    fn under_module(&self, room: &str) -> bool {
+        let mut r = room.to_string();
+        for _ in 0..32 {
+            if r.starts_with("room-")
+                && [
+                    "room-projects",
+                    "room-archive",
+                    "room-attached",
+                    "room-roles",
+                    "room-folders",
+                ]
+                .contains(&r.as_str())
+            {
+                return true;
+            }
+            if !self.exists(&r) {
+                return false;
+            }
+            r = self.obj(&r).room;
+            if r.is_empty() {
+                return false;
+            }
+        }
+        false
     }
 
     /// Marks an account deactivated or active again, as the kernel keeps it: in `base:Account`.
@@ -2038,6 +2069,50 @@ fn obj(t: &str, room: &str, attrs: Value) -> Obj {
 }
 
 impl Handle<'_> {
+    /// As the kernel from 0.13.0-beta.7: an op that writes an object lying only in protected
+    /// rooms (update, attach, detach, delete, freeze, move, place, remove, hold, a link or unlink
+    /// from it), or creates in a protected room, is refused with `room.protected` (403), naming
+    /// the nearest protected room.
+    fn refuse_protected_op(&self, op: &Value, created: &Map<String, Value>) -> Result<(), String> {
+        let resolve = |x: &str| {
+            created
+                .get(x)
+                .and_then(Value::as_str)
+                .unwrap_or(x)
+                .to_string()
+        };
+        let refused = |r: String, art: &str| {
+            Err(json!({ "error_id": "room.protected", "status": 403,
+                "params": { "room": r, "art": art } })
+            .to_string())
+        };
+        match op["op"].as_str().unwrap_or("") {
+            k @ ("update" | "attach" | "detach" | "delete" | "freeze" | "move" | "place"
+            | "remove" | "hold" | "unlink") => {
+                let id = resolve(op["id"].as_str().unwrap_or(""));
+                if let Some(r) = self.fake.write_protected(&id) {
+                    return refused(r, if k == "delete" { "delete" } else { "write" });
+                }
+            }
+            "link" => {
+                let from = resolve(op["from"].as_str().unwrap_or(""));
+                if let Some(r) = self.fake.write_protected(&from) {
+                    return refused(r, "write");
+                }
+            }
+            "create" => {
+                if let Some(room) = op["room"].as_str() {
+                    let room = resolve(room);
+                    if let Some(r) = self.fake.protecting(&room) {
+                        return refused(r, "create");
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// What the module's account `clerk` holds (its profile in `module.ts`): `place` on documents,
     /// renditions, tasks, deadlines and steps, taking `OnHold` and `Archived` off, `write` on
     /// projects, and reading. Anything else is `rights.denied`.
@@ -2071,6 +2146,8 @@ impl Handle<'_> {
                         .any(|(e, t)| op["end"] == *e && self.fake.obj(id).has(t))
             }
             "freeze" => self.fake.exists(id) && clerk_freezes(&self.fake.obj(id)),
+            // as module.ts: `protect` on the module's rooms
+            "protect" | "unprotect" => true,
             "update" => op["types"]
                 .as_object()
                 .is_some_and(|m| m.keys().all(|k| k == PROJECT)),
@@ -2676,6 +2753,37 @@ impl Handle<'_> {
             // as the kernel: locks the object until the order ends, without a new version; an
             // object the handle does not read does not exist for it, and only who may write one of
             // its types holds it (the module's account: in `projects`)
+            "protect" | "unprotect" => {
+                let room = resolve(created, op["room"].as_str().unwrap());
+                if !self.fake.exists(&room) || !self.fake.obj(&room).is_room() {
+                    return Err(kernel_error("room.unknown", json!({ "room": room })));
+                }
+                if self.fake.state.borrow().tx.is_some() {
+                    return Err(kernel_error("tx.unsupported", json!({ "op": op["op"] })));
+                }
+                // the carriers on the module's rooms, a tenant administrator anywhere
+                let may = if self.carrier {
+                    self.fake.under_module(&room)
+                } else {
+                    self.fake.state.borrow().tenant_admin
+                };
+                if !may {
+                    return Err(kernel_error(
+                        "rights.denied",
+                        json!({ "id": room, "art": "protect" }),
+                    ));
+                }
+                let mut st = self.fake.state.borrow_mut();
+                if op["op"] == "protect" {
+                    if st.protected.insert(room.clone()) {
+                        let by = self.me();
+                        st.protected_by.insert(room, by);
+                    }
+                } else {
+                    st.protected.remove(&room);
+                    st.protected_by.remove(&room);
+                }
+            }
             "hold" => {
                 let id = resolve(created, op["id"].as_str().unwrap());
                 if !self.fake.exists(&id) {
@@ -3667,6 +3775,16 @@ impl Handle<'_> {
             "_version": o.version,
             "created_by": s.created_by.get(id),
         });
+        // as the kernel from 0.13.0-beta.7 (`object-protected-by`): the nearest protected room
+        // that keeps the object from being written, the same for every caller
+        drop(s);
+        view["protectedBy"] = json!(if gone.is_some() {
+            None
+        } else if self.fake.obj(id).is_room() {
+            self.fake.protecting(id)
+        } else {
+            self.fake.write_protected(id)
+        });
         if gone.is_some() {
             view["deleted"] = json!(true);
         }
@@ -3675,7 +3793,89 @@ impl Handle<'_> {
     }
 }
 
+impl Handle<'_> {
+    /// `may` without the protection of rooms.
+    fn may_unprotected(&self, id: &str, art: &str) -> Result<bool, String> {
+        let s = self.fake.state.borrow();
+        if self.carrier && art == "freeze" {
+            // as the kernel: the right on every explicit type, and no work still to do
+            let o = &s.objects[id];
+            let right = if self.clerk {
+                clerk_freezes(o)
+            } else {
+                people_freeze(o)
+            };
+            drop(s);
+            let open = std::iter::once(id.to_string())
+                .chain(self.fake.parts_of(id))
+                .any(|x| self.fake.obj(&x).has(NEEDS_REPAIR));
+            return Ok(right && !open);
+        }
+        if self.carrier {
+            drop(s);
+            if let Some(a) = art.strip_suffix(&format!("@{NEEDS_REPAIR}")) {
+                self.fake.queue_takes_off(id);
+                // as the kernel: `write`, `read`, `delete` and `remove` with a type answer only for
+                // a type the object carries, `create` (attach) only where it is not attached yet
+                // and the object is a project (the type requires one)
+                let o = self.fake.obj(id);
+                let carried = o.has(NEEDS_REPAIR);
+                let fits = match a {
+                    "create" => o.has(PROJECT) && !carried,
+                    _ => carried,
+                };
+                return Ok(fits
+                    && !self.fake.state.borrow().lacks_needs_repair
+                    && self.fake.system_reaches(id));
+            }
+            if art == format!("write@{PROJECT}") {
+                return Ok(self.fake.system_reaches(id));
+            }
+            if art == format!("create@{ROLE_KIND}") && self.fake.state.borrow().roles_closed {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        if self.fake.state.borrow().caller_lacks.contains(art) {
+            return Ok(false);
+        }
+        // rooms in the module's rooms: the module's account creates them, no person
+        if art == "create@base:Room" {
+            return Ok(false);
+        }
+        let me = self.me();
+        drop(s);
+        if let Some(answer) = self.fake.profile_may(&me, id, art) {
+            return Ok(answer);
+        }
+        let s = self.fake.state.borrow();
+        let denied = match art.split('@').next().unwrap() {
+            "write" => s.read_only.contains(id),
+            "delete" => s.read_only.contains(id) || s.no_delete.contains(id),
+            "read" => s.no_read.contains(id),
+            _ => false,
+        };
+        Ok(!denied)
+    }
+}
+
 impl Host for Handle<'_> {
+    /// As the kernel's `room-protection`: `protected` for the room itself, `protectedBy` the
+    /// nearest protected room on its path (itself first); `room.unknown` for a room that is none.
+    fn room_protection(&self, room: &str) -> Result<Value, String> {
+        self.tick();
+        if !self.fake.exists(room) || !self.fake.obj(room).is_room() {
+            return Err(kernel_error("room.unknown", json!({ "room": room })));
+        }
+        let st = self.fake.state.borrow();
+        let protected = st.protected.contains(room);
+        drop(st);
+        Ok(json!({ "id": room, "protected": protected,
+            "protectedBy": self.fake.protecting(room),
+            "protectedAt": if protected { json!("2026-12-01T00:00:00Z") } else { Value::Null },
+            "_may": { "protect": self.carrier && self.fake.under_module(room) } }))
+    }
+
     fn seat_holders(&self, room: &str) -> Result<Value, String> {
         self.fake.state.borrow_mut().reads += 1;
         if !self.fake.exists(room) {
@@ -3812,19 +4012,6 @@ impl Host for Handle<'_> {
             let mut created = Map::new();
             let list = if ops.is_object() { &ops["ops"] } else { ops };
             let all = list.as_array().unwrap();
-            // as the kernel: a write to an object that lies only in protected rooms is refused
-            for o in all {
-                let id = o["id"].as_str().unwrap_or("");
-                if matches!(
-                    o["op"].as_str(),
-                    Some("update" | "attach" | "detach" | "delete")
-                ) && let Some(r) = self.fake.write_protected(id)
-                {
-                    return Err(json!({ "error_id": "room.protected", "status": 403,
-                        "params": { "room": r, "art": "write" } })
-                    .to_string());
-                }
-            }
             // as tasks (`tasks.status_reserved`): nobody, the carriers included, closes a task with a
             // role; the module that attached it detaches it
             for o in all {
@@ -3903,6 +4090,9 @@ impl Host for Handle<'_> {
                 {
                     return Err(kernel_error("store.refused", json!({ "id": op["id"] })));
                 }
+                // as the kernel from 0.13.0-beta.7: each op meets the protection as the order's
+                // earlier ops left it
+                self.refuse_protected_op(op, &created)?;
                 if op["op"] == "clone" {
                     self.clone_op(op, &mut created)?;
                     continue;
@@ -4107,6 +4297,29 @@ impl Host for Handle<'_> {
                 };
                 return Ok(json!({ "items": items, "next": next }));
             }
+            Some("@projects:archivedProjects") => {
+                let s = self.fake.state.borrow();
+                let after = filter["after"].as_str().unwrap_or("");
+                let limit = filter["limit"].as_u64().unwrap_or(100).clamp(1, 500) as usize;
+                let items: Vec<Value> = s
+                    .objects
+                    .iter()
+                    .filter(|(id, o)| id.as_str() > after && o.has(PROJECT))
+                    .filter(|(_, o)| {
+                        o.has(ARCHIVED)
+                            || o.attrs.get(PROJECT).and_then(|a| a.get("status"))
+                                == Some(&json!("archived"))
+                    })
+                    .map(|(id, _)| json!({ "id": id }))
+                    .take(limit)
+                    .collect();
+                let next = if items.len() == limit {
+                    items[limit - 1]["id"].clone()
+                } else {
+                    Value::Null
+                };
+                return Ok(json!({ "items": items, "next": next }));
+            }
             Some(other) => panic!("the stand-in knows no filter {other}"),
         };
         let matching: BTreeSet<String> = match named {
@@ -4251,65 +4464,18 @@ impl Host for Handle<'_> {
         if !s.objects.contains_key(id) {
             return Ok(false);
         }
-        if self.carrier && art == "freeze" {
-            // as the kernel: the right on every explicit type, and no work still to do
-            let o = &s.objects[id];
-            let right = if self.clerk {
-                clerk_freezes(o)
-            } else {
-                people_freeze(o)
-            };
+        // as the kernel from 0.13.0-beta.7: under a protection `may` answers `false` to every
+        // art but reading, for everyone
+        let kind = art.split('@').next().unwrap_or(art);
+        if kind != "read" {
             drop(s);
-            let open = std::iter::once(id.to_string())
-                .chain(self.fake.parts_of(id))
-                .any(|x| self.fake.obj(&x).has(NEEDS_REPAIR));
-            return Ok(right && !open);
-        }
-        if self.carrier {
-            drop(s);
-            if let Some(a) = art.strip_suffix(&format!("@{NEEDS_REPAIR}")) {
-                self.fake.queue_takes_off(id);
-                // as the kernel: `write`, `read`, `delete` and `remove` with a type answer only for
-                // a type the object carries, `create` (attach) only where it is not attached yet
-                // and the object is a project (the type requires one)
-                let o = self.fake.obj(id);
-                let carried = o.has(NEEDS_REPAIR);
-                let fits = match a {
-                    "create" => o.has(PROJECT) && !carried,
-                    _ => carried,
-                };
-                return Ok(fits
-                    && !self.fake.state.borrow().lacks_needs_repair
-                    && self.fake.system_reaches(id));
-            }
-            if art == format!("write@{PROJECT}") {
-                return Ok(self.fake.system_reaches(id));
-            }
-            if art == format!("create@{ROLE_KIND}") && self.fake.state.borrow().roles_closed {
+            if self.fake.write_protected(id).is_some() {
                 return Ok(false);
             }
-            return Ok(true);
+            return self.may_unprotected(id, art);
         }
-        if self.fake.state.borrow().caller_lacks.contains(art) {
-            return Ok(false);
-        }
-        // rooms in the module's rooms: the module's account creates them, no person
-        if art == "create@base:Room" {
-            return Ok(false);
-        }
-        let me = self.me();
         drop(s);
-        if let Some(answer) = self.fake.profile_may(&me, id, art) {
-            return Ok(answer);
-        }
-        let s = self.fake.state.borrow();
-        let denied = match art.split('@').next().unwrap() {
-            "write" => s.read_only.contains(id),
-            "delete" => s.read_only.contains(id) || s.no_delete.contains(id),
-            "read" => s.no_read.contains(id),
-            _ => false,
-        };
-        Ok(!denied)
+        self.may_unprotected(id, art)
     }
 
     /// Objects in ID order with their types, at most `limit` per page (`next` the last ID of a
@@ -4792,7 +4958,7 @@ fn move_step_refuses_archived_projects_and_steps_with_dependencies() {
         )
     };
     let e = mv("s1", "q").unwrap_err();
-    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert_eq!(error_id(&e), "projects.archived");
     assert!(hint(&e).contains("reopen"), "{e}");
     f.set("q", PROJECT, "status", json!("active"));
     f.dependency("d", "s1", "s2", 0);
@@ -4958,21 +5124,21 @@ fn check_plan_refuses_project_rooms_out_of_place() {
 }
 
 #[test]
-fn check_plan_an_archived_project_room_lies_below_the_archive() {
+fn check_plan_an_archived_project_room_lies_below_projects_or_the_archive() {
     let f = Fake::new();
     f.project(&[]);
     let hook = tx(PROJECT, "p", &["update"]);
+    // a completed project keeps its room below projects
     f.set("p", PROJECT, "status", json!("archived"));
-    let e = check(&f, &hook).unwrap_err();
-    assert_eq!(error_id(&e), "projects.foreign_room");
-    assert!(hint(&e).contains("projects/archive"), "{e}");
+    check(&f, &hook).unwrap();
+    // one an earlier version archived may keep it below projects/archive
     f.rehang("room-p", "room-archive");
     check(&f, &hook).unwrap();
+    // an open project's room does not lie there
     f.set("p", PROJECT, "status", json!("active"));
-    assert_eq!(
-        error_id(&check(&f, &hook).unwrap_err()),
-        "projects.foreign_room"
-    );
+    let e = check(&f, &hook).unwrap_err();
+    assert_eq!(error_id(&e), "projects.foreign_room");
+    assert!(hint(&e).contains("below projects"), "{e}");
 }
 
 #[test]
@@ -6732,13 +6898,14 @@ fn the_derived_references_are_written_by_the_kernel_only() {
 }
 
 #[test]
-fn a_legacy_archived_status_blocks_participants_and_reopen_lifts_it() {
+fn a_legacy_archived_status_counts_as_archived_and_reopen_lifts_it() {
     let f = Fake::new();
     let (p, _) = built(&f);
     let room = f.refs(&p, "room")[0].clone();
     let blocked = |f: &Fake| blocked(f, &p);
     // the deprecated status of an earlier build still counts while no state type is attached
-    // (only the module's account still writes it)
+    // (only the module's account still writes it); nothing protects the project until the
+    // repair queue converts it
     f.caller()
         .system()
         .unwrap()
@@ -6746,20 +6913,11 @@ fn a_legacy_archived_status_blocks_participants_and_reopen_lifts_it() {
             &json!([{ "op": "update", "id": p, "types": { PROJECT: { "status": "archived" } } }]),
         )
         .unwrap();
-    assert!(blocked(&f));
-    assert_eq!(f.refs(&room, "parent"), vec!["room-archive"]);
-    // a second update keeps one block
-    f.caller()
-        .order(&json!([{ "op": "update", "id": p, "types": { PROJECT: { "name": "Alpha 2" } } }]))
-        .unwrap();
-    assert_eq!(
-        f.assignments(&f.find(&p, "archived").unwrap())
-            .iter()
-            .filter(|(x, r)| x == "projects:archived" && *r == room)
-            .count(),
-        1
-    );
-    // the manager reopens it even though the block stops its write; the legacy value goes
+    assert!(!blocked(&f));
+    let st = op(&f, "projectState", json!({ "project": p })).unwrap();
+    assert_eq!(st["state"], json!("archived"), "{st}");
+    assert!(st.get("protectionLifted").is_none(), "{st}");
+    // the manager reopens it; the legacy value goes
     f.state.borrow_mut().read_only.insert(p.clone());
     let out = dispatch(&f.caller(), "reopenProject", &json!({ "project": p })).unwrap();
     assert_eq!(
@@ -7551,6 +7709,58 @@ fn repair(f: &Fake, params: Value) -> Result<Value, String> {
     dispatch(&f.caller(), "repairAccess", &params)
 }
 
+/// `repairAccess` for one project as an administrator of projects, until it is done.
+fn repair_as_admin(f: &Fake, p: &str) -> Value {
+    f.admin();
+    let mut params = json!({ "project": p });
+    for _ in 0..20 {
+        let out = repair(f, params.clone()).unwrap();
+        if out["done"] == true {
+            return out;
+        }
+        params["cursor"] = out["cursor"].clone();
+    }
+    panic!("repairAccess did not end");
+}
+
+/// The group `archived` version 0.8 kept for an archived project: in the project room, named
+/// `projects:<project>:archived`, with the block assigned at the project room and its area rooms
+/// and the project's people as members.
+fn legacy_archive_group(f: &Fake, p: &str) -> String {
+    let room = f.refs(p, "room")[0].clone();
+    let g = format!("grp-archived-{p}");
+    f.put(
+        &g,
+        obj(
+            "base:Group",
+            &room,
+            json!({ "name": format!("projects:{p}:archived") }),
+        ),
+    );
+    let mut rooms = vec![room.clone()];
+    for a in f.refs(p, "areas") {
+        rooms.extend(f.refs(&a, "room"));
+    }
+    for (i, r) in rooms.iter().enumerate() {
+        let a = format!("asg-archived-{p}-{i}");
+        f.put(
+            &a,
+            obj(
+                "base:Assignment",
+                r,
+                json!({ "profile": "projects:archived" }),
+            ),
+        );
+        f.link("base:Assignment.holder", &a, &g);
+    }
+    for who in ["me", "ann"] {
+        if f.exists(who) {
+            f.member_of(who, &g);
+        }
+    }
+    g
+}
+
 #[test]
 fn repair_access_only_for_an_admin() {
     let f = Fake::new();
@@ -7567,7 +7777,7 @@ fn repair_access_only_for_an_admin() {
     let out = repair(&f, json!({ "project": p })).unwrap();
     assert_eq!(
         out,
-        json!({ "done": true, "cursor": null, "created": 0, "ended": 0, "moved": 0, "strandedItems": 0, "orphanRooms": 0, "failed": 0, "failedItems": [] }),
+        json!({ "done": true, "cursor": null, "created": 0, "ended": 0, "moved": 0, "strandedItems": 0, "orphanRooms": 0, "kindsGiven": 0, "failed": 0, "failedItems": [] }),
         "a project the hooks built needs nothing"
     );
 }
@@ -8003,9 +8213,13 @@ fn drain_until(
         // one run each minute of the schedule, at a varying second within it (the kernel's pass
         // comes every 20 s, and a pass may run late)
         next_minute(f, i64::from(k * 37 % 60));
-        let (objects, next) = {
+        let (objects, next, protected) = {
             let st = f.state.borrow();
-            (st.objects.clone(), st.next)
+            (
+                st.objects.clone(),
+                st.next,
+                (st.protected.clone(), st.protected_by.clone()),
+            )
         };
         let sys = Handle {
             fake: f,
@@ -8035,6 +8249,8 @@ fn drain_until(
             if out.is_err() {
                 st.objects = objects;
                 st.next = next;
+                st.protected = protected.0;
+                st.protected_by = protected.1;
             }
             // as the kernel's generator: three failed runs in a row and it rests
             const PASSING: [&str; 5] = [
@@ -9973,18 +10189,26 @@ fn state_types(f: &Fake, id: &str) -> Vec<&'static str> {
 
 fn op(f: &Fake, name: &str, params: Value) -> Result<Value, String> {
     f.commit();
+    // as the kernel: a call that fails keeps none of its orders; the stand-in takes back only the
+    // protection of rooms, which an operation lifts before its other writes
+    let before = {
+        let st = f.state.borrow();
+        (st.protected.clone(), st.protected_by.clone())
+    };
     let out = dispatch(&f.caller(), name, &params);
+    if out.is_err() {
+        let mut st = f.state.borrow_mut();
+        st.protected = before.0;
+        st.protected_by = before.1;
+    }
     f.commit();
     out
 }
 
-/// Whether the project's group `archived` holds the block at the project room.
+/// Whether the project room is protected against writing (a completed project).
 fn blocked(f: &Fake, p: &str) -> bool {
     let room = f.refs(p, "room")[0].clone();
-    f.find(p, "archived").is_some_and(|g| {
-        f.assignments(&g)
-            .contains(&("projects:archived".to_string(), room))
-    })
+    f.state.borrow().protected.contains(&room)
 }
 
 fn attach(t: &str, id: &str) -> Value {
@@ -10123,9 +10347,15 @@ fn on_hold_only_on_an_open_project() {
             "{by}"
         );
         assert!(e.contains(present), "{e}");
-        // the direct way is refused alike, by the hook
+        // the direct way is refused alike, by the hook (a completed project by the kernel's
+        // protection first)
         let e = f.caller().order(&attach(ON_HOLD, &p)).unwrap_err();
-        assert_eq!(error_id(&e), "projects.state_conflict", "{by}");
+        let want = if by == "archiveProject" {
+            "room.protected"
+        } else {
+            "projects.state_conflict"
+        };
+        assert_eq!(error_id(&e), want, "{by}");
         assert!(!f.obj(&p).has(ON_HOLD));
     }
 }
@@ -10176,12 +10406,13 @@ fn cancel_ends_a_hold_and_is_refused_at_an_archived_project() {
     op(&f, "archiveProject", json!({ "project": p })).unwrap();
     let e = op(&f, "cancelProject", json!({ "project": p })).unwrap_err();
     assert_eq!(error_id(&e), "projects.state_conflict");
+    // directly, the kernel's protection of the completed project refuses it first
     let e = f.caller().order(&attach(CANCELLED, &p)).unwrap_err();
-    assert_eq!(error_id(&e), "projects.state_conflict");
+    assert_eq!(error_id(&e), "room.protected");
 }
 
 #[test]
-fn archive_sets_the_block_and_moves_the_room_below_archive() {
+fn complete_protects_the_project_room_and_leaves_it_below_projects() {
     let f = Fake::new();
     let (p, _) = built(&f);
     let room = f.refs(&p, "room")[0].clone();
@@ -10199,7 +10430,13 @@ fn archive_sets_the_block_and_moves_the_room_below_archive() {
     assert_eq!(f.attr(&p, ARCHIVED, "archivedAt"), json!(NOW));
     assert_eq!(f.refs(&p, "archivedBy"), vec!["me"]);
     assert!(blocked(&f, &p));
-    assert_eq!(f.refs(&room, "parent"), vec!["room-archive"]);
+    assert_eq!(f.refs(&room, "parent"), vec!["room-projects"]);
+    // only the project room: its read room stays open, and no group `archived` is made
+    let read = f.refs(&p, "attachedRoom")[0].clone();
+    assert!(!f.state.borrow().protected.contains(&read));
+    assert!(f.find(&p, "archived").is_none());
+    // the view names the protection, for everyone
+    assert_eq!(f.caller().get(&p).unwrap()["protectedBy"], json!(room));
     // the deprecated status stays empty
     assert_eq!(f.attr(&p, PROJECT, "status"), Value::Null);
     // archiving again changes nothing
@@ -10211,194 +10448,7 @@ fn archive_sets_the_block_and_moves_the_room_below_archive() {
     let room = f.refs(&p, "room")[0].clone();
     f.caller().order(&attach(ARCHIVED, &p)).unwrap();
     assert!(blocked(&f, &p));
-    assert_eq!(f.refs(&room, "parent"), vec!["room-archive"]);
-}
-
-#[test]
-fn archive_finds_direct_holders_by_the_query_by_room_whatever_lies_there() {
-    // the objects in the project's rooms do not count: the direct holders are read with the
-    // kernel's query by room (`query-room`), not by listing the rooms
-    let f = Fake::new();
-    let (p, s) = built(&f);
-    let room = f.refs(&p, "room")[0].clone();
-    for i in 0..5001 {
-        f.put(
-            &format!("note{i:04}"),
-            obj("other:Note", &room, json!({ "text": "x" })),
-        );
-    }
-    // more child rooms than the kernel lists at once (the project room holds "General" and the
-    // step room): the step rooms are read from the steps, nothing is left out
-    f.state.borrow_mut().rooms_cap = Some(1);
-    // past a page of assignments at the step room: 600 of another profile, then a direct holder
-    // of a seat profile whose assignment sorts last
-    let step_room = f.refs(&s, "room")[0].clone();
-    for i in 0..600 {
-        let a = format!("asg-other-{i:04}");
-        f.put(
-            &a,
-            obj(
-                "base:Assignment",
-                &step_room,
-                json!({ "profile": "other:viewer" }),
-            ),
-        );
-        f.link("base:Assignment.holder", &a, "me");
-    }
-    person(&f, "dan");
-    f.put(
-        "asg-zz-dan",
-        obj(
-            "base:Assignment",
-            &step_room,
-            json!({ "profile": "projects:lead" }),
-        ),
-    );
-    f.link("base:Assignment.holder", "asg-zz-dan", "dan");
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
-    assert!(blocked(&f, &p));
-    let g = f.find(&p, "archived").expect("group archived");
-    assert!(f.members(&g).contains(&"dan".to_string()));
-}
-
-#[test]
-fn archive_refuses_a_block_too_large_for_one_order() {
-    // 150 people holding a seat profile directly at the project room: past the budget, refused
-    // before the group exists
-    let f = Fake::new();
-    let (p, _) = built(&f);
-    let room = f.refs(&p, "room")[0].clone();
-    for i in 0..150 {
-        let h = format!("direct{i:03}");
-        person(&f, &h);
-        let a = format!("asg-direct-{i:03}");
-        f.put(
-            &a,
-            obj(
-                "base:Assignment",
-                &room,
-                json!({ "profile": "projects:member" }),
-            ),
-        );
-        f.link("base:Assignment.holder", &a, &h);
-    }
-    let e = op(&f, "archiveProject", json!({ "project": p })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.too_large");
-    assert!(!blocked(&f, &p));
-    assert!(f.find(&p, "archived").is_none());
-}
-
-/// A direct assignment of `profile` to `holder` at `room`, as an administrator makes it.
-fn direct(f: &Fake, id: &str, room: &str, profile: &str, holder: &str) {
-    f.put(
-        id,
-        obj("base:Assignment", room, json!({ "profile": profile })),
-    );
-    f.link("base:Assignment.holder", id, holder);
-}
-
-#[test]
-fn archive_blocks_a_direct_holder_at_a_room_made_by_hand_in_the_project_room() {
-    // a room an administrator made in the project room is no step's: it is found as a room lying
-    // directly in the project room, and so is one made in the project's read room
-    let f = Fake::new();
-    let (p, _) = built(&f);
-    let room = f.refs(&p, "room")[0].clone();
-    let read = f.refs(&p, "attachedRoom")[0].clone();
-    f.room("room-hand", &room);
-    f.room("room-hand-read", &read);
-    person(&f, "erin");
-    person(&f, "finn");
-    direct(&f, "asg-erin", "room-hand", "projects:lead", "erin");
-    direct(
-        &f,
-        "asg-finn",
-        "room-hand-read",
-        "projects:contributor",
-        "finn",
-    );
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
-    let g = f.find(&p, "archived").expect("group archived");
-    let m = f.members(&g);
-    assert!(m.contains(&"erin".to_string()), "{m:?}");
-    assert!(m.contains(&"finn".to_string()), "{m:?}");
-    // assigned there after archiving: the check for that holder alone sees the same rooms
-    person(&f, "gil");
-    direct(&f, "asg-gil", "room-hand", "projects:lead", "gil");
-    let caller = f.caller();
-    let sys = caller.system().unwrap();
-    seats::settle_archive(sys.as_ref(), &p, Some("gil")).unwrap();
-    assert!(f.members(&g).contains(&"gil".to_string()));
-    // a room further down is not looked at
-    f.room("room-hand-below", "room-hand");
-    person(&f, "hal");
-    direct(&f, "asg-hal", "room-hand-below", "projects:lead", "hal");
-    seats::settle_archive(sys.as_ref(), &p, Some("hal")).unwrap();
-    assert!(!f.members(&g).contains(&"hal".to_string()));
-}
-
-#[test]
-fn archive_blocks_a_direct_holder_at_a_step_room_whose_step_is_gone() {
-    // a step room left in the project room without its step: no step lists it, the room is still
-    // found in the project room
-    let f = Fake::new();
-    let (p, s) = built(&f);
-    let room = f.refs(&p, "room")[0].clone();
-    f.room("room-orphan", &room);
-    f.set("room-orphan", "base:Room", "kind", json!("projects:step"));
-    assert!(!f.refs(&s, "room").contains(&"room-orphan".to_string()));
-    person(&f, "ida");
-    direct(&f, "asg-ida", "room-orphan", "projects:lead", "ida");
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
-    let g = f.find(&p, "archived").expect("group archived");
-    assert!(f.members(&g).contains(&"ida".to_string()));
-    // and for that holder alone
-    let f = Fake::new();
-    let (p, _) = built(&f);
-    let room = f.refs(&p, "room")[0].clone();
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
-    let g = f.find(&p, "archived").expect("group archived");
-    f.room("room-orphan", &room);
-    f.set("room-orphan", "base:Room", "kind", json!("projects:step"));
-    person(&f, "ida");
-    direct(&f, "asg-ida", "room-orphan", "projects:lead", "ida");
-    let caller = f.caller();
-    let sys = caller.system().unwrap();
-    seats::settle_archive(sys.as_ref(), &p, Some("ida")).unwrap();
-    assert!(f.members(&g).contains(&"ida".to_string()));
-}
-
-#[test]
-fn archive_reads_on_past_a_page_of_ids_without_views() {
-    // the kernel pages by IDs and leaves out the views the module's account does not read: a
-    // full page may come without any view and still carry `next`
-    let f = Fake::new();
-    f.state.borrow_mut().id_pages = true;
-    let (p, s) = built(&f);
-    let step_room = f.refs(&s, "room")[0].clone();
-    person(&f, "zed");
-    for i in 0..600 {
-        let a = format!("asg-hidden-{i:04}");
-        direct(&f, &a, &step_room, "other:viewer", "zed");
-        f.state.borrow_mut().park.insert(a);
-    }
-    person(&f, "dan");
-    direct(&f, "asg-zz-dan", &step_room, "projects:lead", "dan");
-    // and rooms: 600 the module's account does not read before a room made by hand
-    let room = f.refs(&p, "room")[0].clone();
-    for i in 0..600 {
-        let r = format!("room-a-hidden-{i:04}");
-        f.room(&r, &room);
-        f.state.borrow_mut().park.insert(r);
-    }
-    f.room("room-z-hand", &room);
-    person(&f, "erin");
-    direct(&f, "asg-zz-erin", "room-z-hand", "projects:lead", "erin");
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
-    let g = f.find(&p, "archived").expect("group archived");
-    let m = f.members(&g);
-    assert!(m.contains(&"dan".to_string()), "{m:?}");
-    assert!(m.contains(&"erin".to_string()), "{m:?}");
+    assert_eq!(f.refs(&room, "parent"), vec!["room-projects"]);
 }
 
 #[test]
@@ -10408,10 +10458,9 @@ fn reopen_undoes_both() {
     let room = f.refs(&p, "room")[0].clone();
     op(&f, "holdProject", json!({ "project": p })).unwrap();
     op(&f, "archiveProject", json!({ "project": p })).unwrap();
-    // the block stops the manager's own writes, taking Archived off directly included
-    f.state.borrow_mut().read_only.insert(p.clone());
+    // the protection stops the manager's own writes, taking Archived off directly included
     let e = f.caller().order(&detach(ARCHIVED, &p)).unwrap_err();
-    assert_eq!(error_id(&e), "rights.denied");
+    assert_eq!(error_id(&e), "room.protected");
     let out = op(&f, "reopenProject", json!({ "project": p })).unwrap();
     assert_eq!(
         out,
@@ -10442,6 +10491,9 @@ fn state_overlays_progress_in_rank_order() {
     f.set("p", PROJECT, "status", json!("cancelled"));
     assert_eq!(state(&f)["state"], json!("cancelled"));
     sys(&f, attach(ARCHIVED, "p"));
+    // completed: its project room protected (the module's account protects at the end of the
+    // run that attached it)
+    f.state.borrow_mut().protected.insert("room-p".into());
     let out = state(&f);
     assert_eq!(out["state"], json!("archived"));
     assert_eq!(out["states"], json!(["on_hold", "cancelled", "archived"]));
@@ -10499,17 +10551,20 @@ fn guard_state_lets_manager_and_admin_change_state_at_an_archived_project() {
     let (p, _) = built_legacy(&f);
     op(&f, "holdProject", json!({ "project": p })).unwrap();
     op(&f, "archiveProject", json!({ "project": p })).unwrap();
-    // the block stops the manager's direct writes; the operations go on, as the module's account
+    // the protection stops the manager's direct writes; the operations go on, as the module's
+    // account: resuming a completed project reopens it, and takes the hold off as well
     f.state.borrow_mut().read_only.insert(p.clone());
-    op(&f, "resumeProject", json!({ "project": p })).unwrap();
-    assert_eq!(state_types(&f, &p), vec![ARCHIVED]);
-    // an administrator of projects who manages nothing does the same
+    let out = op(&f, "resumeProject", json!({ "project": p })).unwrap();
+    assert_eq!(out["reopened"], json!(true), "{out}");
+    assert!(state_types(&f, &p).is_empty());
+    assert!(!blocked(&f, &p));
+    f.state.borrow_mut().read_only.remove(&p);
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    f.state.borrow_mut().read_only.insert(p.clone());
+    // an administrator of projects who manages nothing does the same (the seat left by hand: the
+    // protection keeps every seat as it is)
     let room = f.refs(&p, "room")[0].clone();
-    f.caller()
-        .system()
-        .unwrap()
-        .order(&json!([{ "op": "unseat", "room": room, "seat": "manager", "holder": "me" }]))
-        .unwrap();
+    f.unseat(&room, "manager", "me").unwrap();
     let e = op(&f, "reopenProject", json!({ "project": p })).unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
     f.admin();
@@ -12175,53 +12230,6 @@ fn check_parties_counts_cardinality_only_without_area() {
 }
 
 #[test]
-fn archived_block_reaches_into_every_area_room() {
-    let f = Fake::new();
-    let (p, s) = built(&f);
-    let costs = area(&f, &p, "Costs");
-    let auditor = tenant_role(&f, "tenant:auditor", "write", json!({}));
-    person(&f, "kim");
-    f.caller()
-        .order(&area_party(&f, &p, &costs, &auditor, "kim"))
-        .unwrap();
-    let r = f.refs(&costs, "room")[0].clone();
-    assert_eq!(f.room_kind(&r).as_deref(), Some("projects:area"));
-    assert_eq!(f.seat_holders_of(&r, "editors"), vec!["kim"]);
-    // someone holds a seat profile directly at the step room, past the seats
-    person(&f, "dan");
-    let step_room = f.refs(&s, "room")[0].clone();
-    f.caller()
-        .system()
-        .unwrap()
-        .order(&Value::Array(access::assignment_ops(
-            "projects:lead",
-            &step_room,
-            "dan",
-        )))
-        .unwrap();
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
-    let g = f.find(&p, "archived").expect("group archived");
-    let room = f.refs(&p, "room")[0].clone();
-    assert_eq!(f.obj(&g).room, room);
-    let mut at = f.assignments(&g);
-    at.sort();
-    let mut want = vec![
-        ("projects:archived".to_string(), r.clone()),
-        ("projects:archived".to_string(), room.clone()),
-    ];
-    want.sort();
-    assert_eq!(at, want);
-    // every seat holder of the project's rooms, and the direct holder
-    let mut m = f.members(&g);
-    m.sort();
-    assert_eq!(m, vec!["ann", "dan", "kim", "lee", "me"]);
-    // reopened, the group ends with its block
-    op(&f, "reopenProject", json!({ "project": p })).unwrap();
-    assert!(f.find(&p, "archived").is_none());
-    assert!(!profiles_at(&f, "kim", &r).contains(&"projects:archived".to_string()));
-}
-
-#[test]
 fn area_contents_are_never_part_of_the_project() {
     let f = Fake::new();
     let (p, _) = built(&f);
@@ -12303,7 +12311,7 @@ fn remove_area_is_for_the_manager_and_not_in_an_archived_project() {
     f.state.borrow_mut().caller_as = None;
     op(&f, "archiveProject", json!({ "project": p })).unwrap();
     let e = op(&f, "removeArea", json!({ "id": costs })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert_eq!(error_id(&e), "projects.archived");
     // and expectVersions names the folder only
     op(&f, "reopenProject", json!({ "project": p })).unwrap();
     let e = op(
@@ -12490,11 +12498,17 @@ fn area_party_moved_to_another_area_leaves_the_old_seat() {
         f.seat_holders_of(&or, "informed")
             .contains(&"kim".to_string())
     );
-    // archived, the block reaches the new area room, and kim with it
+    // completed, the protection reaches the area rooms as well (they lie below
+    // projects/folders, not below the project room); kim keeps the seat
     op(&f, "archiveProject", json!({ "project": p })).unwrap();
-    let g = f.find(&p, "archived").unwrap();
-    assert!(profiles_at(&f, &g, &or).contains(&"projects:archived".to_string()));
-    assert!(f.members(&g).contains(&"kim".to_string()));
+    assert!(f.state.borrow().protected.contains(&or));
+    assert!(f.state.borrow().protected.contains(&cr));
+    assert!(
+        f.seat_holders_of(&or, "informed")
+            .contains(&"kim".to_string())
+    );
+    op(&f, "reopenProject", json!({ "project": p })).unwrap();
+    assert!(!f.state.borrow().protected.contains(&or));
 }
 
 #[test]
@@ -12549,19 +12563,25 @@ fn area_party_given_another_role_takes_the_seats_of_the_new_one() {
 }
 
 #[test]
-fn legacy_archived_status_reaches_and_leaves_the_area_rooms() {
+fn a_group_archived_of_an_earlier_version_ends_when_the_status_goes() {
     let f = Fake::new();
     let (p, _) = built(&f);
-    let costs = area(&f, &p, "Costs");
-    let r = f.refs(&costs, "room")[0].clone();
     let update = json!({ "phase": "after", "on": "update", "type": PROJECT, "id": p });
+    // a project 0.8 archived by its deprecated status, with its group
+    let g = legacy_archive_group(&f, &p);
     f.set(&p, PROJECT, "status", json!("archived"));
     dispatch(&f.caller(), "settleAccess", &update).unwrap();
-    let g = f.find(&p, "archived").unwrap();
-    assert!(profiles_at(&f, &g, &r).contains(&"projects:archived".to_string()));
-    assert!(f.members(&g).contains(&"ann".to_string()));
+    assert!(
+        f.exists(&g),
+        "the group stays while the project is archived"
+    );
     f.set(&p, PROJECT, "status", Value::Null);
     dispatch(&f.caller(), "settleAccess", &update).unwrap();
+    assert!(
+        f.exists(&g),
+        "ended by the repair, which also converts the status"
+    );
+    repair_as_admin(&f, &p);
     assert!(!f.exists(&g));
 }
 
@@ -13908,17 +13928,27 @@ fn reopen_acts_as_the_clerk_only_after_checking_the_caller() {
         }
     }
     assert!(f.own_writes().is_empty());
-    // the clerk passes guardState only because the operation checked the caller: taking off
-    // Archived directly as a member is refused by the hook
+    // taking off Archived directly is refused by the kernel's protection, whoever asks
     let e = f.caller().order(&detach(ARCHIVED, &p)).unwrap_err();
-    assert_eq!(error_id(&e), "projects.not_permitted");
-    // the manager: the block stops its own writes, so the clerk takes the type off
+    assert_eq!(error_id(&e), "room.protected");
+    // the manager: the protection stops its own writes, so the clerk lifts it and takes the type
+    // off, in one order
     f.state.borrow_mut().caller_as = None;
     f.forget_writes();
     op(&f, "reopenProject", json!({ "project": p })).unwrap();
     assert_eq!(
-        f.own_writes(),
-        vec![("clerk", vec!["unlink".to_string(), "detach".to_string()])]
+        f.own_writes()
+            .into_iter()
+            .filter(|(w, _)| *w == "clerk")
+            .collect::<Vec<_>>(),
+        vec![(
+            "clerk",
+            vec![
+                "unprotect".to_string(),
+                "unlink".to_string(),
+                "detach".to_string()
+            ]
+        )]
     );
     assert!(!blocked(&f, &p));
     assert!(f.refs(&p, "archivedBy").is_empty());
@@ -13934,7 +13964,7 @@ fn moving_a_step_into_or_out_of_an_archived_project_is_refused_also_directly() {
         f.admin();
         f.set(archived, PROJECT, "status", json!("archived"));
         let e = op(&f, "moveStep", json!({ "step": "s1", "project": "q" })).unwrap_err();
-        assert_eq!(error_id(&e), "projects.not_permitted", "{archived}");
+        assert_eq!(error_id(&e), "projects.archived", "{archived}");
         assert!(f.own_writes().is_empty(), "{archived}");
         // the hook refuses the same change written directly
         let e = if archived == "p" {
@@ -13942,11 +13972,7 @@ fn moving_a_step_into_or_out_of_an_archived_project_is_refused_also_directly() {
         } else {
             guard(&f, STEP, "link", "s1", "stepProject", "q")
         };
-        assert_eq!(
-            error_id(&e.unwrap_err()),
-            "projects.not_permitted",
-            "{archived}"
-        );
+        assert_eq!(error_id(&e.unwrap_err()), "projects.archived", "{archived}");
     }
     // a new step, without rooms yet, is still linked to an archived project by an administrator
     let f = Fake::new();
@@ -14094,7 +14120,8 @@ fn the_clerk_takes_off_and_updates_only_in_reopen_resume_and_close() {
             for o in ops {
                 let ok = o == "place"
                     || (["reopenProject", "resumeProject", "cancelProject"].contains(&name)
-                        && (o == "unlink" || o == "detach" || o == "update"));
+                        && (o == "unlink" || o == "detach" || o == "update"))
+                    || (["reopenProject", "resumeProject"].contains(&name) && o == "unprotect");
                 assert!(ok, "{name}: the clerk wrote {o}");
             }
         }
@@ -14115,8 +14142,10 @@ fn the_clerk_takes_off_and_updates_only_in_reopen_resume_and_close() {
             }
         }
     }
-    // closing: the clerk freezes the project, and nothing else
+    // closing: the clerk lifts the protection, freezes the project and protects it again, and
+    // nothing else (the reopening above queued the project: the repair ends first)
     f.admin();
+    repair_as_admin(&f, &p);
     op(&f, "archiveProject", json!({ "project": p })).unwrap();
     f.forget_writes();
     op(&f, "closeProject", json!({ "project": p })).unwrap();
@@ -14126,7 +14155,23 @@ fn the_clerk_takes_off_and_updates_only_in_reopen_resume_and_close() {
         .filter(|(who, _)| *who == "clerk")
         .flat_map(|(_, ops)| ops)
         .collect();
-    assert_eq!(clerk, vec!["freeze".to_string()]);
+    assert_eq!(
+        clerk.first().map(String::as_str),
+        Some("unprotect"),
+        "{clerk:?}"
+    );
+    assert_eq!(
+        clerk.last().map(String::as_str),
+        Some("protect"),
+        "{clerk:?}"
+    );
+    assert_eq!(
+        clerk
+            .iter()
+            .filter(|o| *o != "protect" && *o != "unprotect")
+            .collect::<Vec<_>>(),
+        vec!["freeze"]
+    );
     // a finding: settleFinding takes it off as the module's account, never as the clerk, and
     // the clerk then only freezes
     let clerk_ops = |f: &Fake| -> Vec<Value> {
@@ -14149,7 +14194,10 @@ fn the_clerk_takes_off_and_updates_only_in_reopen_resume_and_close() {
     assert!(clerk_ops(&f).is_empty(), "{:?}", clerk_ops(&f));
     assert!(!f.obj(&p2).has(TASK));
     op(&f, "closeProject", json!({ "project": p2 })).unwrap();
-    let ops = clerk_ops(&f);
+    let ops: Vec<Value> = clerk_ops(&f)
+        .into_iter()
+        .filter(|o| o["op"] != "protect" && o["op"] != "unprotect")
+        .collect();
     assert_eq!(ops.len(), 1, "{ops:?}");
     assert_eq!(ops[0]["op"], "freeze");
 }
@@ -14234,11 +14282,14 @@ fn close_project_freezes_project_parties_steps_dependencies_areas() {
     let again = op(&f, "closeProject", json!({ "project": p })).unwrap();
     assert_eq!(again["changed"], json!(false));
     assert_eq!(freezes(&f).len(), 1);
-    // a closed project can still be filed elsewhere: placements stay free
+    // the clerk protected it again after freezing: nothing is placed elsewhere either
+    assert!(blocked(&f, &p));
     let caller = f.caller();
     let sys = caller.system().unwrap();
-    sys.order(&json!([{ "op": "place", "id": p, "room": "room-archive" }]))
-        .unwrap();
+    let e = sys
+        .order(&json!([{ "op": "place", "id": p, "room": "room-archive" }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "room.protected");
 }
 
 #[test]
@@ -14270,20 +14321,30 @@ fn frozen_project_takes_no_needs_repair() {
     // work still to do holds the project open
     let f = Fake::new();
     let (p, _) = closable(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    // queued while the protection was lifted for a run (as the queue does), then protected again
+    f.state.borrow_mut().protected.remove(&room);
     f.caller()
         .system()
         .unwrap()
         .order(&attach(NEEDS_REPAIR, &p))
         .unwrap();
+    f.state.borrow_mut().protected.insert(room);
     let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
     assert_eq!(error_id(&e), "object.no_freeze");
     assert!(!f.obj(&p).frozen);
-    // once closed, nothing is attached: no NeedsRepair
+    assert!(blocked(&f, &p), "the failed call keeps the protection");
+    // once closed, nothing is attached: no NeedsRepair (the protection refuses it first; lifted,
+    // guardState says why)
     let f = Fake::new();
     let (p, _) = closable(&f);
     op(&f, "closeProject", json!({ "project": p })).unwrap();
     let caller = f.caller();
     let s = caller.system().unwrap();
+    let e = s.order(&attach(NEEDS_REPAIR, &p)).unwrap_err();
+    assert_eq!(error_id(&e), "room.protected");
+    let room = f.refs(&p, "room")[0].clone();
+    f.state.borrow_mut().protected.remove(&room);
     let e = s.order(&attach(NEEDS_REPAIR, &p)).unwrap_err();
     assert_eq!(error_id(&e), "projects.closed", "guardState says why");
     // nor taken off, even by the module's account
@@ -14369,13 +14430,15 @@ fn remove_step_refuses_a_closed_project_in_every_call_before_it_writes() {
     assert_eq!(f.orders().len(), before, "nothing written, nothing tried");
     assert_eq!(f.placed("doc1"), vec![room]);
     assert!(f.exists(&s) && f.obj(&s).frozen);
-    // an archived project that is not closed: an administrator of projects outside it removes a
-    // step (the block of the archive stops only those taking part)
+    // a completed project that is not closed: its protection stops everyone, an administrator of
+    // projects outside it too
     let f = Fake::new();
     let (_, parts) = closable(&f);
     outside_admin(&f);
-    until_done(&f, "removeStep", json!({ "id": parts[1] }), 0);
-    assert!(!f.exists(&parts[1]) && !f.exists(&parts[2]));
+    let e = op(&f, "removeStep", json!({ "id": parts[1] })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.archived", "{e}");
+    assert_eq!(status(&e), 409);
+    assert!(f.exists(&parts[1]) && f.exists(&parts[2]));
 }
 
 #[test]
@@ -14447,6 +14510,13 @@ fn only_close_project_freezes_and_parts_never_alone() {
     let (p, parts) = closable(&f);
     f.state.borrow_mut().may_freeze = true;
     let caller = f.caller();
+    // under the protection of the completed project the kernel refuses every freeze first
+    let e = caller
+        .order(&json!([{ "op": "freeze", "id": p }]))
+        .unwrap_err();
+    assert_eq!(error_id(&e), "room.protected");
+    // lifted, guardFreeze speaks
+    f.state.borrow_mut().protected.clear();
     let e = caller
         .order(&json!([{ "op": "freeze", "id": p }]))
         .unwrap_err();
@@ -14551,14 +14621,16 @@ fn close_project_for_whoever_holds_freeze_an_invited_agent_too() {
 }
 
 #[test]
-fn the_manager_closes_an_archived_project_the_block_names_no_freeze() {
+fn the_manager_closes_a_completed_project_though_may_answers_no() {
     let f = Fake::new();
     let (p, _) = closable(&f);
     assert!(blocked(&f, &p));
     let caller = f.caller();
+    // under the protection `may` answers `false` to everyone: the operation reads the manager's
+    // role as the clerk
     assert!(
-        caller.may(&p, "freeze").unwrap(),
-        "the manager holds freeze"
+        !caller.may(&p, "freeze").unwrap(),
+        "the protection answers no"
     );
     op(&f, "closeProject", json!({ "project": p })).unwrap();
     assert_eq!(freezes(&f), vec![("clerk", p.clone())]);
@@ -14578,15 +14650,20 @@ fn reopen_and_resume_for_the_manager_or_an_admin_an_invited_agent_too() {
         assert_eq!(error_id(&e), "projects.not_permitted", "{name}");
     }
     assert!(f.own_writes().is_empty());
-    // an agent with a copy of projects:admin: the clerk takes the types off
+    // an agent with a copy of projects:admin: the clerk lifts the protection and takes the types
+    // off; resuming a completed project reopens it
     invited_agent_with_admin(&f, "agent", None);
-    op(&f, "resumeProject", json!({ "project": p })).unwrap();
-    assert_eq!(state_types(&f, &p), vec![ARCHIVED]);
-    op(&f, "reopenProject", json!({ "project": p })).unwrap();
+    let out = op(&f, "resumeProject", json!({ "project": p })).unwrap();
+    assert_eq!(out["reopened"], json!(true), "{out}");
     assert!(state_types(&f, &p).is_empty());
     assert!(!blocked(&f, &p));
+    let again = op(&f, "reopenProject", json!({ "project": p })).unwrap();
+    assert_eq!(again["reopened"], json!(false));
+    // the system account queued the project in the hook; the rest is the clerk's
     assert!(
-        f.own_writes().iter().all(|(w, _)| *w == "clerk"),
+        f.own_writes()
+            .iter()
+            .all(|(w, _)| *w == "clerk" || *w == "system"),
         "{:?}",
         f.own_writes()
     );
@@ -14617,15 +14694,15 @@ fn remove_step_and_area_for_whoever_holds_delete_an_invited_agent_too() {
 }
 
 #[test]
-fn the_block_of_an_archived_project_stops_removing_for_the_manager() {
+fn the_protection_of_a_completed_project_stops_removing_for_the_manager() {
     let f = Fake::new();
     let (p, s) = built(&f);
     let costs = area(&f, &p, "Costs");
     op(&f, "archiveProject", json!({ "project": p })).unwrap();
     let e = op(&f, "removeStep", json!({ "id": s })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert_eq!(error_id(&e), "projects.archived");
     let e = op(&f, "removeArea", json!({ "id": costs })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert_eq!(error_id(&e), "projects.archived");
     assert!(f.exists(&s) && f.exists(&costs));
 }
 
@@ -16209,7 +16286,7 @@ fn removing_an_area_that_seats_anyone_needs_the_right_to_assign_roles() {
             obj(
                 "base:Assignment",
                 &room,
-                json!({ "profile": access::PROFILE_MANAGER }),
+                json!({ "profile": "projects:manager" }),
             ),
         );
         f.link("base:Assignment.holder", "asg-bob", "bob");
@@ -16519,149 +16596,14 @@ fn linking_an_area_on_the_manager_party_is_refused() {
     assert_eq!(error_id(&e), "projects.area_manager");
 }
 
-// ---------- the budget of the block of an archived project ----------
+// ---------- the budget of a change of seats ----------
 
 #[test]
-fn block_cost_counts_the_base_the_assignments_found_and_the_group_only_where_work_is_done() {
-    use super::seats::{BLOCK_BUDGET, BlockCost, check_block_cost};
-    let people = |n: usize| -> BTreeSet<String> { (0..n).map(|i| format!("m{i}")).collect() };
-    let members = |n: usize| -> Vec<(String, String)> {
-        (0..n)
-            .map(|i| (format!("gm{i}"), format!("m{i}")))
-            .collect()
-    };
-    let fresh = BlockCost {
-        fresh: true,
-        assignments: 1,
-        rooms: 4,
-        found: 0,
-        held: 1,
-    };
-    // archiving: the base, 150 people and 4 rooms fit (500 + 150 + 150 x 75 + 4 x 25 = 12 000),
-    // 151 do not
-    check_block_cost("p", &people(150), &[], &fresh).unwrap();
-    let e = check_block_cost("p", &people(151), &[], &fresh).unwrap_err();
-    assert_eq!(error_id(&e), "projects.too_large");
-    assert!(e.contains(&format!("\"max\":{BLOCK_BUDGET}")), "{e}");
-    assert_eq!(BLOCK_BUDGET, 12_000);
-    // the sizes of the measurements, every step led by a person of its own, with the assignments
-    // of the seat groups found at the rooms (5 at the three rooms of the project, 1 at each step
-    // room and step read room; 5 each; 825 + 75 x members + 135 x steps): the sizes measured,
-    // 60 x 0 to 139 x 0, 60 x 20, 30 x 25, 10 x 50, 30 x 50, 60 x 35 and 10 x 60, fit, and so do
-    // 149 x 0, 60 x 40, 60 x 49, 30 x 66, 10 x 65 and 10 x 77; 150 x 0, 60 x 50, 30 x 67, 10 x 78
-    // and 60 x 100 do not
-    let size = |m: usize, s: usize| {
-        let holders = m + s + 1;
-        (
-            people(holders),
-            BlockCost {
-                rooms: 3 + 2 * s,
-                found: 5 + 2 * s,
-                ..fresh
-            },
-        )
-    };
-    for (m, s) in [
-        (60, 0),
-        (60, 20),
-        (30, 25),
-        (10, 50),
-        (30, 50),
-        (120, 0),
-        (139, 0),
-        (60, 35),
-        (10, 60),
-        (149, 0),
-        (60, 40),
-        (60, 49),
-        (30, 66),
-        (10, 65),
-        (10, 77),
-    ] {
-        let (w, c) = size(m, s);
-        check_block_cost("p", &w, &[], &c).unwrap_or_else(|e| panic!("{m} x {s}: {e}"));
-    }
-    for (m, s) in [(150, 0), (60, 50), (30, 67), (10, 78), (60, 100)] {
-        let (w, c) = size(m, s);
-        let e = check_block_cost("p", &w, &[], &c).unwrap_err();
-        assert_eq!(error_id(&e), "projects.too_large", "{m} x {s}");
-    }
-    // the assignments found count: 1 100 of them with 80 people are past the budget
-    // (750 + 80 x 75 + 1 100 x 5 = 12 250)
-    check_block_cost("p", &people(80), &[], &fresh).unwrap();
-    let e = check_block_cost(
-        "p",
-        &people(80),
-        &[],
-        &BlockCost {
-            found: 1_100,
-            ..fresh
-        },
-    )
-    .unwrap_err();
-    assert_eq!(error_id(&e), "projects.too_large");
-    // a repair of a block set already, nobody new: passes whatever its rooms and assignments
-    let repair = BlockCost {
-        fresh: false,
-        assignments: 0,
-        rooms: 450,
-        found: 4_900,
-        held: 1,
-    };
-    check_block_cost("p", &people(400), &members(400), &repair).unwrap();
-    // one member more to a group that could no longer be reopened in one call
-    // (950 + 364 x 30 + 150 = 12 020): refused
-    let one_more = BlockCost {
-        rooms: 0,
-        found: 0,
-        ..repair
-    };
-    let e = check_block_cost("p", &people(364), &members(363), &one_more).unwrap_err();
-    assert_eq!(error_id(&e), "projects.too_large");
-    // one member more to a smaller group passes
-    check_block_cost("p", &people(363), &members(362), &one_more).unwrap();
-    check_block_cost("p", &people(11), &members(10), &one_more).unwrap();
-    // the assignments the group holds count toward reopening (150 each): 60 members and 61
-    // assignments fit (950 + 1 800 + 9 150 = 11 900), 62 are refused, also with nobody new
-    let area_added = BlockCost {
-        fresh: false,
-        assignments: 1,
-        rooms: 0,
-        found: 0,
-        held: 61,
-    };
-    check_block_cost("p", &people(60), &members(60), &area_added).unwrap();
-    let e = check_block_cost(
-        "p",
-        &people(60),
-        &members(60),
-        &BlockCost {
-            held: 62,
-            ..area_added
-        },
-    )
-    .unwrap_err();
-    assert_eq!(error_id(&e), "projects.too_large");
-    // nothing to write: no cap, whatever the group holds
-    check_block_cost(
-        "p",
-        &people(60),
-        &members(60),
-        &BlockCost {
-            assignments: 0,
-            held: 500,
-            ..area_added
-        },
-    )
-    .unwrap();
-}
-
-#[test]
-fn area_cost_counts_the_seat_changes_and_the_block_of_an_archived_project() {
+fn area_cost_counts_the_seat_changes() {
     use super::seats::check_area_cost;
     // 750 + 132 x 85 = 11 970 fits, 133 seat changes do not
-    check_area_cost("p", 132, 0, None).unwrap();
-    let e = check_area_cost("p", 133, 0, None).unwrap_err();
+    check_area_cost("p", 132, 0).unwrap();
+    let e = check_area_cost("p", 133, 0).unwrap_err();
     assert_eq!(error_id(&e), "projects.too_large");
     let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
     assert_eq!(params["seats"], json!(133));
@@ -16669,34 +16611,24 @@ fn area_cost_counts_the_seat_changes_and_the_block_of_an_archived_project() {
     assert_eq!(params["cost"], json!(12_055));
     assert_eq!(params["max"], json!(12_000));
     // an area and its entry for 60 parties in one order: two changes, each fits
-    check_area_cost("p", 61, 0, None).unwrap();
-    check_area_cost("p", 60, 0, None).unwrap();
+    check_area_cost("p", 61, 0).unwrap();
+    check_area_cost("p", 60, 0).unwrap();
     // unseating weighs 160 by its time: 70 people at once fit (11 950), 71 do not (12 110); 131
     // (an entry removed that gave 131 people write, measured past the kernel's limit) neither
-    check_area_cost("p", 0, 70, None).unwrap();
-    let e = check_area_cost("p", 0, 71, None).unwrap_err();
+    check_area_cost("p", 0, 70).unwrap();
+    let e = check_area_cost("p", 0, 71).unwrap_err();
     let params = &serde_json::from_str::<Value>(&e).unwrap()["params"];
     assert_eq!(params["cost"], json!(12_110));
     assert_eq!(params["unseats"], json!(71));
-    let e = check_area_cost("p", 0, 131, None).unwrap_err();
+    let e = check_area_cost("p", 0, 131).unwrap_err();
     assert_eq!(cost_param(&e), json!(21_710));
     // the measured removals of an entry: 20 and 60 people fit, 99 do not
-    check_area_cost("p", 0, 20, None).unwrap();
-    check_area_cost("p", 0, 60, None).unwrap();
-    check_area_cost("p", 0, 99, None).unwrap_err();
+    check_area_cost("p", 0, 20).unwrap();
+    check_area_cost("p", 0, 60).unwrap();
+    check_area_cost("p", 0, 99).unwrap_err();
     // both in one change: 40 seated and 50 unseated (750 + 3 400 + 8 000 = 12 150) do not fit
-    check_area_cost("p", 40, 50, None).unwrap_err();
-    check_area_cost("p", 40, 48, None).unwrap();
-    // an archived project with 55 parties: its 14th area fits, the 15th does not
-    // (750 + 56 x 85 + 1 700 + n x 320); with 66 parties the 12th fits, the 13th does not
-    // (12 220)
-    check_area_cost("p", 56, 0, Some(14)).unwrap();
-    let e = check_area_cost("p", 56, 0, Some(15)).unwrap_err();
-    assert_eq!(error_id(&e), "projects.too_large");
-    check_area_cost("p", 66, 0, Some(12)).unwrap();
-    let e = check_area_cost("p", 66, 0, Some(13)).unwrap_err();
-    assert_eq!(error_id(&e), "projects.too_large");
-    assert_eq!(cost_param(&e), json!(12_220));
+    check_area_cost("p", 40, 50).unwrap_err();
+    check_area_cost("p", 40, 48).unwrap();
 }
 
 fn cost_param(e: &str) -> Value {
@@ -18421,7 +18353,7 @@ fn move_folder_moves_within_a_project_and_refuses_cycles_and_large_trees() {
     // an archived project keeps its folders where they are
     op(&f, "archiveProject", json!({ "project": p })).unwrap();
     let e = op(&f, "moveFolder", json!({ "folder": offers, "parent": top })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.not_permitted", "{e}");
+    assert_eq!(error_id(&e), "projects.archived", "{e}");
     assert_eq!(f.refs(&offers, "parent"), vec![g.clone()]);
     // a closed one answers so
     op(&f, "closeProject", json!({ "project": p })).unwrap();
@@ -18978,7 +18910,7 @@ fn remove_area_in_parts_needs_the_right_to_assign_roles_where_the_whole_removal_
             obj(
                 "base:Assignment",
                 &room,
-                json!({ "profile": access::PROFILE_MANAGER }),
+                json!({ "profile": "projects:manager" }),
             ),
         );
         f.link("base:Assignment.holder", "asg-bob", "bob");
@@ -21089,23 +21021,23 @@ fn a_part_is_refused_for_a_foreign_party_at_the_area() {
 fn a_refusal_for_size_says_whether_waiting_for_the_queue_helps() {
     use super::seats::check_area_cost_queued;
     let parse = |e: String| serde_json::from_str::<Value>(&e).unwrap();
-    let own = parse(check_area_cost_queued("p", 0, 80, None, true, false).unwrap_err());
+    let own = parse(check_area_cost_queued("p", 0, 80, true, false).unwrap_err());
     assert_eq!(own["params"]["queued"], json!(true));
     assert!(own["params"].get("sweeping").is_none());
     assert!(own["hint"].as_str().unwrap().contains("does not help"));
-    let swept = parse(check_area_cost_queued("p", 0, 80, None, true, true).unwrap_err());
+    let swept = parse(check_area_cost_queued("p", 0, 80, true, true).unwrap_err());
     assert_eq!(swept["params"]["sweeping"], json!(true));
     let hint = swept["hint"].as_str().unwrap();
     assert!(hint.contains("wait a few minutes"), "{hint}");
     assert!(!hint.contains("does not help"), "{hint}");
-    let plain = parse(check_area_cost_queued("p", 0, 80, None, false, false).unwrap_err());
+    let plain = parse(check_area_cost_queued("p", 0, 80, false, false).unwrap_err());
     assert!(plain["params"].get("queued").is_none());
     let hint = plain["hint"].as_str().unwrap();
     assert!(
         !hint.contains("NeedsRepair") && !hint.contains("wait a few minutes"),
         "{hint}"
     );
-    assert!(check_area_cost_queued("p", 0, 60, None, true, true).is_ok());
+    assert!(check_area_cost_queued("p", 0, 60, true, true).is_ok());
 }
 
 // ---------- deactivated accounts and protected rooms ----------
@@ -21524,7 +21456,7 @@ fn a_manager_deactivated_later_keeps_the_project_changeable() {
 }
 
 #[test]
-fn room_protected_of_the_module_answers_400_as_the_kernel_lets_it() {
+fn room_protected_of_the_module_answers_403_as_the_kernel_does() {
     let f = Fake::new();
     f.admin();
     let (p, _) = built(&f);
@@ -21534,7 +21466,7 @@ fn room_protected_of_the_module_answers_400_as_the_kernel_lets_it() {
     let e = dispatch(&f.caller(), "retryRepair", &json!({ "project": p })).unwrap_err();
     let v: Value = serde_json::from_str(&e).unwrap();
     assert_eq!(v["error_id"], "room.protected");
-    assert_eq!(v["status"], 400);
+    assert_eq!(v["status"], 403);
     // settleFinding with no finding has nothing to take off: it answers, writes nothing
     let out = dispatch(&f.caller(), "settleFinding", &json!({ "project": p })).unwrap();
     assert_eq!(out["removed"], json!(false));
@@ -21609,4 +21541,316 @@ fn deactivated_reads_the_flag_the_kernel_keeps_in_base_account() {
     let v =
         json!({ "parts": [{ "type": "projects:Project", "attributes": { "deactivated": true } }] });
     assert!(!super::deactivated(&v));
+}
+
+// ---------- completing, reopening and archiving under the kernel's room protection ----------
+
+/// The party of `project` that names `who`.
+fn party_of(f: &Fake, project: &str, who: &str) -> String {
+    f.refs(project, "parties")
+        .into_iter()
+        .find(|x| f.refs(x, "who").contains(&who.to_string()))
+        .unwrap_or_else(|| panic!("no party names {who}"))
+}
+
+#[test]
+fn completing_protects_the_rooms_and_every_operation_refuses_before_the_kernel() {
+    let f = Fake::new();
+    let (p, s) = built(&f);
+    let s2 = op(
+        &f,
+        "addStep",
+        json!({ "project": p, "name": "Two", "start": "2026-12-06", "finish": "2026-12-07" }),
+    )
+    .unwrap()["step"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (q, _) = built(&f);
+    f.put("doc1", obj(DOCUMENT, "room-root", json!({})));
+    let costs = area(&f, &p, "Costs");
+    let room = f.refs(&p, "room")[0].clone();
+    let area_room = f.refs(&costs, "room")[0].clone();
+    let read = f.refs(&p, "attachedRoom")[0].clone();
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    {
+        let st = f.state.borrow();
+        assert!(st.protected.contains(&room) && st.protected.contains(&area_room));
+        assert!(!st.protected.contains(&read), "the read room stays open");
+    }
+    // the step, the area and the project name their protection
+    assert_eq!(f.caller().get(&s).unwrap()["protectedBy"], json!(room));
+    // the area, a part of the project, lies in the project room
+    assert_eq!(f.caller().get(&costs).unwrap()["protectedBy"], json!(room));
+    let calls = [
+        (
+            "addStep",
+            json!({ "project": p, "name": "Late", "start": "2026-12-06", "finish": "2026-12-07" }),
+        ),
+        ("removeStep", json!({ "id": s })),
+        ("removeArea", json!({ "id": costs })),
+        ("setStepLead", json!({ "step": s, "lead": "ann" })),
+        ("fileItem", json!({ "item": "doc1", "target": p })),
+        (
+            "addDependency",
+            json!({ "predecessor": s, "successor": s2 }),
+        ),
+        ("moveStep", json!({ "step": s, "project": q })),
+    ];
+    let before = f.orders().len();
+    for (name, params) in calls {
+        let e = op(&f, name, params).unwrap_err();
+        assert_eq!(error_id(&e), "projects.archived", "{name}: {e}");
+        assert_eq!(status(&e), 409, "{name}");
+    }
+    assert_eq!(f.orders().len(), before, "nothing reached the kernel");
+    // the state says completed
+    let st = op(&f, "projectState", json!({ "project": p })).unwrap();
+    assert_eq!(st["state"], json!("archived"));
+    assert!(st.get("protectionLifted").is_none(), "{st}");
+}
+
+#[test]
+fn reopening_lifts_the_protection_and_queues_the_project_for_repair() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = area(&f, &p, "Costs");
+    let area_room = f.refs(&costs, "room")[0].clone();
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    assert!(blocked(&f, &p));
+    let out = op(&f, "reopenProject", json!({ "project": p })).unwrap();
+    assert_eq!(out["reopened"], json!(true));
+    assert!(!blocked(&f, &p));
+    assert!(!f.state.borrow().protected.contains(&area_room));
+    assert!(!f.obj(&p).has(ARCHIVED));
+    // the hook queued it for the whole repair, for what was passed over meanwhile
+    assert!(f.obj(&p).has(NEEDS_REPAIR));
+    assert_eq!(
+        f.attr(&p, NEEDS_REPAIR, "repairReason"),
+        json!(super::repair::REASON_REOPEN)
+    );
+    drain(&f);
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    // an open project is written again
+    op(
+        &f,
+        "addStep",
+        json!({ "project": p, "name": "Again", "start": "2026-12-06", "finish": "2026-12-07" }),
+    )
+    .unwrap();
+}
+
+#[test]
+fn archiving_freezes_between_lifting_and_setting_the_protection_documents_stay_unfrozen() {
+    let f = Fake::new();
+    let (p, parts) = closable(&f);
+    let general = f.refs(&p, "generalRoom")[0].clone();
+    f.put(
+        "doc-g",
+        obj(DOCUMENT, &general, json!({ "title": "Offer" })),
+    );
+    let out = op(&f, "closeProject", json!({ "project": p })).unwrap();
+    assert_eq!(out["closed"], json!(true));
+    assert!(f.obj(&p).frozen && parts.iter().all(|x| f.obj(x).frozen));
+    assert!(!f.obj("doc-g").frozen, "documents are not frozen");
+    assert!(blocked(&f, &p), "protected again");
+    // the document stays read only under the protection
+    let e = f
+        .caller()
+        .order(
+            &json!([{ "op": "update", "id": "doc-g", "types": { DOCUMENT: { "title": "New" } } }]),
+        )
+        .unwrap_err();
+    assert_eq!(error_id(&e), "room.protected");
+    assert_eq!(status(&e), 403);
+}
+
+#[test]
+fn a_seat_change_on_a_completed_project_lifts_and_sets_the_protection_in_one_call() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let room = f.refs(&p, "room")[0].clone();
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    // a member may not
+    f.state.borrow_mut().caller_as = Some("ann".into());
+    let e = op(&f, "handOverProject", json!({ "project": p, "to": "lee" })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    let ann_party = party_of(&f, &p, "ann");
+    let e = op(&f, "removeParty", json!({ "party": ann_party })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_permitted");
+    assert!(blocked(&f, &p));
+    // the manager hands it over: the seat moves, the protection stays
+    f.state.borrow_mut().caller_as = None;
+    op(&f, "handOverProject", json!({ "project": p, "to": "lee" })).unwrap();
+    assert_eq!(f.seat_holders_of(&room, "manager"), vec!["lee"]);
+    assert!(blocked(&f, &p));
+    // lee, now the manager, takes ann's party out
+    f.state.borrow_mut().caller_as = Some("lee".into());
+    assert!(
+        f.seat_holders_of(&room, "members")
+            .contains(&"ann".to_string())
+    );
+    let out = op(&f, "removeParty", json!({ "party": ann_party })).unwrap();
+    assert_eq!(out["project"], json!(p));
+    assert!(!f.exists(&ann_party));
+    assert!(
+        !f.seat_holders_of(&room, "members")
+            .contains(&"ann".to_string())
+    );
+    assert!(blocked(&f, &p));
+}
+
+#[test]
+fn a_protection_an_administrator_lifted_counts_as_reopened() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    // a tenant administrator lifts the protection by hand
+    f.state.borrow_mut().tenant_admin = true;
+    let room = f.refs(&p, "room")[0].clone();
+    f.caller()
+        .order(&json!([{ "op": "unprotect", "room": room }]))
+        .unwrap();
+    f.state.borrow_mut().tenant_admin = false;
+    let st = op(&f, "projectState", json!({ "project": p })).unwrap();
+    assert_eq!(st["protectionLifted"], json!(true), "{st}");
+    assert_ne!(st["state"], json!("archived"), "{st}");
+    // archiving for good is refused: it counts as reopened
+    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.state_conflict");
+    // completing again sets the protection
+    let out = op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    assert_eq!(out["changed"], json!(true));
+    assert!(blocked(&f, &p));
+    // lifted again and left: the queue finds it when idle and takes Archived off
+    f.state.borrow_mut().protected.clear();
+    drain(&f);
+    assert!(!f.obj(&p).has(ARCHIVED), "the queue took Archived off");
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    assert!(!blocked(&f, &p));
+}
+
+#[test]
+fn a_protection_someone_else_set_is_passed_over_and_not_lifted() {
+    // a completed project below a room a tenant administrator protected: the module lifts only
+    // what it set itself
+    let f = Fake::new();
+    f.admin();
+    let (p, _) = built(&f);
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    f.state
+        .borrow_mut()
+        .protected
+        .insert("room-projects".into());
+    let room = f.refs(&p, "room")[0].clone();
+    // the clerk's unprotect of its own rooms does not lift the one above: the kernel refuses
+    let e = op(&f, "reopenProject", json!({ "project": p })).unwrap_err();
+    assert_eq!(error_id(&e), "room.protected", "{e}");
+    assert!(f.state.borrow().protected.contains("room-projects"));
+    assert!(f.state.borrow().protected.contains(&room));
+    // the repair lifts nothing either
+    let _ = repair(&f, json!({ "project": p }));
+    assert!(f.state.borrow().protected.contains("room-projects"));
+    assert!(f.state.borrow().protected.contains(&room));
+}
+
+#[test]
+fn the_upgrade_passes_over_completed_projects_and_reports_them() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let (q, _) = built(&f);
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    let (out, _) = upgrade(&f, None);
+    assert_eq!(out["completed"], json!(1), "{out}");
+    assert_eq!(out["completedItems"], json!([p]));
+    assert_eq!(out["report"]["completed"], json!(1), "{out}");
+    assert_eq!(out["report"]["queued"], out["queued"]);
+    assert!(
+        !f.obj(&p).has(NEEDS_REPAIR),
+        "nothing written under the protection"
+    );
+    assert!(f.obj(&q).has(NEEDS_REPAIR));
+    assert!(blocked(&f, &p));
+}
+
+#[test]
+fn the_queue_converts_a_project_archived_by_0_8_into_a_protected_one() {
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    let costs = area(&f, &p, "Costs");
+    let room = f.refs(&p, "room")[0].clone();
+    let area_room = f.refs(&costs, "room")[0].clone();
+    // as 0.8 left it: Archived, the room below projects/archive, the group with its block
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&attach(ARCHIVED, &p))
+        .unwrap();
+    f.rehang(&room, "room-archive");
+    let g = legacy_archive_group(&f, &p);
+    assert!(!blocked(&f, &p));
+    let st = op(&f, "projectState", json!({ "project": p })).unwrap();
+    assert_eq!(
+        st["state"],
+        json!("archived"),
+        "not lifted: not converted yet"
+    );
+    set_needs_repair(&f, &p, json!({}));
+    drain(&f);
+    assert!(!f.exists(&g), "the group ends with its assignments");
+    assert!(f.obj(&p).has(ARCHIVED));
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    assert!(blocked(&f, &p) && f.state.borrow().protected.contains(&area_room));
+    assert_eq!(
+        f.refs(&room, "parent"),
+        vec!["room-archive"],
+        "the room stays"
+    );
+    // reopened, the room hangs below projects again
+    op(&f, "reopenProject", json!({ "project": p })).unwrap();
+    assert_eq!(f.refs(&room, "parent"), vec!["room-projects"]);
+    assert!(!blocked(&f, &p));
+    // a converted project an earlier version archived and nobody queued is found when idle
+    let f = Fake::new();
+    let (p, _) = built(&f);
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&attach(ARCHIVED, &p))
+        .unwrap();
+    let g = legacy_archive_group(&f, &p);
+    drain(&f);
+    assert!(!f.exists(&g));
+    assert!(blocked(&f, &p));
+}
+
+#[test]
+fn the_repair_gives_a_room_it_made_without_a_kind_that_kind() {
+    let f = Fake::new();
+    f.admin();
+    let (p, _) = built(&f);
+    let general = f.refs(&p, "generalRoom")[0].clone();
+    // a room the module's account made before the room kinds
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(&general)
+        .unwrap()
+        .attrs
+        .get_mut("base:Room")
+        .unwrap()
+        .remove("kind");
+    assert_eq!(
+        f.state
+            .borrow()
+            .created_by
+            .get(&general)
+            .map(String::as_str),
+        Some(CARRIER)
+    );
+    let out = repair_as_admin(&f, &p);
+    assert_eq!(out["kindsGiven"], json!(1), "{out}");
+    assert_eq!(f.room_kind(&general).as_deref(), Some("projects:general"));
+    let again = repair_as_admin(&f, &p);
+    assert_eq!(again["kindsGiven"], json!(0));
 }

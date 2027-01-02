@@ -708,11 +708,13 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     peek_kind(host, id, FOLDER, "id")?;
     let expect = expected(params, &[id])?;
     if !host.may(id, "delete")? {
+        // a protected room (a completed project's) answers so, rather than a right missing
+        crate::refuse_protected(host, id, "delete")?;
         return Err(error(
             "projects.not_permitted",
             "only who holds delete on the folder, the project's manager or an administrator of projects, removes it",
             json!({ "id": id, "art": "delete" }),
-            "ask the project's manager or an administrator of projects; in an archived project, reopen it first",
+            "ask the project's manager or an administrator of projects",
         ));
     }
     // the kernel deletes the sub-folders with it, each with its checks, within the time of one

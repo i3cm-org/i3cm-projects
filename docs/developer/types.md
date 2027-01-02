@@ -79,8 +79,10 @@ The four room references are `0..1`. The hook `settleAccess` sets them, as the m
 in the order that creates the project or first links the step to its project, whether that order
 comes from `createProject`, `addStep` or a plain create through the API. Every room the module makes
 has a kind of the module with seats ([Room kinds and seats](#room-kinds-and-seats)); the module
-keeps no groups for access, except the group `archived` of an archived project
-([decision 0026](../decisions/0026-seats-of-room-kinds-replace-the-modules-groups.md)). The
+keeps no groups for access
+([decision 0026](../decisions/0026-seats-of-room-kinds-replace-the-modules-groups.md)); from 0.9.0
+also no group `archived`: a completed project is protected by the kernel
+([decision 0027](../decisions/0027-completed-projects-are-protected-rooms.md)). The
 reference `stepRooms` of version 0.4.0 is gone; the room tree alone links a project to the rooms
 of its steps.
 

@@ -172,6 +172,14 @@ pub trait Host {
     /// `via` the group of its own it holds the seat through; rooms the handle's identity reads
     /// only.
     fn seats_of(&self, carrier: &str) -> Result<Value, String>;
+    /// A room's protection against writing (`room-protection`, kernel feature
+    /// `host-room-protection`): `{"id", "protected", "protectedAt", "protectedBy", "_may":
+    /// {"protect"}}`, `protected` whether the room itself is protected, `protectedBy` the nearest
+    /// protected room on its path (the room itself first; `null` when none). Read in the open
+    /// order: a `protect` or `unprotect` this call ran already counts. A room the handle's identity
+    /// neither reads nor may protect is `room.unknown` (the module's carriers hold `protect` on
+    /// the module's rooms).
+    fn room_protection(&self, room: &str) -> Result<Value, String>;
     /// A handle acting as the module's carrier `projects:system`, which grants: only hooks use it
     /// (and removeStep, removeArea and repairAccess, after checking the caller's right).
     fn system(&self) -> Result<Box<dyn Host + '_>, String>;
@@ -186,12 +194,13 @@ pub trait Host {
 }
 
 /// The HTTP status a module error answers with; 400 for `projects.bad_params`,
-/// `projects.wrong_type` and `projects.unknown_operation`. The kernel lets a module answer 400,
-/// 404, 409 or 422 only (403 becomes 400), so `room.protected`, which the module writes with the
-/// kernel's id, answers 400 as well.
+/// `projects.wrong_type` and `projects.unknown_operation`. `room.protected`, which the module
+/// writes with the kernel's id, answers 403 as the kernel's own refusal does (from kernel
+/// 0.13.0-beta.7 on the kernel keeps 403 for it).
 fn status_of(id: &str) -> u16 {
     match id {
         "projects.not_permitted" => 404,
+        "room.protected" => 403,
         "projects.not_deletable"
         | "projects.state_conflict"
         | "projects.cancel_final"
@@ -243,6 +252,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.no_read_room"
         | "projects.out_of_reach"
         | "projects.queue_refused"
+        | "projects.archived"
         | "version.changed" => 409,
         "projects.schedule_violated"
         | "projects.dependency_cycle"
@@ -386,6 +396,7 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "guardRole" => guard_role(host, params),
         "guardParty" => guard_party(host, params),
         "handOverProject" => hand_over_project(host, params),
+        "removeParty" => parties::remove_party(host, params),
         "removeFolder" => remove_folder(host, params),
         "moveFolder" => move_folder(host, params),
         "guardFolder" => guard_folder(host, params),
@@ -687,11 +698,43 @@ fn require(host: &dyn Host, id: &str, art: &str, hint: &str) -> Result<(), Strin
     if host.may(id, &art)? {
         return Ok(());
     }
+    refuse_protected(host, id, &art)?;
     Err(error(
         "projects.not_permitted",
         "the caller may not do this",
         json!({ "id": id, "art": art }),
         hint,
+    ))
+}
+
+/// Where the kernel's protection of a room keeps the object `id` from being written (its
+/// `protectedBy`): `projects.archived` for a completed project, or a step of one, else
+/// `room.protected` naming the room (403, as the kernel's own refusal). A writable object passes.
+pub(crate) fn refuse_protected(host: &dyn Host, id: &str, art: &str) -> Result<(), String> {
+    let Some(v) = bare(host, id)? else {
+        return Ok(());
+    };
+    let Some(room) = state::protected_by(&v).map(String::from) else {
+        return Ok(());
+    };
+    let project = if carries(&v, PROJECT) {
+        Some(v)
+    } else {
+        match one_end(host, id, "stepProject")? {
+            Some(p) => peek(host, &p, PROJECT)?,
+            None => None,
+        }
+    };
+    if let Some(p) = project
+        && archived(&p)
+    {
+        return Err(state::completed_error(id, &room));
+    }
+    Err(error(
+        "room.protected",
+        "a room of the object is protected against writing",
+        json!({ "id": id, "room": room, "art": art }),
+        "reading still works; someone who may protect that room (a tenant administrator) can lift the protection in the room's details",
     ))
 }
 
@@ -1200,7 +1243,7 @@ fn seat_lead(sys: &dyn Host, step: &str, lead: Option<&str>) -> Result<(), Strin
 /// projects, a member of the project and, where the project has `leadMayHandOver`, the step's
 /// current lead (`access::check_assign_roles`); besides, the caller must write the step, and while the
 /// project has no filled manager party the project as well. Refused at a closed project
-/// (`projects.closed`) and, at an archived one, for anyone the block stops writing the step. The
+/// (`projects.closed`) and at a completed one, whose protection stops everyone (`projects.archived`). The
 /// step's read room and the project's `participants` follow in the same call. Also takes what the
 /// kernel passes for a seat's operation (`room`, `seat`, `holder`, `change` `seat` or `unseat`):
 /// `seat` needs a `holder` (the operation picks nobody itself); an `unseat` of someone who is not
@@ -1525,10 +1568,10 @@ fn plan_kept(project: &str) -> String {
 
 fn moving_archived(project: &str) -> String {
     error(
-        "projects.not_permitted",
-        "the project is archived",
-        json!({ "id": project, "art": "write" }),
-        "reopen the project first; nothing moves into or out of an archived project",
+        "projects.archived",
+        "the project is completed",
+        json!({ "id": project }),
+        "reopen the project first; nothing moves into or out of a completed project",
     )
 }
 
@@ -2159,27 +2202,26 @@ fn room_in_place(
     Ok(parent.is_some() && one_ref(&r, "parent").as_deref() == parent && only_holder)
 }
 
-/// A project's room lies directly below `projects`, or below `projects/archive` exactly while the
-/// project is archived; its read room lies directly below `projects/attached`. Each is the room of
-/// this project only, and the project lies of its own in its project room only.
+/// A project's room lies directly below `projects`; that of a project an earlier version archived
+/// may lie below `projects/archive` while the project stays archived (completed). Its read room lies
+/// directly below `projects/attached`. Each is the room of this project only, and the project lies
+/// of its own in its project room only.
 fn check_project_rooms(sys: &dyn Host, project: &str) -> Result<(), String> {
     let Some(p) = project_view(sys, project)? else {
         return Ok(());
     };
     if let Some(room) = one_ref(&p, "room") {
-        let (parent, hint) = if archived(&p) {
-            (
-                ROOM_ARCHIVE,
-                "an archived project's room lies directly below projects/archive",
-            )
-        } else {
-            (
-                ROOM_PROJECTS,
-                "a project's room lies directly below projects unless the project is archived; project rooms are created by createProject",
-            )
-        };
-        let parent = module_room(sys, parent)?;
-        if !room_in_place(sys, &room, parent.as_deref(), "roomProject", project)? {
+        let projects = module_room(sys, ROOM_PROJECTS)?;
+        let archive = module_room(sys, ROOM_ARCHIVE)?;
+        let in_place = room_in_place(sys, &room, projects.as_deref(), "roomProject", project)?
+            || (archived(&p)
+                && room_in_place(sys, &room, archive.as_deref(), "roomProject", project)?);
+        if !in_place {
+            let hint = if archived(&p) {
+                "a completed project's room lies directly below projects (below projects/archive where an earlier version archived it)"
+            } else {
+                "a project's room lies directly below projects; project rooms are created by createProject"
+            };
             return Err(foreign_room(project, &room, hint));
         }
         if let Some(other) = own_rooms(&p).into_iter().find(|r| *r != room) {
@@ -2311,7 +2353,7 @@ fn project_of(sys: &dyn Host, step: &str) -> Result<Option<String>, String> {
 /// linking or unlinking one of its ends needs write on the project of its successor: a lead writes the step and
 /// with it the dependencies that are its parts, but does not free the step from its predecessors.
 /// A step that has its rooms never moves into or out of an archived project, for anyone but the
-/// module's account: an administrator of projects, whom the block does not stop, included.
+/// module's account: an administrator of projects included.
 /// A transaction hook reads as the module's account and cannot ask the writer's rights, so these
 /// rules run here, before each write. A link with `replace: true` takes the place of the unlink and
 /// the link: its unlink hooks ask for the old project or step as an unlink does, and the one-target
@@ -2355,7 +2397,7 @@ pub fn guard_plan(host: &dyn Host, params: &Value) -> Result<Value, String> {
             )?;
             refuse_cancelled_plan(host, sys, project)?;
             // a step that has its rooms already moves: never into or out of an archived project,
-            // also not for an administrator of projects (the block stops everyone taking part)
+            // also not for an administrator of projects (the protection stops everyone)
             if host.me() != sys.me()
                 && get_live(sys, id)?.is_some_and(|s| one_ref(&s, "room").is_some())
                 && get_live(sys, project)?.is_some_and(|p| archived(&p))

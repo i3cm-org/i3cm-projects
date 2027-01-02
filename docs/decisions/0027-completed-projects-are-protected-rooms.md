@@ -1,0 +1,76 @@
+# 0027 — Completed projects are protected rooms, not a block of the module
+
+- Status: accepted (0.9.0-alpha.1, for kernel 0.13.0-beta.7)
+- Date: 2027-01-02
+- Updates [0017](0017-project-state-is-attached-types-progress-is-computed.md),
+  [0021](0021-projects-are-frozen-only-when-closed.md),
+  [0026](0026-seats-of-room-kinds-replace-the-modules-groups.md)
+
+## Context
+
+Up to 0.8.0 an archived project was kept read only by the module itself: a group of its own,
+`projects:<project id>:archived`, held the profile `archived` (a block on writing, creating and
+deleting) at the project room and every area room, with everyone taking part as a member, and the
+project room hung below `projects/archive`. Archiving had to find every seat holder and every
+direct holder of a seat profile in the project's rooms, so it was bounded (`projects.too_large`,
+about 150 people), reopening deleted the group, and every change of seats while the project was
+archived had to keep the group in step. The block bound only those it named: a direct assignment
+made after archiving, or one at a room above, was not covered until the next repair.
+
+The kernel 0.13.0-beta.7 protects rooms against writing (`protect`, `unprotect`; features
+`room-protect`, `host-room-protection`, `object-protected-by`): under a protection nobody writes,
+creates, deletes, places, moves or freezes an object that lies only in protected rooms, the
+module's accounts and hooks included, seats and assignments there stay as they are, and `may`
+answers `false`. A module's accounts hold `protect` on the module's own rooms. The rest of an
+order acts on the new state at once.
+
+## Decision
+
+1. Completing a project (`archiveProject`, shown as "Complete"; the type `Archived`) protects its
+   project room and the room of each of its areas in the same order (hook `settleAccess`). The read
+   room below `projects/attached` stays open. The project room stays below `projects`. The group
+   `archived` and the move below `projects/archive` are dropped; so is the size bound of
+   archiving.
+2. Reopening (`reopenProject`, and `resumeProject` on a completed project) lifts the protection and
+   takes `Archived` off as the clerk in one order, after checking the caller's role from the
+   assignments; the hook queues the project for the whole repair (reason "after reopening").
+3. Archiving for good (`closeProject`, shown as "Archive") lifts the protection, freezes the
+   project with its parts and protects it again, in one order; documents and tasks are not frozen.
+4. Where the module has to write under its own protection (the repair queue, `repairAccess`,
+   `retryRepair`, `settleFinding`, `handOverProject`, the new `removeParty`), it lifts the
+   protection and sets it again in the same transaction, as one of its accounts. Its own
+   protection is that of a project carrying `Archived` whose project room itself is protected with
+   nothing protected above it. Any other protection is left alone and named.
+5. A completed project whose protection someone lifted counts as reopened: `projectState` says
+   `protectionLifted`, the repair queue takes `Archived` off, `archiveProject` protects it again,
+   `closeProject` refuses it.
+6. Every other operation refuses a change to a completed project with `projects.archived` (409)
+   before the kernel would; `room.protected` passes through as 403.
+7. The repair queue converts a project archived by 0.8: the group ends with its memberships and
+   assignments, the rooms are protected; a room below `projects/archive` stays there while the
+   project stays completed, and moves below `projects` when it is reopened. The room and the
+   profile `archived` stay in the manifest for that, assigned by nobody. A project closed before
+   0.9.0 keeps its group and stays as it is.
+8. `upgradeAccess` passes over completed projects (it cannot write there), counts and lists them,
+   and answers its counts as the hook's `report` (feature `hook-report`).
+
+## Alternatives considered
+
+- **Protecting only the project room:** the area rooms lie below `projects/folders`, beside the
+  project room, so the content filed into areas would stay writable in a completed project.
+- **Keeping the module's block beside the protection:** two mechanisms for one state, with the size
+  bound and the gaps of the block kept.
+- **Moving the project room below `projects/archive` and protecting that room once:** the area
+  rooms would still need their own protection, and a move of every room is a cost that buys
+  nothing the protection does not give.
+
+## Consequences
+
+- Completing and reopening cost the same whatever the project's size; nobody taking part, and no
+  assignment made later or elsewhere, writes in a completed project.
+- The module's own writes under the protection are bracketed by `unprotect`/`protect` in one
+  transaction; a failed call leaves the protection as it was.
+- The hooks pass a completed project by; the repair after reopening catches up. Seats cannot be
+  added to a completed project, only taken away or handed over.
+- A tenant administrator's own protection of a project room stops the module there as before,
+  and lifting the protection of a completed project by hand reopens it.

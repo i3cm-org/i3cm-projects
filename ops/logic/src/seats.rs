@@ -1,5 +1,4 @@
-//! The seats of a project's rooms (kernel features `room-kinds` and `seats`) and the group that
-//! carries the block of an archived project.
+//! The seats of a project's rooms (kernel features `room-kinds` and `seats`).
 //!
 //! Every room the module makes has a kind (`roomKinds` in `module.ts`) with seats. The kernel
 //! keeps a group per seat and room that holds the seat's profiles there; the module only seats and
@@ -26,21 +25,12 @@
 //! read, never holds a seat (the kernel refuses it). Seats are summed: whoever is in two roles
 //! holds both seats; two roles on one seat make one seating, which ends when no party justifies it.
 //!
-//! While a project is archived, a group of the module in its project room (`archived`, named
-//! `projects:<project>:archived`) holds the profile `projects:archived` (a block on writing,
-//! creating and deleting) at the project room and every area room. Its members are the holders of
-//! every seat of the project's rooms and whoever holds one of the seat profiles directly at one of
-//! them (an administrator may assign a seat profile directly: that gives its rights, not a seat);
-//! the rooms lying directly in the project room or its read room count among them, whoever made
-//! them, rooms further down and the rooms above the project room do not.
-//! The kernel writes the assignments of seat groups only, so the block needs a group of the
-//! module's own. Taking `Archived` off ends the group with its memberships and assignments. A
-//! closed project keeps it as it is.
+//! Up to 0.8 a group of the module in the project room of an archived project (`archived`, named
+//! `projects:<project>:archived`) held the profile `projects:archived`, a block on writing, at the
+//! project room and every area room. Since 0.9 a completed project is protected against writing by
+//! the kernel instead (`state`); the repair queue ends such a group (`end_archive_group`), and so
+//! does reopening the project.
 
-use super::access::{
-    PROFILE_ARCHIVED, PROFILE_ATTACHED_READER, PROFILE_CONTRIBUTOR, PROFILE_LEAD, PROFILE_MANAGER,
-    PROFILE_MEMBER, PROFILE_PLAN_READER,
-};
 use super::areas::{self, AreaRow};
 use super::parties::{self, KEY_MANAGER, PartyRow, Role, read_role};
 use super::*;
@@ -60,19 +50,8 @@ pub(crate) const SEAT_EDITORS: &str = "editors";
 pub(crate) const SEAT_LEAD: &str = "lead";
 pub(crate) const SEAT_INFORMED: &str = "informed";
 
-/// The name part of the group that carries the block of an archived project.
+/// The name part of the group that carried the block of an archived project up to 0.8.
 pub(crate) const ARCHIVED_GROUP: &str = "archived";
-
-/// The profiles of the seats: held directly at a room of an archived project, they bring their
-/// holder into the group `archived`.
-pub(crate) const SEAT_PROFILES: [&str; 6] = [
-    PROFILE_MANAGER,
-    PROFILE_MEMBER,
-    PROFILE_CONTRIBUTOR,
-    PROFILE_LEAD,
-    PROFILE_PLAN_READER,
-    PROFILE_ATTACHED_READER,
-];
 
 /// The direct holders of each seat of `room`, by seat. A room without a kind has no seats.
 pub(crate) fn seats_at(
@@ -400,8 +379,7 @@ pub(crate) fn leads_step_in(sys: &dyn Host, holder: &str, project: &str) -> Resu
 /// Brings the seats of the project's rooms in step with its parties (see the module comment): the
 /// project room, "General", the read room and every area room. With `only`, for that account or
 /// group alone (a change at one party's `who`), so that a change of one party reads its own
-/// parties only. Nothing at a closed project, nor at one whose rooms are not built yet. While the
-/// project is archived, the group `archived` follows.
+/// parties only. Nothing at a closed project, nor at one whose rooms are not built yet.
 ///
 /// A full settle (`only` is `None`) never empties the project room's seat `manager` while no
 /// manager party of the project names anyone: an empty seat then lets anyone assign roles
@@ -1079,8 +1057,7 @@ fn settle_rooms(
     };
     match mode {
         Mode::Areas if !ops.is_empty() => {
-            let areas = archived(&p).then_some(w.areas.len());
-            if area_cost(seated, unseated, areas) > AREA_BUDGET {
+            if area_cost(seated, unseated) > AREA_BUDGET {
                 left.unseats |= leave_to_queue(&mut ops, &p, &w);
                 // seats past the budget are left to the queue: seating may wait, taking access
                 // away may not. A move up (a role from read to write in an area) is a seat as
@@ -1089,7 +1066,7 @@ fn settle_rooms(
                 // queue has seats of the project open already, some of the seats are ones it
                 // holds open (an entry right after its area, while the queue still seats the
                 // area's informed), which this change must not count either
-                let (seats, moved) = seats_over_budget(&mut ops, &rooms, areas);
+                let (seats, moved) = seats_over_budget(&mut ops, &rooms);
                 pending += seats + moved;
                 left.seats |= seats + moved > 0;
             }
@@ -1098,7 +1075,6 @@ fn settle_rooms(
                 project,
                 ops.len() - unseated,
                 unseated,
-                areas,
                 queued_before,
                 sweeping(&p),
             )?;
@@ -1111,17 +1087,10 @@ fn settle_rooms(
                     .filter(|o| o["op"] == "unseat" && !moves.contains_key(&move_key(o)))
                     .count()
             };
-            if area_cost(0, removals(&ops), None) > AREA_BUDGET {
+            if area_cost(0, removals(&ops)) > AREA_BUDGET {
                 left.unseats |= leave_to_queue(&mut ops, &p, &w);
             }
-            check_area_cost_queued(
-                project,
-                0,
-                removals(&ops),
-                None,
-                queued_before,
-                sweeping(&p),
-            )?;
+            check_area_cost_queued(project, 0, removals(&ops), queued_before, sweeping(&p))?;
         }
         Mode::Project if unseated > 0 => {
             // taking one person's access away is never refused: the unseats at the project's
@@ -1184,9 +1153,6 @@ fn settle_rooms(
         if !ops.is_empty() {
             sys.order(&Value::Array(ops))?;
         }
-        if archived(&p) {
-            settle_archive(sys, project, only)?;
-        }
         return Ok(Settled { seated, pending });
     }
     // taking access away goes first: the area seats and moves up get the time the unseats kept
@@ -1202,9 +1168,6 @@ fn settle_rooms(
         (left.seats || left.unseats).then(|| super::repair::queue_op(&p, project, left))
     })?;
     pending += cut;
-    if archived(&p) {
-        settle_archive(sys, project, only)?;
-    }
     Ok(Settled {
         seated: written,
         pending,
@@ -1316,15 +1279,10 @@ const HELD_LOOKUPS: usize = 24;
 const HELD_READ_MS: u64 = 500;
 
 /// Drops the area seats of `ops` (at the rooms `areas`) past what one change of an area takes
-/// beside its unseats (`area_cost`, `AREA_BUDGET`, with the block of an archived project of
-/// `archived` area rooms), keeping the first. A move up (`moves_up`) weighs a seat and an unseat
+/// beside its unseats (`area_cost`, `AREA_BUDGET`), keeping the first. A move up (`moves_up`) weighs a seat and an unseat
 /// and goes whole: where its seat is dropped, its unseat is dropped with it. The other unseats
 /// count before every seat. Answers how many seats it dropped and how many unseats of moves up.
-fn seats_over_budget(
-    ops: &mut Vec<Value>,
-    areas: &BTreeSet<&str>,
-    archived: Option<usize>,
-) -> (usize, usize) {
+fn seats_over_budget(ops: &mut Vec<Value>, areas: &BTreeSet<&str>) -> (usize, usize) {
     let at_area = |o: &Value| o["room"].as_str().is_some_and(|r| areas.contains(r));
     let moves = moves_up(ops, areas);
     let in_move = |o: &Value| moves.contains_key(&move_key(o));
@@ -1343,7 +1301,7 @@ fn seats_over_budget(
             return true;
         }
         let m = usize::from(in_move(o));
-        if area_cost(kept + 1, unseated + kept_moves + m, archived) > AREA_BUDGET {
+        if area_cost(kept + 1, unseated + kept_moves + m) > AREA_BUDGET {
             return false;
         }
         kept += 1;
@@ -1687,51 +1645,38 @@ fn leave_to_queue(ops: &mut Vec<Value>, p: &Value, w: &Wanted) -> bool {
 ///   26 ms for seating (79 statements): most of its time lies outside PostgreSQL, so the weight
 ///   follows the time, not the statements. An entry for 131 people removed at once took 11 499
 ///   statements and ran into the kernel's limit of 10 seconds (99 people: 7.94 s, 60: 4.92 s, 20:
-///   1.81 s, at little load);
-/// - in an archived project, the block follows (the group's assignment at a new area room, and
-///   looking through the project's rooms again): 1 700, and 320 for every area room (measured
-///   201 to 215 per further area room: kept on purpose, it errs on the safe side).
+///   1.81 s, at little load).
+///
+/// The rows of an archived project were measured with the block of 0.8, which a completed project
+/// no longer carries: its rooms are protected and take no seat changes at all.
 const AREA_COST_BASE: usize = 750;
 const AREA_COST_SEAT: usize = 85;
 const AREA_COST_UNSEAT: usize = 160;
-const AREA_COST_ARCHIVED: usize = 1_700;
-const AREA_COST_ARCHIVED_AREA: usize = 320;
-/// Most the estimate of one change may reach: 12 000, as for the block (`BLOCK_BUDGET`). The
+/// Most the estimate of one change may reach: 12 000. The
 /// module no longer reads persons by type for the area's seats (`peek` reads the object alone),
 /// and the kernel image of 0.13.0-beta.5 took about 0.30 ms per statement for seating: 107
 /// parties (108 seat changes, 9 614 statements) in 2.9 s, areas of an archived project of 66
 /// people in 2.4 to 2.9 s, the estimate 3 % (an area alone) to 19 % (an area of an archived
 /// project) above the measurement. The budget allows 132 people seated at once (131 parties and
 /// the manager; about 3.6 s by that rate), 70 unseated at once (11 950; about 5.7 s at 78 ms
-/// each), and in an archived project of 66 people 12 area rooms, of 55 people 14.
+/// each).
 pub(crate) const AREA_BUDGET: usize = 12_000;
 
-/// The estimate of one change that seats `seated` and unseats `unseated` people, with the block
-/// of an archived project of `areas` area rooms.
-fn area_cost(seated: usize, unseated: usize, areas: Option<usize>) -> usize {
-    let mut cost = AREA_COST_BASE + seated * AREA_COST_SEAT + unseated * AREA_COST_UNSEAT;
-    if let Some(n) = areas {
-        cost += AREA_COST_ARCHIVED + n * AREA_COST_ARCHIVED_AREA;
-    }
-    cost
+/// The estimate of one change that seats `seated` and unseats `unseated` people.
+fn area_cost(seated: usize, unseated: usize) -> usize {
+    AREA_COST_BASE + seated * AREA_COST_SEAT + unseated * AREA_COST_UNSEAT
 }
 
 /// Refuses a change of the seats with `projects.too_large`, before any seat is written, where its
 /// estimate passes the budget of one change (`AREA_BUDGET`): it would run near or past the
-/// kernel's limit for one call. `areas` is the number of area rooms of an archived project, none
-/// for one that is not archived. The order is refused as a whole; one that creates an area and its
+/// kernel's limit for one call. The order is refused as a whole; one that creates an area and its
 /// entries together makes two such changes, each checked on its own. A change of an area or an
 /// entry counts every seat it changes; any other change (a party, a lead, a hand-over) counts the
 /// people it unseats only, as seating in the project's rooms is cheap and a new project seats all
 /// its people at once.
 #[cfg(test)]
-pub(crate) fn check_area_cost(
-    project: &str,
-    seated: usize,
-    unseated: usize,
-    areas: Option<usize>,
-) -> Result<(), String> {
-    check_area_cost_queued(project, seated, unseated, areas, false, false)
+pub(crate) fn check_area_cost(project: &str, seated: usize, unseated: usize) -> Result<(), String> {
+    check_area_cost_queued(project, seated, unseated, false, false)
 }
 
 /// As `check_area_cost`, naming in the refusal whether the repair queue has seats of the project
@@ -1749,11 +1694,10 @@ pub(crate) fn check_area_cost_queued(
     project: &str,
     seated: usize,
     unseated: usize,
-    areas: Option<usize>,
     queued: bool,
     sweeping: bool,
 ) -> Result<(), String> {
-    let cost = area_cost(seated, unseated, areas);
+    let cost = area_cost(seated, unseated);
     if cost <= AREA_BUDGET {
         return Ok(());
     }
@@ -1775,7 +1719,7 @@ pub(crate) fn check_area_cost_queued(
     } else {
         ""
     };
-    let mut hint = "give or take the access through fewer roles or fewer people at once (at most about 70 people lose a seat in one order; a role whose access in an area goes from write to read unseats each of its people there once, while one that goes from read to write unseats nobody for this bound, and seats and moves past the budget go to the repair queue): change the parties of the role in smaller orders, or split the project; to remove an area, call removeArea, which takes its seats off in parts; in an archived project, reopen it first".to_string();
+    let mut hint = "give or take the access through fewer roles or fewer people at once (at most about 70 people lose a seat in one order; a role whose access in an area goes from write to read unseats each of its people there once, while one that goes from read to write unseats nobody for this bound, and seats and moves past the budget go to the repair queue): change the parties of the role in smaller orders, or split the project; to remove an area, call removeArea, which takes its seats off in parts".to_string();
     if !queue.is_empty() {
         hint.push_str("; ");
         hint.push_str(queue);
@@ -1848,8 +1792,7 @@ fn spill_unseats(
             return true;
         }
         let up = in_move(o);
-        let over =
-            !up && (kept + 1 > UNSEAT_MAX || area_cost(seated, kept + 1, None) > AREA_BUDGET);
+        let over = !up && (kept + 1 > UNSEAT_MAX || area_cost(seated, kept + 1) > AREA_BUDGET);
         if over || kept_areas >= timed {
             if up {
                 moved_up += 1;
@@ -1988,7 +1931,6 @@ pub(crate) fn reseat_area(
     skip_inactive(&mut all, &w.inactive, &here);
     write_order(&mut all, &here);
     let moves = moves_up(&all, &here);
-    let areas = archived(&p).then_some(w.areas.len());
     let (mut seated, mut unseated) = (0, 0);
     let mut keep = 0;
     for o in &all {
@@ -1997,7 +1939,7 @@ pub(crate) fn reseat_area(
         } else {
             (seated + 1, unseated)
         };
-        if area_cost(s, u, areas) > AREA_BUDGET || !in_time(w.areas.len(), s, u) {
+        if area_cost(s, u) > AREA_BUDGET || !in_time(w.areas.len(), s, u) {
             break;
         }
         (seated, unseated) = (s, u);
@@ -2199,11 +2141,6 @@ pub(crate) fn settle_step(sys: &dyn Host, step: &str) -> Result<(), String> {
     if !ops.is_empty() {
         sys.order(&Value::Array(ops))?;
     }
-    if archived(&p) {
-        for l in &leads {
-            settle_archive(sys, &project, Some(l))?;
-        }
-    }
     Ok(())
 }
 
@@ -2251,492 +2188,23 @@ pub(crate) fn set_lead(sys: &dyn Host, step: &str, lead: Option<&str>) -> Result
     Ok(())
 }
 
-/// The rooms of the project whose seats count for the block: the project room, "General", the
-/// read room and every area room; and the area rooms alone.
-fn block_rooms(
-    sys: &dyn Host,
-    p: &Value,
-    project: &str,
-) -> Result<(Vec<String>, Vec<String>), String> {
-    let mut out: Vec<String> = ["room", "generalRoom", "attachedRoom"]
-        .iter()
-        .filter_map(|e| one_ref(p, e))
-        .collect();
-    let area_rooms: Vec<String> = areas::areas(sys, project)?
-        .into_iter()
-        .filter_map(|f| f.room)
-        .collect();
-    out.extend(area_rooms.iter().cloned());
-    Ok((out, area_rooms))
-}
-
-/// Whether `room` is one of the rooms the block looks at for `project` (the rooms of
-/// `scanned_rooms`): its project room, "General" or read room, a room or read room of one of its
-/// steps, the room of one of its areas, or any room that lies directly in its project room or its
-/// read room (a room made by hand there, a step's room whose step is gone).
-fn room_of_project(sys: &dyn Host, room: &str, project: &str) -> Result<bool, String> {
-    let Some(v) = get_live(sys, room)? else {
+/// Ends the group `archived` that carried the block of an archived project up to 0.8, where the
+/// project still has one: deleting the group ends its memberships and its assignments with it (one
+/// delete, not one per member). Nothing at a closed project, which keeps what it has, nor where the
+/// project room is protected (the kernel refuses ending assignments there; the repair queue ends
+/// the group between lifting the protection and setting it again).
+pub(crate) fn end_archive_group(sys: &dyn Host, project: &str) -> Result<bool, String> {
+    let Some(p) = peek(sys, project, PROJECT)? else {
         return Ok(false);
     };
-    for end in ["roomProject", "generalOfProject", "attachedOfProject"] {
-        if one_ref(&v, end).as_deref() == Some(project) {
-            return Ok(true);
-        }
+    if state::closed(&p) || state::protected_by(&p).is_some() {
+        return Ok(false);
     }
-    for (end, up) in [
-        ("roomStep", "stepProject"),
-        ("attachedOfStep", "stepProject"),
-        ("roomArea", "areaProject"),
-    ] {
-        if let Some(x) = one_ref(&v, end)
-            && one_end(sys, &x, up)?.as_deref() == Some(project)
-        {
-            return Ok(true);
-        }
-    }
-    let Some(parent) = one_ref(&v, "parent") else {
+    let Some(g) = access::find_group(sys, project, ARCHIVED_GROUP)? else {
         return Ok(false);
     };
-    for end in ["room", "attachedRoom"] {
-        if one_end(sys, project, end)?.as_deref() == Some(parent.as_str()) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Whether the view is a seat group of the kernel (`base:Group.seat`).
-fn is_seat_group(view: &Value) -> bool {
-    attr_str(view, access::GROUP, "seat").is_some_and(|s| !s.is_empty())
-}
-
-/// Whether `holder` holds one of the seat profiles directly (not through a seat) at a room of the
-/// project.
-fn holds_directly(sys: &dyn Host, holder: &str, project: &str) -> Result<bool, String> {
-    for (_, profile, room) in access::assignments(sys, holder)? {
-        if SEAT_PROFILES.contains(&profile.as_str()) && room_of_project(sys, &room, project)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Whether `holder` belongs in the group `archived` of the project: it holds a seat at one of the
-/// project's rooms (`rooms`, the leads through `participants`), or a seat profile directly there.
-fn blocked(sys: &dyn Host, holder: &str, project: &str, rooms: &[String]) -> Result<bool, String> {
-    for r in rooms {
-        if seats_at(sys, r)?
-            .values()
-            .any(|hs| hs.iter().any(|h| h == holder))
-        {
-            return Ok(true);
-        }
-    }
-    holds_directly(sys, holder, project)
-}
-
-/// The rooms the search for holders looks at: the block's rooms, the room and read room of every
-/// step of the project, read from the steps (`steps`, then each step's `room` and
-/// `attachedRoom`), and every room that lies directly in the project room or the project's read
-/// room (`child_rooms`: a room an administrator made there by hand, a step's room whose step is
-/// gone), each once. Rooms further down (a room made below a step room) are not looked at.
-fn scanned_rooms(
-    sys: &dyn Host,
-    p: &Value,
-    project: &str,
-    block: &[String],
-) -> Result<Vec<String>, String> {
-    let mut out = block.to_vec();
-    let mut seen: BTreeSet<String> = block.iter().cloned().collect();
-    for step in all_ends(sys, project, "steps")? {
-        for end in ["room", "attachedRoom"] {
-            if let Some(r) = one_end(sys, &step, end)?
-                && seen.insert(r.clone())
-            {
-                out.push(r);
-            }
-        }
-    }
-    for end in ["room", "attachedRoom"] {
-        if let Some(parent) = one_ref(p, end) {
-            for r in child_rooms(sys, &parent)? {
-                if seen.insert(r.clone()) {
-                    out.push(r);
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// The rooms that lie directly in `room` (a room lies in its parent), read with the kernel's query
-/// by room (`query-room`), page by page until the kernel gives no `next` (a page may carry fewer
-/// views than IDs, even none); rooms the module's account cannot read are left out.
-fn child_rooms(sys: &dyn Host, room: &str) -> Result<Vec<String>, String> {
-    let mut out = vec![];
-    let mut after = String::new();
-    loop {
-        let mut filter = json!({ "room": room, "limit": PAGE });
-        if !after.is_empty() {
-            filter["after"] = json!(after);
-        }
-        let found = sys.query("base:Room", &filter)?;
-        out.extend(
-            found["items"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|i| i["id"].as_str().map(String::from)),
-        );
-        match found["next"].as_str() {
-            Some(n) if !n.is_empty() => after = n.to_string(),
-            _ => return Ok(out),
-        }
-    }
-}
-
-/// The assignments at `room` (kernel feature `query-room`), page by page after `after`: `(page,
-/// next)`, each item the assignment's view with its references (`holder`).
-fn assignments_at(sys: &dyn Host, room: &str, after: &str) -> Result<(Vec<Value>, String), String> {
-    let mut filter = json!({ "room": room, "references": true, "limit": PAGE });
-    if !after.is_empty() {
-        filter["after"] = json!(after);
-    }
-    let found = sys.query(access::ASSIGNMENT, &filter)?;
-    let items = found["items"].as_array().cloned().unwrap_or_default();
-    let next = found["next"].as_str().unwrap_or("").to_string();
-    Ok((items, next))
-}
-
-/// Everyone who belongs in the group `archived` of the project: the holders of every seat of the
-/// rooms it looks at (`scanned_rooms`: the block rooms, the step rooms and the rooms lying directly
-/// in the project room or its read room), and the holders of a seat profile assigned directly at
-/// one of those rooms (seat groups, the group itself and holders the module's account cannot read aside). The
-/// direct holders are found with the kernel's query by room: the assignments at each room, with
-/// their holders, read from the room's placements without the rest of what lies there, so the
-/// number of objects in the project's rooms does not matter. Refused where the block would take
-/// more than one order may (`check_block_cost`): checked on the seats before the assignments are
-/// read, after each page of them, and again on everyone found.
-fn all_blocked(
-    sys: &dyn Host,
-    p: &Value,
-    project: &str,
-    rooms: &[String],
-    group: Option<&str>,
-    current: &[(String, String)],
-    mut cost: BlockCost,
-) -> Result<BTreeSet<String>, String> {
-    let mut out = BTreeSet::new();
-    let scan = scanned_rooms(sys, p, project, rooms)?;
-    for r in &scan {
-        for hs in seats_at(sys, r)?.into_values() {
-            out.extend(hs);
-        }
-    }
-    cost.rooms = scan.len();
-    check_block_cost(project, &out, current, &cost)?;
-    // holders looked at and left out (seat groups, holders the module's account cannot read):
-    // each is read once
-    let mut passed: BTreeSet<String> = BTreeSet::new();
-    for r in &scan {
-        let mut after = String::new();
-        loop {
-            let (items, next) = assignments_at(sys, r, &after)?;
-            cost.found += items.len();
-            for a in &items {
-                if !attr_str(a, access::ASSIGNMENT, "profile")
-                    .is_some_and(|x| SEAT_PROFILES.contains(&x))
-                {
-                    continue;
-                }
-                let Some(h) = one_ref(a, "holder") else {
-                    continue;
-                };
-                if Some(h.as_str()) == group || out.contains(&h) || passed.contains(&h) {
-                    continue;
-                }
-                // a holder the module's account cannot read (an invited agent, say) cannot be
-                // made a member of the group; it is left out rather than failing the whole block.
-                // Read by type: an account's or a group's view lists all its memberships
-                let take = match peek(sys, &h, access::GROUP)? {
-                    Some(gv) => !is_seat_group(&gv),
-                    None => super::carrier(sys, &h)?,
-                };
-                if take {
-                    out.insert(h);
-                } else {
-                    passed.insert(h);
-                }
-            }
-            check_block_cost(project, &out, current, &cost)?;
-            // only `next` ends the pages: a full page of IDs may carry fewer views, even none
-            if next.is_empty() {
-                break;
-            }
-            after = next;
-        }
-    }
-    if let Some(g) = group {
-        out.remove(g);
-    }
-    check_block_cost(project, &out, current, &cost)?;
-    Ok(out)
-}
-
-/// What the kernel takes, in statements, for the block of an archived project. First fitted to
-/// the measurements of archiveProject and reopenProject on the kernel of the seats with its
-/// bundled reads (`pg_stat_statements`, every step led by an account of its own; holders =
-/// members, leads and the manager; rooms = the rooms looked at), taken while the module still
-/// found the direct holders by listing everything in the project's rooms and reading each
-/// assignment there (estimates with the weights of then, 80 per holder and 35 per room):
-///
-/// | members × steps | holders | rooms | archive measured | estimate | reopen measured | estimate |
-/// |---|---|---|---|---|---|---|
-/// | 10 × 10 | 21 | 23 | 3 089 | about 3 300 | 1 513–1 568 | 1 730 |
-/// | 20 × 20 | 41 | 43 | 5 288 | about 5 750 | 1 987–2 161 | 2 330 |
-/// | 50 × 0 | 51 | 3 | 4 671 | about 4 850 | 2 245–2 500 | 2 630 |
-/// | 55 × 0 | 56 | 3 | 5 068 | about 5 250 | 2 365–2 627 | 2 780 |
-/// | 55 × 0, 7 parties more | 63 | | | | 2 851 | 2 990 |
-/// | 55 × 0, 7 areas more | 56 (8 assignments) | | | | 3 682 | 3 830 |
-///
-/// The archive grew by about 80 statements per holder (50 × 0 to 55 × 0: 397 for 5) and 35 per
-/// room (the step rooms of 10 × 10 and 20 × 20 once the holders are taken off). The module now
-/// reads the assignments at each room with the kernel's query by room (`query-room`), one SQL
-/// statement per room with their holders, instead of listing every object there and reading each
-/// assignment on its own: the objects of the rooms no longer count. Measured on the kernel image
-/// of 0.13.0-beta.5 (every step led by an account of its own; found = the rows of the query by
-/// room; estimate with the weights below):
-///
-/// | members × steps | holders | rooms | found | archive measured | estimate |
-/// |---|---|---|---|---|---|
-/// | 60 × 0 | 61 | 3 | 4 | 5 069 | 5 320 (+5.0 %) |
-/// | 120 × 0 | 121 | 3 | 4 | 9 329 | 9 820 (+5.3 %) |
-/// | 139 × 0 | 140 | 3 | 4 | 10 696 | 11 245 (+5.1 %) |
-/// | 60 × 20 | 81 | 43 | 44 | 7 534 | 8 020 (+6.5 %) |
-/// | 30 × 25 | 56 | 53 | 54 | 6 022 | 6 445 (+7.0 %) |
-/// | 60 × 35 | 96 | 73 | 74 | 9 398 | 10 045 (+6.9 %) |
-/// | 30 × 50 | 81 | 103 | 104 | 9 123 | 9 820 (+7.6 %) |
-/// | 10 × 50 | 61 | 103 | 104 | 7 699 | 8 320 (+8.1 %) |
-/// | 10 × 60 | 71 | 123 | 124 | 8 946 | 9 670 (+8.1 %) |
-///
-/// That is about 70 to 72 statements per holder and about 27 per room with the assignment found
-/// there, the base about 650 as estimated. The weights keep the estimate 5 to 8 % above every
-/// archive measured:
-/// - the rest of the order that archives a project (its state, the project room's move, the
-///   hooks): 500, counted only where the group is made;
-/// - one new member of the group (a membership and its two links): 75, measured;
-/// - one assignment of the block at a room (alone in its order): 150;
-/// - one room looked at (its seats, its step's room end and the query of its assignments, one
-///   SQL statement): 25, measured; a room lying directly in the project room or its read room
-///   that is no step's (made there by hand, or left by a step that is gone) counts the same, and
-///   the pages of the query for those rooms are part of it;
-/// - one assignment found at those rooms (its row and holder in the query's page, a direct
-///   holder's type): 5, measured with the room (a room holds one to three assignments of its seat
-///   groups besides the direct ones).
-///
-/// The query by room takes longer the more objects lie in the room (about 0.6 ms in an empty
-/// room, about 23 ms at 5 000 objects): that is the kernel's, it adds time, not statements.
-const BLOCK_COST_BASE: usize = 500;
-const BLOCK_COST_MEMBER: usize = 75;
-const BLOCK_COST_ASSIGNMENT: usize = 150;
-const BLOCK_COST_ROOM: usize = 25;
-const BLOCK_COST_FOUND: usize = 5;
-/// Reopening deletes the group as one, and the kernel ends each of its memberships (about 30
-/// statements each) and each assignment it holds (about 150, the area rooms' included), after a
-/// base of about 950 (55 × 0: 2 365–2 627 measured, 2 780 estimated). Measured on the kernel
-/// image of 0.13.0-beta.5, reopening took 29 to 54 % of the archive (139 × 0: 4 337 to 5 126), so
-/// these weights stay.
-const REOPEN_COST_BASE: usize = 950;
-const REOPEN_COST_MEMBER: usize = 30;
-const REOPEN_COST_HELD: usize = 150;
-/// Most statements the estimate of one order may reach: 12 000. With the estimate 5 to 8 % above
-/// the archives measured, a block that passes takes at most about 11 100 to 11 400 statements (the
-/// most where nearly all of it is new members: 150 people on a project without steps), about 4.5
-/// to 7 seconds at 0.4 to 0.6 ms per statement measured on a moderately loaded server (139 × 0:
-/// 10 696 in 4.3 to 4.5 s; 120 × 0: 9 329 in 5.4 to 5.7 s), which leaves the kernel's limit of 10
-/// seconds for one call some room. It allows 150 people (the manager included) on the seats of a
-/// project without steps or areas (149 × 0 estimates 11 995; about one fewer per step: 147 × 1
-/// 11 980 passes), 60 people with 49 steps (11 935), 30 with 66 (11 980) or 10 with 77 (11 965)
-/// (every step led by a person of its own; an accepted block finds one assignment more than it
-/// looks at rooms); not 151 people (150 × 0: 12 050) or 148 × 1 (12 025), both refused on the seats
-/// before any assignment is read, nor 60 people with 50 steps, 30 with 67 or 10 with 78 (12 005
-/// each, refused while reading the assignments).
-/// Reopening stays far below it: its group would need about 350 members to reach it.
-pub(crate) const BLOCK_BUDGET: usize = 12_000;
-
-/// The work besides the new members that the block in hand will do (`check_block_cost`).
-#[derive(Clone, Copy, Default)]
-pub(crate) struct BlockCost {
-    /// whether the group is made now, in the order that archives the project
-    pub fresh: bool,
-    /// the assignments of the block still to make (the project room and the area rooms)
-    pub assignments: usize,
-    /// the rooms looked at
-    pub rooms: usize,
-    /// the assignments found at those rooms so far (the query by room)
-    pub found: usize,
-    /// the assignments of the block the group holds once it is done (the project room and every
-    /// area room): deleting the group ends them as well
-    pub held: usize,
-}
-
-/// Refuses the block of an archived project with `projects.too_large` where the work it does
-/// (`BlockCost`, and the members still missing: `want` less `current`) would take longer than one
-/// call may run: the order would fail on the kernel's limit, without saying why. Only a block that
-/// writes is refused: one set already, with nobody new and no assignment missing, passes whatever
-/// its rooms, so an archived project can always be repaired; the base of the archiving order
-/// counts only where the group is made. Where members or assignments are added (a new area of an
-/// archived project brings one), the whole group as it will be, its memberships and its
-/// assignments (`held`), must fit the budget as well, so that reopening the project, which takes
-/// the group apart, stays within one call.
-pub(crate) fn check_block_cost(
-    project: &str,
-    want: &BTreeSet<String>,
-    current: &[(String, String)],
-    work: &BlockCost,
-) -> Result<(), String> {
-    let new = want
-        .iter()
-        .filter(|w| !current.iter().any(|(_, m)| m == *w))
-        .count();
-    // nothing to write: the reads alone leave nothing half done
-    if new == 0 && work.assignments == 0 && !work.fresh {
-        return Ok(());
-    }
-    let mut cost = new * BLOCK_COST_MEMBER
-        + work.assignments * BLOCK_COST_ASSIGNMENT
-        + work.rooms * BLOCK_COST_ROOM
-        + work.found * BLOCK_COST_FOUND;
-    if work.fresh {
-        cost += BLOCK_COST_BASE;
-    }
-    if new > 0 || work.assignments > 0 {
-        // the group as it will be, as reopening takes it apart: each membership and each
-        // assignment it ends
-        let mut members: BTreeSet<&str> = current.iter().map(|(_, m)| m.as_str()).collect();
-        members.extend(want.iter().map(String::as_str));
-        cost = cost.max(
-            REOPEN_COST_BASE + members.len() * REOPEN_COST_MEMBER + work.held * REOPEN_COST_HELD,
-        );
-    }
-    if cost <= BLOCK_BUDGET {
-        return Ok(());
-    }
-    Err(error(
-        "projects.too_large",
-        "the project has too many people and rooms to set the block of an archived project in one order",
-        json!({ "project": project, "holders": new, "rooms": work.rooms, "found": work.found, "cost": cost, "max": BLOCK_BUDGET }),
-        "remove steps or parties the project no longer needs, end direct assignments at the project's rooms, or split the project, then archive it again",
-    ))
-}
-
-/// The group `archived` of the project while it is archived (see the module comment), none
-/// otherwise. With `only`, the membership of that account or group alone. A closed project keeps
-/// what it has.
-pub(crate) fn settle_archive(
-    sys: &dyn Host,
-    project: &str,
-    only: Option<&str>,
-) -> Result<(), String> {
-    let Some(p) = project_view(sys, project)? else {
-        return Ok(());
-    };
-    if state::closed(&p) {
-        return Ok(());
-    }
-    let Some(room) = one_ref(&p, "room") else {
-        return Ok(());
-    };
-    let group = access::find_group(sys, project, ARCHIVED_GROUP)?;
-    if !archived(&p) {
-        if let Some(g) = group {
-            end_group(sys, &g)?;
-        }
-        return Ok(());
-    }
-    let (rooms, area_rooms) = block_rooms(sys, &p, project)?;
-    // who belongs in the group, before anything is written: the block of a project too large for
-    // one order is refused before the group exists (`all_blocked`)
-    let current: Vec<(String, String)> = match &group {
-        Some(g) => access::memberships(sys, g)?,
-        None => vec![],
-    };
-    // the assignments of the block the group has already (none where it is made now)
-    let have: Vec<String> = match &group {
-        Some(g) if only.is_none() => access::assignments(sys, g)?
-            .into_iter()
-            .filter(|(_, profile, _)| profile == PROFILE_ARCHIVED)
-            .map(|(_, _, r)| r)
-            .collect(),
-        _ => vec![],
-    };
-    let block_at: Vec<&String> = std::iter::once(&room).chain(area_rooms.iter()).collect();
-    let cost = BlockCost {
-        fresh: group.is_none(),
-        assignments: if only.is_none() || group.is_none() {
-            block_at.iter().filter(|r| !have.contains(**r)).count()
-        } else {
-            0
-        },
-        held: block_at.len(),
-        ..BlockCost::default()
-    };
-    let want: BTreeSet<String> = match only {
-        Some(w) => {
-            let want = if group.as_deref() != Some(w) && blocked(sys, w, project, &rooms)? {
-                BTreeSet::from([w.to_string()])
-            } else {
-                BTreeSet::new()
-            };
-            // a member added to the block: the group must still fit one call to reopen it
-            check_block_cost(project, &want, &current, &cost)?;
-            want
-        }
-        None => all_blocked(sys, &p, project, &rooms, group.as_deref(), &current, cost)?,
-    };
-    let (g, fresh) = match group {
-        Some(g) => (g, false),
-        None => access::ensure_group(sys, project, ARCHIVED_GROUP, &room)?,
-    };
-    let mine = |h: &str| only.is_none_or(|o| o == h);
-    let mut ops = vec![];
-    for w in &want {
-        if !current.iter().any(|(_, m)| m == w) {
-            ops.extend(access::membership_ops(&g, w, &room));
-        }
-    }
-    let mut kept = BTreeSet::new();
-    for (m, member) in &current {
-        if mine(member) && (!want.contains(member) || !kept.insert(member.clone())) {
-            ops.push(json!({ "op": "delete", "id": m }));
-        }
-    }
-    if !ops.is_empty() {
-        sys.order(&Value::Array(ops))?;
-    }
-    if only.is_none() || fresh {
-        // the kernel takes an assignment only alone in its order, with its holder link
-        for r in block_at {
-            if !have.contains(r) {
-                sys.order(&Value::Array(access::assignment_ops(
-                    PROFILE_ARCHIVED,
-                    r,
-                    &g,
-                )))?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Ends the group `archived`: deleting the group ends its memberships and assignments with it (one
-/// delete, not one per member, none of them read first by the module). The kernel still checks
-/// each membership it ends, so the cost grows with the group; reopening is expected to cost less
-/// than archiving, which also looks through the rooms, and the group is held to the budget
-/// whenever it grows (`check_block_cost`).
-fn end_group(sys: &dyn Host, g: &str) -> Result<(), String> {
     sys.order(&json!([{ "op": "delete", "id": g }]))?;
-    Ok(())
+    Ok(true)
 }
 
 /// Parties of a reactivated account `settle_account` reads in one page: 100.

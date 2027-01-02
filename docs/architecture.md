@@ -48,7 +48,7 @@ flowchart TB
    schedule rules, the room rules and the manager rule ([developer/hooks.md](developer/hooks.md)).
    One broken rule refuses the whole order.
 4. Hooks of phase `after` settle derived values in the same order: the rooms, seats, memberships
-   and assignments of the project, the block and the place of an archived project's room, and the
+   and assignments of the project, the protection of a completed project's rooms, and the
    placement of attached items. At the end of the order the kernel applies the module's placement
    rule `stepInRoom`. Nothing stores a project's progress: it is computed from the steps when asked
    (`projectState`).
@@ -57,8 +57,9 @@ flowchart TB
 Because the rules sit in hooks on the end state, they hold for every way of writing: an operation,
 the chart, a direct `PATCH`, a file written through the file system. The operations add what a
 single write cannot do: checking a cycle before the dependency exists, moving a step with its
-rooms to another project, placing items in a project's rooms, changing a project's state while the
-block of the archive stops its manager, and cleaning up rooms and groups when steps go.
+rooms to another project, placing items in a project's rooms, changing a project's state or seats
+while the protection of a completed project stops every writer, and cleaning up rooms and groups
+when steps go.
 
 ## Rooms
 
@@ -72,7 +73,7 @@ projects                  module room
 │   ├── General           the project's content without an area (documents, mails, tasks)
 │   ├── <step>            step room: what belongs to the step
 │   └── <step>
-├── archive               archived project rooms lie below it
+├── archive               rooms of projects archived before 0.9.0 stay below it
 ├── roles                 the catalog of roles
 ├── folders               the area rooms of every project, side by side
 │   ├── <area>
@@ -123,10 +124,11 @@ at rooms, and they flow down the room tree; rights on a whole apply to its parts
   the seat's profiles (`member`, `contributor`, `manager`, `lead`, `planReader`, `attachedReader`)
   assigned at its room, and derives `projectManager`, `projectMembers` and `stepLead` from the
   seats. The table is in [tenant-admin/README.md](tenant-admin/README.md#who-gets-which-profile).
-- While a project is archived, a group of the module's own, `projects:<id>:archived`, holds the
-  block `archived` at the project room and every area room; its members are the seat holders of
-  the project's rooms
-  ([decision 0026](decisions/0026-seats-of-room-kinds-replace-the-modules-groups.md)).
+- A completed project is protected against writing by the kernel, at its project room and every
+  area room; versions before 0.9.0 used a group of the module's own, `projects:<id>:archived`,
+  with the block `archived` instead, which the repair queue converts
+  ([decision 0026](decisions/0026-seats-of-room-kinds-replace-the-modules-groups.md),
+  [decision 0027](decisions/0027-completed-projects-are-protected-rooms.md)).
 - The tenant administrator assigns only `planner`, `admin` and `directory`.
 
 **Built:** the profiles, the rooms with their kinds, the module's account with the rights it
@@ -147,7 +149,7 @@ reading them.
 
 ## Projects are kept, steps are removed in sections
 
-Projects are not deleted: a project that is done or was created by mistake is archived, and the
+Projects are not deleted: a project that is done or was created by mistake is completed, and the
 hook `guardDelete` refuses deleting a project for everyone, an administrator of projects and the
 module's own account included. Documents, mails and tasks in a project are deleted on their own
 ([decision 0016](decisions/0016-projects-are-never-deleted-plan-checks-run-as-a-transaction-hook.md)).
@@ -175,12 +177,13 @@ right of its profiles (`removeStep`, `removeArea`, `repairAccess`). A second acc
 `projects:clerk`, never grants:
 after an operation has checked the caller, it places documents and tasks into a project's room
 "General" or a step room (`fileItem`) and a step into the project room it moves to (`moveStep`),
-takes `Archived` or `OnHold` off an archived project (`reopenProject`, `resumeProject`), and
-freezes an archived project for good (`closeProject`), the things the kernel offers the caller no
+lifts the protection of a completed project and takes `Archived` or `OnHold` off (`reopenProject`,
+`resumeProject`), lifts and sets it around a change of seats (`handOverProject`, `removeParty`),
+and freezes a completed project for good between lifting and setting it (`closeProject`), the things the kernel offers the caller no
 right for yet ([decision 0009](decisions/0009-check-the-caller-first-then-act-as-the-module.md)).
 No operation asks whether the caller is a person: each asks for a right of a profile (`freeze` on
 the project for `closeProject`, `delete` on the state type for `reopenProject` and
-`resumeProject`, read past the block of the archive, `delete` on the step or area, `create` on
+`resumeProject`, read past the protection, `delete` on the step or area, `create` on
 the catalog of roles for `repairAccess`;
 [decision 0023](decisions/0023-profile-rights-instead-of-human-only-operations.md)). Agents get
 rights by assignment; the kernel keeps invited agents from granting.
@@ -203,26 +206,32 @@ rights by assignment; the kernel keeps invited agents from granting.
   `concerns` and places the item in the project or step room, where the project's people work on
   it.
 
-## Archive
+## Completing and archiving
 
 A project's state is a set of types attached to it: `OnHold`, `Cancelled`, `Archived`. Its progress
 (planned, active, done) is computed from its steps and stored nowhere
 ([decision 0017](decisions/0017-project-state-is-attached-types-progress-is-computed.md)). A project
-with `Archived` attached is kept: its room lies below `projects/archive`, and the block
-`archived` at `participants` keeps everyone taking part from writing, creating and deleting there.
-Archiving is attaching `Archived` (`archiveProject`, or directly by the manager). The hook
-`settleAccess` then hangs the room below `projects/archive` and assigns the block; a placement rule
-cannot do it, because a rule triggers only on an attribute or a data end of its own type, not on a
-type attached to the object. `reopenProject` takes `Archived` off as the clerk, for a
-holder of the project's seat `manager` or a holder of `projects:admin` at the project (an unmasked
-assignment at the project's room or a room above it); the block ends and the room hangs below
-`projects` again. A cancelled project is not blocked: it stays readable and writable until it is
-archived, and it stays cancelled. An archived project can be closed for good (`closeProject`): the
-clerk freezes it, and the kernel freezes its parts with it; its links then show the state of that
-moment, nothing is attached to it or taken off, and work goes on in a copy. Nothing else freezes the
-module's objects: the hook `guardFreeze` refuses it
-([decision 0021](decisions/0021-projects-are-frozen-only-when-closed.md)). Projects of earlier builds hold their state in the deprecated
-attribute `status` until they are converted; it counts as the state type of that name. **Built.**
+with `Archived` attached is **completed** (shown as "Complete") and kept: its project room and its
+area rooms are protected against writing by the kernel's room protection, so everyone keeps
+reading and nobody writes, creates, deletes or freezes there, the module's own accounts included
+([decision 0027](decisions/0027-completed-projects-are-protected-rooms.md)). Completing is
+attaching `Archived` (`archiveProject`, or directly by the manager); the hook `settleAccess` protects
+the rooms in the same order. The project room stays below `projects`, the read room below
+`projects/attached` stays open. `reopenProject` lifts the protection and takes `Archived` off as
+the clerk, for a holder of the project's seat `manager` or a holder of `projects:admin` at the
+project (an unmasked assignment at the project's room or a room above it), and the hook puts the
+project into the repair queue for what was passed over meanwhile. Where the module itself has to
+write under its protection (the repair, a change of seats, archiving) it lifts the protection and
+sets it again in the same transaction. A protection an administrator lifts by hand counts as
+reopening. A cancelled project is not protected: it stays readable and writable until it is
+completed, and it stays cancelled. A completed project can be **archived** for good
+(`closeProject`, shown as "Archive"): the clerk lifts the protection, freezes the project (the
+kernel freezes its parts with it) and protects it again, in one order; its links then show the
+state of that moment, nothing is attached to it or taken off, and work goes on in a copy. Nothing
+else freezes the module's objects: the hook `guardFreeze` refuses it
+([decision 0021](decisions/0021-projects-are-frozen-only-when-closed.md)). Projects of earlier
+builds hold their state in the deprecated attribute `status` until they are converted; it counts
+as the state type of that name. **Built.**
 
 ## Limits by design
 

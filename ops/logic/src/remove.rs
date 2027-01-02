@@ -107,6 +107,11 @@ impl Host for Counted<'_> {
         self.tick();
         self.inner.blockers(ids)
     }
+    fn room_protection(&self, room: &str) -> Result<Value, String> {
+        self.tick();
+        self.inner.room_protection(room)
+    }
+
     fn seat_holders(&self, room: &str) -> Result<Value, String> {
         self.tick();
         self.inner.seat_holders(room)

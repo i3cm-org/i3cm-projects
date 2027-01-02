@@ -1,19 +1,19 @@
 # Setting up the module in a tenant
 
-> **Status:** 0.7.1 for kernel 0.13.0-beta.3 (features
+> **Status:** 0.9.0-alpha.1 (in progress) for kernel 0.13.0-beta.7 or later: completed projects
+> are protected against writing by the kernel's room protection instead of the module's block
+> (see [Completed and archived projects](#completed-and-archived-projects)). 0.8.0, released, runs
+> on kernel 0.13.0-beta.5 or later. Before them: 0.7.1 for kernel 0.13.0-beta.3 (features
 > `blockers`, `clone` and `weak-references`), after 0.6.1 (kernel 0.13.0, 0.13.0-alpha.1 or later,
 > which brings transaction hooks), 0.6.0 (folders) and 0.5.0. 0.7.0 adds live references that
 > protect their target, weak records of who changed a project's state, and copies of projects
-> (`cloneProject`); 0.7.1 makes its hooks and `removeStep` cheaper. 0.7.0 is unit-tested and has
-> passed its runtime checks, except those under the known limitation below, on a kernel
-> 0.13.0-beta.3 test tenant, fresh and upgraded from 0.5.0; 0.7.1 is unit-tested and has passed its runtime checks on a kernel
-> 0.13.0-beta.4 test tenant, fresh and upgraded from 0.5.0, without a timeout.
+> (`cloneProject`); 0.7.1 makes its hooks and `removeStep` cheaper.
 > Its access hooks, the removal of steps in sections, the repair of drifted access
 > (`repairAccess`) and the upgrade from 0.4.0 (`upgradeAccess`) are built: on such a kernel it
-> creates, changes, moves, archives and reopens projects, and creates, changes, moves and removes
-> steps, keeping their seats. Projects are archived, never deleted. For production use
-> 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the kernel 0.11
-> line.
+> creates, changes, moves, completes, reopens and archives projects, and creates, changes, moves
+> and removes steps, keeping their seats. Projects are completed and archived, never deleted. For
+> production use 0.4.0 ([tag v0.4.0](https://github.com/i3cm-org/i3cm-projects/tree/v0.4.0)) on the
+> kernel 0.11 line.
 >
 > **Known limitation:** on kernel 0.13.0-beta.3 and the betas after it, operations that write or
 > check many objects in one request (creating a project with many parties, copying a project with
@@ -85,7 +85,7 @@ which gives its rights but no seat, and the module neither makes nor ends such a
 | `lead` | step room `lead` | the step's lead (set with `setStepLead`) | read everything in the step room; write the step; create and write documents, tasks and deadlines |
 | `planReader` | project room `participants` | the manager, the members and every step's lead | read projects, steps and dependencies, nothing else; so a step's lead reads the whole plan but not the rooms of other steps |
 | `attachedReader` | project's read room `informed`; step's read room `informed` | the manager and the members; the step's lead | read documents, renditions, images, tasks and deadlines attached to the project or step |
-| `archived` | none: a group of the module's own, `projects:<project id>:archived`, at the project room and every area room, only while the project is archived | every holder of a seat of the project's rooms, and whoever holds a seat profile directly at one of them | a block: nobody taking part writes, creates or deletes in the project's rooms |
+| `archived` | none; from 0.9.0 assigned by nobody. Versions before 0.9.0 assigned it to a group of the module's own, `projects:<project id>:archived`, at the project room and every area room of an archived project; the repair queue ends such groups | (none from 0.9.0) | a block: nobody taking part writes, creates or deletes in the project's rooms |
 
 Rights on a whole apply to its parts, so whoever reads or writes a project reads or writes its
 steps and dependencies. Members also read the groups, memberships and assignments in the project
@@ -123,8 +123,8 @@ creates and changes areas and entries but does not read what lies in them. An ar
 empty with the operation `removeArea`, which can move the content to "General" first; that makes
 it visible to more roles, so it is a deliberate choice. A large area (more than about 100 people
 with write, or about 175 with read) is removed in steps: its entries first, one at a time, then the
-area (the bounds of size and time are under [Archived projects](#archived-projects)). In an
-archived project the block reaches every area.
+area (the bounds of size and time are under [Completed and archived projects](#completed-and-archived-projects)). A completed
+project protects every area room as well.
 
 ### Folders (from 0.8.0)
 
@@ -193,19 +193,22 @@ should name a new one
 on the project, even for the lead of its successor.
 
 `system` belongs to the module's own account and is assigned by activation. It creates, moves and
-deletes the rooms, fills the seats, keeps the group `archived`, places items in the read rooms and hangs the
-room of an archived project below `projects/archive`, in the module's hooks. It reads every type
+deletes the rooms, fills the seats, places items in the read rooms and protects the rooms of a
+completed project against writing, in the module's hooks. It reads every type
 in the root room, so that it sees every part of an item before placing it. It holds every right of
 the profiles it assigns, including create and write on documents, tasks and deadlines in the
 project rooms, because the kernel lets an account assign only rights it holds itself; it uses them
-only to place items, never to create or write tasks or documents. It is not subject to the block
-of the archive.
+only to place items, never to create or write tasks or documents. The protection of a completed
+project binds it as well: where it has to write there (the repair queue, a change of seats) it
+lifts the protection the module set and sets it again in the same call.
 
 `clerk` (from 0.6.0) belongs to the module's second account, also assigned by activation. It never
 grants and creates nothing. The operations use it, after checking the caller, to place documents
 and tasks into a project's room "General" or a step room (`fileItem`), a step into the project
-room it moves to (`moveStep`), and to take `Archived` or `OnHold` off an archived project, whose
-block stops its manager (`reopenProject`, `resumeProject`).
+room it moves to (`moveStep`), to lift the protection of a completed project and take `Archived`
+or `OnHold` off (`reopenProject`, `resumeProject`), to lift and set it around a change of seats
+(`handOverProject`, `removeParty`) and around archiving (`closeProject`), and to set it again
+where you lifted it (`archiveProject`).
 
 From 0.6.0 rights come from these profiles and rooms alone: whoever holds the right writes
 directly, and the operations write in the caller's identity what the caller may write directly
@@ -216,13 +219,15 @@ projects. Assign `planner` and `admin` to agent accounts as deliberately as to p
 no operation asks whether the caller is a person
 ([decision 0023](../decisions/0023-profile-rights-instead-of-human-only-operations.md)): each asks
 for a right of a profile, and an agent a person invited holds it only through a copy of that
-person's assignment. With a copy of `admin` such an agent closes and resumes archived projects,
+person's assignment. With a copy of `admin` such an agent archives and reopens completed projects,
 retries repairs, takes findings off (`settleFinding`) and counts with `repairAccess`; an agent of a manager holds none of these, since
 the manager's profile comes from the seat `manager` of the project room, a group of the kernel. A tenant administrator whose `base:admin` holds `freeze` on every type closes
-projects as well, deliberately. `closeProject` (the manager or `admin`, who hold `freeze`) closes an archived project for good: it is
-frozen with its parts and shows the state of that moment; work goes on in a copy. Nothing else
-freezes a project; while it needs repair it is not closed. Access to a closed project ends
-through its seats and its group `archived`, which you keep: a seating, membership or assignment you
+projects as well, deliberately. `closeProject` (shown as "Archive"; the manager or `admin`, who
+hold `freeze`) archives a completed project for good: it is frozen with its parts (not its
+documents and tasks, which the protection keeps read only) and shows the state of that moment;
+work goes on in a copy. Nothing else freezes a project; while it needs repair it is not archived.
+Access to an archived project ends through its seats (and, for one archived before 0.9.0, its
+group `archived`), which you keep: a seating, membership or assignment you
 end there stays ended, since
 `repairAccess` creates no access at a closed project again. A role one of its parties has can no
 longer be deleted (`projects.role_in_use`). From kernel 0.13.0-beta.1 on everything else a closed
@@ -245,7 +250,7 @@ access: module code acting for one creates and ends no assignment, group, member
 moves no room (404 `grant.reserved`, `reason` `delegated`), and that call's order goes back. So they fail at every
 order that would create or end one (creating projects, adding, moving and removing steps, creating
 and removing areas, naming
-or unnaming someone in a role with access, handing a project over, archiving and reopening,
+or unnaming someone in a role with access, handing a project over, completing and reopening,
 taking `Archived` off directly, repairs that would write access), whatever rights were copied to
 them. Taking `OnHold` or `Archived`
 off by a plain order works for nobody but the module: the kernel keeps no link of a type an
@@ -262,8 +267,9 @@ them needs `write` on the state type, which no profile of people holds. People u
 - `projects/roles`: the catalog of roles.
 - `projects/attached`: each project gets a read room below it, each step a read room below its
   project's read room. Attached items lie there for reading.
-- `projects/archive`: the project room of an archived project lies below it; the module's account
-  moves it there when `Archived` is attached to the project and back when it is taken off.
+- `projects/archive`: versions before 0.9.0 hung the project room of an archived project below
+  it. From 0.9.0 nothing new goes there: such a room stays where it hangs while the project stays
+  completed, and hangs below `projects` again when the project is reopened.
 - Whatever lies in a project room or step room is readable for the people of that project or step,
   whatever its type: placing something in such a room shares it, ending that placement ends the
   sharing. Only tasks, deadlines and documents become writable through a room, and only for the
@@ -294,86 +300,61 @@ shared either; link it at `attachments` to share it. See [decision 0010](../deci
 The upgrade from a version before 0.5.0 linked the items whose `concerns` named a project or step at its
 `attachments` once, so that members kept reading what they read in 0.4.0.
 
-## Archived projects
+## Completed and archived projects
 
-A project set to `archived` is closed and kept: everyone taking part keeps reading but no longer
-writes, creates or deletes in its rooms, also not objects that lie there and elsewhere. An
-administrator who also takes part in the project is blocked like everyone else. A manager of the
-project or an administrator takes it out of the archive with `reopenProject`. Projects are not
-deleted, archived ones neither: deleting a project is refused for everyone, administrators
-included. Documents, mails and tasks in a project are deleted on their own.
+A project is **completed** with `archiveProject` (shown as "Complete"; the type `Archived`): in
+the same order the module protects its project room (with "General" and the step rooms below it)
+and the room of each of its areas against writing, with the kernel's room protection (kernel
+0.13.0-beta.7). Everyone keeps reading; nobody writes, creates, deletes, places, moves or freezes
+there, administrators and the module's own accounts included, and seats, memberships and
+assignments there stay as they are. The project's read room below `projects/attached` stays open.
+The room's details show the protection; each object in it names it (`protectedBy`). The module's
+operations refuse a change to a completed project with `projects.archived` (409) before anything
+is written; a direct write is refused by the kernel with `room.protected` (403). A manager of the
+project or an administrator reopens it with `reopenProject` (or `resumeProject`, which also ends
+a hold): the protection is lifted and `Archived` goes, in one order, and the project goes into the
+repair queue for what was passed over meanwhile. Projects are not deleted, completed ones
+neither: deleting a project is refused for everyone, administrators included. Documents, mails
+and tasks in a project are deleted on their own, once the project is reopened.
 
-The block reaches whoever holds a seat of the project's rooms, and whoever holds a seat profile
-assigned directly at one of them. Someone who holds `projects:manager` there directly (not through
-the seat) is blocked as well, but cannot reopen the project: `reopenProject` asks for a manager
-named in the project's parties or `projects:admin`. A seat profile you assign directly after the
-project was archived does not block its holder at once, since the module sees no assignment of the
-kernel: run `repairAccess` for the project, which closes that gap. A direct holder the module's
-account cannot read (an agent a person invited) is left out of the block.
+Seats still change on a completed project where they must: `handOverProject` names another
+manager and `removeParty` takes a party out of the project (for the project's manager or
+`projects:admin`); the module lifts the protection around that change and sets it again in the
+same call. Adding people is not possible: reopen the project first.
 
-Archiving finds the direct holders of seat profiles by asking the kernel for the assignments at
-each of the project's rooms: the project room, "General", the read room, the area rooms, the step
-rooms and their read rooms (read from the steps), and every other room lying directly in the
-project room or in the read room, such as a room you made there by hand or a step room whose step
-is gone. What else lies in those rooms does not matter, so there is no bound on the objects in the
-rooms. Rooms further down are not looked at: a seat profile assigned directly in a room you made
-below a step room, or below a room you made in the project room, does not block its holder.
-Neither do the rooms above: a seat profile assigned directly at `projects/archive`, at `projects`
-or at the tenant's root room reaches the archived projects below it with its rights, and the block
-does not cover its holder. Assign seat profiles at the project's own rooms, or end such
-assignments when a project is archived. `archiveProject` is
-refused with `projects.too_large`, before anything is written, where setting the block would take
-longer than one call may run. The module estimates the work in the kernel's statements and allows
-12 000 (the estimate lies 5 to 8 % above what was measured, so a block that passes takes at most
-about 11 100 to 11 400 statements, about 4.5 to 7 seconds on a moderately loaded test server, under
-the kernel's limit of 10 seconds):
+If you lift the protection of a completed project yourself (`unprotect`, as the tenant
+administrator), the project counts as reopened: `projectState` says `protectionLifted: true`, the
+repair queue takes `Archived` off within a few minutes and repairs the project, and
+`archiveProject` completes it again. A protection you set on a room above the project's rooms is
+yours: the module lifts only the protection it set itself, and passes such a project over.
 
-- 500 for the rest of the archiving call;
-- 75 for each account or group that joins the block (everyone on a seat of the project's rooms,
-  step leads included, and every direct holder of a seat profile there), and 150 for the block's
-  assignment at the project room and at each area room;
-- 25 for each room looked at (3 for the project, 1 per area, 2 per step, 1 per other room lying
-  directly in the project room or the read room);
-- 5 for each assignment found at those rooms (those of the seats, one to three per room, and the
-  direct ones).
+A completed project is **archived** for good with `closeProject` (shown as "Archive"): the module
+lifts the protection, freezes the project with its parts and protects it again, in one order.
+Archiving has no bound on the size of the project: protecting a room costs the same for every
+room, whoever sits in it.
 
-The weights are measured with the kernel's query by room (kernel 0.13.0-beta.5). In practice, with
-every step led by a person of its own: 150 people (the manager included) in a project without
-steps or areas (about one fewer per step), 60 people with 49 steps, 30 people with 66 steps or 10 people with 77 steps fit; 151
-people without steps, 148 parties with one step, 60 people with 50 steps, 30 people with 67 steps and 10 people with 78 steps do not.
-Measured, archiving 60 people took about 5 000 statements and 2 seconds, 139 people about 10 700
-statements and 4.3 to 4.5 seconds, 120 people about 9 300 statements and 5.7 seconds (the slowest), 60 people with 35 steps about 9 400 statements and 4 seconds on a
-moderately loaded test server. The number of objects in the project's rooms does not change the
-number of statements, but it does change the time: the kernel's query by room goes through
-everything lying in a room, so each room with many objects adds to the time of archiving (about
-23 ms per room at 5 000 objects in it, against under 1 ms for a room with little in it). A project
-with 100 step rooms of 5 000 objects each would take about 2 to 3 seconds longer to archive. Remove the steps or parties the
-project no longer needs, end direct assignments at the project's rooms (each direct holder joins
-the block), or split the project. The error names the people who would join (`holders`), the
-rooms looked at (`rooms`) and the assignments found there so far (`found`). The same bound holds while the project is archived: adding
-someone to the block (a lead or party named by an administrator, a direct assignment found by
-`repairAccess`, an area added by an administrator) is refused where the block would then be too
-large to take apart again in one call (950 plus 30 per member and 150 per area room of the block:
-about 350 members). `repairAccess` on an archived project that adds nobody is never refused for
-its size.
-Reopening ends the block in one step: the group is deleted with its memberships, which the kernel
-still checks one by one, so reopening also takes longer with more people; it takes about half as
-long as archiving. Archiving, a change of a project's areas and `repairAccess` write the seats of
+Projects archived before 0.9.0 (with the group `archived` and its block, their room below
+`projects/archive`) are converted by the repair queue after the upgrade: the group ends with its
+memberships and assignments, and the rooms are protected instead; the room stays below
+`projects/archive`. A project whose archive block an administrator ended by hand (no group, no
+protection) counts as reopened and loses `Archived`. A project closed before 0.9.0 stays as it
+is, frozen, with its group.
+
+A change of a project's areas and `repairAccess` write the seats of
 all the project's rooms at once; the time they take grows with the number of steps, areas and
 people taking part. Taking a seat away costs the server about three times as long as giving one
 (about 78 against 26 milliseconds per person). A change of an area or of an area's entry is
 refused with `projects.too_large` before anything is written where it would take too long: it may
 seat up to 132 people at once (an area for 131 parties and the manager; about 3.6 seconds), but
 unseat only up to 70 (5.6 seconds measured in a project with one area; the time of each unseat
-grows with the project's areas), and less where it does both (in an archived project
-fewer, as the block follows: with 55 people up to 14 areas, with 66 people 12). While the repair
+grows with the project's areas), and less where it does both. While the repair
 queue still has seats of the project to settle (an area for many people seats only part of them
 at once), seats past 132 are left to the queue instead, so that an entry right after its area is
 not refused for the seats the queue has yet to give; only the seats taken away still count then
 (the refusal says `queued: true`, and waiting for the queue does not help, unless it also says
 `sweeping: true`: the queue is still taking seats away in the project, and some of the people
-counted may be ones it is about to unseat, so try again once it is through). It uses the
-archive's budget of 12 000; measured, an area for 107 parties took 2.9 seconds, and removing an
+counted may be ones it is about to unseat, so try again once it is through). It uses a budget
+of 12 000 of the kernel's statements; measured, an area for 107 parties took 2.9 seconds, and removing an
 entry that let 99 people write took 7.9 seconds, for 131 people longer than the server allows.
 So an entry, or a change of its access or its role, that takes the access away from more than
 about 70 people at once is refused; change fewer people at a time (move some of the role's people
@@ -479,7 +460,9 @@ repair again. A project or step whose room hangs outside `projects` (or that lie
 room outside it) is left out as well, with `projects.out_of_reach`, before anything of it is
 written: the module's account moves and removes only below `projects`. Hang the room back below
 `projects`, then repair again. A project whose project room, read room or "General" has no kind (made
-by a build before 0.8.0-alpha.2) is left out with `projects.room_without_kind`. Details are in [developer/operations.md](../developer/operations.md#repairaccess).
+by a build before 0.8.0-alpha.2) gets it from the repair (kernel feature `room-kind-later`;
+counted in `kindsGiven`) where the module's account made the room; a room someone else made, or
+one with another kind, is left out with `projects.room_without_kind`. Details are in [developer/operations.md](../developer/operations.md#repairaccess).
 
 ## Partly removed projects
 
@@ -487,7 +470,7 @@ Projects are not deleted. Earlier development builds of 0.5.0 removed projects o
 such a removal may have stopped halfway. A project left partly removed by such a build shows the
 deprecated status `archived`, a value in its attribute `removal`, and fewer steps than it had (each step that
 is gone went completely, with its dependencies and its two rooms). It cannot be removed further. Reopen it, which clears the status `archived` and
-`removal` and lifts the archive's write block:
+`removal` and lifts the protection of the completed project:
 
 ```sh
 curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -X POST \
@@ -505,7 +488,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -X
 ```
 
 While the answer has `done: false`, call again with its `cursor`. The deleted steps stay deleted;
-add them again with `addStep` if they are needed. Archive the project again if it is to stay closed.
+add them again with `addStep` if they are needed. Complete the project again if it is to stay closed.
 
 ## Known limits
 
@@ -548,9 +531,11 @@ add them again with `addStep` if they are needed. Archive the project again if i
   `NeedsRepair`, which keeps that time short; the module's schedule `repairQueue` then converts
   and repairs one project a minute while the tenant works. Until its turn a project cannot be
   closed.
-- Protecting a project's room against writing (`POST /v1/rooms/{id}/protect`, kernel 0.13.0-beta.6
-  on) holds back the repair queue for that project: the kernel refuses every write there, the
-  module's as well, so the project gets no failure count and no finding while it is protected.
+- Protecting the room of a project that is not completed yourself (`POST /v1/rooms/{id}/protect`),
+  or a room above a project's rooms, holds back the repair queue for that project: the kernel
+  refuses every write there, the module's as well, and the module lifts only the protection it
+  set itself (that of a completed project), so the project gets no failure count and no finding
+  while it is protected.
   Each run passes it over and names it in its answer (`protected`, with `room.protected` and the
   room), which the kernel keeps with the runs of the schedule `projects` `repairQueue`; other
   projects are not held up, and `retryRepair` answers `room.protected`. People whose seats the

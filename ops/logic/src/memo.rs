@@ -110,6 +110,9 @@ impl Host for Memo<'_> {
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
         self.inner.may(id, art)
     }
+    fn room_protection(&self, room: &str) -> Result<Value, String> {
+        self.inner.room_protection(room)
+    }
     fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String> {
         self.inner.room_children(room, limit, cursor)
     }
@@ -172,6 +175,9 @@ impl Host for Forgetting<'_, '_> {
     }
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
         self.inner.may(id, art)
+    }
+    fn room_protection(&self, room: &str) -> Result<Value, String> {
+        self.inner.room_protection(room)
     }
     fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String> {
         self.inner.room_children(room, limit, cursor)
@@ -271,6 +277,9 @@ mod tests {
         }
         fn seats_of(&self, _: &str) -> Result<Value, String> {
             Ok(json!({ "seats": [] }))
+        }
+        fn room_protection(&self, room: &str) -> Result<Value, String> {
+            Ok(json!({ "id": room, "protected": false, "protectedBy": null }))
         }
         fn system(&self) -> Result<Box<dyn Host + '_>, String> {
             Ok(Box::new(Handle(self.0)))
