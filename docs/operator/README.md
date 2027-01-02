@@ -153,7 +153,7 @@ does it afterwards ([decision 0022](../decisions/0022-the-repair-runs-as-a-sched
 - **Closed projects** are frozen and take no type: the upgrade leaves them out before it writes
   (`closed` counts them), and the kernel would leave out such a write anyway (`frozenSkipped`). A
   closed project still in the form of an earlier build is listed in `closedUnconverted`; neither
-  the conversion nor a finding reaches it. `closeProject` refuses such projects, so only data
+  the conversion nor a finding reaches it. `archiveProject` refuses such projects, so only data
   frozen by other means can show up there.
 - The hook answers `{projects, queued, alreadyQueued, requeued, closed, closedUnconverted,
   closedUnconvertedCount, failed, failedItems}`; `failedItems` lists projects it could not read.

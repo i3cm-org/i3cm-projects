@@ -2292,6 +2292,10 @@ fn convert_completion(rec: &mut Rec, id: &str, v: &Value) -> Result<bool, String
     if rec.completing {
         return Ok(false);
     }
+    if state::completion(v) == state::Completion::Freezing {
+        // being archived for good: the queue's run of reason `archiving` finishes it
+        return Ok(false);
+    }
     if state::completion(v) != state::Completion::Lifted {
         // never protected by the module: completed at the end of the run, not reopened
         rec.completing = true;
@@ -2965,6 +2969,46 @@ pub fn repair_queue(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
+/// The queue's run for a project being archived for good (`state::Completion::Freezing`, reason
+/// `archiving`): marked first, as every attempt; in the minute after the mark it takes
+/// `NeedsRepair` off, freezes the project with its parts and sets the protection again, in one
+/// order (the run began with the protection lifted, so the kernel freezes the parts at its end).
+/// An attempt whose run was taken back (the kernel refused the freeze) takes the archiving back:
+/// the protection is set again and the project stays completed (phase `archiveTakenBack`), so it
+/// never stays open; `archiveProject` says why when it is called again.
+fn archive_run(
+    sys: &dyn Host,
+    view: &Value,
+    id: &str,
+    mark: Option<&str>,
+    now: &str,
+) -> Result<Value, String> {
+    let Some(mark) = mark else {
+        sys.order(
+            &json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: { "attemptAt": now } } }]),
+        )?;
+        return Ok(json!({ "project": id, "phase": "marked" }));
+    };
+    let rooms = state::completion_rooms(sys, id)?;
+    match attempt(mark, now) {
+        Attempt::Wait => Ok(json!({ "project": id, "phase": "waiting" })),
+        Attempt::Work => {
+            let mut ops = state::end_freezing(view, id);
+            ops.push(json!({ "op": "freeze", "id": id }));
+            ops.extend(state::protect_ops(&rooms));
+            sys.order(&Value::Array(ops))?;
+            Ok(json!({ "project": id, "phase": "archived" }))
+        }
+        Attempt::Stale => {
+            let mut ops = state::end_freezing(view, id);
+            ops.extend(state::completing_ops(sys, id, view)?);
+            sys.order(&Value::Array(ops))?;
+            Ok(json!({ "project": id, "phase": "archiveTakenBack",
+                "lastError": format!("the freeze marked at {mark} did not go through; the project stays completed") }))
+        }
+    }
+}
+
 /// The run of the queue for the project `id` it chose (`repair_queue`); `completing` says whether
 /// the project is protected again at the end of the run, and the conversion may set it.
 fn queue_run(
@@ -2996,6 +3040,12 @@ fn queue_run(
     }
     let now = sys.now();
     let mark = needs(&view, "attemptAt").and_then(|v| v.as_str().map(String::from));
+    if needs(&view, "repairReason").and_then(|v| v.as_str().map(String::from))
+        == Some(state::REASON_ARCHIVE.to_string())
+        && state::completion(&view) == state::Completion::Freezing
+    {
+        return archive_run(sys, &view, &id, mark.as_deref(), &now);
+    }
     let Some(mark) = mark else {
         sys.order(
             &json!([{ "op": "update", "id": id, "types": { NEEDS_REPAIR: { "attemptAt": now } } }]),
@@ -3185,6 +3235,8 @@ fn queue_unprotected(sys: &dyn Host) -> Result<Option<(String, &'static str)>, S
         let reason = match state::completion(&v) {
             state::Completion::Lifted => REASON_REOPEN,
             state::Completion::Unconverted => REASON_UPGRADE,
+            // being archived for good, and nobody queued it: the queue finishes it
+            state::Completion::Freezing => state::REASON_ARCHIVE,
             _ => continue,
         };
         if !sys.may(&id, &format!("create@{NEEDS_REPAIR}"))? {
@@ -3392,7 +3444,7 @@ pub fn retry_repair(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// ends it by detaching it, and this is how a person tells the module the points are settled. It
 /// works on a completed project too, between lifting the protection the module set and setting it
 /// again (`within_own_protection`); a closed project is frozen and keeps its finding
-/// (`projects.closed`). A task
+/// (`projects.frozen`). A task
 /// part of someone else (another role) is left alone. The finding goes whatever its subject or
 /// description says now; a still open repair keeps `NeedsRepair`, and its `findingState` is
 /// cleared so the queue raises no finding again. Answers `{project, removed, points, needsRepair}`:
@@ -3411,7 +3463,7 @@ pub fn settle_finding(host: &dyn Host, params: &Value) -> Result<Value, String> 
     }
     if state::closed(&view) {
         return Err(error(
-            "projects.closed",
+            "projects.frozen",
             "a closed project is frozen and keeps its finding",
             json!({ "id": project }),
             "the versions keep the finding; nothing is left to settle",

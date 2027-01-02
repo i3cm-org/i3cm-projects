@@ -1,6 +1,6 @@
 # Setting up the module in a tenant
 
-> **Status:** 0.9.0-alpha.1 (in progress) for kernel 0.13.0-beta.7 or later: completed projects
+> **Status:** 0.9.0-alpha.2 (in progress) for kernel 0.13.0-beta.7 or later: completed projects
 > are protected against writing by the kernel's room protection instead of the module's block
 > (see [Completed and archived projects](#completed-and-archived-projects)). 0.8.0, released, runs
 > on kernel 0.13.0-beta.5 or later. Before them: 0.7.1 for kernel 0.13.0-beta.3 (features
@@ -54,7 +54,7 @@ The tenant administrator assigns these three:
 |---|---|---|
 | `directory` | everyone who works with projects | read accounts and groups (`base:Carrier`) in the root room, so that people can be named as manager, member or lead; without it nobody can link a member |
 | `planner` | people who start projects; includes `directory` | create projects in `projects` (the module creates their project folders; a copy of a project is `cloneProject`, run by its manager). A planner must name itself or one of its groups (also through groups) as manager, or the module refuses the project; the rest follows from `manager` |
-| `admin` | the people who look after all projects; includes `directory` | read, write and create projects, steps and dependencies in the module room, create project folders (for a direct copy of a project), delete steps, folders, areas and dependencies, freeze projects, read the rooms there; name anyone as manager, member or lead; keep the catalog of roles, which is also the right `repairAccess` asks for; reopen and close any project with `reopenProject` and `closeProject`; steps and areas are deleted only through `removeStep` and `removeArea`, projects never, and a project is frozen only through `closeProject`; tasks and documents in the project rooms only as far as other profiles allow |
+| `admin` | the people who look after all projects; includes `directory` | read, write and create projects, steps and dependencies in the module room, create project folders (for a direct copy of a project), delete steps, folders, areas and dependencies, freeze projects, read the rooms there; name anyone as manager, member or lead; keep the catalog of roles, which is also the right `repairAccess` asks for; reopen and close any project with `reopenProject` and `archiveProject`; steps and areas are deleted only through `removeStep` and `removeArea`, projects never, and a project is frozen only through `archiveProject`; tasks and documents in the project rooms only as far as other profiles allow |
 
 The others belong to the seats of the module's rooms. Every room the module makes has a kind
 (project room, "General", step room, read rooms, area room), and each kind has seats; the module's
@@ -81,7 +81,7 @@ which gives its rights but no seat, and the module neither makes nor ends such a
 |---|---|---|---|
 | `member` | project room `members`; area room `informed` | every filled party of a role with access, other than the manager's; in an area, the parties whose role reads there | read everything in the project room and its step rooms |
 | `contributor` | "General" `editors`; area room `editors` | the parties of a role with access `write` (`projects:contributor` and the tenant's own such roles) | read everything in the project room and its step rooms (in an area room everything there); create and write documents, tasks and deadlines; from 0.8.0 file into the project's folders that lie in its area rooms (write on `projects:Folder`; renaming, moving and the default area stay with the manager) |
-| `manager` | project room `manager`; area room `manager` | the party in the role `projects:manager` | read everything; write the project; create, write and delete its parties; create and write steps and dependencies; create, rename, move and delete the project's folders (`projects:Folder`; rename the project folder); delete steps, areas and dependencies (steps and areas through `removeStep` and `removeArea`); freeze the project, which counts only as the check of `closeProject`; create and write documents, tasks and deadlines |
+| `manager` | project room `manager`; area room `manager` | the party in the role `projects:manager` | read everything; write the project; create, write and delete its parties; create and write steps and dependencies; create, rename, move and delete the project's folders (`projects:Folder`; rename the project folder); delete steps, areas and dependencies (steps and areas through `removeStep` and `removeArea`); freeze the project, which counts only as the check of `archiveProject`; create and write documents, tasks and deadlines |
 | `lead` | step room `lead` | the step's lead (set with `setStepLead`) | read everything in the step room; write the step; create and write documents, tasks and deadlines |
 | `planReader` | project room `participants` | the manager, the members and every step's lead | read projects, steps and dependencies, nothing else; so a step's lead reads the whole plan but not the rooms of other steps |
 | `attachedReader` | project's read room `informed`; step's read room `informed` | the manager and the members; the step's lead | read documents, renditions, images, tasks and deadlines attached to the project or step |
@@ -207,8 +207,8 @@ grants and creates nothing. The operations use it, after checking the caller, to
 and tasks into a project's room "General" or a step room (`fileItem`), a step into the project
 room it moves to (`moveStep`), to lift the protection of a completed project and take `Archived`
 or `OnHold` off (`reopenProject`, `resumeProject`), to lift and set it around a change of seats
-(`handOverProject`, `removeParty`) and around archiving (`closeProject`), and to set it again
-where you lifted it (`archiveProject`).
+(`handOverProject`, `removeParty`) and around archiving (`archiveProject`), and to set it again
+where you lifted it (`closeProject`).
 
 From 0.6.0 rights come from these profiles and rooms alone: whoever holds the right writes
 directly, and the operations write in the caller's identity what the caller may write directly
@@ -222,7 +222,7 @@ for a right of a profile, and an agent a person invited holds it only through a 
 person's assignment. With a copy of `admin` such an agent archives and reopens completed projects,
 retries repairs, takes findings off (`settleFinding`) and counts with `repairAccess`; an agent of a manager holds none of these, since
 the manager's profile comes from the seat `manager` of the project room, a group of the kernel. A tenant administrator whose `base:admin` holds `freeze` on every type closes
-projects as well, deliberately. `closeProject` (shown as "Archive"; the manager or `admin`, who
+projects as well, deliberately. `archiveProject` (shown as "Archive"; the manager or `admin`, who
 hold `freeze`) archives a completed project for good: it is frozen with its parts (not its
 documents and tasks, which the protection keeps read only) and shows the state of that moment;
 work goes on in a copy. Nothing else freezes a project; while it needs repair it is not archived.
@@ -302,14 +302,14 @@ The upgrade from a version before 0.5.0 linked the items whose `concerns` named 
 
 ## Completed and archived projects
 
-A project is **completed** with `archiveProject` (shown as "Complete"; the type `Archived`): in
+A project is **completed** with `closeProject` (shown as "Complete"; the type `Archived`): in
 the same order the module protects its project room (with "General" and the step rooms below it)
 and the room of each of its areas against writing, with the kernel's room protection (kernel
 0.13.0-beta.7). Everyone keeps reading; nobody writes, creates, deletes, places, moves or freezes
 there, administrators and the module's own accounts included, and seats, memberships and
 assignments there stay as they are. The project's read room below `projects/attached` stays open.
 The room's details show the protection; each object in it names it (`protectedBy`). The module's
-operations refuse a change to a completed project with `projects.archived` (409) before anything
+operations refuse a change to a completed project with `projects.completed` (409) before anything
 is written; a direct write is refused by the kernel with `room.protected` (403). A manager of the
 project or an administrator reopens it with `reopenProject` (or `resumeProject`, which also ends
 a hold): the protection is lifted and `Archived` goes, in one order, and the project goes into the
@@ -317,18 +317,24 @@ repair queue for what was passed over meanwhile. Projects are not deleted, compl
 neither: deleting a project is refused for everyone, administrators included. Documents, mails
 and tasks in a project are deleted on their own, once the project is reopened.
 
+To delete an account (or group) that a party of a completed project names at `who`, take the party
+out first (`removeParty`, as the project's manager or an administrator of projects): the protection
+keeps the party as it is, so the kernel refuses the delete with `object.referenced` (409) while the
+party still names it. For an archived (frozen) project the reference no longer protects its target
+and the account can be deleted directly.
+
 Seats still change on a completed project where they must: `handOverProject` names another
 manager and `removeParty` takes a party out of the project (for the project's manager or
 `projects:admin`); the module writes that change itself in one order that lifts the protection
 first and sets it again last. Adding people is not possible: reopen the project first. These
-operations, like `archiveProject`, `reopenProject`, `resumeProject`, `closeProject` and the repair
+operations, like `closeProject`, `reopenProject`, `resumeProject`, `archiveProject` and the repair
 operations, do not run inside a client transaction, and neither does attaching `Archived` directly
 in one: the kernel does not protect or lift a protection there (`tx.unsupported`).
 
 If you lift the protection of a completed project's room yourself (`unprotect`, as the tenant
 administrator), the project counts as reopened: `projectState` says `protectionLifted: true`, the
 repair queue takes `Archived` off within a few minutes, lifts the protection of its area rooms as
-well and repairs the project, and `archiveProject` completes it again. Only the project room
+well and repairs the project, and `closeProject` completes it again. Only the project room
 counts: the protection of an area room you lift alone is set again by the repair queue. Reopening,
 by `reopenProject` or this way, lifts the protection of every area room of the project, also one
 you protected on purpose. A protection you set on a room above the project's rooms is yours: the
@@ -336,8 +342,11 @@ module lifts only the protection it set itself, and passes such a project over. 
 the protection it set at `Archived` (`protectedAt`); an archived project without that mark was
 never protected by the module and is protected by the repair queue, never reopened.
 
-A completed project is **archived** for good with `closeProject` (shown as "Archive"): the module
-lifts the protection, freezes the project with its parts and protects it again, in one order.
+A completed project is **archived** for good with `archiveProject` (shown as "Archive"): the module
+lifts the protection in a first call and freezes the project with its parts and protects it again
+in a second one (the kernel checks the parts of a freeze against the protection as a call began);
+where nobody calls again, the repair queue finishes it within a few minutes, or takes it back and
+protects the project again if the freeze fails. Between the two calls the rooms are not protected.
 Archiving has no bound on the size of the project: protecting a room costs the same for every
 room, whoever sits in it.
 

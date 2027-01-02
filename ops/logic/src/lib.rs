@@ -10,7 +10,7 @@
 //! `repairAccess`, `retryRepair`); no operation asks whether the caller is a person. The carrier `projects:clerk`, which
 //! never grants, does in some operations, after they checked the caller, what the kernel offers
 //! the caller no right for: placing filed items and moved steps, taking a state type off an
-//! archived project, freezing an archived project for good (`closeProject`), and reading what a
+//! archived project, freezing an archived project for good (`archiveProject`), and reading what a
 //! check needs. Each call runs in one order: all or nothing. Removing a step or a project and
 //! the full reconciliation (`repairAccess`, the lifecycle hook `upgradeAccess`) work in sections
 //! within a write budget: each call does what fits and answers whether it is done, and every state
@@ -243,7 +243,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.has_frozen_items"
         | "projects.referenced"
         | "projects.task_linked"
-        | "projects.closed"
+        | "projects.frozen"
         | "projects.not_converted"
         | "projects.open_finding"
         | "projects.clone_has_subtasks"
@@ -254,7 +254,7 @@ fn status_of(id: &str) -> u16 {
         | "projects.no_read_room"
         | "projects.out_of_reach"
         | "projects.queue_refused"
-        | "projects.archived"
+        | "projects.completed"
         | "version.changed" => 409,
         "projects.schedule_violated"
         | "projects.dependency_cycle"
@@ -374,12 +374,12 @@ pub fn dispatch(host: &dyn Host, op: &str, params: &Value) -> Result<Value, Stri
         "moveStep" => move_step(host, params),
         "removeStep" => remove_step(host, params),
         "fileItem" => file_item(host, params),
-        "archiveProject" => archive_project(host, params),
+        "closeProject" => close_project(host, params),
         "holdProject" => hold_project(host, params),
         "resumeProject" => resume_project(host, params),
         "cancelProject" => cancel_project(host, params),
         "reopenProject" => reopen_project(host, params),
-        "closeProject" => close_project(host, params),
+        "archiveProject" => archive_project(host, params),
         "projectState" => project_state(host, params),
         "repairAccess" => repair_access(host, params),
         "upgradeAccess" => upgrade_access(host, params),
@@ -710,7 +710,7 @@ fn require(host: &dyn Host, id: &str, art: &str, hint: &str) -> Result<(), Strin
 }
 
 /// Where the kernel's protection of a room keeps the object `id` from being written (its
-/// `protectedBy`): `projects.archived` for a completed project, or a step of one, else
+/// `protectedBy`): `projects.completed` for a completed project, or a step of one, else
 /// `room.protected` naming the room (403, as the kernel's own refusal). A writable object passes.
 pub(crate) fn refuse_protected(host: &dyn Host, id: &str, art: &str) -> Result<(), String> {
     let Some(v) = bare(host, id)? else {
@@ -1055,7 +1055,7 @@ pub fn create_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     if params.get("status").is_some_and(|s| !s.is_null()) {
         return Err(bad_params(
             "status",
-            "a new project has no status: its progress follows from its steps, and holdProject, cancelProject and archiveProject change its state",
+            "a new project has no status: its progress follows from its steps, and holdProject, cancelProject and closeProject change its state",
         ));
     }
     let members = ids_param(params, "projectMembers")?;
@@ -1245,7 +1245,7 @@ fn seat_lead(sys: &dyn Host, step: &str, lead: Option<&str>) -> Result<(), Strin
 /// projects, a member of the project and, where the project has `leadMayHandOver`, the step's
 /// current lead (`access::check_assign_roles`); besides, the caller must write the step, and while the
 /// project has no filled manager party the project as well. Refused at a closed project
-/// (`projects.closed`) and at a completed one, whose protection stops everyone (`projects.archived`). The
+/// (`projects.frozen`) and at a completed one, whose protection stops everyone (`projects.completed`). The
 /// step's read room and the project's `participants` follow in the same call. Also takes what the
 /// kernel passes for a seat's operation (`room`, `seat`, `holder`, `change` `seat` or `unseat`):
 /// `seat` needs a `holder` (the operation picks nobody itself); an `unseat` of someone who is not
@@ -1570,7 +1570,7 @@ fn plan_kept(project: &str) -> String {
 
 fn moving_archived(project: &str) -> String {
     error(
-        "projects.archived",
+        "projects.completed",
         "the project is completed",
         json!({ "id": project }),
         "reopen the project first; nothing moves into or out of a completed project",

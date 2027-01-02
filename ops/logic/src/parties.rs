@@ -1250,7 +1250,7 @@ pub(crate) fn guard_party_delete(sys: &dyn Host, id: &str) -> Result<(), String>
 /// `checkParties`). On a completed project, whose protection keeps every seat as it is, the clerk
 /// checks that the caller manages the project or administers projects (the profiles with `delete`
 /// on parties) and writes the same change itself, in one order that lifts the protection first and
-/// sets it again last (`within_lifted`). A closed project is frozen (`projects.closed`). Returns `{party,
+/// sets it again last (`within_lifted`). A closed project is frozen (`projects.frozen`). Returns `{party,
 /// project}`.
 pub fn remove_party(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "party")

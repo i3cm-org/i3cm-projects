@@ -781,7 +781,7 @@ pub fn guard_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "projects.not_deletable",
             "projects are not deleted",
             json!({ "id": id }),
-            "complete the project instead (archiveProject); documents, mails and tasks in it are deleted on their own",
+            "complete the project instead (closeProject); documents, mails and tasks in it are deleted on their own",
         )),
         Some(PARTY) => {
             let sys = host.system()?;

@@ -129,7 +129,7 @@ manifest writes each profile and operation out in full.
 > these ten; `removeFolder` runs as the caller and brings no such warning. The kernel refuses the
 > grants such an operation would make for an invited agent itself
 > (`grant.reserved`). It also warns `profile.user_moves` for `manager` and `admin`, which freeze
-> for the check of `closeProject`; the hook `guardFreeze` refuses every direct freeze. The type
+> for the check of `archiveProject`; the hook `guardFreeze` refuses every direct freeze. The type
 > compiler of kernel 0.13.0-beta.5 reports these warnings and no error; `freeze` is given
 > on the project and its state types only, not on `NeedsRepair` (`@noFreeze`).
 

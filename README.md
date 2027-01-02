@@ -2,7 +2,7 @@
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
-> **Status:** 0.9.0-alpha.1, in progress, for kernel 0.13.0-beta.7 or later: completed projects
+> **Status:** 0.9.0-alpha.2, in progress, for kernel 0.13.0-beta.7 or later: completed projects
 > are protected by the kernel's room protection (see [Changes in 0.9.0](#changes-in-090)); it is
 > unit-tested, its runtime checks are still to come. 0.8.0, released, for kernel 0.13.0-beta.5 or
 > later (`minKernel`; features
@@ -70,7 +70,7 @@ or a step and are shared for reading with the project's members and manager, and
 step also with its lead; mails and other frozen items
 can be attached as well.
 
-Version 0.9.0-alpha.1, in progress, for kernel 0.13.0-beta.7 or later (completed projects
+Version 0.9.0-alpha.2, in progress, for kernel 0.13.0-beta.7 or later (completed projects
 protected by the kernel's room protection); 0.8.0 for kernel 0.13.0-beta.5 or later (the kernel's
 folders, access areas and seats; new data only); the release before, 0.7.1 for kernel 0.13.0-beta.3 (cheaper hooks and
 `removeStep`), and 0.7.0 (live references protect their target, weak records, cloning) run on
@@ -81,13 +81,25 @@ German and English (`de`, `en`).
 
 ### Changes in 0.9.0
 
-Version 0.9.0-alpha.1, in progress, built against the kernel's tag v0.13.0-beta.7 (`minKernel`;
+Version 0.9.0-alpha.2, in progress, built against the kernel's tag v0.13.0-beta.7 (`minKernel`;
 new kernel features `room-protect`, `host-room-protection`, `object-protected-by`, `hook-report`
-and `room-kind-later`). The operation names stay; only what people read changes: `archiveProject`
-is shown as "Complete" ("Abschließen"), `closeProject` as "Archive" ("Archivieren")
+and `room-kind-later`)
 ([decision 0027](docs/decisions/0027-completed-projects-are-protected-rooms.md)).
 
-- **Completing protects the project's rooms.** `archiveProject` attaches `Archived` and, in the same
+- **Breaking: operations and error ids renamed** (0.9.0-alpha.2), so that each name says what it
+  does, as the surface does ("Complete", "Abschließen"; "Archive", "Archivieren"):
+  - `closeProject` is now the reversible completion ("Complete"): it protects the project. Up to
+    0.8.0 this was `archiveProject`.
+  - `archiveProject` is now archiving for good ("Archive"): it freezes the project. Up to 0.8.0
+    this was `closeProject`.
+  - The error `projects.archived` (a completed project refuses the change) is now
+    `projects.completed`; `projects.closed` (a frozen project refuses it) is now
+    `projects.frozen`. Neither old id is used with another meaning.
+  - The type names stay (`Archived`, `archivedBy`, `archivedAt`, `archiveReason`): projects frozen
+    under 0.8.0 carry them and cannot change. `Archived` marks a completed project.
+  - New: `projects.not_freezable` (409) from `archiveProject` while the project cannot be frozen.
+
+- **Completing protects the project's rooms.** `closeProject` attaches `Archived` and, in the same
   order, protects the project room and every area room against writing with the kernel's room
   protection. Nobody writes there any more, administrators and the module's accounts included;
   seats stay as they are. The read room stays open, the project room stays below `projects`. The
@@ -95,17 +107,23 @@ is shown as "Complete" ("Abschließen"), `closeProject` as "Archive" ("Archivier
   archiving (`projects.too_large`) are gone.
 - **Reopening lifts the protection** (`reopenProject`, and `resumeProject` on a completed project,
   which also ends a hold) and puts the project into the repair queue (reason "after reopening").
-- **Archiving for good** (`closeProject`) lifts the protection, freezes the project with its parts
-  and protects it again, in one order; documents and tasks are not frozen.
+- **Archiving for good** (`archiveProject`) freezes the project with its parts and protects it
+  again; documents and tasks are not frozen. It takes two calls (0.9.0-alpha.2): the kernel
+  freezes at the end of a call and checks the parts against the protection as the call began, so
+  the first call lifts the protection (after asking whether the project freezes now), marks
+  `freezingSince` at `Archived` and queues the freeze, answering `pending: true`; the second call
+  freezes and protects again. Where nobody calls again, the repair queue finishes it within a few
+  minutes, and takes the archiving back (protected again) if the freeze fails; `closeProject`
+  takes it back as well. Meanwhile `projectState` answers `archiving: true`.
 - **Seat changes on a completed project**: `handOverProject` and the new operation `removeParty`,
   for the project's manager or an administrator of projects, write the change as the module's
   account in one order that lifts the protection first and sets it again last (the kernel lifts a
   protection only for the account that lifted it). Every other operation refuses a completed project with
-  `projects.archived` (409) before the kernel; `room.protected` answers 403 again, as the kernel
+  `projects.completed` (409) before the kernel; `room.protected` answers 403 again, as the kernel
   does from 0.13.0-beta.7 on.
 - **A protection lifted by hand counts as reopening**: `projectState` answers
-  `protectionLifted: true`, the repair queue takes `Archived` off, `archiveProject` protects the
-  project again and `closeProject` refuses it. Only the project room counts; an area room lifted
+  `protectionLifted: true`, the repair queue takes `Archived` off, `closeProject` protects the
+  project again and `archiveProject` refuses it. Only the project room counts; an area room lifted
   alone is protected again. `Archived` carries `protectedAt`, set when the module protects: an
   archived project without it is protected, never reopened. A protection someone else set is passed over and
   named, as in 0.8.0.

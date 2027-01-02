@@ -285,7 +285,7 @@ Two rules are about who changes the plan (`guardPlan`, `projects.not_permitted` 
   free the step from its predecessors by changing the lag.
 - Linking an existing step to another project, or unlinking it, needs write on both projects; use
   `moveStep` ([operations.md](operations.md#movestep)). A step that has its rooms already never
-  moves into or out of a completed project (`projects.archived`), also not for an administrator
+  moves into or out of a completed project (`projects.completed`), also not for an administrator
   of projects. A new step, without rooms, is still linked to an archived project by
   whoever writes it.
 
@@ -414,7 +414,7 @@ client may send a project back as it read it.
 
 **`guardFreeze`** (phase `before`, on `freeze`; the kernel runs it only for a writer who may freeze
 the object, and for the object named, not for the parts frozen with it): a project is frozen only
-by the clerk, in `closeProject` (`projects.use_operation`, 409, for anyone else, the project's
+by the clerk, in `archiveProject` (`projects.use_operation`, 409, for anyone else, the project's
 manager, an administrator of projects or of the tenant and the module's account `system` included,
 who hold `freeze`); a party, step, dependency, area or entry only with its project
 (`projects.freeze_with_project`, 409); a role of the catalog never (`projects.role_frozen`, 409).
@@ -491,7 +491,7 @@ repair queue and `repairAccess` for their run, `retryRepair` and `settleFinding`
 `handOverProject` and `removeParty` around the change of parties, which the clerk writes itself
 in that order (the kernel lifts a protection only for the handle that lifted it: a later order of
 the caller would still meet it; the hooks take the clerk's change of parties as checked),
-`closeProject` around the freeze.
+`archiveProject` around the freeze.
 "The module's own protection" is a project that carries `Archived` and whose project room is
 itself protected, with no protected room above it (`room-protection`, feature
 `host-room-protection`). A protection someone else set (on a room above, or on the room of a
@@ -499,14 +499,14 @@ project that is not completed) is left alone: the queue passes such a project ov
 (`protected`). The order that first protects a project's rooms sets `protectedAt` at `Archived`.
 A completed project with that mark whose project room someone lifted counts as reopened
 (`projectState`: `protectionLifted: true`); the queue lifts the protection of its area rooms too
-and takes `Archived` off, and `archiveProject` protects it again. Only the project room counts:
+and takes `Archived` off, and `closeProject` protects it again. Only the project room counts:
 an area room lifted alone is protected again (by the next run of the queue for the project, or by
 an idle run). An archived project without the mark and without protection was never protected by
 the module: the queue completes it, it is never reopened. Whenever `Archived` goes (`reopenProject`,
 `resumeProject`, the queue, a direct detach, `settleAccess`), the protection of every room of the
 completion is lifted, also that of an area room an administrator protected on purpose; a
 protection from a room above stays. The operations that protect or lift a protection
-(`archiveProject`, `reopenProject`, `resumeProject`, `closeProject`, `handOverProject` and
+(`closeProject`, `reopenProject`, `resumeProject`, `archiveProject`, `handOverProject` and
 `removeParty` on a completed project, the repair operations) and a direct attach of `Archived`
 fail inside a client transaction (`tx.unsupported`). A closed project keeps its protection; one closed before 0.9.0 keeps its group.
 
@@ -1292,7 +1292,7 @@ the step over; once it has left the seat, it no longer may. For `leadMayHandOver
 counts as `false`; `createProject` takes it as a parameter. Whoever sets a step's lead (with
 `setStepLead` or `stepLead` of `addStep`), the module's account aside, must in addition write the
 step, as linking `stepLead` asked before the seats: a member whose role only reads the plan names
-no lead, and nobody does on a completed project (`projects.archived`).
+no lead, and nobody does on a completed project (`projects.completed`).
 
 While no party of the project in the manager role names anyone and the seat `manager` of the
 project room is empty as well, anyone who may write the project may assign roles. This covers the order
@@ -1441,17 +1441,17 @@ write and delete (`may`), and passes over the others (at most 50 looked at per r
 in `outOfReach` with `projects.out_of_reach`. Nothing can be counted at such a project, since
 counting writes to it as well; it waits until its room hangs below `projects` again. A project
 whose room lies below `projects` but which the module's account may not write all the same lies
-in a room protected against writing (`protect`, kernel feature `room-protect`), the project room
-itself or a room above it: the run passes it over the same way and lists it in `protected`
-(`{project, room, errorId: "room.protected"}`, `room` the project's room) with `protectedCount`,
-not in `outOfReach`. The kernel refuses every write in a protected room, the module's account and
-its code included, so neither `NeedsRepair` (failures, `lastError`) nor the finding can be written
-there: the run's answer, which the kernel keeps with the schedule's runs, is where the protection
-shows, and `retryRepair` refuses with `room.protected` (400, `params.room`: the kernel lets a
-module answer 400, 404, 409 or 422 only, and 403 becomes 400). The module asks no
-`room-protection` of the kernel (it needs a later kernel than the module's `minKernel`): it reads
-the project and its rooms, so a block an administrator gave the module's account on the project
-would be listed the same way. Once the protection is lifted, the next run takes the project up
+in a room protected against writing (`protect`, kernel feature `room-protect`) by someone else,
+the project room itself or a room above it (a completed project the module protects itself is
+not passed over: its run lifts the protection and sets it again): the run passes it over the
+same way and lists it in `protected` (`{project, room, errorId: "room.protected"}`, `room` the
+project's room) with `protectedCount`, not in `outOfReach`. The kernel refuses every write in a
+protected room, the module's account and its code included, so neither `NeedsRepair` (failures,
+`lastError`) nor the finding can be written there. The run's answer does not show it to anyone:
+the kernel keeps only `ok` for a schedule's run, not its answer. The protection is visible through
+`retryRepair`, which refuses with `room.protected` (403, `params.room`), and through `projectState`
+and the project's `protectedBy`. The module reads the protection with `room-protection` (kernel
+feature `host-room-protection`). Once the protection is lifted, the next run takes the project up
 where it stood. Seats in an area room that is protected on its own (the project room not) are
 refused within a work run: the run is taken back and counted as any failed attempt, and the
 finding follows at the limit as below. A run refused

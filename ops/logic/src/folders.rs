@@ -746,7 +746,7 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// which `guardFolder` lets through. Checked as the caller: it reads the folder and the new
 /// parent, manages the folder's project and the new parent's project (the seat `manager`, also
 /// through groups, or an administrator of projects; `projects.not_permitted`), neither project
-/// archived or closed (`projects.closed`); the folder does not come below itself
+/// archived or closed (`projects.frozen`); the folder does not come below itself
 /// (`projects.folder_cycle`) and brings at most [`MAX_SUB_FOLDERS`] sub-folders along
 /// (`projects.too_many_folders`, as `guardFolder`). Into another project, as hanging
 /// a folder in: it lies of its own only in rooms its new parent lies in
@@ -754,7 +754,7 @@ pub fn remove_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// neither it nor a folder below it names a default area of the old project
 /// (`projects.area_foreign`). Returns `{folder, parent, project, moved}`; `moved` is false where
 /// the folder hangs below `parent` already. The state of both projects is checked first: a closed
-/// project answers `projects.closed` (an archived one `projects.not_permitted`) even where the folder
+/// project answers `projects.frozen` (an archived one `projects.not_permitted`) even where the folder
 /// hangs below `parent` already and nothing would change.
 pub fn move_folder(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "folder")

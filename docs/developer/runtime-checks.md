@@ -65,7 +65,7 @@ are estimates. The kernel allows at most 10 000 sections per lifecycle hook and 
 Steps:
 
 1. Create a project with 500 steps, each with a lead, and 499 dependencies (a chain).
-2. Measure `archiveProject` and `reopenProject`, `addStep` and one change of
+2. Measure `closeProject` and `reopenProject`, `addStep` and one change of
    `projectMembers`, each on this project.
 3. Call `removeStep` on ten of its steps, each again with the `cursor` of each answer until
    `done: true`.
@@ -340,7 +340,7 @@ Each case is: action → expected. "Plain order" means not through an operation.
 
 ### Archive
 
-- C44. `owner` calls `archiveProject` for P (with D3 attached) → `Archived` is attached with
+- C44. `owner` calls `closeProject` for P (with D3 attached) → `Archived` is attached with
   `archivedAt` and `archivedBy` = `owner`; the project room hangs below `projects/archive`; exactly
   one new assignment; `owner`, `mem`, `lead1` read everything as before; the view `activeProjects`
   no longer lists P, `archivedProjects` does. The same by a plain order of `owner` that attaches
@@ -560,7 +560,7 @@ an archived project, and for anyone who does not read the project. Report which 
 count as refused.
 
 - C99. Comfort as the caller. `owner` calls `createProject` naming `mem` as member, `addStep`,
-  `addDependency`, `holdProject`, `resumeProject`, `archiveProject`, `reopenProject`,
+  `addDependency`, `holdProject`, `resumeProject`, `closeProject`, `reopenProject`,
   `handOverProject` to `second` and back (as `second`) → the kernel log shows each order in the
   caller's identity, and only hooks (and the clerk in `reopenProject`) acting as module accounts.
   `createProject`'s second order (the parties) is written by `system`, after the operation read
@@ -572,7 +572,7 @@ count as refused.
   `owner`. Before handing it back: `bot` puts P on hold and archives it, calls `resumeProject` and
   `reopenProject` → both work through the clerk (`bot` manages P; nothing asks whether it is a
   person); `bot` calls `removeStep` on a step of P → works (`delete` on the step from the manager's
-  profile). After handing P back, `bot` calling `removeStep`, `reopenProject` or `closeProject`
+  profile). After handing P back, `bot` calling `removeStep`, `reopenProject` or `archiveProject`
   → `projects.not_permitted` (or `object.not_found` if it no longer reads P); never
   `operation.human_only`.
 - C101. Invited agents. `helper` (with the copy of `owner`'s rights: `planner`, no manager groups)
@@ -585,7 +585,7 @@ count as refused.
   (from `guardState`, `reopenProject`, `resumeProject`), for every invited agent; now it asks
   the kernel's `may` for such a writer instead (its copied assignments give the rights of the same
   profiles), so `pagent` gets no `object.not_found` for P it reads. An invited agent of
-  `padmin` calls `archiveProject` on P → refused with `grant.reserved` (the block: an assignment
+  `padmin` calls `closeProject` on P → refused with `grant.reserved` (the block: an assignment
   module code makes for an order of the agent; the kernel's `check_delegated`), `holdProject` →
   works, with `heldBy` left empty (up to 0.6.0-alpha `rights.denied`, `art: read`, `type:
   base:Carrier`: the module linked `heldBy` to the agent's account, which its account does not
@@ -625,31 +625,31 @@ The unit tests freeze in a stand-in of the kernel; these checks confirm closing
 ([decision 0021](../decisions/0021-projects-are-frozen-only-when-closed.md)). P2 as P, with two
 steps, a dependency, a folder with an entry, and `ann` as a member, archived.
 
-- C105. `owner` calls `closeProject` on P2 → `{changed: true, closed: true}`; `projectState` →
+- C105. `owner` calls `archiveProject` on P2 → `{changed: true, closed: true}`; `projectState` →
   `closed`. `GET /v1/objects/{P2}` → `frozen: true`; each party, step, dependency, folder and entry
   → `frozen: true`; the project room, groups and memberships are not frozen.
   `GET /v1/objects/{P2}/ends/parties` lists the parties with `at` (pinned). Calling again →
-  `changed: false`. `closeProject` on an open project → `projects.state_conflict`; by `mem` (a
+  `changed: false`. `archiveProject` on an open project → `projects.state_conflict`; by `mem` (a
   person without `freeze`) → `projects.not_permitted`; by `bot` (an agent account without a role
   in P2) → `projects.not_permitted`, never `operation.human_only`. That `owner` closes P2 at all
   shows that the block of the archive, which stops `owner`'s writes there, names no `freeze`.
-- C106. After C105: `padmin` calls `reopenProject` → `projects.closed`; `fileItem` to P2 or its
-  step → `projects.closed`; `addStep` → refused (`object.frozen`, or a module error before it);
-  `handOverProject` → `projects.closed`; taking `Archived` off by a plain order (`tadmin`) →
-  `projects.closed` (from `guardState`); attaching `NeedsRepair` → `projects.closed`. The module
+- C106. After C105: `padmin` calls `reopenProject` → `projects.frozen`; `fileItem` to P2 or its
+  step → `projects.frozen`; `addStep` → refused (`object.frozen`, or a module error before it);
+  `handOverProject` → `projects.frozen`; taking `Archived` off by a plain order (`tadmin`) →
+  `projects.frozen` (from `guardState`); attaching `NeedsRepair` → `projects.frozen`. The module
   says "closed" before it asks for the right, which the freeze takes away from everyone (else the
   answer would be `projects.not_permitted`); it says so only to a caller who reads the project, and
   frozen is part of what that caller reads anyway (`frozen: true`). A caller who does not read
   it gets `object.not_found` from the operations; `outsider` detaching `Archived` from P2 by plain
-  order → `projects.not_permitted` or `rights.denied`, never `projects.closed` (`guardState` reads
+  order → `projects.not_permitted` or `rights.denied`, never `projects.frozen` (`guardState` reads
   the project with the writer's handle before it says why). Moving P2's room or placing P2 in
   another room of `projects` → works (placements stay free). `tadmin` deletes the account of
   `gone`, a member only P2 names → 200: frozen references no longer protect their targets (a
   kernel change on purpose), so the closed P2 then names a deleted account; record what its
   party shows. Use an account no other check needs. `padmin` calls `removeStep` on a step of P2,
-  without and with a `cursor` → `projects.closed` each time, whatever the cursor says: for a
+  without and with a `cursor` → `projects.frozen` each time, whatever the cursor says: for a
   caller who reads the step the closed project is refused before the cursor is read, so a made-up
-  cursor (`0123456789abcdef:continue`, `…:move:x:0`) gets `projects.closed` as well, not
+  cursor (`0123456789abcdef:continue`, `…:move:x:0`) gets `projects.frozen` as well, not
   `projects.bad_params`; nothing is moved out of the step's rooms and the project's versions stay as they were.
   `tadmin` deletes a role of the tenant that P2 uses only at a folder entry (`accessRole`, no party
   has it; add the entry before C105) → 200, and the entry then names a deleted role; deleting a role a party of P2 has →
@@ -659,7 +659,7 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   `projects:member` → `projects.role_frozen`. `owner` (manager of P) and `padmin`, who hold
   `freeze` on projects, freeze P by plain order → `projects.use_operation` as well; `mem` →
   `rights.denied`. Nothing is frozen afterwards.
-- C108. Work still to do: P3 archived with `NeedsRepair` attached; `closeProject` by its manager →
+- C108. Work still to do: P3 archived with `NeedsRepair` attached; `archiveProject` by its manager →
   `object.no_freeze` (`params.type` `projects:NeedsRepair`); by `mem` → `projects.not_permitted`;
   after detaching it → works. A 0.5.0 project with a deprecated `status`, archived →
   `projects.not_converted`: only with stock of the upgrade case (run A); on 0.6.0 that form cannot
@@ -670,7 +670,7 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   ended.
 
 - C116. An agent with the right of a profile closes. P4 as P2, archived by `padmin`. An agent that
-  `padmin` invited in mode `own` (with the copy of `projects:admin`, unmasked) calls `closeProject`
+  `padmin` invited in mode `own` (with the copy of `projects:admin`, unmasked) calls `archiveProject`
   on P4 → `{changed: true, closed: true}`; the kernel log shows the freeze written by the clerk, and
   the order on behalf of `padmin`. The same agent invited in mode `read` (masked copy) →
   `rights.denied` (`readOnlyAgent`: it runs only data sources) or `projects.not_permitted`. An agent
@@ -696,7 +696,7 @@ steps, a dependency, a folder with an entry, and `ann` as a member, archived.
   The `padmin` agent calls `retryRepair` on a project the queue gave up on (as in C112) →
   `queued: true`, and `settleFinding` on a project with a finding → `removed: true`; the agent that `owner` invited and `ann16` (a member of P4, an account of this
   check alone) → `projects.not_permitted`.
-  `tadmin` (`base:admin`) closes an archived project through `closeProject` → works (deliberate).
+  `tadmin` (`base:admin`) closes an archived project through `archiveProject` → works (deliberate).
 - C117. Taking a state type off with its link, and the clerk declared. `owner` puts P on hold and
   calls `cancelProject` → works (the operation declares the clerk; before, the kernel answered
   `module.impersonate_denied`); the kernel log shows the clerk's unlink of `heldBy` and its
@@ -1033,11 +1033,11 @@ development tenant with `POST /v1/modules/projects/schedules/repairQueue/run`.
   step room back; `retryRepair` on P5 as `padmin` → `queued: true`; two runs → `done`,
   `NeedsRepair` and the finding gone. Repeat with `repairAccess` instead of `retryRepair` → same
   end. A settled finding, then closing: give P3 (archived, as in C108) a finding through a
-  conversion with a removal begun; `closeProject` → `projects.open_finding` naming
+  conversion with a removal begun; `archiveProject` → `projects.open_finding` naming
   `settleFinding`; setting the task to `done` as `padmin` → `tasks.status_reserved`;
   `settleFinding` on P3 as `padmin` → `removed: true`, `points: ["removal"]`, and the hooks of
   `tasks` let the module's account take the part off the archived project (record any refusal,
-  in particular `tasks.part_reserved`); then `closeProject` → closed. As `ann`, `settleFinding` →
+  in particular `tasks.part_reserved`); then `archiveProject` → closed. As `ann`, `settleFinding` →
   `projects.not_permitted`.
 - C113. As `ann` (no `projects:admin`): `retryRepair` → `projects.not_permitted`;
   `POST /v1/modules/projects/ops/repairQueue` → `projects.not_permitted`, nothing written.
@@ -1093,11 +1093,11 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   someone who does not lead the step changes nothing. (e) Another order holds a lock on S1 →
   the seat change is refused with `lock.held`.
 - C153. Archiving at size, timed: a project with M member parties and S steps, each step led by
-  an account of its own → `archiveProject`; record the time and the statements. Expected: the
+  an account of its own → `closeProject`; record the time and the statements. Expected: the
   group `archived` holds every seat holder, `archived` is assigned at the project room and every
   area room; nobody taking part writes. Then `reopenProject`, timed → the group is gone. A project
   whose block would take longer than one call (the estimate of [hooks.md](hooks.md), at most
-  12 000) → `archiveProject` answers `projects.too_large` with `params.cost` and `params.max` at
+  12 000) → `closeProject` answers `projects.too_large` with `params.cost` and `params.max` at
   once, nothing archived. Expected: accepted for 60 × 0, 60 × 20, 30 × 25, 10 × 50, 30 × 50,
   120 × 0, 139 × 0, 149 × 0, 147 × 1, 60 × 35, 60 × 40, 60 × 49, 30 × 66, 10 × 60, 10 × 65 and
   10 × 77; refused for 150 × 0, 148 × 1, 60 × 50, 60 × 100, 30 × 67 and 10 × 78 (10 of the 60 in a
@@ -1118,13 +1118,13 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   limit; record its statements against the archive's (expected about half).
 - C154. No bound on what lies in the rooms (kernel feature `query-room`): a project with 6 000
   documents in its project room and in a step room, and `tadmin` assigning `projects:lead`
-  directly to an account at that step room → `archiveProject` works, the direct holder is a
+  directly to an account at that step room → `closeProject` works, the direct holder is a
   member of the group `archived`; record the time and the statements against the same project
   without the documents (expected nearly the same). `tadmin` creates a room by hand directly in
   the project room of another project and assigns `projects:lead` directly to an account there →
-  `archiveProject` makes that account a member of the group `archived`: the archive blocks it. A
+  `closeProject` makes that account a member of the group `archived`: the archive blocks it. A
   room made below that room is not looked at (one level only). A project with 150 accounts holding
-  `projects:member` directly at its project room → `archiveProject` answers `projects.too_large`
+  `projects:member` directly at its project room → `closeProject` answers `projects.too_large`
   (`params.found`, `params.cost`, `params.max` 12 000; the hint names ending direct assignments at
   the project's rooms) and nothing is archived.
 - C155. Areas at size, timed: a project with N parties (N = 20, 40, 60) creates an area and an
@@ -1422,8 +1422,8 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
   `projects.folder_cycle`; with 201 sub-folders → `projects.too_many_folders` (`params.max` 200,
   as `guardFolder` bounds a move; only `removeFolder` answers `projects.too_large`, from 151); out
   of or into an archived project → `projects.not_permitted` (`params.art: "write"`). Out of, into
-  and within a closed project → `projects.closed`, also where the folder hangs below that parent
-  already: archive the project first and then close it (`closeProject` takes an archived project
+  and within a closed project → `projects.frozen`, also where the folder hangs below that parent
+  already: archive the project first and then close it (`archiveProject` takes an archived project
   only; on a running one it answers `projects.state_conflict`). Nothing written in the refused
   calls. (A folder
   that lies of its own in P's project room as well, for `projects.folder_room`, cannot be made
@@ -1771,7 +1771,7 @@ where the module answers one, `done`. Each is run twice: once cold, once again u
 - C57. `typecat check` against the kernel with `tasks` and `dms` → no errors; no
   `placement.no_carrier_right`, `placement.into_block`. `profile.user_moves` is expected for
   `projects:manager` and `projects:admin`: they hold `freeze` on projects, which only
-  `closeProject` uses as its check (the hook `guardFreeze` lets only the clerk freeze; see
+  `archiveProject` uses as its check (the hook `guardFreeze` lets only the clerk freeze; see
   [decision 0021](../decisions/0021-projects-are-frozen-only-when-closed.md)), and no carrier
   holds those profiles. No profile of people holds `place` (an earlier build of 0.8.0-alpha.3
   gave `manager` and `admin` `place` on folders and dependencies; no longer). The right `freeze` of

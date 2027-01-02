@@ -10,11 +10,12 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * which the operation setStepLead sets (hook settleAccess). Items attached to a project or step
  * lie, readable only, in a separate read room below `projects/attached` (`attached`,
  * `stepAttached`). A project's state is a set of types attached to it (`OnHold`, `Cancelled`,
- * `Archived`). A completed project (`Archived` attached, archiveProject, "Complete") has its
+ * `Archived`). A completed project (`Archived` attached, closeProject, "Complete") has its
  * project room protected against writing by the kernel (`protect`), for everyone, the module's
  * accounts included; its read room below `projects/attached` stays open. reopenProject lifts the
- * protection and takes `Archived` off. A completed project can be archived for good (closeProject,
- * "Archive"): frozen with its parts and protected again. Every project has a project
+ * protection and takes `Archived` off. A completed project can be archived for good (archiveProject,
+ * "Archive"): frozen with its parts and protected again, in two calls (the kernel checks the parts
+ * of a freeze against the protection as a call began). Every project has a project
  * folder (`ProjectFolder`, a folder type of the kernel's `base:Folder`) with folders in it
  * (`Folder`): they order documents, mails and tasks without giving rights.
  */
@@ -43,7 +44,7 @@ import type { ProfileDef, FilterDef, CarrierDef, OperationDef, HookDef, Schedule
  * `hook-report` (upgradeAccess answers its counts as the report of the upgrade) and
  * `room-kind-later` (the repair gives a room of an early build its kind).
  */
-export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.9.0-alpha.1",
+export const module = { name: "projects", requires: ["base", "tasks", "dms"], version: "0.9.0-alpha.2",
   minKernel: "0.13.0-beta.7", kernelFeatures: ["folders", "room-kinds", "seats", "blockers", "clone", "weak-references", "link-replace", "get-with", "query-room", "room-protect", "host-room-protection", "object-protected-by", "hook-report", "room-kind-later"] };
 /*
  * `projects/archive` stays: versions before 0.9.0 hung the room of an archived project below it,
@@ -90,7 +91,7 @@ export const profiles: ProfileDef[] = [
    * `place`: a folder that follows its new parent into rooms it does not lie in yet (another
    * project's room, an area's room) moves through moveFolder. Deletes steps and areas through
    * removeStep and removeArea (the hooks guardDelete and guardArea refuse deleting them directly). Holds `freeze` on the
-   * project and its state types, for closeProject: the hook guardFreeze lets only the module's
+   * project and its state types, for archiveProject: the hook guardFreeze lets only the module's
    * account `clerk` freeze a project, so the right counts only as the operation's check. The seat
    * `manager` of the project room and of every area room of the project.
    */
@@ -145,7 +146,7 @@ export const profiles: ProfileDef[] = [
    * state types and NeedsRepair (Cancelled is never taken off). Assigns the roles of every project,
    * also of an archived one, and keeps the tenant's roles in the catalog: `create` on RoleKind in
    * `projects/roles` is the right repairAccess asks for, since no other profile of people holds it.
-   * Holds `freeze` on projects for closeProject, as the manager does. Creates project folders, as
+   * Holds `freeze` on projects for archiveProject, as the manager does. Creates project folders, as
    * it creates projects, for a copy of a project (the kernel's clone). Holds no `place`: folders
    * move into other rooms through moveFolder, as the manager's do.
    */
@@ -201,10 +202,11 @@ export const profiles: ProfileDef[] = [
    * the type (resumeProject, reopenProject, cancelProject), lifting and setting the protection
    * around a change of seats on a completed project and writing that change of parties itself,
    * in the same order, after checking the caller (handOverProject, removeParty), and around
-   * freezing a completed project (closeProject, after checking that the caller holds `freeze` on
-   * it; the hook guardFreeze lets only the clerk freeze a project, so there is one way for
-   * everyone), and protecting again a completed project whose protection was lifted
-   * (archiveProject). `protect` it holds on the module's rooms as a module's account. It reads
+   * freezing a completed project (archiveProject, after checking that the caller holds `freeze` on
+   * it: its first call lifts the protection and queues the freeze with NeedsRepair, its second
+   * takes that off, freezes and protects again; the hook guardFreeze lets only the module's
+   * accounts freeze a project, so there is one way for everyone), and protecting again a completed project whose protection was lifted
+   * (closeProject). `protect` it holds on the module's rooms as a module's account. It reads
    * everything in the module's rooms and every type in the root room, for the checks.
    */
   { name: "clerk", rights: [
@@ -213,6 +215,7 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["delete"], types: ["projects:OnHold", "projects:Archived"], room: "projects" },
     { sign: "+", art: ["write"], types: ["projects:Project", "projects:OnHold", "projects:Archived"], room: "projects" },
     { sign: "+", art: ["create", "write", "delete"], types: ["projects:Party"], room: "projects" },
+    { sign: "+", art: ["create", "delete"], types: ["projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["freeze"], types: ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], room: "projects" },
     { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
 ];
@@ -331,7 +334,7 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  * checked the caller, what the kernel offers the caller no right for (see its profile):
  * reopenProject and resumeProject lift the protection of a completed project for its manager or
  * an administrator of projects, the profiles that hold `delete` on Archived and OnHold;
- * closeProject freezes for whoever holds `freeze` on the project; handOverProject and removeParty
+ * archiveProject freezes for whoever holds `freeze` on the project; handOverProject and removeParty
  * lift and set the protection around the caller's change of seats on a completed project.
  * - createProject, addStep, addDependency: as the caller; the hook settleAccess builds the rooms
  *   and seats of a new project or step in the same order, and the project folder of
@@ -357,21 +360,26 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   the area given (`area`, for the project's manager or an administrator of projects), else in
  *   the folder's `defaultArea`, else in the room "General" or the step room; a frozen item it
  *   links at `attachments` instead. A link at `concerns` alone places nothing.
- * - archiveProject ("Complete"), holdProject, resumeProject, cancelProject: attach or take off
+ * - closeProject ("Complete"), holdProject, resumeProject, cancelProject: attach or take off
  *   Archived, OnHold or Cancelled as the caller (guardState); with Archived attached the hook
  *   settleAccess protects the project room in the same order, so a completed project refuses
- *   every write, for everyone (`projects.archived` from the operations, `room.protected` from the
- *   kernel). archiveProject on a completed project whose protection an administrator lifted sets
+ *   every write, for everyone (`projects.completed` from the operations, `room.protected` from the
+ *   kernel). closeProject on a completed project whose protection an administrator lifted sets
  *   it again as the clerk. reopenProject, and resumeProject on a completed project, lift the
  *   protection and take the type off as the clerk after checking that the caller manages the
  *   project or administers projects (the profiles with `delete` on Archived and OnHold); the hook
  *   puts the project into the repair queue for what was passed over meanwhile.
- * - closeProject ("Archive", `freeze` on the project): whoever holds it, the project's manager or
- *   an administrator of projects, archives a completed project for good; the clerk lifts the
- *   protection, freezes the project with its parts (parties, steps, dependencies, the project
- *   folder with its folders, areas and entries) and protects it again, in one order; documents and
- *   tasks are not frozen. Refused for a project an earlier build left in its old form. A closed
- *   project refuses reopenProject, resumeProject and fileItem (`projects.closed`); the kernel
+ * - archiveProject ("Archive", `freeze` on the project): whoever holds it, the project's manager or
+ *   an administrator of projects, archives a completed project for good, in two calls: the kernel
+ *   freezes at the end of a call and checks the parts against the protection as the call began.
+ *   The first call lifts the protection as the clerk (after asking `may` whether the project
+ *   freezes now), marks `freezingSince` and queues the freeze (NeedsRepair, reason `archiving`),
+ *   answering `pending: true`; the second takes that off, freezes the project with its parts
+ *   (parties, steps, dependencies, the project folder with its folders, areas and entries) and
+ *   protects it again. Where nobody calls again the repair queue finishes it, and takes the
+ *   archiving back (protected again) if the freeze fails; closeProject takes it back as well.
+ *   Documents and tasks are not frozen. Refused for a project an earlier build left in its old
+ *   form. An archived (frozen) project refuses reopenProject, resumeProject and fileItem (`projects.frozen`); the kernel
  *   refuses every other change to it. Work goes on in a copy.
  * - handOverProject: the project's manager or an administrator of projects names the next manager
  *   in its own order; the hook settleAccess checks it and ends the earlier `who`. On a completed
@@ -500,8 +508,8 @@ export const folderTypes: FolderTypeDef[] = [ { type: "ProjectFolder", children:
  *   projects or the module's account). On a project it guards the deprecated status: only the
  *   module's account writes a value, cancelled is never cleared, archived and on_hold only by the
  *   manager or an administrator.
- * - guardFreeze (phase before, on freeze): a project is frozen only by the clerk (closeProject),
- *   never directly, also not by its manager or an administrator, who hold `freeze` for the
+ * - guardFreeze (phase before, on freeze): a project is frozen only by the module's accounts (the
+ *   clerk in archiveProject, `system` in the repair queue finishing it), never directly, also not by its manager or an administrator, who hold `freeze` for the
  *   operation's check; a party, step, dependency, folder, area or entry only with its project; a
  *   role of the catalog never.
  * - guardDelete refuses deleting a project, for everyone, a step by anyone but the module's account
@@ -529,12 +537,12 @@ export const operations: OperationDef[] = [
   { name: "moveStep", impersonates: ["clerk"] },
   { name: "removeStep", impersonates: ["system"] },
   { name: "fileItem", impersonates: ["clerk"] },
-  { name: "archiveProject", impersonates: ["clerk"] },
+  { name: "closeProject", impersonates: ["clerk"] },
   { name: "holdProject" },
   { name: "resumeProject", impersonates: ["clerk"] },
   { name: "cancelProject", impersonates: ["clerk"] },
   { name: "reopenProject", impersonates: ["clerk"] },
-  { name: "closeProject", impersonates: ["clerk"] },
+  { name: "archiveProject", impersonates: ["clerk"] },
   { name: "handOverProject", impersonates: ["clerk"] },
   { name: "removeParty", impersonates: ["clerk"] },
   { name: "removeFolder" },
@@ -550,7 +558,7 @@ export const operations: OperationDef[] = [
   { name: "checkPlan", hookOnly: true },
   { name: "guardPlan", impersonates: ["system"], hookOnly: true },
   { name: "guardState", impersonates: ["system", "clerk"], hookOnly: true },
-  { name: "guardFreeze", impersonates: ["clerk"], hookOnly: true },
+  { name: "guardFreeze", impersonates: ["clerk", "system"], hookOnly: true },
   { name: "guardDelete", impersonates: ["system"], hookOnly: true },
   { name: "checkParties", hookOnly: true },
   { name: "guardRole", impersonates: ["system"], hookOnly: true },

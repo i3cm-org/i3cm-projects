@@ -566,7 +566,7 @@ pub fn remove_area(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // refuse every write there
     if completed {
         return Err(error(
-            "projects.archived",
+            "projects.completed",
             "nothing is removed from a completed project",
             json!({ "id": id, "project": project }),
             "reopen the project first",

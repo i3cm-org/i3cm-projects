@@ -179,10 +179,10 @@ after an operation has checked the caller, it places documents and tasks into a 
 "General" or a step room (`fileItem`) and a step into the project room it moves to (`moveStep`),
 lifts the protection of a completed project and takes `Archived` or `OnHold` off (`reopenProject`,
 `resumeProject`), lifts and sets it around a change of seats (`handOverProject`, `removeParty`),
-and freezes a completed project for good between lifting and setting it (`closeProject`), the things the kernel offers the caller no
+and freezes a completed project for good between lifting and setting it (`archiveProject`), the things the kernel offers the caller no
 right for yet ([decision 0009](decisions/0009-check-the-caller-first-then-act-as-the-module.md)).
 No operation asks whether the caller is a person: each asks for a right of a profile (`freeze` on
-the project for `closeProject`, `delete` on the state type for `reopenProject` and
+the project for `archiveProject`, `delete` on the state type for `reopenProject` and
 `resumeProject`, read past the protection, `delete` on the step or area, `create` on
 the catalog of roles for `repairAccess`;
 [decision 0023](decisions/0023-profile-rights-instead-of-human-only-operations.md)). Agents get
@@ -215,7 +215,7 @@ with `Archived` attached is **completed** (shown as "Complete") and kept: its pr
 area rooms are protected against writing by the kernel's room protection, so everyone keeps
 reading and nobody writes, creates, deletes or freezes there, the module's own accounts included
 ([decision 0027](decisions/0027-completed-projects-are-protected-rooms.md)). Completing is
-attaching `Archived` (`archiveProject`, or directly by the manager); the hook `settleAccess` protects
+attaching `Archived` (`closeProject`, or directly by the manager); the hook `settleAccess` protects
 the rooms in the same order. The project room stays below `projects`, the read room below
 `projects/attached` stays open. `reopenProject` lifts the protection and takes `Archived` off as
 the clerk, for a holder of the project's seat `manager` or a holder of `projects:admin` at the
@@ -225,8 +225,10 @@ write under its protection (the repair, a change of seats, archiving) it lifts t
 sets it again in the same transaction. A protection an administrator lifts by hand counts as
 reopening. A cancelled project is not protected: it stays readable and writable until it is
 completed, and it stays cancelled. A completed project can be **archived** for good
-(`closeProject`, shown as "Archive"): the clerk lifts the protection, freezes the project (the
-kernel freezes its parts with it) and protects it again, in one order; its links then show the
+(`archiveProject`, shown as "Archive"): the clerk lifts the protection in a first call, and a second
+call (or the repair queue) freezes the project (the kernel freezes its parts with it) and protects
+it again; the kernel checks the parts of a freeze against the protection as a call began, so one
+call cannot do both. Its links then show the
 state of that moment, nothing is attached to it or taken off, and work goes on in a copy. Nothing
 else freezes the module's objects: the hook `guardFreeze` refuses it
 ([decision 0021](decisions/0021-projects-are-frozen-only-when-closed.md)). Projects of earlier

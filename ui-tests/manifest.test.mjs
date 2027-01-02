@@ -71,10 +71,11 @@ test("repairAccess asks for create on RoleKind in projects/roles, which of the p
   }
 });
 
-test("nobody is granted taking Cancelled off; only administrators and the module account attach NeedsRepair", () => {
+test("nobody is granted taking Cancelled off; only administrators and the module's accounts attach NeedsRepair", () => {
   for (const p of profiles) for (const r of grants(p)) {
     if (r.art.includes("delete") || r.art.includes("*")) assert.ok(!r.types.includes("projects:Cancelled"), `${p.name} may take Cancelled off`);
-    if (!["admin", "system"].includes(p.name) && (r.art.includes("create") || r.art.includes("delete"))) {
+    // the clerk queues the freeze of archiveProject (reason `archiving`) and takes it off again
+    if (!["admin", "system", "clerk"].includes(p.name) && (r.art.includes("create") || r.art.includes("delete"))) {
       assert.ok(!r.types.includes("projects:NeedsRepair"), `${p.name} may change NeedsRepair`);
     }
   }
@@ -173,12 +174,17 @@ test("the granting account acts in hooks and in ten operations; no operation ask
       assert.deepEqual([...r.art].sort(), ["create", "delete", "write"], "clerk changes parties");
       continue;
     }
+    // NeedsRepair: the freeze of archiveProject, queued by its first call, taken off by its second
+    if (r.types.length === 1 && r.types[0] === "projects:NeedsRepair") {
+      assert.deepEqual([...r.art].sort(), ["create", "delete"], "clerk queues the freeze");
+      continue;
+    }
     assert.ok(!r.art.includes("create"), "clerk creates");
     if (r.art.includes("write")) assert.deepEqual(r.types, ["projects:Project", "projects:OnHold", "projects:Archived"], "clerk writes only projects, and holds and archives for their `by` link");
     if (r.art.includes("freeze")) assert.deepEqual(r.types, ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived", "projects:NeedsRepair"], "clerk freezes only projects");
     if (r.art.includes("delete")) assert.deepEqual(r.types, ["projects:OnHold", "projects:Archived"], "clerk takes off only holds and archives");
   }
-  // the manager and administrators hold `freeze` on projects, for the check of closeProject, and
+  // the manager and administrators hold `freeze` on projects, for the check of archiveProject, and
   // `system` with them, since it assigns the manager's profile; nobody else, and nobody on
   // anything but the project and its state types (NeedsRepair is never frozen)
   const freezable = ["projects:Project", "projects:OnHold", "projects:Cancelled", "projects:Archived"];
@@ -291,13 +297,13 @@ test("folders: the project folder is the module's folder type, made with the pro
   }
 });
 
-test("guardFreeze sees every freeze of the project, its parts and the roles; only closeProject freezes, through the clerk", () => {
+test("guardFreeze sees every freeze of the project, its parts and the roles; only archiveProject freezes, through the clerk, and the repair queue finishing it", () => {
   for (const t of ["Project", "Step", "Dependency", "Party", "ProjectFolder", "Folder", "Area", "AreaAccess", "RoleKind"]) {
     assert.ok(hooks.some((h) => h.op === "guardFreeze" && h.type === `projects:${t}` && h.on === "freeze" && h.phase === "before"), `guardFreeze on ${t}`);
   }
-  const close = operations.find((o) => o.name === "closeProject");
+  const close = operations.find((o) => o.name === "archiveProject");
   assert.deepEqual(close.impersonates, ["clerk"]);
-  assert.deepEqual(operations.find((o) => o.name === "guardFreeze").impersonates, ["clerk"]);
+  assert.deepEqual(operations.find((o) => o.name === "guardFreeze").impersonates, ["clerk", "system"]);
 });
 
 test("the repair queue is the one schedule: every minute, an operation that neither impersonates nor is hook-only or for people only", () => {

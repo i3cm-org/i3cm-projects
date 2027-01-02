@@ -7,7 +7,7 @@
 //! stand-in is stricter still, keeping them for its whole life. Orders are logged and reads
 //! counted, so that a test can count the writes and reads of one call against the budget, and
 //! lifecycle sections are driven the way the kernel drives them (`more` and `state`). The rights
-//! that removeStep, removeFolder, closeProject and repairAccess ask for with `may` follow the
+//! that removeStep, removeFolder, archiveProject and repairAccess ask for with `may` follow the
 //! module's profiles (manager through its group, admin by an unmasked assignment, the block of an
 //! archived project), so that an agent holding a profile's right and a person without it can be
 //! told apart.
@@ -42,6 +42,16 @@ thread_local! {
     /// it was (here: just before its delete) with the rooms it lay in, marked `"deleted": true`,
     /// and `ends` lists its links to live objects.
     static GONE: RefCell<BTreeMap<String, (Obj, Vec<String>)>> = const { RefCell::new(BTreeMap::new()) };
+    /// What the open order marked to freeze (`freeze`): as the kernel, it freezes at the end of
+    /// the whole order (the run of an operation, with every `order` inside it), on the end state.
+    static TO_FREEZE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The protected rooms as the open order's own context read them when it began (the
+    /// caller's, for an operation): the kernel checks the parts frozen with a whole against them,
+    /// not against the protection a handle lifted or set within the order.
+    static RUN_START: RefCell<Option<BTreeSet<String>>> = const { RefCell::new(None) };
+    /// The stand-in the open order runs on (set by each handle made or used), for the freeze at
+    /// the end of the order. Only read while that stand-in is borrowed by the handle in use.
+    static FAKE: std::cell::Cell<*const Fake> = const { std::cell::Cell::new(std::ptr::null()) };
 }
 
 /// Weak references (`@weak`, kernel feature `weak-references`): they keep no target from being
@@ -90,22 +100,52 @@ struct Level {
 
 impl Level {
     fn enter() -> Self {
-        LEVEL.with(|l| *l.borrow_mut() += 1);
+        let first = LEVEL.with(|l| {
+            let mut l = l.borrow_mut();
+            *l += 1;
+            *l == 1
+        });
+        if first {
+            let f = FAKE.with(|f| f.get());
+            // SAFETY: set by a handle of the stand-in that is in use for this order
+            let start = (!f.is_null()).then(|| unsafe { &*f }.state.borrow().protected.clone());
+            RUN_START.with(|r| *r.borrow_mut() = start);
+        }
         Level { left: false }
     }
 
     /// Back one level; at the end of the order a live reference to something it deleted refuses
-    /// it, as the kernel does after the hooks (`object.referenced` with `params.blockers`).
+    /// it, as the kernel does after the hooks (`object.referenced` with `params.blockers`), and
+    /// what it marked to freeze freezes (`Fake::freeze_marked`).
     fn leave<T>(mut self, out: Result<T, String>) -> Result<T, String> {
         self.left = true;
+        let ending = LEVEL.with(|l| *l.borrow() == 1);
+        let (marks, start) = if ending {
+            (
+                TO_FREEZE.with(|t| std::mem::take(&mut *t.borrow_mut())),
+                RUN_START.with(|r| r.borrow_mut().take()),
+            )
+        } else {
+            (vec![], None)
+        };
         let Some(pending) = Self::back() else {
             return out;
         };
-        match out {
+        let out = match out {
             Ok(_) if !pending.is_empty() => Err(kernel_error(
                 "object.referenced",
                 json!({ "blockers": blocker_list(&pending), "total": pending.len(), "more_hidden": false }),
             )),
+            out => out,
+        };
+        match out {
+            Ok(v) if !marks.is_empty() => {
+                let f = FAKE.with(|f| f.get());
+                // SAFETY: as in `enter`
+                let fake = unsafe { &*f };
+                fake.freeze_marked(&marks, &start.unwrap_or_default())
+                    .map(|_| v)
+            }
             out => out,
         }
     }
@@ -119,6 +159,8 @@ impl Level {
             *l == 0
         });
         end.then(|| {
+            TO_FREEZE.with(|t| t.borrow_mut().clear());
+            RUN_START.with(|r| *r.borrow_mut() = None);
             DELETED.with(|d| d.borrow_mut().clear());
             MADE.with(|m| m.borrow_mut().clear());
             GONE.with(|g| g.borrow_mut().clear());
@@ -614,6 +656,18 @@ struct Fake {
     state: RefCell<State>,
 }
 
+impl Drop for Fake {
+    /// A stand-in that goes is no longer the one an order runs on (`FAKE`).
+    fn drop(&mut self) {
+        let me = self as *const Fake;
+        FAKE.with(|f| {
+            if f.get() == me {
+                f.set(std::ptr::null());
+            }
+        });
+    }
+}
+
 struct Handle<'a> {
     fake: &'a Fake,
     /// Whether the handle acts as one of the module's carriers (`system` or `clerk`).
@@ -958,6 +1012,7 @@ impl Fake {
 
     /// The end of a request: its holds go.
     fn commit(&self) {
+        FAKE.with(|f| f.set(self as *const Fake));
         self.state.borrow_mut().held.clear();
     }
 
@@ -1483,6 +1538,7 @@ impl Fake {
     }
 
     fn caller(&self) -> Handle<'_> {
+        FAKE.with(|f| f.set(self as *const Fake));
         Handle {
             fake: self,
             carrier: false,
@@ -1608,6 +1664,44 @@ impl Fake {
             .placements()
             .iter()
             .any(|r| self.under_projects(r) && self.protecting_in(set, r).is_none())
+    }
+
+    /// As the kernel's end of an order (`freeze_marked`): each object marked to freeze freezes with
+    /// its parts on the end state. Work still to do (`@noFreeze`, here `NeedsRepair`) at the object
+    /// or a part refuses it (`object.no_freeze`), and so does a part write-protected under
+    /// `start`, the protection as the order's own context read it when it began
+    /// (`room.protected`, art `freeze`): a protection a handle lifted within the order does not
+    /// count for the parts.
+    fn freeze_marked(&self, marks: &[String], start: &BTreeSet<String>) -> Result<(), String> {
+        let mut all: Vec<String> = vec![];
+        for id in marks {
+            if !self.exists(id) {
+                continue;
+            }
+            let parts: Vec<String> = std::iter::once(id.clone())
+                .chain(self.parts_of(id))
+                .collect();
+            if let Some(x) = parts.iter().find(|x| self.obj(x).has(NEEDS_REPAIR)) {
+                return Err(kernel_error(
+                    "object.no_freeze",
+                    json!({ "type": NEEDS_REPAIR, "id": x, "whole": id }),
+                ));
+            }
+            for x in parts.iter().skip(1) {
+                if let Some(r) = self.write_protected_in(start, x) {
+                    return Err(kernel_error(
+                        "room.protected",
+                        json!({ "room": r, "art": "freeze" }),
+                    ));
+                }
+            }
+            all.extend(parts);
+        }
+        let mut st = self.state.borrow_mut();
+        for x in all {
+            st.objects.get_mut(&x).unwrap().frozen = true;
+        }
+        Ok(())
     }
 
     /// The nearest room of `set` (the protected rooms as a handle sees them) on the path of
@@ -2145,7 +2239,11 @@ impl Handle<'_> {
                         .first()
                         .is_some_and(|(t, _)| PLACES.contains(&t.as_str()))
             }
-            "detach" => [ON_HOLD, ARCHIVED].contains(&op["type"].as_str().unwrap_or("")),
+            "detach" => {
+                [ON_HOLD, ARCHIVED, NEEDS_REPAIR].contains(&op["type"].as_str().unwrap_or(""))
+            }
+            // `create` on NeedsRepair: the first step of archiving for good queues the freeze
+            "attach" => op["type"] == NEEDS_REPAIR,
             // `write` on the state types it takes off, for their `by` link
             "unlink" => {
                 self.fake.exists(id)
@@ -2165,9 +2263,11 @@ impl Handle<'_> {
                 .as_str()
                 .is_some_and(|r| r.starts_with("projects:Party.")),
             "delete" => self.fake.exists(id) && self.fake.obj(id).has(PARTY),
-            "update" => op["types"]
-                .as_object()
-                .is_some_and(|m| m.keys().all(|k| k == PROJECT) || m.keys().all(|k| k == PARTY)),
+            "update" => op["types"].as_object().is_some_and(|m| {
+                m.keys().all(|k| k == PROJECT)
+                    || m.keys().all(|k| k == PARTY)
+                    || m.keys().all(|k| k == ARCHIVED)
+            }),
             _ => false,
         };
         if allowed {
@@ -2752,20 +2852,9 @@ impl Handle<'_> {
                         json!({ "id": id, "art": "freeze" }),
                     ));
                 }
-                // work still to do (`@noFreeze`) at the object or a part holds it open
-                let all: Vec<String> = std::iter::once(id.clone())
-                    .chain(self.fake.parts_of(&id))
-                    .collect();
-                if let Some(x) = all.iter().find(|x| self.fake.obj(x).has(NEEDS_REPAIR)) {
-                    return Err(kernel_error(
-                        "object.no_freeze",
-                        json!({ "type": NEEDS_REPAIR, "id": x, "whole": id }),
-                    ));
-                }
-                let mut st = self.fake.state.borrow_mut();
-                for x in all {
-                    st.objects.get_mut(&x).unwrap().frozen = true;
-                }
+                // as the kernel: `freeze` only marks; the object freezes with its parts at the end
+                // of the whole order (`Fake::freeze_marked`)
+                TO_FREEZE.with(|t| t.borrow_mut().push(id));
             }
             // as the kernel: locks the object until the order ends, without a new version; an
             // object the handle does not read does not exist for it, and only who may write one of
@@ -3718,6 +3807,7 @@ impl Handle<'_> {
     }
 
     fn tick(&self) {
+        FAKE.with(|f| f.set(self.fake as *const Fake));
         let mut st = self.fake.state.borrow_mut();
         st.reads += 1;
         st.touched += 1;
@@ -4036,6 +4126,7 @@ impl Host for Handle<'_> {
     }
 
     fn order(&self, ops: &Value) -> Result<Value, String> {
+        FAKE.with(|f| f.set(self.fake as *const Fake));
         self.wait_for_locks(ops)?;
         let level = Level::enter();
         let out = (|| -> Result<Value, String> {
@@ -4572,6 +4663,7 @@ impl Host for Handle<'_> {
 
     fn system(&self) -> Result<Box<dyn Host + '_>, String> {
         impersonate("system")?;
+        FAKE.with(|f| f.set(self.fake as *const Fake));
         {
             let mut st = self.fake.state.borrow_mut();
             let d = st.depth;
@@ -4588,6 +4680,7 @@ impl Host for Handle<'_> {
 
     fn clerk(&self) -> Result<Box<dyn Host + '_>, String> {
         impersonate("clerk")?;
+        FAKE.with(|f| f.set(self.fake as *const Fake));
         {
             let mut st = self.fake.state.borrow_mut();
             let d = st.depth;
@@ -5007,7 +5100,7 @@ fn move_step_refuses_archived_projects_and_steps_with_dependencies() {
         )
     };
     let e = mv("s1", "q").unwrap_err();
-    assert_eq!(error_id(&e), "projects.archived");
+    assert_eq!(error_id(&e), "projects.completed");
     assert!(hint(&e).contains("reopen"), "{e}");
     f.set("q", PROJECT, "status", json!("active"));
     f.dependency("d", "s1", "s2", 0);
@@ -7188,7 +7281,7 @@ fn delete_project_is_refused_for_everyone() {
             (error_id(&e), status(&e)),
             ("projects.not_deletable".into(), 409)
         );
-        assert!(hint(&e).contains("archive"), "{e}");
+        assert!(hint(&e).contains("closeProject"), "{e}");
     }
     // also once every group of the project is gone, and while it is archived
     for g in ["participants", "members", "manager"] {
@@ -9124,7 +9217,7 @@ fn conversion_reports_a_removal_in_progress_as_finding() {
 fn the_upgrade_leaves_out_closed_projects_and_names_those_not_converted() {
     let f = Fake::new();
     let (p, _) = closable(&f);
-    dispatch(&f.caller(), "closeProject", &json!({ "project": p })).unwrap();
+    archive_for_good(&f, &p).unwrap();
     f.project_named("old", "archived");
     f.state.borrow_mut().objects.get_mut("old").unwrap().frozen = true;
     let n = f.orders().len();
@@ -9651,11 +9744,11 @@ fn set_step_lead_is_refused_at_a_closed_project_and_checks_its_parameters() {
     .unwrap();
     assert!(f.refs(&s, "stepLead").is_empty());
     // closed: refused before anything is written
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
     op(&f, "closeProject", json!({ "project": p })).unwrap();
+    archive_for_good(&f, &p).unwrap();
     let n = f.orders().len();
     let e = set_lead(&f, &s, Some("bo")).unwrap_err();
-    assert_eq!(error_id(&e), "projects.closed");
+    assert_eq!(error_id(&e), "projects.frozen");
     assert_eq!(f.orders().len(), n);
 }
 
@@ -10260,6 +10353,16 @@ fn op(f: &Fake, name: &str, params: Value) -> Result<Value, String> {
     out
 }
 
+/// `archiveProject` as a client calls it: once, and again where the first call answers
+/// `pending: true` (it lifted the protection; the second call freezes). The answer of the last call.
+fn archive_for_good(f: &Fake, p: &str) -> Result<Value, String> {
+    let first = op(f, "archiveProject", json!({ "project": p }))?;
+    if first["pending"] == true {
+        return op(f, "archiveProject", json!({ "project": p }));
+    }
+    Ok(first)
+}
+
 /// Whether the project room is protected against writing (a completed project).
 fn blocked(f: &Fake, p: &str) -> bool {
     let room = f.refs(p, "room")[0].clone();
@@ -10345,7 +10448,7 @@ fn an_account_named_as_who_held_cancelled_or_archived_is_deleted_and_the_link_en
     let out = op(&f, "resumeProject", json!({ "project": p })).unwrap();
     assert_eq!(out["changed"], json!(true));
     assert!(!f.obj(&p).has(ON_HOLD));
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     delete_who("archivedBy", "projects:Archived.archivedBy", "ann3");
     assert!(f.obj(&p).has(ARCHIVED));
     let out = op(&f, "reopenProject", json!({ "project": p })).unwrap();
@@ -10388,10 +10491,7 @@ fn detach_ops_unlink_the_by_end_without_naming_a_target() {
 
 #[test]
 fn on_hold_only_on_an_open_project() {
-    for (by, present) in [
-        ("cancelProject", "cancelled"),
-        ("archiveProject", "archived"),
-    ] {
+    for (by, present) in [("cancelProject", "cancelled"), ("closeProject", "archived")] {
         let f = Fake::new();
         let (p, _) = built(&f);
         op(&f, by, json!({ "project": p })).unwrap();
@@ -10405,7 +10505,7 @@ fn on_hold_only_on_an_open_project() {
         // the direct way is refused alike, by the hook (a completed project by the kernel's
         // protection first)
         let e = f.caller().order(&attach(ON_HOLD, &p)).unwrap_err();
-        let want = if by == "archiveProject" {
+        let want = if by == "closeProject" {
             "room.protected"
         } else {
             "projects.state_conflict"
@@ -10458,7 +10558,7 @@ fn cancel_ends_a_hold_and_is_refused_at_an_archived_project() {
     assert_eq!(state_types(&f, &p), vec![CANCELLED]);
     let f = Fake::new();
     let (p, _) = built(&f);
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     let e = op(&f, "cancelProject", json!({ "project": p })).unwrap_err();
     assert_eq!(error_id(&e), "projects.state_conflict");
     // directly, the kernel's protection of the completed project refuses it first
@@ -10473,7 +10573,7 @@ fn complete_protects_the_project_room_and_leaves_it_below_projects() {
     let room = f.refs(&p, "room")[0].clone();
     let out = op(
         &f,
-        "archiveProject",
+        "closeProject",
         json!({ "project": p, "reason": "finished" }),
     )
     .unwrap();
@@ -10495,7 +10595,7 @@ fn complete_protects_the_project_room_and_leaves_it_below_projects() {
     // the deprecated status stays empty
     assert_eq!(f.attr(&p, PROJECT, "status"), Value::Null);
     // archiving again changes nothing
-    let again = op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    let again = op(&f, "closeProject", json!({ "project": p })).unwrap();
     assert_eq!(again["changed"], json!(false));
     // the manager may archive directly as well: the hooks do the same
     let f = Fake::new();
@@ -10512,7 +10612,7 @@ fn reopen_undoes_both() {
     let (p, _) = built(&f);
     let room = f.refs(&p, "room")[0].clone();
     op(&f, "holdProject", json!({ "project": p })).unwrap();
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     // the protection stops the manager's own writes, taking Archived off directly included
     let e = f.caller().order(&detach(ARCHIVED, &p)).unwrap_err();
     assert_eq!(error_id(&e), "room.protected");
@@ -10605,7 +10705,7 @@ fn guard_state_lets_manager_and_admin_change_state_at_an_archived_project() {
     let f = Fake::new();
     let (p, _) = built_legacy(&f);
     op(&f, "holdProject", json!({ "project": p })).unwrap();
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     // the protection stops the manager's direct writes; the operations go on, as the module's
     // account: resuming a completed project reopens it, and takes the hold off as well
     f.state.borrow_mut().read_only.insert(p.clone());
@@ -10614,7 +10714,7 @@ fn guard_state_lets_manager_and_admin_change_state_at_an_archived_project() {
     assert!(state_types(&f, &p).is_empty());
     assert!(!blocked(&f, &p));
     f.state.borrow_mut().read_only.remove(&p);
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     f.state.borrow_mut().read_only.insert(p.clone());
     // an administrator of projects who manages nothing does the same (the seat left by hand: the
     // protection keeps every seat as it is)
@@ -10644,7 +10744,7 @@ fn a_direct_state_change_needs_the_manager_or_an_admin() {
     }
     assert!(state_types(&f, &p).is_empty());
     // the operations write as the caller, so the same hook refuses them
-    for name in ["holdProject", "cancelProject", "archiveProject"] {
+    for name in ["holdProject", "cancelProject", "closeProject"] {
         let e = op(&f, name, json!({ "project": p })).unwrap_err();
         assert_eq!(error_id(&e), "projects.not_permitted", "{name}");
     }
@@ -12364,9 +12464,9 @@ fn remove_area_is_for_the_manager_and_not_in_an_archived_project() {
     let e = op(&f, "removeArea", json!({ "id": costs })).unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
     f.state.borrow_mut().caller_as = None;
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     let e = op(&f, "removeArea", json!({ "id": costs })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.archived");
+    assert_eq!(error_id(&e), "projects.completed");
     // and expectVersions names the folder only
     op(&f, "reopenProject", json!({ "project": p })).unwrap();
     let e = op(
@@ -12555,7 +12655,7 @@ fn area_party_moved_to_another_area_leaves_the_old_seat() {
     );
     // completed, the protection reaches the area rooms as well (they lie below
     // projects/folders, not below the project room); kim keeps the seat
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     assert!(f.state.borrow().protected.contains(&or));
     assert!(f.state.borrow().protected.contains(&cr));
     assert!(
@@ -13857,8 +13957,8 @@ fn comfort_operations_do_no_more_than_the_caller_may() {
             Box::new(|f, p, _| f.caller().order(&attach(CANCELLED, p))),
         ),
         (
-            "archiveProject",
-            Box::new(|f, p, _| op(f, "archiveProject", json!({ "project": p }))),
+            "closeProject",
+            Box::new(|f, p, _| op(f, "closeProject", json!({ "project": p }))),
             Box::new(|f, p, _| f.caller().order(&attach(ARCHIVED, p))),
         ),
         (
@@ -13951,7 +14051,7 @@ fn agent_with_manager_role_may_grant_access() {
     // it resumes, archives and reopens through the operations as a person would: nothing asks
     // whether the caller is a person
     op(&f, "resumeProject", json!({ "project": p })).unwrap();
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     assert!(blocked(&f, &p));
     op(&f, "reopenProject", json!({ "project": p })).unwrap();
     assert!(!blocked(&f, &p));
@@ -13971,7 +14071,7 @@ fn agent_with_manager_role_may_grant_access() {
 fn reopen_acts_as_the_clerk_only_after_checking_the_caller() {
     let f = Fake::new();
     let (p, _) = built(&f);
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     assert_eq!(f.refs(&p, "archivedBy"), vec!["me"]);
     // a member: refused before anything is written
     f.state.borrow_mut().caller_as = Some("ann".into());
@@ -14019,7 +14119,7 @@ fn moving_a_step_into_or_out_of_an_archived_project_is_refused_also_directly() {
         f.admin();
         f.set(archived, PROJECT, "status", json!("archived"));
         let e = op(&f, "moveStep", json!({ "step": "s1", "project": "q" })).unwrap_err();
-        assert_eq!(error_id(&e), "projects.archived", "{archived}");
+        assert_eq!(error_id(&e), "projects.completed", "{archived}");
         assert!(f.own_writes().is_empty(), "{archived}");
         // the hook refuses the same change written directly
         let e = if archived == "p" {
@@ -14027,7 +14127,11 @@ fn moving_a_step_into_or_out_of_an_archived_project_is_refused_also_directly() {
         } else {
             guard(&f, STEP, "link", "s1", "stepProject", "q")
         };
-        assert_eq!(error_id(&e.unwrap_err()), "projects.archived", "{archived}");
+        assert_eq!(
+            error_id(&e.unwrap_err()),
+            "projects.completed",
+            "{archived}"
+        );
     }
     // a new step, without rooms yet, is still linked to an archived project by an administrator
     let f = Fake::new();
@@ -14078,10 +14182,10 @@ fn operations_ask_only_for_the_carriers_they_declare() {
         ("addDependency", &[]),
         ("holdProject", &[]),
         ("cancelProject", &["clerk"]),
-        ("archiveProject", &[]),
+        ("closeProject", &[]),
         ("resumeProject", &["clerk"]),
         ("reopenProject", &["clerk"]),
-        ("closeProject", &["clerk"]),
+        ("archiveProject", &["clerk"]),
         ("handOverProject", &["clerk"]),
         ("fileItem", &["clerk"]),
         ("moveStep", &["clerk"]),
@@ -14106,10 +14210,10 @@ fn operations_ask_only_for_the_carriers_they_declare() {
         }
         if *name == "resumeProject" || *name == "reopenProject" {
             op(&f, "holdProject", json!({ "project": p })).unwrap();
-            op(&f, "archiveProject", json!({ "project": p })).unwrap();
+            op(&f, "closeProject", json!({ "project": p })).unwrap();
         }
-        if *name == "closeProject" {
-            op(&f, "archiveProject", json!({ "project": p })).unwrap();
+        if *name == "archiveProject" {
+            op(&f, "closeProject", json!({ "project": p })).unwrap();
         }
         let params = match *name {
             "createProject" => json!({ "name": "Beta", "projectMembers": ["ann"] }),
@@ -14140,7 +14244,7 @@ fn operations_ask_only_for_the_carriers_they_declare() {
 #[test]
 fn the_clerk_takes_off_and_updates_only_in_reopen_resume_and_close() {
     // every operation the clerk serves, and the state operations around them: outside
-    // reopenProject and resumeProject the clerk only places, and it freezes only in closeProject
+    // reopenProject and resumeProject the clerk only places, and it freezes only in archiveProject
     let f = Fake::new();
     let (p, s) = built(&f);
     f.project_named("q", "active");
@@ -14157,7 +14261,7 @@ fn the_clerk_takes_off_and_updates_only_in_reopen_resume_and_close() {
         ("fileItem", json!({ "item": "doc1", "target": p })),
         ("fileItem", json!({ "item": "doc1", "target": s })),
         ("holdProject", json!({ "project": p })),
-        ("archiveProject", json!({ "project": p })),
+        ("closeProject", json!({ "project": p })),
         ("resumeProject", json!({ "project": p })),
         ("reopenProject", json!({ "project": p })),
         ("holdProject", json!({ "project": p })),
@@ -14197,13 +14301,14 @@ fn the_clerk_takes_off_and_updates_only_in_reopen_resume_and_close() {
             }
         }
     }
-    // closing: the clerk lifts the protection, freezes the project and protects it again, and
-    // nothing else (the reopening above queued the project: the repair ends first)
+    // archiving for good: the clerk lifts the protection and queues the freeze (first call), then
+    // freezes the project and protects it again (second call), and nothing else (the reopening
+    // above queued the project: the repair ends first)
     f.admin();
     repair_as_admin(&f, &p);
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
-    f.forget_writes();
     op(&f, "closeProject", json!({ "project": p })).unwrap();
+    f.forget_writes();
+    archive_for_good(&f, &p).unwrap();
     let clerk: Vec<String> = f
         .own_writes()
         .into_iter()
@@ -14225,7 +14330,7 @@ fn the_clerk_takes_off_and_updates_only_in_reopen_resume_and_close() {
             .iter()
             .filter(|o| *o != "protect" && *o != "unprotect")
             .collect::<Vec<_>>(),
-        vec!["freeze"]
+        vec!["update", "attach", "update", "detach", "freeze"]
     );
     // a finding: settleFinding takes it off as the module's account, never as the clerk, and
     // the clerk then only freezes
@@ -14248,13 +14353,13 @@ fn the_clerk_takes_off_and_updates_only_in_reopen_resume_and_close() {
     op(&f, "retryRepair", json!({ "project": p2 })).unwrap();
     assert!(clerk_ops(&f).is_empty(), "{:?}", clerk_ops(&f));
     assert!(!f.obj(&p2).has(TASK));
-    op(&f, "closeProject", json!({ "project": p2 })).unwrap();
+    archive_for_good(&f, &p2).unwrap();
     let ops: Vec<Value> = clerk_ops(&f)
         .into_iter()
-        .filter(|o| o["op"] != "protect" && o["op"] != "unprotect")
+        .filter(|o| o["op"] == "freeze")
         .collect();
     assert_eq!(ops.len(), 1, "{ops:?}");
-    assert_eq!(ops[0]["op"], "freeze");
+    assert_eq!(ops[0]["id"], json!(p2));
 }
 
 // ---------- closing: an archived project frozen for good ----------
@@ -14302,7 +14407,7 @@ fn closable(f: &Fake) -> (String, Vec<String>) {
     let member = role_of(f, KEY_MEMBER);
     let e = entry(f, &costs, &member, "none").unwrap();
     let offers = folder_in(f, &p, "Offers", None);
-    op(f, "archiveProject", json!({ "project": p })).unwrap();
+    op(f, "closeProject", json!({ "project": p })).unwrap();
     let mut parts = vec![s, t, d, costs, e, offers];
     parts.extend(f.refs(&p, "parties"));
     parts.extend(f.refs(&p, "projectFolder"));
@@ -14310,14 +14415,14 @@ fn closable(f: &Fake) -> (String, Vec<String>) {
 }
 
 #[test]
-fn close_project_freezes_project_parties_steps_dependencies_areas() {
+fn archive_project_freezes_project_parties_steps_dependencies_areas() {
     let f = Fake::new();
     let (p, parts) = closable(&f);
     assert!(
         parts.len() >= 7,
         "steps, dependency, area, entry, folders, parties: {parts:?}"
     );
-    let out = op(&f, "closeProject", json!({ "project": p })).unwrap();
+    let out = archive_for_good(&f, &p).unwrap();
     assert_eq!(out["closed"], json!(true));
     assert_eq!(out["changed"], json!(true));
     assert!(f.obj(&p).frozen);
@@ -14334,7 +14439,7 @@ fn close_project_freezes_project_parties_steps_dependencies_areas() {
         op(&f, "projectState", json!({ "project": p })).unwrap()["state"],
         json!("closed")
     );
-    let again = op(&f, "closeProject", json!({ "project": p })).unwrap();
+    let again = archive_for_good(&f, &p).unwrap();
     assert_eq!(again["changed"], json!(false));
     assert_eq!(freezes(&f).len(), 1);
     // the clerk protected it again after freezing: nothing is placed elsewhere either
@@ -14348,16 +14453,16 @@ fn close_project_freezes_project_parties_steps_dependencies_areas() {
 }
 
 #[test]
-fn close_project_only_when_archived() {
+fn archive_project_only_when_archived() {
     let f = Fake::new();
     let (p, _) = built(&f);
-    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
+    let e = archive_for_good(&f, &p).unwrap_err();
     assert_eq!(error_id(&e), "projects.state_conflict");
     assert!(!f.obj(&p).frozen);
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     // only the manager or an administrator of projects
     f.state.borrow_mut().caller_as = Some("ann".into());
-    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
+    let e = archive_for_good(&f, &p).unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
     f.state.borrow_mut().caller_as = None;
     assert!(freezes(&f).is_empty());
@@ -14365,8 +14470,8 @@ fn close_project_only_when_archived() {
     let f = Fake::new();
     let (p, _) = built(&f);
     f.set(&p, PROJECT, "status", json!("active"));
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
-    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    let e = archive_for_good(&f, &p).unwrap_err();
     assert_eq!(error_id(&e), "projects.not_converted");
     assert!(freezes(&f).is_empty());
 }
@@ -14385,15 +14490,15 @@ fn frozen_project_takes_no_needs_repair() {
         .order(&attach(NEEDS_REPAIR, &p))
         .unwrap();
     f.state.borrow_mut().protected.insert(room);
-    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
-    assert_eq!(error_id(&e), "object.no_freeze");
+    let e = archive_for_good(&f, &p).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_freezable");
     assert!(!f.obj(&p).frozen);
     assert!(blocked(&f, &p), "the failed call keeps the protection");
     // once closed, nothing is attached: no NeedsRepair (the protection refuses it first; lifted,
     // guardState says why)
     let f = Fake::new();
     let (p, _) = closable(&f);
-    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    archive_for_good(&f, &p).unwrap();
     let caller = f.caller();
     let s = caller.system().unwrap();
     let e = s.order(&attach(NEEDS_REPAIR, &p)).unwrap_err();
@@ -14404,24 +14509,24 @@ fn frozen_project_takes_no_needs_repair() {
     let caller = f.caller();
     let s = caller.system().unwrap();
     let e = s.order(&attach(NEEDS_REPAIR, &p)).unwrap_err();
-    assert_eq!(error_id(&e), "projects.closed", "guardState says why");
+    assert_eq!(error_id(&e), "projects.frozen", "guardState says why");
     // nor taken off, even by the module's account
     let e = s.order(&detach(ARCHIVED, &p)).unwrap_err();
-    assert_eq!(error_id(&e), "projects.closed");
+    assert_eq!(error_id(&e), "projects.frozen");
 }
 
 #[test]
 fn a_closed_project_refuses_reopening_and_further_work() {
     let f = Fake::new();
     let (p, parts) = closable(&f);
-    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    archive_for_good(&f, &p).unwrap();
     f.admin();
     let e = op(&f, "reopenProject", json!({ "project": p })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.closed");
+    assert_eq!(error_id(&e), "projects.frozen");
     f.put("doc1", obj(DOCUMENT, "room-root", json!({})));
     for target in [&p, &parts[0]] {
         let e = op(&f, "fileItem", json!({ "item": "doc1", "target": target })).unwrap_err();
-        assert_eq!(error_id(&e), "projects.closed");
+        assert_eq!(error_id(&e), "projects.frozen");
     }
     // everything else the kernel refuses
     let steps = f.refs(&p, "steps");
@@ -14436,7 +14541,7 @@ fn a_closed_project_refuses_reopening_and_further_work() {
     assert_eq!(f.refs(&p, "steps"), steps);
     // the module says why before it asks for the right, which the freeze takes away
     let e = op(&f, "handOverProject", json!({ "project": p, "to": "lee" })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.closed");
+    assert_eq!(error_id(&e), "projects.frozen");
     // what a closed project points to is no longer kept by it: references held by frozen
     // objects do not count, so a party's `who` may be deleted
     f.caller()
@@ -14452,10 +14557,10 @@ fn a_closed_project_on_hold_is_not_resumed() {
     let f = Fake::new();
     let (p, _) = built(&f);
     op(&f, "holdProject", json!({ "project": p })).unwrap();
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
     op(&f, "closeProject", json!({ "project": p })).unwrap();
+    archive_for_good(&f, &p).unwrap();
     let e = op(&f, "resumeProject", json!({ "project": p })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.closed");
+    assert_eq!(error_id(&e), "projects.frozen");
     assert_eq!(state_types(&f, &p), vec![ON_HOLD, ARCHIVED]);
 }
 
@@ -14467,7 +14572,7 @@ fn remove_step_refuses_a_closed_project_in_every_call_before_it_writes() {
     // something that lies only in the step's room: the moving would place it elsewhere
     let room = f.refs(&s, "room")[0].clone();
     f.put("doc1", obj(DOCUMENT, &room, json!({})));
-    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    archive_for_good(&f, &p).unwrap();
     // an administrator of projects who takes no part: the block stops everyone taking part
     outside_admin(&f);
     let before = f.orders().len();
@@ -14483,7 +14588,7 @@ fn remove_step_refuses_a_closed_project_in_every_call_before_it_writes() {
             params["cursor"] = json!(cursor(&f, &s, ph));
         }
         let e = op(&f, "removeStep", params).unwrap_err();
-        assert_eq!(error_id(&e), "projects.closed", "{phase:?}");
+        assert_eq!(error_id(&e), "projects.frozen", "{phase:?}");
     }
     assert_eq!(f.orders().len(), before, "nothing written, nothing tried");
     assert_eq!(f.placed("doc1"), vec![room]);
@@ -14494,7 +14599,7 @@ fn remove_step_refuses_a_closed_project_in_every_call_before_it_writes() {
     let (_, parts) = closable(&f);
     outside_admin(&f);
     let e = op(&f, "removeStep", json!({ "id": parts[1] })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.archived", "{e}");
+    assert_eq!(error_id(&e), "projects.completed", "{e}");
     assert_eq!(status(&e), 409);
     assert!(f.exists(&parts[1]) && f.exists(&parts[2]));
 }
@@ -14504,7 +14609,7 @@ fn repair_at_a_closed_project_changes_no_seat_and_keeps_the_block() {
     let f = Fake::new();
     let (p, parts) = closable(&f);
     let costs = parts[3].clone();
-    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    archive_for_good(&f, &p).unwrap();
     f.admin();
     f.put("eve", obj("base:PersonAccount", "room-root", json!({})));
     let room = f.refs(&p, "room")[0].clone();
@@ -14552,17 +14657,18 @@ fn a_type_of_another_module_the_clerk_cannot_freeze_keeps_the_project_open() {
         }
     };
     foreign(&f, true);
-    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
-    assert_eq!(error_id(&e), "rights.denied");
+    let e = archive_for_good(&f, &p).unwrap_err();
+    assert_eq!(error_id(&e), "projects.not_freezable");
     assert!(!f.obj(&p).frozen);
+    assert!(blocked(&f, &p), "the failed call keeps the protection");
     // taken off again, the project closes
     foreign(&f, false);
-    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    archive_for_good(&f, &p).unwrap();
     assert!(f.obj(&p).frozen);
 }
 
 #[test]
-fn only_close_project_freezes_and_parts_never_alone() {
+fn only_archive_project_freezes_and_parts_never_alone() {
     // whoever holds `freeze` (an administrator of the tenant) meets guardFreeze
     let f = Fake::new();
     let (p, parts) = closable(&f);
@@ -14592,14 +14698,8 @@ fn only_close_project_freezes_and_parts_never_alone() {
         .unwrap_err();
     assert_eq!(error_id(&e), "projects.role_frozen");
     assert!(parts.iter().chain([&p, &role]).all(|x| !f.obj(x).frozen));
-    // the module's granting account holds `freeze` (it assigns the manager's profile), and the
-    // manager holds it for closeProject: neither freezes the project directly
-    let e = caller
-        .system()
-        .unwrap()
-        .order(&json!([{ "op": "freeze", "id": p }]))
-        .unwrap_err();
-    assert_eq!(error_id(&e), "projects.use_operation");
+    // the manager holds `freeze` for archiveProject, and does not freeze the project directly
+    // (the module's account passes: it finishes archiving in the repair queue)
     f.state.borrow_mut().may_freeze = false;
     let e = caller
         .order(&json!([{ "op": "freeze", "id": p }]))
@@ -14656,24 +14756,24 @@ fn invited_agent_with_admin(f: &Fake, id: &str, mask: Option<&str>) {
 }
 
 #[test]
-fn close_project_for_whoever_holds_freeze_an_invited_agent_too() {
+fn archive_project_for_whoever_holds_freeze_an_invited_agent_too() {
     let f = Fake::new();
     let (p, _) = closable(&f);
     // a person without the right: refused before anything is written
     f.state.borrow_mut().caller_as = Some("ann".into());
-    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
+    let e = archive_for_good(&f, &p).unwrap_err();
     assert_eq!(
         (error_id(&e), status(&e)),
         ("projects.not_permitted".into(), 404)
     );
     // an agent invited read only holds the copy with the mask: no `freeze`
     invited_agent_with_admin(&f, "reader", Some("read"));
-    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
+    let e = archive_for_good(&f, &p).unwrap_err();
     assert_eq!(error_id(&e), "projects.not_permitted");
     assert!(freezes(&f).is_empty() && !f.obj(&p).frozen);
     // an agent with a copy of projects:admin holds `freeze`: the clerk freezes the project
     invited_agent_with_admin(&f, "agent", None);
-    let out = op(&f, "closeProject", json!({ "project": p })).unwrap();
+    let out = archive_for_good(&f, &p).unwrap();
     assert_eq!(out["closed"], json!(true));
     assert!(f.obj(&p).frozen);
     assert_eq!(freezes(&f), vec![("clerk", p.clone())]);
@@ -14691,7 +14791,7 @@ fn the_manager_closes_a_completed_project_though_may_answers_no() {
         !caller.may(&p, "freeze").unwrap(),
         "the protection answers no"
     );
-    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    archive_for_good(&f, &p).unwrap();
     assert_eq!(freezes(&f), vec![("clerk", p.clone())]);
 }
 
@@ -14700,7 +14800,7 @@ fn reopen_and_resume_for_the_manager_or_an_admin_an_invited_agent_too() {
     let f = Fake::new();
     let (p, _) = built(&f);
     op(&f, "holdProject", json!({ "project": p })).unwrap();
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     f.forget_writes();
     // a person without the right
     f.state.borrow_mut().caller_as = Some("ann".into());
@@ -14757,11 +14857,11 @@ fn the_protection_of_a_completed_project_stops_removing_for_the_manager() {
     let f = Fake::new();
     let (p, s) = built(&f);
     let costs = area(&f, &p, "Costs");
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     let e = op(&f, "removeStep", json!({ "id": s })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.archived");
+    assert_eq!(error_id(&e), "projects.completed");
     let e = op(&f, "removeArea", json!({ "id": costs })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.archived");
+    assert_eq!(error_id(&e), "projects.completed");
     assert!(f.exists(&s) && f.exists(&costs));
 }
 
@@ -15219,7 +15319,7 @@ fn finding_on(f: &Fake, p: &str, status: &str, points: &str) {
 }
 
 #[test]
-fn close_project_refuses_a_finding_until_settle_finding_takes_it_off() {
+fn archive_project_refuses_a_finding_until_settle_finding_takes_it_off() {
     let f = Fake::new();
     let (p, _) = closable(&f);
     finding_on(
@@ -15228,7 +15328,7 @@ fn close_project_refuses_a_finding_until_settle_finding_takes_it_off() {
         "open",
         "- [removal] An earlier build had begun to remove this project.",
     );
-    let e = dispatch(&f.caller(), "closeProject", &json!({ "project": p })).unwrap_err();
+    let e = archive_for_good(&f, &p).unwrap_err();
     assert_eq!(
         (error_id(&e).as_str(), status(&e)),
         ("projects.open_finding", 409)
@@ -15260,7 +15360,7 @@ fn close_project_refuses_a_finding_until_settle_finding_takes_it_off() {
         "{:?}",
         f.own_writes()
     );
-    dispatch(&f.caller(), "closeProject", &json!({ "project": p })).unwrap();
+    archive_for_good(&f, &p).unwrap();
     assert!(f.obj(&p).frozen);
     // frozen, nothing is left to settle
     let e = dispatch(&f.caller(), "settleFinding", &json!({ "project": p }));
@@ -15278,13 +15378,13 @@ fn a_finding_with_a_changed_subject_stays_a_finding_and_settle_finding_takes_it_
     // the manager writes tasks in the project's room: subject and origin change, the role does not
     f.set(&p, TASK, "subject", json!("Something else"));
     f.set(&p, TASK, "origin", json!("manual"));
-    let e = dispatch(&f.caller(), "closeProject", &json!({ "project": p })).unwrap_err();
+    let e = archive_for_good(&f, &p).unwrap_err();
     assert_eq!(error_id(&e), "projects.open_finding");
     f.admin();
     let out = dispatch(&f.caller(), "settleFinding", &json!({ "project": p })).unwrap();
     assert_eq!(out["removed"], json!(true));
     assert_eq!(out["points"], json!(["removal"]));
-    dispatch(&f.caller(), "closeProject", &json!({ "project": p })).unwrap();
+    archive_for_good(&f, &p).unwrap();
 }
 
 #[test]
@@ -15449,7 +15549,7 @@ fn clone_project_copies_a_closed_project_as_an_active_one_without_attachments() 
     let (p, _) = closable(&f);
     f.put("mail", obj(DOCUMENT, "room-dms", json!({ "title": "Re" })));
     f.link("projects:Project.attachments", &p, "mail");
-    op(&f, "closeProject", json!({ "project": p })).unwrap();
+    archive_for_good(&f, &p).unwrap();
     let c = copy_of(&f, &p, json!({})).unwrap()["project"]
         .as_str()
         .unwrap()
@@ -16454,7 +16554,7 @@ fn set_step_lead_refusals_name_the_step_only_for_a_caller_who_does_not_read_the_
     f.state.borrow_mut().caller_as = None;
     f.state.borrow_mut().hidden.remove(&p);
     let e = set_lead(&f, &s, Some("ann")).unwrap_err();
-    assert_eq!(error_id(&e), "projects.closed", "{e}");
+    assert_eq!(error_id(&e), "projects.frozen", "{e}");
 }
 
 // ---------- the default manager party is replaced only by whoever may assign roles ----------
@@ -17127,9 +17227,9 @@ fn cost_report() {
         .unwrap();
     }
     print(
-        "archiveProject 30x10",
+        "closeProject 30x10",
         cost_of(&f, || {
-            op(&f, "archiveProject", json!({ "project": p })).unwrap();
+            op(&f, "closeProject", json!({ "project": p })).unwrap();
         }),
     );
     print(
@@ -18414,14 +18514,14 @@ fn move_folder_moves_within_a_project_and_refuses_cycles_and_large_trees() {
     .unwrap();
     assert_eq!(out["moved"], json!(false));
     // an archived project keeps its folders where they are
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
-    let e = op(&f, "moveFolder", json!({ "folder": offers, "parent": top })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.archived", "{e}");
-    assert_eq!(f.refs(&offers, "parent"), vec![g.clone()]);
-    // a closed one answers so
     op(&f, "closeProject", json!({ "project": p })).unwrap();
     let e = op(&f, "moveFolder", json!({ "folder": offers, "parent": top })).unwrap_err();
-    assert_eq!(error_id(&e), "projects.closed", "{e}");
+    assert_eq!(error_id(&e), "projects.completed", "{e}");
+    assert_eq!(f.refs(&offers, "parent"), vec![g.clone()]);
+    // a closed one answers so
+    archive_for_good(&f, &p).unwrap();
+    let e = op(&f, "moveFolder", json!({ "folder": offers, "parent": top })).unwrap_err();
+    assert_eq!(error_id(&e), "projects.frozen", "{e}");
     assert_eq!(f.refs(&offers, "parent"), vec![g]);
 }
 
@@ -21639,7 +21739,7 @@ fn completing_protects_the_rooms_and_every_operation_refuses_before_the_kernel()
     let room = f.refs(&p, "room")[0].clone();
     let area_room = f.refs(&costs, "room")[0].clone();
     let read = f.refs(&p, "attachedRoom")[0].clone();
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     {
         let st = f.state.borrow();
         assert!(st.protected.contains(&room) && st.protected.contains(&area_room));
@@ -21667,7 +21767,7 @@ fn completing_protects_the_rooms_and_every_operation_refuses_before_the_kernel()
     let before = f.orders().len();
     for (name, params) in calls {
         let e = op(&f, name, params).unwrap_err();
-        assert_eq!(error_id(&e), "projects.archived", "{name}: {e}");
+        assert_eq!(error_id(&e), "projects.completed", "{name}: {e}");
         assert_eq!(status(&e), 409, "{name}");
     }
     assert_eq!(f.orders().len(), before, "nothing reached the kernel");
@@ -21683,7 +21783,7 @@ fn reopening_lifts_the_protection_and_queues_the_project_for_repair() {
     let (p, _) = built(&f);
     let costs = area(&f, &p, "Costs");
     let area_room = f.refs(&costs, "room")[0].clone();
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     assert!(blocked(&f, &p));
     let out = op(&f, "reopenProject", json!({ "project": p })).unwrap();
     assert_eq!(out["reopened"], json!(true));
@@ -21716,7 +21816,7 @@ fn archiving_freezes_between_lifting_and_setting_the_protection_documents_stay_u
         "doc-g",
         obj(DOCUMENT, &general, json!({ "title": "Offer" })),
     );
-    let out = op(&f, "closeProject", json!({ "project": p })).unwrap();
+    let out = archive_for_good(&f, &p).unwrap();
     assert_eq!(out["closed"], json!(true));
     assert!(f.obj(&p).frozen && parts.iter().all(|x| f.obj(x).frozen));
     assert!(!f.obj("doc-g").frozen, "documents are not frozen");
@@ -21737,7 +21837,7 @@ fn a_seat_change_on_a_completed_project_lifts_and_sets_the_protection_in_one_cal
     let f = Fake::new();
     let (p, _) = built(&f);
     let room = f.refs(&p, "room")[0].clone();
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     // a member may not
     f.state.borrow_mut().caller_as = Some("ann".into());
     let e = op(&f, "handOverProject", json!({ "project": p, "to": "lee" })).unwrap_err();
@@ -21771,7 +21871,7 @@ fn a_seat_change_on_a_completed_project_lifts_and_sets_the_protection_in_one_cal
 fn a_protection_an_administrator_lifted_counts_as_reopened() {
     let f = Fake::new();
     let (p, _) = built(&f);
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     // a tenant administrator lifts the protection by hand
     f.state.borrow_mut().tenant_admin = true;
     let room = f.refs(&p, "room")[0].clone();
@@ -21783,10 +21883,10 @@ fn a_protection_an_administrator_lifted_counts_as_reopened() {
     assert_eq!(st["protectionLifted"], json!(true), "{st}");
     assert_ne!(st["state"], json!("archived"), "{st}");
     // archiving for good is refused: it counts as reopened
-    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
+    let e = archive_for_good(&f, &p).unwrap_err();
     assert_eq!(error_id(&e), "projects.state_conflict");
     // completing again sets the protection
-    let out = op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    let out = op(&f, "closeProject", json!({ "project": p })).unwrap();
     assert_eq!(out["changed"], json!(true));
     assert!(blocked(&f, &p));
     // lifted again and left: the queue finds it when idle and takes Archived off
@@ -21804,7 +21904,7 @@ fn a_protection_someone_else_set_is_passed_over_and_not_lifted() {
     let f = Fake::new();
     f.admin();
     let (p, _) = built(&f);
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     f.state
         .borrow_mut()
         .protected
@@ -21826,7 +21926,7 @@ fn the_upgrade_passes_over_completed_projects_and_reports_them() {
     let f = Fake::new();
     let (p, _) = built(&f);
     let (q, _) = built(&f);
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     let (out, _) = upgrade(&f, None);
     assert_eq!(out["completed"], json!(1), "{out}");
     assert_eq!(out["completedItems"], json!([p]));
@@ -21929,7 +22029,7 @@ fn the_repair_gives_a_room_it_made_without_a_kind_that_kind() {
 fn a_protection_lifted_is_lifted_only_for_the_handle_that_lifted_it() {
     let f = Fake::new();
     let (p, _) = built(&f);
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     let room = f.refs(&p, "room")[0].clone();
     let caller = f.caller();
     let sys = caller.system().unwrap();
@@ -21960,7 +22060,7 @@ fn a_completed_projects_change_of_parties_goes_in_one_order_of_the_clerk() {
     let costs = area(&f, &p, "Costs");
     let area_room = f.refs(&costs, "room")[0].clone();
     let room = f.refs(&p, "room")[0].clone();
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     assert!(f.state.borrow().protected.contains(&area_room));
     let n = f.state.borrow().writes.len();
     op(&f, "handOverProject", json!({ "project": p, "to": "lee" })).unwrap();
@@ -22015,7 +22115,7 @@ fn taking_archived_off_lifts_the_protection_of_the_area_rooms_as_well() {
         let costs = area(&f, &p, "Costs");
         let room = f.refs(&p, "room")[0].clone();
         let area_room = f.refs(&costs, "room")[0].clone();
-        op(&f, "archiveProject", json!({ "project": p })).unwrap();
+        op(&f, "closeProject", json!({ "project": p })).unwrap();
         assert!(f.obj(&p).has(ARCHIVED));
         assert!(
             f.attr(&p, ARCHIVED, super::state::PROTECTED_AT).is_string(),
@@ -22052,7 +22152,7 @@ fn an_area_room_lifted_alone_is_protected_again() {
     let (p, _) = built(&f);
     let costs = area(&f, &p, "Costs");
     let area_room = f.refs(&costs, "room")[0].clone();
-    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    op(&f, "closeProject", json!({ "project": p })).unwrap();
     admin_unprotects(&f, &area_room);
     let st = op(&f, "projectState", json!({ "project": p })).unwrap();
     assert_eq!(st["state"], json!("archived"), "{st}");
@@ -22097,7 +22197,7 @@ fn an_archived_project_never_protected_is_protected_not_reopened() {
     let st = op(&f, "projectState", json!({ "project": p })).unwrap();
     assert_eq!(st["state"], json!("archived"), "{st}");
     assert!(st.get("protectionLifted").is_none());
-    let e = op(&f, "closeProject", json!({ "project": p })).unwrap_err();
+    let e = archive_for_good(&f, &p).unwrap_err();
     assert_eq!(error_id(&e), "projects.not_converted");
     drain(&f);
     assert!(f.obj(&p).has(ARCHIVED), "not reopened");
@@ -22133,4 +22233,133 @@ fn the_idle_look_starts_from_the_minute_of_the_day() {
         .map(|m| look_start(&format!("2027-01-02T{:02}:{:02}:00Z", m / 60, m % 60)))
         .collect();
     assert_eq!(starts.len(), 1440, "every minute of the day its own start");
+}
+
+/// As the kernel from 0.13.0-beta.7: `freeze` only marks; the kernel freezes at the end of the
+/// whole order (an operation's run with every `order` in it) and checks each part against the
+/// protection as the order's own context read it when it began. Lifting the protection in the
+/// same order, and setting it again or not, does not help the parts; a plain object without
+/// parts freezes.
+#[test]
+fn an_order_that_began_under_the_protection_does_not_freeze_the_parts() {
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    let rooms = super::state::completion_rooms(&f.caller(), &p).unwrap();
+    assert!(blocked(&f, &p));
+    let caller = f.caller();
+    let clerk = caller.clerk().unwrap();
+    for protect_again in [true, false] {
+        let mut ops = super::state::unprotect_ops(&rooms);
+        ops.push(json!({ "op": "freeze", "id": p }));
+        if protect_again {
+            ops.extend(super::state::protect_ops(&rooms));
+        }
+        let before = f.state.borrow().protected.clone();
+        let e = clerk.order(&Value::Array(ops)).unwrap_err();
+        assert_eq!(error_id(&e), "room.protected", "{e}");
+        assert!(e.contains("\"freeze\""), "{e}");
+        assert!(!f.obj(&p).frozen);
+        f.state.borrow_mut().protected = before;
+    }
+    // an order that begins with the protection lifted freezes the parts, and may set it again
+    let c1 = f.caller();
+    c1.clerk()
+        .unwrap()
+        .order(&Value::Array(super::state::unprotect_ops(&rooms)))
+        .unwrap();
+    let c2 = f.caller();
+    let clerk = c2.clerk().unwrap();
+    let mut ops = vec![json!({ "op": "freeze", "id": p })];
+    ops.extend(super::state::protect_ops(&rooms));
+    clerk.order(&Value::Array(ops)).unwrap();
+    assert!(f.obj(&p).frozen);
+    assert!(blocked(&f, &p));
+}
+
+/// Archiving for good takes two calls: the first lifts the protection and queues the freeze
+/// (`pending: true`), the second freezes the project with its parts and protects it again. The
+/// protection is never left lifted: without a second call the repair queue finishes it.
+#[test]
+fn archiving_for_good_lifts_the_protection_first_and_freezes_in_the_next_call() {
+    let f = Fake::new();
+    let (p, parts) = closable(&f);
+    let first = op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    assert_eq!(first["pending"], json!(true), "{first}");
+    assert_eq!(first["closed"], json!(false));
+    assert!(!blocked(&f, &p));
+    assert!(
+        f.attr(&p, ARCHIVED, super::state::FREEZING_SINCE)
+            .is_string()
+    );
+    assert_eq!(
+        f.attr(&p, NEEDS_REPAIR, "repairReason"),
+        json!(super::state::REASON_ARCHIVE)
+    );
+    // meanwhile it counts as completed, not as reopened
+    let st = op(&f, "projectState", json!({ "project": p })).unwrap();
+    assert_eq!(st["state"], json!("archived"), "{st}");
+    assert!(st.get("protectionLifted").is_none());
+    let second = op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    assert_eq!(second["closed"], json!(true), "{second}");
+    assert!(f.obj(&p).frozen);
+    assert!(parts.iter().all(|x| f.obj(x).frozen));
+    assert!(blocked(&f, &p));
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    // the repair queue finishes it where nobody calls again
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    let out = drain(&f);
+    assert!(out.iter().any(|o| o["phase"] == "archived"), "{out:?}");
+    assert!(f.obj(&p).frozen);
+    assert!(blocked(&f, &p));
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    // and so it does for one nobody queued (NeedsRepair taken off by hand), when idle
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    f.caller()
+        .system()
+        .unwrap()
+        .order(&json!([{ "op": "detach", "id": p, "type": NEEDS_REPAIR }]))
+        .unwrap();
+    drain(&f);
+    assert!(f.obj(&p).frozen);
+    assert!(blocked(&f, &p));
+}
+
+/// Archiving for good is taken back where the freeze fails in the queue (the project stays
+/// completed and protected), or by `closeProject` (completing it again).
+#[test]
+fn archiving_for_good_is_taken_back_and_the_protection_set_again() {
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    // a type of another module the module's account cannot freeze comes meanwhile
+    f.state
+        .borrow_mut()
+        .objects
+        .get_mut(&p)
+        .unwrap()
+        .types
+        .push(("other:Label".into(), false));
+    let out = drain(&f);
+    assert!(
+        out.iter().any(|o| o["phase"] == "archiveTakenBack"),
+        "{out:?}"
+    );
+    assert!(!f.obj(&p).frozen);
+    assert!(blocked(&f, &p));
+    assert!(f.attr(&p, ARCHIVED, super::state::FREEZING_SINCE).is_null());
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    // completing again takes it back as well
+    let f = Fake::new();
+    let (p, _) = closable(&f);
+    op(&f, "archiveProject", json!({ "project": p })).unwrap();
+    let out = op(&f, "closeProject", json!({ "project": p })).unwrap();
+    assert_eq!(out["changed"], json!(true));
+    assert!(blocked(&f, &p));
+    assert!(f.attr(&p, ARCHIVED, super::state::FREEZING_SINCE).is_null());
+    assert!(!f.obj(&p).has(NEEDS_REPAIR));
+    assert!(!f.obj(&p).frozen);
 }

@@ -9,7 +9,7 @@ import { Carrier, Room, Folder as BaseFolder } from "@i3cm/base";
  * (`Party`); access comes from the seats of the project's rooms (room kinds `project`, `general`,
  * `attached`), which the module fills from the parties.
  * Its state is a set of types attached to it: `OnHold`, `Cancelled`, `Archived`.
- * Frozen only when it is closed (closeProject): an archived project frozen for good with its
+ * Frozen only when it is closed (archiveProject): an archived project frozen for good with its
  * parties, steps, dependencies and folders. Its links then show the state of that moment; nothing
  * is attached to it any more. Work goes on in a copy.
  * Every project has one project folder (`ProjectFolder`), created with it: a folder that orders the
@@ -158,7 +158,7 @@ export class Cancelled {
 }
 
 /**
- * A completed project (the surface says "Completed"): attached by archiveProject (or directly),
+ * A completed project (the surface says "Completed"): attached by closeProject (or directly),
  * taken off by reopenProject. While it is attached, the project room and its area rooms are
  * protected against writing, so nobody writes, creates or deletes in them, the manager included.
  */
@@ -177,6 +177,13 @@ export class Archived {
    * counts as reopened.
    */
   protectedAt?: DateTime;
+  /**
+   * When archiving the project for good began (archiveProject): the protection is lifted for the
+   * freeze, which the next call of archiveProject or the repair queue finishes. The kernel freezes
+   * at the end of a call and checks the parts against the protection as the call began, so the
+   * call that lifts the protection cannot freeze yet.
+   */
+  freezingSince?: DateTime;
 }
 
 /**

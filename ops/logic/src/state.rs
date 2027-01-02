@@ -10,10 +10,10 @@
 //! `guardState` (phase `before`) checks every such change in the identity of whoever writes it
 //! (manager of the project or administrator of projects), and the hook `settleAccess` links who
 //! attached it. Where the protection of a completed project stops its manager (taking `Archived`
-//! or `OnHold` off, closing it) an operation checks the caller itself and acts as the module's
+//! or `OnHold` off, archiving it for good) an operation checks the caller itself and acts as the module's
 //! carrier `projects:clerk`, which holds no `grant`.
 //!
-//! Completing a project (`archiveProject`, shown as "Complete") attaches `Archived`; the hook
+//! Completing a project (`closeProject`, shown as "Complete") attaches `Archived`; the hook
 //! `settleAccess` protects the project room and the rooms of its areas against writing in the same
 //! order (the kernel's room protection, `completion_rooms`), so the project, its rooms and what
 //! lies only there are read only for everyone, the module's carriers included; its read room stays
@@ -23,13 +23,15 @@
 //! well: `Archived` without the protection counts as reopened (`Completion::Lifted`), and the
 //! repair queue takes the type off.
 //!
-//! Archiving a project for good (`closeProject`, shown as "Archive") freezes a completed project
+//! Archiving a project for good (`archiveProject`, shown as "Archive") freezes a completed project
 //! with its parts (parties, steps, dependencies, the project folder with its folders, areas and
-//! their entries) between lifting the protection and setting it again, in one order: the kernel
-//! refuses a freeze under a protection. Documents and tasks are not frozen; the protection keeps
-//! them read only until an administrator lifts it. Work goes on in a copy. Freezing is done by the
-//! clerk only, after the operation checked the caller; the hook `guardFreeze` refuses every other
-//! freeze of the module's types.
+//! their entries) in two calls: the first lifts the protection, the second (or the repair queue)
+//! freezes and sets the protection again; the kernel refuses a freeze under a protection and checks
+//! the parts against the protection as a call began. Documents and tasks are not frozen; the
+//! protection keeps them read only until an administrator lifts it. Work goes on in a copy.
+//! Freezing is done by the module's accounts only (the clerk after the operation checked the
+//! caller, `system` in the repair queue); the hook `guardFreeze` refuses every other freeze of the
+//! module's types.
 
 use super::*;
 
@@ -119,6 +121,22 @@ pub(crate) fn unprotect_ops(rooms: &[String]) -> Vec<Value> {
 /// earlier version archived it, or the protection has not been set yet) and still needs it.
 pub(crate) const PROTECTED_AT: &str = "protectedAt";
 
+/// The attribute of `Archived` the module sets when it begins to archive a completed project for
+/// good (`archiveProject`): the protection is lifted for the freeze, which the next call of
+/// `archiveProject` or the repair queue finishes (`Completion::Freezing`). The kernel freezes at the
+/// end of an operation's run and checks the parts against the protection as the run's caller read
+/// it when the run began, so the run that lifts the protection cannot freeze yet.
+pub(crate) const FREEZING_SINCE: &str = "freezingSince";
+
+/// `repairReason` of a project being archived for good (`Completion::Freezing`): the repair queue
+/// freezes it and sets the protection again (`repair::archive_run`).
+pub(crate) const REASON_ARCHIVE: &str = "archiving";
+
+/// Whether archiving the project for good began (`FREEZING_SINCE`).
+pub(crate) fn freezing(view: &Value) -> bool {
+    attr(view, ARCHIVED, FREEZING_SINCE).is_some_and(|v| !v.is_null())
+}
+
 /// Whether the module protected the archived project (`PROTECTED_AT`).
 pub(crate) fn marked(view: &Value) -> bool {
     attr(view, ARCHIVED, PROTECTED_AT).is_some_and(|v| !v.is_null())
@@ -159,6 +177,10 @@ pub(crate) enum Completion {
     /// protection. It counts as reopened, and the repair queue takes `Archived` off. Only the
     /// project room counts: an area room lifted alone is protected again.
     Lifted,
+    /// Archived, being archived for good (`FREEZING_SINCE`), its protection lifted for the freeze:
+    /// the next call of `archiveProject` or the repair queue freezes it and protects it again.
+    /// It counts as completed; `closeProject` takes the archiving back.
+    Freezing,
 }
 
 /// The completion of the viewed project (`view` read by the handle that asks: `protectedBy` is
@@ -169,6 +191,9 @@ pub(crate) fn completion(view: &Value) -> Completion {
     }
     if protected_by(view).is_some() {
         return Completion::Completed;
+    }
+    if freezing(view) && !closed(view) {
+        return Completion::Freezing;
     }
     if marked(view)
         && attr_str(view, PROJECT, "status") != Some("archived")
@@ -208,10 +233,10 @@ pub(crate) fn own_protection(
     Ok(Some(room))
 }
 
-/// `projects.archived`: the project is completed, its rooms protected against writing.
+/// `projects.completed`: the project is completed, its rooms protected against writing.
 pub(crate) fn completed_error(id: &str, room: &str) -> String {
     error(
-        "projects.archived",
+        "projects.completed",
         "the project is completed: its rooms are protected against writing",
         json!({ "id": id, "room": room }),
         "reopen the project first (reopenProject), or go on in a copy",
@@ -279,7 +304,8 @@ fn names(st: &BTreeSet<&'static str>) -> Vec<&'static str> {
 /// (`on_hold`, `cancelled`, `archived`; `archived` is what the surface calls completed),
 /// `needsRepair` whether `NeedsRepair` is attached. A project that carries `Archived` but whose
 /// protection someone lifted counts as reopened (`Completion::Lifted`): `archived` is left out and
-/// the answer carries `protectionLifted: true` until the repair queue takes the type off. Reads the
+/// the answer carries `protectionLifted: true` until the repair queue takes the type off. One being
+/// archived for good between the two steps of `archiveProject` carries `archiving: true`. Reads the
 /// project in the caller's identity, so whoever reads the project gets them.
 pub fn project_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = param_str(params, "project")
@@ -301,10 +327,13 @@ pub fn project_state(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if lifted {
         out["protectionLifted"] = json!(true);
     }
+    if !closed(&p) && completion(&p) == Completion::Freezing {
+        out["archiving"] = json!(true);
+    }
     Ok(out)
 }
 
-/// Whether the project is closed: frozen by `closeProject` (only an archived project is).
+/// Whether the project is closed: frozen by `archiveProject` (only an archived project is).
 pub(crate) fn closed(project: &Value) -> bool {
     project["frozen"] == true
 }
@@ -314,7 +343,7 @@ pub(crate) fn closed(project: &Value) -> bool {
 pub(crate) fn refuse_closed(id: &str, project: &Value) -> Result<(), String> {
     if closed(project) {
         return Err(error(
-            "projects.closed",
+            "projects.frozen",
             "a closed project stays as it was closed",
             json!({ "id": id }),
             "go on in a copy of the project",
@@ -403,6 +432,7 @@ pub(crate) fn attach_ops(t: &str, id: &str, now: &str, why: Option<String>) -> V
     // of the protection does not count for this one
     if t == ARCHIVED {
         values[PROTECTED_AT] = Value::Null;
+        values[FREEZING_SINCE] = Value::Null;
     }
     if let Some(w) = why {
         values[why_key] = json!(w);
@@ -592,25 +622,33 @@ pub fn cancel_project(host: &dyn Host, params: &Value) -> Result<Value, String> 
     Ok(answer(&id, &st, true))
 }
 
-/// `archiveProject` (the surface calls it "Complete"): `project`, optional `reason`,
+/// `closeProject` (the surface calls it "Complete"): `project`, optional `reason`,
 /// `expectVersions`. Attaches `Archived` as the caller; the hook `settleAccess` then protects the
 /// project room and its area rooms against writing in the same order, so the project, its rooms and what lies only
 /// there are read only for everyone. On hold and cancelled stay as they are. A completed project
 /// stays as it is, and so does one of an earlier version the repair queue still converts. One
 /// whose protection was lifted (`Completion::Lifted`) is completed again: the clerk sets the
 /// protection, after checking that the caller manages the project or administers projects.
-pub fn archive_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
+pub fn close_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let why = reason(params)?;
     let (id, p) = begin(host, params)?;
     let mut st = states(&p);
     if st.contains(ARCHIVED) {
-        if closed(&p) || completion(&p) != Completion::Lifted {
+        let done = completion(&p);
+        if closed(&p) || !matches!(done, Completion::Lifted | Completion::Freezing) {
             expected(params, &[])?;
             return Ok(answer(&id, &st, false));
         }
         expected(params, &[])?;
         let clerk = clerk_for(host, &id, "completes", ARCHIVED)?;
-        let ops = completing_ops(clerk.as_ref(), &id, &p)?;
+        // the clerk reads NeedsRepair, which the caller may not
+        let p = peek_kind(clerk.as_ref(), &id, PROJECT, "project")?;
+        let mut ops = vec![];
+        if done == Completion::Freezing {
+            // archiving for good is taken back: the project stays completed
+            ops.extend(end_freezing(&p, &id));
+        }
+        ops.extend(completing_ops(clerk.as_ref(), &id, &p)?);
         clerk.order(&Value::Array(ops))?;
         return Ok(answer(&id, &st, true));
     }
@@ -694,22 +732,31 @@ fn reopen(host: &dyn Host, params: &Value, id: &str, resume: bool) -> Result<Val
     Ok(out)
 }
 
-/// `closeProject` (the surface calls it "Archive"): `project`, optional `expectVersions`. Freezes
+/// `archiveProject` (the surface calls it "Archive"): `project`, optional `expectVersions`. Freezes
 /// a completed project for good, with its parts, as the module's carrier `projects:clerk`, after
 /// checking that the caller holds `freeze` on the project (projects:manager, projects:admin; under
-/// the protection `may` answers `false` to everyone, so the check reads the caller's role then):
-/// `[unprotect, freeze, protect]` in one order, since the kernel refuses a freeze under a
-/// protection. Documents and tasks in its rooms are not frozen; the protection keeps them read
-/// only. The caller does not freeze it itself: the hook `guardFreeze` lets only the clerk freeze
-/// a project, so there is one way for everyone. Without the right `projects.not_permitted`.
-/// Refused for a project that is not completed (`projects.state_conflict`), also one whose
-/// protection was lifted (it counts as reopened), and for one an earlier version left in its old
-/// form, with a deprecated `status`, a removal begun or the group `archived` of 0.8
-/// (`projects.not_converted`): frozen, it would keep that form. The kernel refuses it while
-/// `NeedsRepair` or another type marking work still to do hangs at the project or a part
-/// (`object.no_freeze`). A closed project stays as it is. Answers `{project, states, changed,
-/// closed}`.
-pub fn close_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
+/// the protection `may` answers `false` to everyone, so the check reads the caller's role then).
+/// The kernel freezes at the end of a call and checks each part against the protection as the
+/// call's caller read it when the call began, so it takes two calls:
+/// 1. on a completed project the clerk lifts the protection, asks whether the project freezes now
+///    (`may`, for the handle that lifted it; `projects.not_freezable` otherwise, and the
+///    protection stays), marks `freezingSince` at `Archived` and queues the freeze (`NeedsRepair`,
+///    reason `archiving`): answers `closed: false, pending: true`;
+/// 2. on a project being archived (`Completion::Freezing`) it takes that `NeedsRepair` off, freezes
+///    the project and protects its rooms again, in one order: answers `closed: true`.
+///
+/// Call it again after `pending: true`; where nobody does, the repair queue finishes it within a
+/// few minutes (`repair::archive_run`), and takes the archiving back if the freeze fails. Documents
+/// and tasks in its rooms are not frozen; the protection keeps them read only. The caller does not
+/// freeze it itself: the hook `guardFreeze` lets only the module's accounts freeze a project, so
+/// there is one way for everyone. Without the right `projects.not_permitted`. Refused for a
+/// project that is not completed (`projects.state_conflict`), also one whose protection was lifted
+/// (it counts as reopened), and for one an earlier version left in its old form, with a deprecated
+/// `status`, a removal begun or the group `archived` of 0.8 (`projects.not_converted`): frozen, it
+/// would keep that form; and while `NeedsRepair` hangs at the project (`projects.not_freezable`).
+/// An archived project (frozen) stays as it is. Answers `{project, states, changed, closed}`,
+/// `closed` whether it is frozen now.
+pub fn archive_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let (id, p) = begin(host, params)?;
     let st = states(&p);
     if closed(&p) {
@@ -730,7 +777,7 @@ pub fn close_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
             &id,
             "closed",
             "not archived",
-            "complete the project first (archiveProject); only a completed project is archived for good",
+            "complete the project first (closeProject); only a completed project is archived for good",
         ));
     }
     let legacy = attr_str(&p, PROJECT, "status").is_some_and(|v| !v.is_empty())
@@ -739,18 +786,18 @@ pub fn close_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if repair::is_finding(&p) {
         return Err(error(
             "projects.open_finding",
-            "a project with a finding is not closed: frozen, the finding could not be settled any more",
+            "a project with a finding is not archived for good: frozen, the finding could not be settled any more",
             json!({ "id": id }),
-            "look at the points of the finding, then run settleFinding for the project and close it",
+            "look at the points of the finding, then run settleFinding for the project and archive it (archiveProject)",
         ));
     }
     let done = completion(&p);
     if legacy || done == Completion::Unconverted {
         return Err(error(
             "projects.not_converted",
-            "a project an earlier version left in its old form is not closed: frozen, it would keep that form",
+            "a project an earlier version left in its old form is not archived for good: frozen, it would keep that form",
             json!({ "id": id }),
-            "close it once the repair queue has converted it (NeedsRepair gone)",
+            "archive it once the repair queue has converted it (NeedsRepair gone)",
         ));
     }
     if done == Completion::Lifted {
@@ -758,17 +805,63 @@ pub fn close_project(host: &dyn Host, params: &Value) -> Result<Value, String> {
             &id,
             "closed",
             "reopened",
-            "the protection of the project was lifted, so it counts as reopened: complete it again (archiveProject), then archive it",
+            "the protection of the project was lifted, so it counts as reopened: complete it again (closeProject), then archive it",
         ));
     }
     let rooms = completion_rooms(clerk.as_ref(), &id)?;
-    let mut ops = unprotect_ops(&rooms);
-    ops.push(json!({ "op": "freeze", "id": id }));
-    ops.extend(protect_ops(&rooms));
-    apply(clerk.as_ref(), params, &id, ops)?;
+    if done == Completion::Freezing {
+        // the second step: this run began with the protection lifted, so the kernel freezes the
+        // parts at its end; the protection is set again in the same run
+        let mut ops = end_freezing(&p, &id);
+        ops.push(json!({ "op": "freeze", "id": id }));
+        ops.extend(protect_ops(&rooms));
+        apply(clerk.as_ref(), params, &id, ops)?;
+        let mut out = answer(&id, &st, true);
+        out["closed"] = json!(true);
+        return Ok(out);
+    }
+    if carries(&p, NEEDS_REPAIR) {
+        return Err(not_freezable(&id));
+    }
+    // the first step: the protection lifted, then asked whether the project freezes now (`may`
+    // answers for the handle that lifted it); otherwise the call fails and the protection stays
+    clerk.order(&Value::Array(unprotect_ops(&rooms)))?;
+    if !clerk.may(&id, "freeze")? {
+        return Err(not_freezable(&id));
+    }
+    let expect = expected(params, &[id.as_str()])?;
+    let ops = vec![
+        json!({ "op": "update", "id": id, "types": { ARCHIVED: { FREEZING_SINCE: clerk.now() } } }),
+        json!({ "op": "attach", "id": id, "type": NEEDS_REPAIR,
+            "values": repair::fresh_needs_repair(REASON_ARCHIVE) }),
+    ];
+    clerk.order(&with_versions(Value::Array(ops), expect))?;
     let mut out = answer(&id, &st, true);
-    out["closed"] = json!(true);
+    out["closed"] = json!(false);
+    out["pending"] = json!(true);
     Ok(out)
+}
+
+/// The operations that end archiving for good (`Completion::Freezing`): `FREEZING_SINCE` cleared
+/// and the queue's `NeedsRepair` of it taken off.
+pub(crate) fn end_freezing(p: &Value, id: &str) -> Vec<Value> {
+    let mut ops =
+        vec![json!({ "op": "update", "id": id, "types": { ARCHIVED: { FREEZING_SINCE: null } } })];
+    if carries(p, NEEDS_REPAIR) && attr_str(p, NEEDS_REPAIR, "repairReason") == Some(REASON_ARCHIVE)
+    {
+        ops.push(json!({ "op": "detach", "id": id, "type": NEEDS_REPAIR }));
+    }
+    ops
+}
+
+/// `projects.not_freezable`: the project or a part cannot be frozen now.
+fn not_freezable(id: &str) -> String {
+    error(
+        "projects.not_freezable",
+        "the project or a part cannot be frozen now: work is still to do (NeedsRepair) or it carries a type the module may not freeze",
+        json!({ "id": id }),
+        "let the repair queue finish (NeedsRepair gone) or take off the type of the other module, then archive it again",
+    )
 }
 
 /// Refuses unless the caller holds `freeze` on the project (`projects.not_permitted`). `may` also
@@ -786,7 +879,7 @@ fn may_freeze(host: &dyn Host, clerk: &dyn Host, id: &str) -> Result<(), String>
     }
     Err(error(
         "projects.not_permitted",
-        "only who holds freeze on the project, its manager or an administrator of projects, closes it",
+        "only who holds freeze on the project, its manager or an administrator of projects, archives it for good",
         json!({ "id": id, "art": "freeze" }),
         "ask the project's manager or an administrator of projects",
     ))
@@ -807,7 +900,7 @@ pub(crate) const FREEZE_GUARDED: [&str; 9] = [
 
 /// Hook `guardFreeze` (phase `before`, on `freeze` of the module's types; the kernel runs it for
 /// the object named, not for the parts frozen with it, and only for a writer who may freeze it):
-/// - a project is frozen only by `closeProject`, which acts as the clerk (`projects.use_operation`);
+/// - a project is frozen only by `archiveProject`, which acts as the clerk (`projects.use_operation`);
 /// - a party, step, dependency, folder, area or area entry only with its project
 ///   (`projects.freeze_with_project`);
 /// - a role of the catalog never (`projects.role_frozen`).
@@ -816,14 +909,15 @@ pub fn guard_freeze(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = hook_id(params)?;
     match t {
         PROJECT => {
-            if host.me() == host.clerk()?.me() {
+            // the clerk in `archiveProject`, the module's account in the repair queue finishing it
+            if host.me() == host.clerk()?.me() || host.me() == host.system()?.me() {
                 return Ok(json!({}));
             }
             Err(error(
                 "projects.use_operation",
-                "a project is frozen only by closing it",
-                json!({ "id": id, "operation": "projects:closeProject" }),
-                "archive the project and close it with closeProject",
+                "a project is frozen only by archiving it for good",
+                json!({ "id": id, "operation": "projects:archiveProject" }),
+                "complete the project (closeProject) and archive it for good with archiveProject",
             ))
         }
         ROLE_KIND => Err(error(
@@ -836,7 +930,7 @@ pub fn guard_freeze(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "projects.freeze_with_project",
             "a part of a project is frozen only with its project",
             json!({ "id": id, "type": t }),
-            "close the project with closeProject",
+            "archive the project for good with archiveProject",
         )),
         _ => Ok(json!({})),
     }
@@ -1034,7 +1128,7 @@ fn guard_status(host: &dyn Host, params: &Value, on: &str) -> Result<Value, Stri
             "projects.status_deprecated",
             "the status of a project is no longer written",
             json!({ "status": new }),
-            "attach OnHold, Cancelled or Archived, or use holdProject, cancelProject or archiveProject; the progress follows from the steps",
+            "attach OnHold, Cancelled or Archived, or use holdProject, cancelProject or closeProject; the progress follows from the steps",
         ));
     }
     let (Some(p), id) = (current, hook_id(params)?) else {
